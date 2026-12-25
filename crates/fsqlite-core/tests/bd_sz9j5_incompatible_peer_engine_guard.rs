@@ -149,7 +149,7 @@ mod unix_only {
                     drop(pager);
                 });
             }
-            "seed" | "fsqlite_rw" | "fsqlite_ro" => {
+            "seed" | "fsqlite_rw" | "fsqlite_ro" | "fsqlite_follows" => {
                 asupersync::test_utils::run_test(|| async {
                     let path = db.to_str().unwrap().to_owned();
                     let conn = if role == "fsqlite_ro" {
@@ -166,10 +166,58 @@ mod unix_only {
                     }
                     std::fs::write(&ready, b"ready").unwrap();
                     wait_for(&release, "release");
+                    if role == "fsqlite_follows" {
+                        conn.execute("INSERT INTO t VALUES (3);").await.unwrap();
+                    }
                     conn.close().await.unwrap();
                 });
             }
             other => panic!("unknown peer role {other}"),
+        }
+    }
+
+    /// bd-jmode: a connection that was idle in rollback mode when somebody
+    /// else changed the database to WAL mode holds no lock of a WAL reader yet,
+    /// like a 0.3.x engine. It joins the WAL with its next statement, so it is
+    /// no reason to refuse a third process, and a 0.3.x engine still is.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn read_write_open_beside_an_idle_peer_that_has_yet_to_follow_into_wal_mode_is_admitted() {
+        if std::env::var(ROLE).is_ok() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for (role, rows) in [("fsqlite_follows", 4), ("fsqlite_ro", 3), ("legacy", 2)] {
+            let db = dir.path().join(format!("{role}-peer.db"));
+            seed(&db);
+            let change_mode = |mode: &str| {
+                let stock = rusqlite::Connection::open(&db).unwrap();
+                let found: String = stock
+                    .query_row(&format!("PRAGMA journal_mode = {mode};"), [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(found, mode, "{role}");
+                stock
+            };
+            drop(change_mode("delete"));
+            let idle = Peer::spawn(role, &db);
+            change_mode("wal")
+                .execute("INSERT INTO t VALUES (2);", [])
+                .unwrap();
+            asupersync::test_utils::run_test(|| async {
+                match Connection::open(db.to_str().unwrap()).await {
+                    Ok(conn) => {
+                        assert_ne!(role, "legacy", "a 0.3.x engine must not go unnoticed");
+                        conn.execute("INSERT INTO t VALUES (4);").await.unwrap();
+                        conn.close().await.unwrap();
+                    }
+                    Err(error) => {
+                        assert_eq!(role, "legacy", "{error:?}");
+                        assert!(matches!(error, FrankenError::IncompatiblePeerEngine { .. }));
+                    }
+                }
+            });
+            idle.finish();
+            assert_eq!(count_rows(&db), rows, "{role}");
         }
     }
 

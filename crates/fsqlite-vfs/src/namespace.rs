@@ -177,7 +177,9 @@ impl PendingNamespaceOpen {
     /// therefore restarted with a short backoff (about 0.6 s in total) and
     /// refuses only if the signature persists while the namespace stays live.
     /// Peers this process already has open, non-WAL files, and filesystems
-    /// whose locks cannot be probed are never refused.
+    /// whose locks cannot be probed are never refused. On Linux, neither is a
+    /// peer that was idle in rollback mode when somebody else changed the
+    /// database to WAL mode, if its engine marks its lease (bd-jmode).
     ///
     /// The backoff blocks the calling thread. Async callers retry
     /// [`Self::begin_attempt`] on the runtime's timer instead (bd-h644q).
@@ -285,6 +287,7 @@ impl PendingNamespaceOpen {
                         #[cfg(unix)]
                         if crate::unix::probe_foreign_wal_participation(stable_path)
                             == crate::traits::ForeignWalParticipation::NoParticipant
+                            && !crate::unix::namespace_peer_follows_journal_mode(&use_file)
                         {
                             release_namespace_locks(&gate, &use_file);
                             return Ok(None);
@@ -332,6 +335,15 @@ impl PendingNamespaceOpen {
                 }
             }
         };
+        // Only once admitted, and while the gate is held: an admission that is
+        // refused beside a pre-0.4 engine must not vouch for that engine.
+        #[cfg(unix)]
+        if let PendingLease::NewShared { use_file, .. }
+        | PendingLease::JoinShared { use_file, .. }
+        | PendingLease::BootstrapExclusive { use_file, .. } = &lease
+        {
+            crate::unix::mark_namespace_peer(use_file);
+        }
 
         Ok(Some(Self {
             stable_path: stable_path.to_owned(),

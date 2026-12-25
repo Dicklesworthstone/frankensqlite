@@ -9140,8 +9140,10 @@ impl Drop for CheckpointDrain {
 #[derive(Debug, Default)]
 struct PagerMaintenanceGate {
     state: Mutex<PagerMaintenanceState>,
-    /// Advances after a durable whole-file VACUUM, under exclusive maintenance.
-    /// The shared WAL index can stay empty across this image replacement.
+    /// Advances after a durable whole-file VACUUM, and with every change of the
+    /// journal mode (bd-jmode), under exclusive maintenance. The shared WAL
+    /// index can stay as it was across both, so nothing else tells an idle
+    /// pager of this process to read the database header again.
     image_generation: AtomicU64,
     /// Exact identity-bound recovery owner (`0` means clean). Separately opened
     /// pagers share this atomic, and only the holder of the matching monotonic
@@ -11584,10 +11586,13 @@ pub(crate) struct PagerInner<F: VfsFile> {
     freelist_repair_dropped: u32,
     /// Current journal mode (rollback journal vs WAL).
     journal_mode: JournalMode,
-    /// bd-cf0be: true when the last main-file header probe observed WAL format
-    /// bytes (`write_version == 2 || read_version == 2`) while this pager was
-    /// still in rollback-journal mode. Cleared once WAL mode is adopted.
-    disk_header_requests_wal: bool,
+    /// The journal mode a peer gave the database, when the last look at the
+    /// main file's header found it in the other one than this pager
+    /// (bd-cf0be, bd-jmode). Cleared once this pager has followed.
+    peer_journal_mode: Option<JournalMode>,
+    /// Whether this pager's owner follows a peer's change of the journal mode;
+    /// see [`SimplePager::refuse_other_journal_mode`].
+    refuses_other_journal_mode: bool,
     /// Post-commit rollback-journal cleanup strategy (bd-sw2k5). Selects the
     /// `PRAGMA journal_mode` behavior among the non-WAL modes (delete /
     /// truncate / persist); a per-connection setting, not published state.
@@ -11969,7 +11974,8 @@ struct VisibleCommitProbe {
     /// The size the last visible WAL commit recorded. The main file may still
     /// be longer (a `VACUUM` not checkpointed yet) or shorter.
     wal_db_size: Option<u32>,
-    disk_header_requests_wal: bool,
+    /// See [`PagerInner::peer_journal_mode`].
+    peer_journal_mode: Option<JournalMode>,
     /// When `committed_metadata_may_be_behind` already guarantees a full page-1
     /// read and the WAL has no visible frames, read page 1 once here and reuse
     /// its first 100 bytes as the base header (`bd-w4pr1.13.10`).
@@ -14138,13 +14144,13 @@ impl<F: VfsFile> PagerInner<F> {
         let (
             base_commit_seq,
             raw_base_change_counter,
-            disk_header_requests_wal,
+            peer_journal_mode,
             preloaded_page1,
         ) = if cached_wal_base_is_current {
             (
                 previous_base_commit_seq,
                 self.committed_db_change_counter,
-                false,
+                None,
                 None,
             )
         } else {
@@ -14188,8 +14194,24 @@ impl<F: VfsFile> PagerInner<F> {
                 })
             })?;
             let raw_base_change_counter = base_header.change_counter;
-            let disk_header_requests_wal = self.journal_mode != JournalMode::Wal
-                && (base_header.write_version == 2 || base_header.read_version == 2);
+            // While a WAL frame is visible the database is in WAL mode,
+            // whatever the main file's header says: the frame comes later.
+            let peer_journal_mode = match (base_header.write_version, base_header.read_version) {
+                (1, 1)
+                    if self.journal_mode == JournalMode::Wal
+                        && physical_wal_visible_commit_count == 0
+                        && file_size != 0 =>
+                {
+                    Some(JournalMode::Delete)
+                }
+                (write_version, read_version)
+                    if self.journal_mode != JournalMode::Wal
+                        && (write_version == 2 || read_version == 2) =>
+                {
+                    Some(JournalMode::Wal)
+                }
+                _ => None,
+            };
             let previous_raw_change_counter =
                 u32::try_from(previous_db_change_counter).map_err(|_| {
                     FrankenError::internal("cached database change counter did not fit u32")
@@ -14200,7 +14222,7 @@ impl<F: VfsFile> PagerInner<F> {
             (
                 base_commit_seq,
                 u64::from(raw_base_change_counter),
-                disk_header_requests_wal,
+                peer_journal_mode,
                 preloaded_page1,
             )
         };
@@ -14287,7 +14309,7 @@ impl<F: VfsFile> PagerInner<F> {
             wal_generation,
             wal_visible_commit_count,
             wal_db_size,
-            disk_header_requests_wal,
+            peer_journal_mode,
             preloaded_page1,
         })
     }
@@ -14317,6 +14339,29 @@ impl<F: VfsFile> PagerInner<F> {
             self.committed_wal_generation = None;
             self.committed_wal_visible_commit_count = 0;
         }
+    }
+
+    /// Count this pager's commits from the main file alone, which names
+    /// `change_counter` and holds every commit (bd-jmode).
+    ///
+    /// The change counter counts the WAL's commits, which are in the main file
+    /// by now, and those made there since. The clock never runs backwards: a
+    /// stock writer does not count each of its WAL commits in the header.
+    fn rebase_commit_clock_on_main_file(&mut self, change_counter: u32) -> Result<()> {
+        let known_counter = u32::try_from(self.committed_db_change_counter).map_err(|_| {
+            FrankenError::internal("cached database change counter did not fit u32")
+        })?;
+        let base = self
+            .commit_seq
+            .get()
+            .saturating_sub(self.committed_wal_visible_commit_count);
+        let in_main_file =
+            base.saturating_add(u64::from(change_counter.wrapping_sub(known_counter)));
+        self.commit_seq = self.commit_seq.max(CommitSeq::new(in_main_file));
+        self.committed_wal_visible_commit_count = 0;
+        self.committed_wal_generation = None;
+        self.committed_db_change_counter = u64::from(change_counter);
+        Ok(())
     }
 
     /// bd-iay3d: before an own WAL commit's sequence is recorded, note
@@ -14452,7 +14497,19 @@ impl<F: VfsFile> PagerInner<F> {
                 mode == CommittedStateRefreshMode::PassiveCheckpoint,
             )
             .await?;
-        self.disk_header_requests_wal = probe.disk_header_requests_wal;
+        self.peer_journal_mode = probe.peer_journal_mode;
+        // bd-jmode: read or written in the old mode, this pager's commits and
+        // its peers' would not see each other. `Busy` sends the connection to
+        // `SimplePager::follow_peer_journal_mode`. A read-only pager that has
+        // not joined the WAL yet reads the main file until it has (bd-cf0be).
+        let refused = match self.peer_journal_mode {
+            Some(JournalMode::Wal) => !self.access_mode.is_readonly(),
+            Some(JournalMode::Delete) => true,
+            None => false,
+        };
+        if refused && self.refuses_other_journal_mode {
+            return Err(FrankenError::Busy);
+        }
         // GH#399: a WAL generation change — a peer process's RESTART/TRUNCATE
         // checkpoint, or a stock SQLite close that deleted the WAL — invalidates
         // every "no committed frame => provable hole" judgement this pager could
@@ -14686,9 +14743,15 @@ impl<F: VfsFile> PagerInner<F> {
         // volatile-only entry may have been consumed and committed by a peer
         // in the generation that was just discarded, and nothing in the new
         // generation can prove otherwise (see `wal_generation_changed`).
+        // bd-jmode: nor when this is the pager's first look at a WAL, having
+        // just joined it. Its freelist is from the main file then, and a page
+        // a peer has used since may be there too, without a frame.
+        let first_look_at_wal =
+            self.committed_wal_generation.is_none() && probe.wal_generation.is_some();
         if self.journal_mode == JournalMode::Wal
             && effective_db_size >= 2
             && !wal_generation_changed
+            && !first_look_at_wal
         {
             let mut reparked = 0_usize;
             for page in std::mem::take(&mut self.freelist) {
@@ -15685,6 +15748,18 @@ fn clear_disowned_ledger<F: VfsFile>(inner: &PagerInner<F>) {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
     }
+}
+
+/// bd-jmode: give up every page this pager or its siblings hold as free that
+/// the file does not list, now that the file is in another journal mode.
+///
+/// Unlike at a WAL-generation boundary, that includes pages above the extent.
+/// In rollback mode a page is made live without leaving a frame anywhere, so
+/// once the database is back in WAL mode nothing could tell it from a hole. At
+/// worst a hole stays unused; the pages the file itself lists are read again.
+fn forget_free_pages_of_other_journal_mode<F: VfsFile>(inner: &mut PagerInner<F>) {
+    inner.abandoned_eof_reservations.clear();
+    clear_disowned_ledger(inner);
 }
 
 /// bd-ioq6x Face-2: reconcile the abandonment pool and shared ledger at a WAL-
@@ -22581,6 +22656,12 @@ where
             Ok(lease) => lease,
             Err(err) => return Some(Err(err)),
         };
+        // bd-jmode: the shared WAL-index header does not move when a peer of
+        // this process changes the journal mode or replaces the image. Neither
+        // happens beside the lease just taken, so this look holds.
+        if inner.image_replaced_by_peer() {
+            return None;
+        }
 
         let backend = match wal_backend_handle(&self.wal_backend) {
             Ok(backend) => backend,
@@ -23817,56 +23898,11 @@ where
                 // local mode; it does not change the physical database format.
                 // Verify that format under the exact SHARED snapshot attempt
                 // instead of asking a live writer for exclusive maintenance.
-                if mode != JournalMode::Wal {
+                if mode != JournalMode::Wal
+                    || !self.join_database_journal_mode(cx, &mut inner, mode).await?
+                {
                     return Err(FrankenError::ReadOnly);
                 }
-                let mut external_lock = BeginExternalLockState::new(
-                    &self.group_commit_queue,
-                    Arc::clone(&inner.db_file),
-                    cx,
-                );
-                external_lock.acquire_snapshot(cx).await?;
-                let validation = async {
-                    self.validate_namespace_binding_locked(&mut inner)?;
-                    let file = shared_db_file_read(&inner.db_file, cx).await?;
-                    if Self::journal_mode_from_database_file(cx, &*file, &self.page_cipher).await?
-                        != mode
-                    {
-                        return Err(FrankenError::ReadOnly);
-                    }
-                    Ok(())
-                }
-                .await;
-                let restore = external_lock.restore().await;
-                match (validation, restore) {
-                    (Ok(()), Ok(())) => {}
-                    (Err(error), Ok(())) | (Ok(()), Err(error)) => return Err(error),
-                    (Err(validation), Err(restore)) => {
-                        return Err(FrankenError::internal(format!(
-                            "readonly WAL binding failed: validation={validation}; restore={restore}"
-                        )));
-                    }
-                }
-                inner.journal_mode = mode;
-                inner.disk_header_requests_wal = false;
-                inner.committed_metadata_needs_refresh = true;
-                self.cache.clear();
-                self.published.publish_clear_if(
-                    cx,
-                    PublishedPagerUpdate {
-                        visible_commit_seq: inner.commit_seq,
-                        db_size: inner.db_size,
-                        journal_mode: mode,
-                        freelist_count: inner.freelist.len(),
-                        checkpoint_active: inner.checkpoint_active,
-                    },
-                    true,
-                );
-                let mut snapshot = self
-                    .committed_snapshot
-                    .write()
-                    .map_err(|_| FrankenError::internal("committed snapshot poisoned"))?;
-                Arc::make_mut(&mut snapshot).journal_mode = mode;
                 return Ok(mode);
             }
 
@@ -23895,6 +23931,14 @@ where
                     inner.journal_mode == JournalMode::Wal || retiring_wal.is_some(),
                 )
                 .await?;
+            // A rollback-mode writer may have died since the last begin. Its
+            // journal belongs to the old header, so it is played back first.
+            Self::verify_readonly_rollback_journal_state(
+                cx,
+                &*self.vfs,
+                &Self::journal_path(&self.db_path),
+            )
+            .await?;
 
             let mut retiring_backend = if let Some(wal) = &retiring_wal {
                 let mut backend = async_rwlock_write(wal, cx, "retiring WAL backend").await?;
@@ -23906,41 +23950,131 @@ where
             } else {
                 None
             };
+            // An unknown generation only costs a reload that looks like a
+            // peer's change.
+            let retired_generation = match retiring_backend.as_mut() {
+                Some(backend) => backend
+                    .refresh_published_snapshot(cx)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|snapshot| snapshot.generation),
+                None => None,
+            };
 
-            // Once page one changes, cancellation must not split header
-            // publication from WAL retirement and the matching in-memory mode.
+            // Once the WAL is cut, cancellation must not split its retirement
+            // from the header's publication and the matching in-memory mode.
             cx.checkpoint().map_err(|_| FrankenError::Abort)?;
             let transition_cx = cleanup_child_cx(cx);
             let _transition_mask = transition_cx.masked();
             let cx = &transition_cx;
+
+            // bd-jmode: an idle pager of this process reads the header again
+            // before it next reads or writes, and joins the new mode. It does
+            // so even when this change fails halfway, and so does this pager.
+            let image_was_current = !inner.image_replaced_by_peer();
+            let image_generation = self
+                .maintenance_gate
+                .image_generation
+                .fetch_add(1, AtomicOrdering::AcqRel)
+                .wrapping_add(1);
+            inner.wal_refresh_signature = None;
+
+            // bd-jmode: the WAL is cut before the header says so. A crash in
+            // between leaves a WAL-mode database with an empty WAL, as a
+            // TRUNCATE checkpoint does. The other way round it would leave a
+            // rollback-mode database beside a WAL that stock SQLite follows
+            // and this engine does not.
+            if let Some(backend) = retiring_backend.as_mut() {
+                backend.retire_empty_wal(cx).await?;
+                backend.publish_index_of_empty_wal(cx).await?;
+            } else if mode == JournalMode::Wal {
+                let wal = wal_backend_handle(&self.wal_backend)?;
+                async_rwlock_write(&wal, cx, "WAL backend of a new WAL")
+                    .await?
+                    .publish_index_of_empty_wal(cx)
+                    .await?;
+            }
 
             // Update the file format version in the database header (bytes 18-19).
             // WAL mode uses version 2; all rollback journal modes use version 1.
             // Without this, standard SQLite tools cannot detect WAL mode from the
             // on-disk header and will fail to look for the WAL file.
             let version_byte: u8 = if mode == JournalMode::Wal { 2 } else { 1 };
-            let mut main_file_change_counter = None;
-            if inner.db_size > 0 && !inner.access_mode.is_readonly() {
+            // Whether this pager's view of the database is still the last
+            // commit: nobody but this pager has committed since.
+            let mut view_was_current = image_was_current;
+            let mut main_file_has_header = false;
+            if inner.db_size > 0 {
                 let page_size = inner.page_size.as_usize();
                 let mut page1 = vec![0u8; page_size];
-                let mut db_file = shared_db_file_write(&inner.db_file, cx).await?;
+                let shared_db_file = Arc::clone(&inner.db_file);
+                let mut db_file = shared_db_file_write(&shared_db_file, cx).await?;
                 let bytes_read =
                     cipher_read_page(cx, &*db_file, &inner.page_cipher, 1, &mut page1).await?;
                 if bytes_read >= DATABASE_HEADER_SIZE {
-                    main_file_change_counter = Some(u64::from(u32::from_be_bytes([
-                        page1[24], page1[25], page1[26], page1[27],
-                    ])));
-                    page1[18] = version_byte;
-                    page1[19] = version_byte;
-                    cipher_write_page(cx, &*db_file, &inner.page_cipher, 1, &page1).await?;
-                    db_file.sync(cx, SyncFlags::FULL)?;
+                    main_file_has_header = true;
+                    let header_word = |at: usize| {
+                        u32::from_be_bytes([page1[at], page1[at + 1], page1[at + 2], page1[at + 3]])
+                    };
+                    let change_counter = header_word(24);
+                    let page_count_is_valid =
+                        header_word(92) == change_counter && header_word(28) != 0;
+                    let file_size = db_file.file_size(cx)?;
+
+                    let counter_was_known = !inner.committed_metadata_may_be_behind()
+                        && inner.committed_db_change_counter == u64::from(change_counter);
+                    view_was_current &= if mode == JournalMode::Wal {
+                        counter_was_known && inner.committed_db_file_size_bytes == file_size
+                    } else {
+                        // The WAL has no frames, so a generation this pager
+                        // knows has had no commit it does not know.
+                        retired_generation.is_some_and(|generation| {
+                            let known_generation = counter_was_known
+                                && inner.committed_wal_generation == Some(generation);
+                            known_generation
+                                || inner.own_wal_reset.is_some_and(|reset| {
+                                    reset.generation == generation
+                                        && reset.db_change_counter == u64::from(change_counter)
+                                })
+                        })
+                    };
+
+                    // bd-jmode: changing the mode is a commit to the main file,
+                    // as in stock SQLite, and moves its change counter. A
+                    // rollback-mode connection that was idle while the database
+                    // went into WAL mode and back would otherwise find the
+                    // counter it knows, and keep pages the WAL has replaced.
+                    inner.rebase_commit_clock_on_main_file(change_counter)?;
+                    if page1[18] != version_byte || page1[19] != version_byte {
+                        let commit_seq = inner.commit_seq.next();
+                        // The header stores a wrapping u32.
+                        let new_change_counter = commit_seq.get() as u32;
+                        page1[18] = version_byte;
+                        page1[19] = version_byte;
+                        page1[24..28].copy_from_slice(&new_change_counter.to_be_bytes());
+                        page1[92..96].copy_from_slice(&new_change_counter.to_be_bytes());
+                        if !page_count_is_valid {
+                            // The equal counters vouch for the page count now.
+                            let pages = file_size / u64::from(inner.page_size.get());
+                            let page_count =
+                                u32::try_from(pages).map_err(|_| FrankenError::DatabaseCorrupt {
+                                    detail: format!("a database file of {pages} pages is too large"),
+                                })?;
+                            page1[28..32].copy_from_slice(&page_count.to_be_bytes());
+                        }
+                        cipher_write_page(cx, &*db_file, &inner.page_cipher, 1, &page1).await?;
+                        db_file.sync(cx, SyncFlags::FULL)?;
+                        inner.commit_seq = commit_seq;
+                        inner.committed_db_change_counter = u64::from(new_change_counter);
+                    } else {
+                        // An earlier attempt may have failed to sync them.
+                        db_file.sync(cx, SyncFlags::FULL)?;
+                    }
                     self.cache.evict(PageNumber::ONE);
                 }
             }
 
-            if let Some(backend) = retiring_backend.as_mut() {
-                backend.retire_empty_wal(cx).await?;
-            }
             drop(retiring_backend);
             if retiring_wal.is_some() {
                 drop(
@@ -23953,18 +24087,19 @@ where
             drop(retiring_wal);
 
             inner.journal_mode = mode;
+            inner.own_wal_reset = None;
+            forget_free_pages_of_other_journal_mode(&mut inner);
             if mode == JournalMode::Delete {
                 // Leaving WAL moves its committed horizon into the main file.
                 // Preserve the logical sequence, but rebase its components:
                 // the next non-WAL probe must not subtract the old WAL count
                 // from it. Otherwise the transaction clock regresses while
                 // the publication plane correctly rejects that stale value.
+                // (Already done where the file has a header.)
                 inner.committed_wal_visible_commit_count = 0;
                 inner.committed_wal_generation = None;
-                if let Some(counter) = main_file_change_counter {
-                    inner.committed_db_change_counter = counter;
-                }
             }
+            self.publish_committed_snapshot_from_inner(&inner);
             // D1-CRITICAL Change 3: Use sharded publish_remove_page.
             self.published.publish_remove_page(
                 cx,
@@ -23986,6 +24121,18 @@ where
                     .shm_unmap(cx, false)?;
             }
             maintenance_upgrade.restore()?;
+            // Peers may have committed since this pager last looked, up to the
+            // moment the file was fenced: then it reads the whole state again,
+            // its freelist first of all, as a peer's change. Without one, only
+            // leaving the WAL asks for that: its first look at a new WAL reads
+            // everything by itself.
+            if view_was_current {
+                inner.image_generation = image_generation;
+                if mode == JournalMode::Delete && main_file_has_header {
+                    self.cache.clear();
+                    inner.committed_metadata_needs_refresh = true;
+                }
+            }
             drop(inner);
             Ok(mode)
         }
@@ -24035,6 +24182,299 @@ where
     V::File: Send + Sync + 'static,
 {
     const EXPORT_COPY_CHUNK_SIZE: usize = 64 * 1024;
+
+    /// The journal mode a peer gave the database, if the last begin or refresh
+    /// of this pager found the file in the other one than the pager's
+    /// (bd-cf0be, bd-jmode).
+    #[must_use]
+    pub fn peer_journal_mode(&self) -> Option<JournalMode> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .peer_journal_mode
+    }
+
+    /// From now on, answer `Busy` to a begin or refresh that finds the
+    /// database file in the other journal mode than this pager (bd-jmode).
+    ///
+    /// A rollback-mode pager writes the main file, where a WAL-mode peer does
+    /// not look for commits, and the other way round, so going on in the old
+    /// mode loses committed rows. The caller takes the refusal, with
+    /// [`Self::peer_journal_mode`] set, as the request to call
+    /// [`Self::follow_peer_journal_mode`] and try again. A pager whose owner
+    /// cannot do that (one still being opened, a private image) must not ask
+    /// for it.
+    pub fn refuse_other_journal_mode(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .refuses_other_journal_mode = true;
+    }
+
+    /// Join the journal mode a peer gave the database file (bd-jmode).
+    ///
+    /// The file is in `mode` already, so this writes nothing and keeps nobody
+    /// out. A WAL backend must be installed before joining the WAL; leaving it
+    /// drops this pager's backend and its claims on the WAL. `Busy` when the
+    /// file is not in `mode` any more. A WAL that could not be joined is given
+    /// up again: the claim on it would keep rollback-mode writers of other
+    /// processes out for as long as this pager stays in rollback mode.
+    pub async fn follow_peer_journal_mode(&self, cx: &Cx, mode: JournalMode) -> Result<()> {
+        let followed = self.try_follow_peer_journal_mode(cx, mode).await;
+        if followed.is_err() && mode == JournalMode::Wal {
+            self.give_up_unjoined_wal(cx).await?;
+        }
+        followed
+    }
+
+    /// Cut the WAL at `wal_path` if it has no frames and this idle, writable
+    /// pager finds its database in rollback mode (bd-jmode).
+    ///
+    /// Stock SQLite follows such a WAL whatever the database header says, and
+    /// this engine follows the header, so neither would see the other's
+    /// commits. Earlier versions left one when they crashed while leaving WAL
+    /// mode. Cutting it takes the whole file for itself, without waiting.
+    /// `false` when there is nothing to cut, or somebody uses the database.
+    #[allow(clippy::await_holding_lock)]
+    pub async fn cut_stray_empty_wal(&self, cx: &Cx, wal_path: &Path) -> Result<bool> {
+        settle_pending_group_commit_finalization(&self.group_commit_queue).await?;
+        if self.maintenance_gate.rollback_recovery_pending() {
+            return Ok(false);
+        }
+        let mut open_lease = self
+            .maintenance_open_lease
+            .lock()
+            .map_err(|_| FrankenError::internal("pager open-lease lock poisoned"))?;
+        let mut transaction_lease = if open_lease.is_none() {
+            Some(self.maintenance_gate.enter_transaction()?)
+        } else {
+            None
+        };
+        let lease = open_lease
+            .as_mut()
+            .or(transaction_lease.as_mut())
+            .ok_or_else(|| FrankenError::internal("stray WAL admission missing"))?;
+        self.validate_namespace_binding()?;
+        let db_file = {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
+            if inner.access_mode.is_readonly()
+                || inner.journal_mode != JournalMode::Delete
+                || inner.active_transactions != 0
+                || inner.checkpoint_active
+                || inner.rollback_journal_recovery_state.is_pending()
+                || has_wal_backend(&self.wal_backend)?
+            {
+                return Ok(false);
+            }
+            Arc::clone(&inner.db_file)
+        };
+        let Ok(mut upgrade) = JournalModeMaintenanceUpgrade::new(lease) else {
+            return Ok(false);
+        };
+
+        let no_wait = BusyWaitBudget::new(Duration::ZERO);
+        let fence_cx = cx.clone().with_busy_wait_budget(no_wait);
+        let mut external_lock = BeginExternalLockState::new(
+            &self.group_commit_queue,
+            Arc::clone(&db_file),
+            &fence_cx,
+        );
+        let cut = match external_lock.acquire_maintenance(&fence_cx, false).await {
+            Ok(()) => self.cut_empty_wal_of_rollback_database(cx, &db_file, wal_path).await,
+            Err(error) if error.is_transient() => Ok(false),
+            Err(error) => Err(error),
+        };
+        let restored = external_lock.restore().await;
+        drop(external_lock);
+        upgrade.restore()?;
+        restored?;
+        cut
+    }
+
+    /// [`Self::cut_stray_empty_wal`] once the whole file is fenced: nobody has
+    /// the database open in WAL mode then.
+    async fn cut_empty_wal_of_rollback_database(
+        &self,
+        cx: &Cx,
+        db_file: &SharedDbFile<V::File>,
+        wal_path: &Path,
+    ) -> Result<bool> {
+        let header = {
+            let file = shared_db_file_read(db_file, cx).await?;
+            Self::database_header_from_file(cx, &*file, &self.page_cipher).await?
+        };
+        if Self::journal_mode_from_database_header(&header)? != JournalMode::Delete
+            || !self.vfs.access(cx, wal_path, AccessFlags::EXISTS)?
+        {
+            return Ok(false);
+        }
+        let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::WAL;
+        let (mut wal, _) = self.vfs.open(cx, Some(wal_path), flags)?;
+        let cut = wal.file_size(cx).and_then(|size| {
+            if size == 0 || size > fsqlite_wal::WAL_HEADER_SIZE as u64 {
+                return Ok(false);
+            }
+            wal.truncate(cx, 0)?;
+            wal.sync(cx, SyncFlags::FULL)?;
+            Ok(true)
+        });
+        let closed = wal.close(cx);
+        let cut = cut?;
+        closed?;
+        Ok(cut)
+    }
+
+    /// Take the WAL backend out of a pager in rollback mode, and give up its
+    /// claims on the WAL.
+    ///
+    /// For a WAL this pager could not join after all: while it is claimed,
+    /// rollback-mode writers of other processes are kept out.
+    #[allow(clippy::await_holding_lock)]
+    pub async fn give_up_unjoined_wal(&self, cx: &Cx) -> Result<()> {
+        let inner = self
+            .inner
+            .lock()
+            .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
+        if inner.journal_mode == JournalMode::Wal || inner.active_transactions > 0 {
+            return Ok(());
+        }
+        shared_db_file_write(&inner.db_file, cx)
+            .await?
+            .shm_unmap(cx, false)?;
+        drop(
+            self.wal_backend
+                .write()
+                .map_err(|_| FrankenError::internal("SharedWalBackend lock poisoned"))?
+                .take(),
+        );
+        *inner.cached_wal_index_header.lock() = None;
+        Ok(())
+    }
+
+    /// The journal mode the database file's own header names, whatever this
+    /// pager's mode is; `None` for a file without a header.
+    pub async fn database_file_journal_mode(&self, cx: &Cx) -> Result<Option<JournalMode>> {
+        let db_file = {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
+            Arc::clone(&inner.db_file)
+        };
+        let file = shared_db_file_read(&db_file, cx).await?;
+        if file.file_size(cx)? < DATABASE_HEADER_SIZE as u64 {
+            return Ok(None);
+        }
+        let header = Self::database_header_from_file(cx, &*file, &self.page_cipher).await?;
+        Self::journal_mode_from_database_header(&header).map(Some)
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    async fn try_follow_peer_journal_mode(&self, cx: &Cx, mode: JournalMode) -> Result<()> {
+        settle_pending_group_commit_finalization(&self.group_commit_queue).await?;
+        if self.maintenance_gate.rollback_recovery_pending() {
+            return Err(FrankenError::BusyRecovery);
+        }
+        // Keeps this process's own mode changes out while the file is read and
+        // the pager follows it.
+        let _maintenance_lease = self.maintenance_gate.enter_transaction()?;
+        self.validate_namespace_binding()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
+        if inner.journal_mode == mode {
+            inner.peer_journal_mode = None;
+            return Ok(());
+        }
+        if inner.checkpoint_active || inner.active_transactions > 0 {
+            return Err(FrankenError::Busy);
+        }
+        if mode == JournalMode::Wal && !has_wal_backend(&self.wal_backend)? {
+            return Err(FrankenError::Unsupported);
+        }
+        if self.join_database_journal_mode(cx, &mut inner, mode).await? {
+            Ok(())
+        } else {
+            Err(FrankenError::Busy)
+        }
+    }
+
+    /// Give this idle pager `mode` if the database file has it, verified under
+    /// a SHARED snapshot; `false` changes nothing but the note of a peer's
+    /// mode, which is out of date then.
+    async fn join_database_journal_mode(
+        &self,
+        cx: &Cx,
+        inner: &mut PagerInner<V::File>,
+        mode: JournalMode,
+    ) -> Result<bool> {
+        let mut external_lock =
+            BeginExternalLockState::new(&self.group_commit_queue, Arc::clone(&inner.db_file), cx);
+        external_lock.acquire_snapshot(cx).await?;
+        let header = async {
+            self.validate_namespace_binding_locked(inner)?;
+            let file = shared_db_file_read(&inner.db_file, cx).await?;
+            let header = Self::database_header_from_file(cx, &*file, &self.page_cipher).await?;
+            Self::journal_mode_from_database_header(&header).map(|found| (found, header.change_counter))
+        }
+        .await;
+        let restore = external_lock.restore().await;
+        let (found, change_counter) = match (header, restore) {
+            (Ok(found), Ok(())) => found,
+            (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
+            (Err(validation), Err(restore)) => {
+                return Err(FrankenError::internal(format!(
+                    "joining the database's journal mode failed: validation={validation}; restore={restore}"
+                )));
+            }
+        };
+        if found != mode {
+            inner.peer_journal_mode = None;
+            return Ok(false);
+        }
+
+        if mode == JournalMode::Delete {
+            // As in `set_journal_mode`: the unmap also gives up the claim that
+            // keeps rollback-mode writers of other processes out.
+            shared_db_file_write(&inner.db_file, cx)
+                .await?
+                .shm_unmap(cx, false)?;
+            drop(
+                self.wal_backend
+                    .write()
+                    .map_err(|_| FrankenError::internal("SharedWalBackend lock poisoned"))?
+                    .take(),
+            );
+            *inner.cached_wal_index_header.lock() = None;
+            inner.rebase_commit_clock_on_main_file(change_counter)?;
+        }
+        inner.journal_mode = mode;
+        forget_free_pages_of_other_journal_mode(inner);
+        inner.peer_journal_mode = None;
+        inner.wal_refresh_signature = None;
+        inner.durable_db_size_floor = None;
+        inner.own_wal_reset = None;
+        inner.committed_metadata_needs_refresh = true;
+        inner.peer_change_epoch = inner.peer_change_epoch.wrapping_add(1);
+        self.cache.clear();
+        self.published.publish_clear_if(
+            cx,
+            PublishedPagerUpdate {
+                visible_commit_seq: inner.commit_seq,
+                db_size: inner.db_size,
+                journal_mode: mode,
+                freelist_count: inner.freelist.len(),
+                checkpoint_active: inner.checkpoint_active,
+            },
+            true,
+        );
+        self.publish_committed_snapshot_from_inner(inner);
+        Ok(true)
+    }
 
     async fn prepare_fresh_journal_for_maintenance(&self, cx: &Cx) -> Result<()> {
         let journal_path = Self::journal_path(&self.db_path);
@@ -24666,17 +25106,6 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .access_mode
             == PagerAccessMode::ReadOnlyShm
-    }
-
-    /// bd-cf0be: whether the last main-file header probe observed WAL format
-    /// bytes (`write_version == 2 || read_version == 2`) while this pager was
-    /// still in rollback-journal mode.
-    #[must_use]
-    pub fn disk_header_requests_wal(&self) -> bool {
-        self.inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .disk_header_requests_wal
     }
 
     /// bd-cf0be: downgrade a quiescent rollback-journal pager (writable or
@@ -27295,11 +27724,13 @@ where
     ///
     /// Returns [`ReconfigureEmptyPageSizeOutcome::Unchanged`] whenever the
     /// database is read-only, encrypted, has active transactions, already has
-    /// committed WAL frames, or has any non-empty schema/header state on disk.
+    /// committed WAL frames, has any non-empty schema/header state on disk, or
+    /// was changed by a peer since this pager last looked.
     /// Otherwise rewrites page 1 at `new_page_size`, truncates the main file,
     /// resizes the page cache and buffer pool, and retires any empty WAL/SHM
     /// sidecars so the caller can re-install a WAL backend sized to
-    /// `new_page_size`.
+    /// `new_page_size`. Like a change of the journal mode, it is a commit to
+    /// the main file and moves its change counter.
     #[allow(clippy::await_holding_lock, clippy::too_many_lines)]
     pub async fn reconfigure_empty_database_page_size(
         &self,
@@ -27376,9 +27807,12 @@ where
                     page1[DATABASE_HEADER_SIZE + 3],
                     page1[DATABASE_HEADER_SIZE + 4],
                 ]);
+                // The counter is not zero in an untouched database: opening it
+                // has changed its journal mode (bd-jmode). One this pager does
+                // not know is a peer's commit.
                 if header.page_count > 1
                     || header.schema_cookie != 0
-                    || header.change_counter != 0
+                    || u64::from(header.change_counter) != inner.committed_db_change_counter
                     || header.user_version != 0
                     || header.application_id != 0
                     || header.largest_root_page != 0
@@ -27436,6 +27870,10 @@ where
             new_header.page_count = 1;
             new_header.write_version = version_byte;
             new_header.read_version = version_byte;
+            let commit_seq = inner.commit_seq.next();
+            // The header stores a wrapping u32.
+            new_header.change_counter = commit_seq.get() as u32;
+            new_header.version_valid_for = new_header.change_counter;
             let encoded_hdr = new_header.to_bytes().map_err(|err| {
                 FrankenError::internal(format!(
                     "failed to encode resized empty database header: {err}"
@@ -27463,7 +27901,7 @@ where
             inner.durable_freelist_view.clear();
             inner.freelist_repair_pending = false;
             inner.freelist_repair_dropped = 0;
-            inner.commit_seq = inner.commit_seq.next();
+            inner.commit_seq = commit_seq;
             inner.committed_db_file_size_bytes = u64::from(new_page_size.get());
             inner.committed_db_change_counter = u64::from(new_header.change_counter);
             inner.committed_wal_generation = None;
@@ -27838,6 +28276,15 @@ where
         db_file: &V::File,
         page_cipher: &PageCipherSlot,
     ) -> Result<JournalMode> {
+        let header = Self::database_header_from_file(cx, db_file, page_cipher).await?;
+        Self::journal_mode_from_database_header(&header)
+    }
+
+    async fn database_header_from_file(
+        cx: &Cx,
+        db_file: &V::File,
+        page_cipher: &PageCipherSlot,
+    ) -> Result<DatabaseHeader> {
         let file_size = db_file.file_size(cx)?;
         if file_size < DATABASE_HEADER_SIZE as u64 {
             return Err(FrankenError::DatabaseCorrupt {
@@ -27855,10 +28302,9 @@ where
                 ),
             });
         }
-        let header = DatabaseHeader::from_bytes(&header_bytes).map_err(|error| {
+        DatabaseHeader::from_bytes(&header_bytes).map_err(|error| {
             error.to_franken_error("invalid database header during recovery-mode detection")
-        })?;
-        Self::journal_mode_from_database_header(&header)
+        })
     }
 
     /// Recover one runtime pager while its identity-bound maintenance lease is
@@ -28579,6 +29025,45 @@ where
         }
     }
 
+    /// Whether the main file says that a peer took the database out of the WAL
+    /// mode this pager is still in, which it then notes for
+    /// [`Self::follow_peer_journal_mode`] (bd-jmode).
+    async fn peer_left_wal(&self, cx: &Cx, inner: &mut PagerInner<V::File>) -> Result<bool> {
+        if inner.journal_mode != JournalMode::Wal || !inner.refuses_other_journal_mode {
+            return Ok(false);
+        }
+        let header = {
+            let db_file = shared_db_file_read(&inner.db_file, cx).await?;
+            if db_file.file_size(cx)? < DATABASE_HEADER_SIZE as u64 {
+                return Ok(false);
+            }
+            Self::database_header_from_file(cx, &*db_file, &self.page_cipher).await?
+        };
+        if Self::journal_mode_from_database_header(&header)? == JournalMode::Wal {
+            return Ok(false);
+        }
+        inner.peer_journal_mode = Some(JournalMode::Delete);
+        Ok(true)
+    }
+
+    /// `error`, or `Busy` when the native reader found no WAL to bind because
+    /// another process took the database out of WAL mode.
+    async fn native_reader_refusal(
+        &self,
+        cx: &Cx,
+        inner: &mut PagerInner<V::File>,
+        error: FrankenError,
+    ) -> FrankenError {
+        if !matches!(error, FrankenError::BusyRecovery) {
+            return error;
+        }
+        match self.peer_left_wal(cx, inner).await {
+            Ok(true) => FrankenError::Busy,
+            Ok(false) => error,
+            Err(header_error) => header_error,
+        }
+    }
+
     /// Bind a transaction/read boundary to one coherent durable state.
     ///
     /// Every caller enters with exactly one transaction maintenance lease and
@@ -28619,6 +29104,11 @@ where
         let deferred_path_proof = deferred_path_proof.filter(|_| wal_lifetime_held);
         if path_probe_deferred && deferred_path_proof.is_none() {
             self.validate_namespace_binding_locked(inner)?;
+        }
+        // Before the native reader looks for the WAL a peer may have retired.
+        if inner.image_replaced_by_peer() && self.peer_left_wal(cx, inner).await? {
+            external_lock.restore().await?;
+            return Err(FrankenError::Busy);
         }
 
         let had_pending = inner.rollback_journal_recovery_state.is_pending();
@@ -28671,7 +29161,12 @@ where
                 drop(db_file);
                 match journal_state {
                     Ok(()) => {
-                        self.prepare_runtime_native_reader(cx, maintenance_lease, inner, external_lock, false, None).await?;
+                        if let Err(error) = self
+                            .prepare_runtime_native_reader(cx, maintenance_lease, inner, external_lock, false, None)
+                            .await
+                        {
+                            return Err(self.native_reader_refusal(cx, inner, error).await);
+                        }
                         inner
                             .refresh_committed_state(cx, &self.cache, &self.wal_backend, self.refresh_publication(), true)
                             .await
@@ -28872,7 +29367,7 @@ where
                 }
                 Err(error) => Err(error),
             },
-            Err(error) => Err(error),
+            Err(error) => Err(self.native_reader_refusal(cx, inner, error).await),
         };
         if retain_snapshot_for_caller {
             return refresh_result.map(|refresh| (refresh, false));
@@ -30009,7 +30504,8 @@ where
                     &group_commit_queue.disowned_pages_generation,
                 )),
                 journal_mode: initial_journal_mode,
-                disk_header_requests_wal: false,
+                peer_journal_mode: None,
+                refuses_other_journal_mode: false,
                 rollback_cleanup: RollbackCleanup::default(),
                 wal_commit_sync_policy: WalCommitSyncPolicy::PerCommit,
                 rollback_journal_recovery_state: RollbackJournalRecoveryState::Clean,
@@ -30584,7 +31080,8 @@ where
                     &group_commit_queue.disowned_pages_generation,
                 )),
                 journal_mode: JournalMode::Delete,
-                disk_header_requests_wal: false,
+                peer_journal_mode: None,
+                refuses_other_journal_mode: false,
                 rollback_cleanup: RollbackCleanup::default(),
                 wal_commit_sync_policy: WalCommitSyncPolicy::PerCommit,
                 access_mode: if immutable {
@@ -50753,6 +51250,7 @@ mod tests {
         // A legacy peer owns the namespace without registering the main file
         // or WAL shared memory. Keep the fixture outside UnixVfs so the peer
         // probe does not mistake this for an already-registered local inode.
+        // An admission of our own would not do: it marks its lease (bd-jmode).
         let mut database = vec![0_u8; DATABASE_HEADER_SIZE];
         database[18] = 2;
         database[19] = 2;
@@ -50760,11 +51258,19 @@ mod tests {
         let identity = FileIdentity::from_file(&std::fs::File::open(&path).unwrap())
             .unwrap()
             .expect("Unix descriptor identity");
-        let peer = PendingNamespaceOpen::begin(&path, NamespaceOpenIntent::Shared)
+        let founder = PendingNamespaceOpen::begin(&path, NamespaceOpenIntent::Shared)
             .unwrap()
             .bind(identity)
             .unwrap();
-        peer.finish_bootstrap().unwrap();
+        founder.finish_bootstrap().unwrap();
+        let legacy_peer = std::fs::File::open(
+            directory
+                .path()
+                .join("cancelled-namespace-admission.db-fsqlite-ns-use"),
+        )
+        .unwrap();
+        legacy_peer.lock_shared().unwrap();
+        drop(founder);
         assert!(
             PendingNamespaceOpen::begin_attempt(&path, NamespaceOpenIntent::Shared)
                 .unwrap()
@@ -62548,6 +63054,274 @@ mod tests {
                 assert_eq!(page1[18], 1, "bead_id={BEAD_ID} case=delete_write_version");
                 assert_eq!(page1[19], 1, "bead_id={BEAD_ID} case=delete_read_version");
             }
+        });
+    }
+
+    /// bd-jmode: a pager whose peer changed the journal mode must not go on in
+    /// the old one, in which its peers do not see its commits. It refuses
+    /// until it has followed, and follows only to the mode the file has.
+    #[test]
+    fn test_a_pager_follows_its_peers_journal_mode_bd_jmode() {
+        asupersync::test_utils::run_test(|| async {
+            let vfs = MemoryVfs::new();
+            let path = PathBuf::from("/jmode.db");
+            let cx = Cx::new();
+            let changer = SimplePager::open(vfs.clone(), &path, PageSize::DEFAULT)
+                .await
+                .unwrap();
+            let follower = SimplePager::open(vfs, &path, PageSize::DEFAULT)
+                .await
+                .unwrap();
+            let refuses = async |mode: JournalMode| {
+                for begin in [TransactionMode::ReadOnly, TransactionMode::Concurrent] {
+                    let refused = follower.begin(&cx, begin).await.err();
+                    assert!(matches!(refused, Some(FrankenError::Busy)), "{refused:?}");
+                    assert_eq!(follower.peer_journal_mode(), Some(mode));
+                }
+                let refused = follower.refresh_published_snapshot(&cx).await.err();
+                assert!(matches!(refused, Some(FrankenError::Busy)), "{refused:?}");
+            };
+            let works = async |mode: JournalMode| {
+                assert_eq!(follower.journal_mode(), mode);
+                assert_eq!(follower.peer_journal_mode(), None);
+                let mut txn = follower
+                    .begin(&cx, TransactionMode::Concurrent)
+                    .await
+                    .unwrap();
+                txn.rollback(&cx).await.unwrap();
+            };
+            // A page held as free in one mode may be in use in the next, with
+            // no frame to show for it.
+            let parked = PageNumber::new(9).unwrap();
+            let park = |pager: &SimplePager<MemoryVfs>| {
+                let mut inner = pager.inner.lock().unwrap();
+                inner.abandoned_eof_reservations.push(parked);
+                let ledger = inner.disowned_page_ledger.as_ref().unwrap();
+                ledger.lock().unwrap().insert(parked.get());
+            };
+            let holds_nothing_as_free = |pager: &SimplePager<MemoryVfs>| {
+                let inner = pager.inner.lock().unwrap();
+                let ledger = inner.disowned_page_ledger.as_ref().unwrap();
+                inner.abandoned_eof_reservations.is_empty() && ledger.lock().unwrap().is_empty()
+            };
+
+            changer
+                .set_wal_backend(Box::new(MockWalBackend::new().0))
+                .unwrap();
+            park(&changer);
+            changer
+                .set_journal_mode(&cx, JournalMode::Wal)
+                .await
+                .unwrap();
+            assert!(holds_nothing_as_free(&changer));
+            // Nobody has asked this pager to refuse: it only takes note.
+            let mut txn = follower
+                .begin(&cx, TransactionMode::ReadOnly)
+                .await
+                .unwrap();
+            txn.rollback(&cx).await.unwrap();
+            assert_eq!(follower.peer_journal_mode(), Some(JournalMode::Wal));
+
+            follower.refuse_other_journal_mode();
+            refuses(JournalMode::Wal).await;
+            assert!(matches!(
+                follower.follow_peer_journal_mode(&cx, JournalMode::Wal).await,
+                Err(FrankenError::Unsupported)
+            ));
+            follower
+                .set_wal_backend(Box::new(MockWalBackend::new().0))
+                .unwrap();
+            park(&follower);
+            follower
+                .follow_peer_journal_mode(&cx, JournalMode::Wal)
+                .await
+                .unwrap();
+            assert!(holds_nothing_as_free(&follower));
+            works(JournalMode::Wal).await;
+
+            park(&changer);
+            changer
+                .set_journal_mode(&cx, JournalMode::Delete)
+                .await
+                .unwrap();
+            assert!(holds_nothing_as_free(&changer));
+            refuses(JournalMode::Delete).await;
+            park(&follower);
+            follower
+                .follow_peer_journal_mode(&cx, JournalMode::Delete)
+                .await
+                .unwrap();
+            assert!(holds_nothing_as_free(&follower));
+            works(JournalMode::Delete).await;
+            assert!(!follower.has_wal_backend());
+
+            // The file is not in WAL mode any more, so there is nothing to
+            // follow, and no WAL to keep.
+            follower
+                .set_wal_backend(Box::new(MockWalBackend::new().0))
+                .unwrap();
+            assert!(matches!(
+                follower.follow_peer_journal_mode(&cx, JournalMode::Wal).await,
+                Err(FrankenError::Busy)
+            ));
+            assert!(!follower.has_wal_backend());
+            works(JournalMode::Delete).await;
+        });
+    }
+
+    /// bd-jmode: the WAL is cut before the header names rollback mode, because
+    /// stock SQLite follows a WAL beside such a header and this engine does
+    /// not: a crash between the two steps must not leave that pair. If the
+    /// header cannot be written, the database stays in WAL mode and usable.
+    /// And a change of the mode is a commit to the main file: it moves the
+    /// change counter, by which an idle rollback-mode connection notices what
+    /// was committed in WAL mode.
+    #[test]
+    fn test_the_header_names_a_new_journal_mode_last_and_counts_it_bd_jmode() {
+        type Writes = Arc<Mutex<Vec<(u64, usize)>>>;
+        type Steps = Arc<Mutex<Vec<(&'static str, usize)>>>;
+
+        /// A WAL without frames. It notes how often the main file had been
+        /// written when it was cut, and when its index was published.
+        struct EmptyWalBackend {
+            db_writes: Writes,
+            steps: Steps,
+        }
+
+        impl EmptyWalBackend {
+            fn note(&self, step: &'static str) {
+                let writes = self.db_writes.lock().unwrap().len();
+                self.steps.lock().unwrap().push((step, writes));
+            }
+        }
+
+        impl WalBackend for EmptyWalBackend {
+            fn begin_transaction<'a>(&'a mut self, _cx: &'a Cx) -> WalFuture<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn append_frame<'a>(
+                &'a mut self,
+                _cx: &'a Cx,
+                _page_number: u32,
+                _page_data: &'a [u8],
+                _db_size_if_commit: u32,
+            ) -> WalFuture<'a, ()> {
+                Box::pin(async { Err(FrankenError::Unsupported) })
+            }
+
+            fn read_page<'a>(
+                &'a mut self,
+                _cx: &'a Cx,
+                _page_number: u32,
+            ) -> WalFuture<'a, Option<Vec<u8>>> {
+                Box::pin(async { Ok(None) })
+            }
+
+            fn sync(&mut self, _cx: &Cx) -> Result<()> {
+                Ok(())
+            }
+
+            fn frame_count(&self) -> usize {
+                0
+            }
+
+            fn validate_empty_wal_for_retirement<'a>(
+                &'a mut self,
+                _cx: &'a Cx,
+            ) -> WalFuture<'a, ()> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn retire_empty_wal<'a>(&'a mut self, _cx: &'a Cx) -> WalFuture<'a, ()> {
+                self.note("cut");
+                Box::pin(async { Ok(()) })
+            }
+
+            fn publish_index_of_empty_wal<'a>(&'a mut self, _cx: &'a Cx) -> WalFuture<'a, ()> {
+                self.note("index");
+                Box::pin(async { Ok(()) })
+            }
+
+            fn checkpoint<'a>(
+                &'a mut self,
+                _cx: &'a Cx,
+                _mode: crate::traits::CheckpointMode,
+                _writer: &'a mut dyn crate::traits::CheckpointPageWriter,
+                _backfilled_frames: u32,
+                _oldest_reader_frame: Option<u32>,
+            ) -> WalFuture<'a, crate::traits::CheckpointResult> {
+                Box::pin(async { Err(FrankenError::Unsupported) })
+            }
+        }
+
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            let vfs = CheckpointFaultVfs::new();
+            let fail_next_write = Arc::clone(&vfs.fail_next_write);
+            let db_writes = Arc::clone(&vfs.db_writes);
+            let steps = Steps::default();
+            let pager = SimplePager::open(vfs, Path::new("/jmode-order.db"), PageSize::DEFAULT)
+                .await
+                .unwrap();
+            pager
+                .set_wal_backend(Box::new(EmptyWalBackend {
+                    db_writes: Arc::clone(&db_writes),
+                    steps: Arc::clone(&steps),
+                }))
+                .unwrap();
+            // Format version, change counter, and the counter that vouches for
+            // the page count.
+            let header = async || {
+                let db_file = Arc::clone(&pager.inner.lock().unwrap().db_file);
+                let file = shared_db_file_read(&db_file, &cx).await.unwrap();
+                let mut page1 = vec![0_u8; PageSize::DEFAULT.as_usize()];
+                file.read(&cx, &mut page1, 0).await.unwrap();
+                assert_eq!(page1[18], page1[19]);
+                let word = |at: usize| u32::from_be_bytes(page1[at..at + 4].try_into().unwrap());
+                (page1[18], word(24), word(92))
+            };
+            let forget = || {
+                db_writes.lock().unwrap().clear();
+                steps.lock().unwrap().clear();
+            };
+            let (version, start, _) = header().await;
+            assert_eq!(version, 1);
+
+            forget();
+            pager.set_journal_mode(&cx, JournalMode::Wal).await.unwrap();
+            assert_eq!(*steps.lock().unwrap(), [("index", 0)]);
+            assert_eq!(header().await, (2, start + 1, start + 1));
+
+            forget();
+            pager.set_journal_mode(&cx, JournalMode::Wal).await.unwrap();
+            assert!(db_writes.lock().unwrap().is_empty(), "nothing has changed");
+
+            fail_next_write.store(true, AtomicOrdering::Release);
+            let failed = pager.set_journal_mode(&cx, JournalMode::Delete).await;
+            assert!(failed.is_err(), "the header could not be written");
+            assert_eq!(*steps.lock().unwrap(), [("cut", 0), ("index", 0)]);
+            assert_eq!(header().await, (2, start + 1, start + 1));
+            assert_eq!(pager.journal_mode(), JournalMode::Wal);
+            assert!(pager.has_wal_backend());
+            let mut reader = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+            reader.rollback(&cx).await.unwrap();
+
+            forget();
+            pager
+                .set_journal_mode(&cx, JournalMode::Delete)
+                .await
+                .unwrap();
+            assert_eq!(*steps.lock().unwrap(), [("cut", 0), ("index", 0)]);
+            assert_eq!(header().await, (1, start + 2, start + 2));
+            assert!(!pager.has_wal_backend());
+
+            forget();
+            pager
+                .set_journal_mode(&cx, JournalMode::Delete)
+                .await
+                .unwrap();
+            assert!(db_writes.lock().unwrap().is_empty(), "nothing has changed");
         });
     }
 

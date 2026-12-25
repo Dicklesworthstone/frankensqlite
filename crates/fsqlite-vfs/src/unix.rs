@@ -2358,6 +2358,48 @@ pub(crate) fn probe_foreign_wal_participation(path: &Path) -> ForeignWalParticip
     }
 }
 
+/// A byte far behind the records of `<db>-fsqlite-ns-use`; see
+/// [`mark_namespace_peer`].
+const NAMESPACE_PEER_MARK: u64 = 1 << 40;
+
+/// bd-jmode: show other processes, for as long as `use_file` is open, that its
+/// holder follows a change of the journal mode.
+///
+/// A connection that is idle in rollback mode holds no lock on the database or
+/// its `-shm`. Once somebody else has changed the database to WAL mode it
+/// looks like a pre-0.4 engine to [`probe_foreign_wal_participation`], although
+/// it joins the WAL with its next statement.
+///
+/// The lock is shared and only ever asked for, so nobody waits for it, and
+/// without it the peer is refused as before. Linux only: elsewhere it could
+/// collide with the `flock` on the whole file.
+pub(crate) fn mark_namespace_peer(use_file: &File) {
+    if cfg!(target_os = "linux")
+        && let Err(error) = posix_lock(use_file, libc::F_RDLCK, NAMESPACE_PEER_MARK, 1)
+    {
+        tracing::debug!(%error, "this file system cannot mark a namespace peer");
+    }
+}
+
+/// Whether anybody has marked `use_file` with [`mark_namespace_peer`]. Ask
+/// through a descriptor of its own.
+///
+/// Only a lock on that very byte is the mark. Where `flock` is a record lock on
+/// the whole file, as on NFS, every engine's `flock` covers it.
+pub(crate) fn namespace_peer_follows_journal_mode(use_file: &File) -> bool {
+    if !cfg!(target_os = "linux") {
+        return false;
+    }
+    let Ok(lock) = posix_getlk(use_file, libc::F_WRLCK, NAMESPACE_PEER_MARK, 1) else {
+        return false;
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let unlocked = libc::F_UNLCK as libc::c_short;
+    lock.l_type != unlocked
+        && u64::try_from(lock.l_start) == Ok(NAMESPACE_PEER_MARK)
+        && lock.l_len == 1
+}
+
 // ---------------------------------------------------------------------------
 // UnixVfs
 // ---------------------------------------------------------------------------
@@ -13996,6 +14038,27 @@ mod tests {
         drop(other);
         sibling.unlock(&cx, LockLevel::None).unwrap();
         file.unlock(&cx, LockLevel::None).unwrap();
+    }
+
+    /// bd-jmode: a lock on the whole file is not the mark of a namespace peer.
+    /// That is what NFS makes of the `flock` every engine takes.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn only_a_lock_on_its_own_byte_marks_a_namespace_peer() {
+        let (_dir, path) = make_temp_path("peers");
+        std::fs::write(&path, b"").unwrap();
+        let open = || std::fs::File::open(&path).unwrap();
+        let (peer, asker) = (open(), open());
+        assert!(!namespace_peer_follows_journal_mode(&asker));
+        // A length of zero reaches to the end of any file.
+        assert!(posix_lock(&peer, libc::F_RDLCK, 0, 0).unwrap());
+        assert!(!namespace_peer_follows_journal_mode(&asker));
+        posix_unlock(&peer, 0, 0).unwrap();
+
+        mark_namespace_peer(&peer);
+        assert!(namespace_peer_follows_journal_mode(&asker));
+        posix_unlock(&peer, NAMESPACE_PEER_MARK, 1).unwrap();
+        assert!(!namespace_peer_follows_journal_mode(&asker));
     }
 
     /// A classic per-process `F_SETLK`/`F_GETLK` request, as stock SQLite

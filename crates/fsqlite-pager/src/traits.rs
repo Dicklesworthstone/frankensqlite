@@ -1372,14 +1372,29 @@ pub trait WalBackend: Send + Sync {
 
     /// Retire a fully checkpointed, empty WAL before leaving WAL mode.
     ///
-    /// The caller holds whole-image maintenance, has refreshed and verified
-    /// that no frames remain, and has synced the rollback-mode database header.
-    /// A header-only WAL still makes stock SQLite select WAL mode, so file
-    /// backends must truncate it to zero and sync it. Reject pending frames;
-    /// the caller discards this backend after success and installs a fresh
-    /// backend if WAL mode is requested again.
+    /// The caller holds whole-image maintenance and has refreshed and verified
+    /// that no frames remain. It writes the rollback-mode database header only
+    /// afterwards (bd-jmode): a header-only WAL still makes stock SQLite select
+    /// WAL mode, so one left beside that header by a crash would split the
+    /// database in two. File backends must truncate the WAL to zero and sync
+    /// it. Reject pending frames. Once the header is written the caller
+    /// discards this backend, and installs a fresh one if WAL mode is requested
+    /// again; until then it must still serve the empty WAL, because writing the
+    /// header can fail.
     fn retire_empty_wal<'a>(&'a mut self, _cx: &'a Cx) -> WalFuture<'a, ()> {
         Box::pin(async { Err(FrankenError::Unsupported) })
+    }
+
+    /// Make the shared index name no frame and no database size, for a WAL
+    /// that has no frames (bd-jmode).
+    ///
+    /// Called under whole-image maintenance whenever the database enters or
+    /// leaves WAL mode. An index outlives its WAL, and what it still says about
+    /// an earlier one is wrong for the next: stock SQLite takes the size of the
+    /// database from it even without a frame. Backends without a shared index
+    /// have nothing to do.
+    fn publish_index_of_empty_wal<'a>(&'a mut self, _cx: &'a Cx) -> WalFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
     }
 
     /// Run a checkpoint to transfer frames from the WAL to the database.

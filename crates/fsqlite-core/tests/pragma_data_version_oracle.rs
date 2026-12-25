@@ -212,6 +212,25 @@ const OWN_MAINTENANCE: &[Step] = &[
     (OwnTruncateThenPeer, "INSERT INTO t VALUES (9)"),
 ];
 
+/// Own changes of the journal mode are commits to the main file, and move its
+/// change counter (bd-jmode). They must still not look like a peer's.
+const OWN_MODE_CHANGES: &[Step] = &[
+    (Own, "INSERT INTO t VALUES (1)"),
+    (Own, "PRAGMA journal_mode = WAL"),
+    (Own, "INSERT INTO t VALUES (2)"),
+    (Own, "PRAGMA journal_mode = DELETE"),
+    (Own, "INSERT INTO t VALUES (3)"),
+    (Peer, "INSERT INTO t VALUES (4)"),
+    (Own, "PRAGMA journal_mode = WAL"),
+    (Peer, "INSERT INTO t VALUES (5)"),
+    (Own, "INSERT INTO t VALUES (6)"),
+    (Own, "PRAGMA journal_mode = DELETE"),
+    (Peer, "SELECT count(*) FROM t"),
+    (Own, "PRAGMA journal_mode = DELETE"),
+    (Own, "INSERT INTO t VALUES (7)"),
+    (Peer, "INSERT INTO t VALUES (8)"),
+];
+
 const CHILD_TEST: &str = "data_version_peer_child";
 const ENV_ENGINE: &str = "FSQLITE_DATA_VERSION_ENGINE";
 const ENV_DB: &str = "FSQLITE_DATA_VERSION_DB";
@@ -375,4 +394,9 @@ fn data_version_stays_put_across_own_checkpoints_and_vacuum() {
 #[test]
 fn data_version_moves_with_stock_in_rollback_mode() {
     assert_moves_with_stock(OWN_MAINTENANCE, "delete");
+}
+
+#[test]
+fn data_version_moves_with_stock_across_own_mode_changes() {
+    assert_moves_with_stock(OWN_MODE_CHANGES, "delete");
 }

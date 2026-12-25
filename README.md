@@ -3308,7 +3308,10 @@ still serves as an authoritative reference.
   GH#411), but the on-disk version constants did not. Mixed access has
   corrupted real stores. Since 1882c9f0e, a read-write open on Unix refuses
   with `IncompatiblePeerEngine` (`SQLITE_CANTOPEN`) when it detects an idle
-  0.3.x process holding the database. The reverse direction cannot be guarded:
+  0.3.x process holding the database. A connection that has been idle since
+  before another process changed the database to WAL mode looks the same; it is
+  told apart only on Linux, and only if its engine is newer than 0.6.0.
+  Elsewhere, run a statement on it. The reverse direction cannot be guarded:
   a 0.3.x engine joining a database a newer engine has open is not detected,
   because making 0.3.x refuse would also lock out every 0.4.0-0.4.8 engine.
   Windows has no detection yet. Upgrade every process that opens a database

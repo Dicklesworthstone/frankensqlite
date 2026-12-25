@@ -6978,18 +6978,88 @@ impl PagerBackend {
         }
     }
 
-    fn disk_header_requests_wal(&self) -> bool {
+    /// See [`SimplePager::peer_journal_mode`].
+    fn peer_journal_mode(&self) -> Option<JournalMode> {
         match self {
-            Self::Memory(p) => p.disk_header_requests_wal(),
+            Self::Memory(p) => p.peer_journal_mode(),
             #[cfg(all(feature = "native", target_os = "linux"))]
-            Self::IoUring(p) => p.disk_header_requests_wal(),
+            Self::IoUring(p) => p.peer_journal_mode(),
             #[cfg(all(feature = "native", unix))]
-            Self::Unix(p) => p.disk_header_requests_wal(),
+            Self::Unix(p) => p.peer_journal_mode(),
             #[cfg(all(feature = "native", target_os = "windows"))]
-            Self::Windows(p) => p.disk_header_requests_wal(),
-            Self::Custom(p) => p.disk_header_requests_wal(),
+            Self::Windows(p) => p.peer_journal_mode(),
+            Self::Custom(p) => p.peer_journal_mode(),
             #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-            Self::Native(_) => false,
+            Self::Native(_) => None,
+        }
+    }
+
+    /// See [`SimplePager::refuse_other_journal_mode`].
+    fn refuse_other_journal_mode(&self) {
+        match self {
+            Self::Memory(p) => p.refuse_other_journal_mode(),
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(p) => p.refuse_other_journal_mode(),
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(p) => p.refuse_other_journal_mode(),
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(p) => p.refuse_other_journal_mode(),
+            Self::Custom(p) => p.refuse_other_journal_mode(),
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => {}
+        }
+    }
+
+    /// See [`SimplePager::follow_peer_journal_mode`].
+    async fn follow_peer_journal_mode(&self, cx: &Cx, mode: JournalMode) -> Result<()> {
+        match self {
+            Self::Memory(p) => p.follow_peer_journal_mode(cx, mode).await,
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(p) => p.follow_peer_journal_mode(cx, mode).await,
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(p) => p.follow_peer_journal_mode(cx, mode).await,
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(p) => p.follow_peer_journal_mode(cx, mode).await,
+            Self::Custom(p) => p.follow_peer_journal_mode(cx, mode).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
+        }
+    }
+
+    /// See [`SimplePager::give_up_unjoined_wal`]. The caller already has an
+    /// error to report, so a failure here is only logged.
+    async fn give_up_unjoined_wal(&self, cx: &Cx) {
+        let given_up = match self {
+            Self::Memory(p) => p.give_up_unjoined_wal(cx).await,
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(p) => p.give_up_unjoined_wal(cx).await,
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(p) => p.give_up_unjoined_wal(cx).await,
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(p) => p.give_up_unjoined_wal(cx).await,
+            Self::Custom(p) => p.give_up_unjoined_wal(cx).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(()),
+        };
+        if let Err(error) = given_up {
+            tracing::warn!(%error, "a WAL that could not be joined is still claimed");
+        }
+    }
+
+    /// See [`SimplePager::cut_stray_empty_wal`].
+    async fn cut_stray_empty_wal(&self, cx: &Cx, db_path: &str) -> Result<bool> {
+        let wal_path = wal_path_for_db_path(db_path);
+        match self {
+            Self::Memory(p) => p.cut_stray_empty_wal(cx, &wal_path).await,
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(p) => p.cut_stray_empty_wal(cx, &wal_path).await,
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(p) => p.cut_stray_empty_wal(cx, &wal_path).await,
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(p) => p.cut_stray_empty_wal(cx, &wal_path).await,
+            Self::Custom(p) => p.cut_stray_empty_wal(cx, &wal_path).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Ok(false),
         }
     }
 
@@ -7295,12 +7365,17 @@ impl PagerBackend {
     /// Probe whether a sibling `-wal` file exists and is large enough to
     /// contain at least a complete WAL header.
     fn wal_file_present(&self, cx: &Cx, db_path: &str) -> Result<bool> {
+        Ok(self.wal_file_size(cx, db_path)? >= fsqlite_wal::WAL_HEADER_SIZE as u64)
+    }
+
+    /// The size of the sibling `-wal` file; 0 if there is none.
+    fn wal_file_size(&self, cx: &Cx, db_path: &str) -> Result<u64> {
         self.validate_namespace_binding()?;
         let wal_path = wal_path_for_db_path(db_path);
         Ok(match self {
             Self::Memory(p) => {
                 let vfs = p.vfs_handle();
-                wal_file_present_with_vfs(vfs.as_ref(), cx, &wal_path)
+                wal_file_size_with_vfs(vfs.as_ref(), cx, &wal_path)
             }
             #[cfg(all(feature = "native", target_os = "linux"))]
             Self::IoUring(p) => {
@@ -7308,24 +7383,24 @@ impl PagerBackend {
                 // and dropping a throwaway `io_uring` ring just to stat `-wal`
                 // (bd-w4pr1.37).
                 let vfs = p.vfs_handle();
-                wal_file_present_with_vfs(vfs.as_ref(), cx, &wal_path)
+                wal_file_size_with_vfs(vfs.as_ref(), cx, &wal_path)
             }
             #[cfg(all(feature = "native", unix))]
             Self::Unix(_) => {
                 let vfs = UnixVfs::new();
-                wal_file_present_with_vfs(&vfs, cx, &wal_path)
+                wal_file_size_with_vfs(&vfs, cx, &wal_path)
             }
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(_) => {
                 let vfs = fsqlite_vfs::WindowsVfs::new();
-                wal_file_present_with_vfs(&vfs, cx, &wal_path)
+                wal_file_size_with_vfs(&vfs, cx, &wal_path)
             }
             Self::Custom(p) => {
                 let vfs = p.vfs_handle();
-                wal_file_present_with_vfs(vfs.as_ref(), cx, &wal_path)
+                wal_file_size_with_vfs(vfs.as_ref(), cx, &wal_path)
             }
             #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
-            Self::Native(_) => false,
+            Self::Native(_) => 0,
         })
     }
 
@@ -8160,6 +8235,10 @@ where
     V: Vfs + Send + Sync + 'static,
     V::File: Send + Sync + 'static,
 {
+    // A begin that found the database in WAL mode was refused, and left the
+    // release of its SHARED lock pending (`BeginAdmission::drop`). The pager
+    // takes no backend until that is done (bd-jmode).
+    pager.quiesce_pending_group_commit_finalization().await?;
     let (opened_wal, wal_existed) = match pager.take_bootstrap_wal_probe(wal_path) {
         Some(wal) => (Some(wal), true),
         None => {
@@ -8194,7 +8273,10 @@ where
     // fsync(parent_dir) on every read-only open of a cleanly closed WAL DB.
     // A database entering WAL mode (`pager.journal_mode() != JournalMode::Wal`)
     // is changing its file format and keeps fenced initialization as before.
-    if pager.journal_mode() == JournalMode::Wal
+    // One that follows a peer into WAL mode is not: the file has changed
+    // already, and the peer's claim on it bars EXCLUSIVE (bd-jmode).
+    if (pager.journal_mode() == JournalMode::Wal
+        || pager.peer_journal_mode() == Some(JournalMode::Wal))
         && let Some(wal) = open_or_create_headerless_wal_for_install(
             pager,
             &vfs,
@@ -8223,6 +8305,14 @@ where
     let wal = pager
         .with_wal_initialization(cx, &mut state, |cx, (vfs, path, page_size, pager)| {
             Box::pin(async move {
+                // The fence keeps the mode as it is from here on.
+                let rollback_mode =
+                    pager.database_file_journal_mode(cx).await? == Some(JournalMode::Delete);
+                if rollback_mode && pager.peer_journal_mode() == Some(JournalMode::Wal) {
+                    // The peer this pager was following has left WAL mode
+                    // again, so there is no WAL to join (bd-jmode).
+                    return Err(FrankenError::Busy);
+                }
                 if let Some(mut wal) = open_valid_wal_for_install(pager, vfs, cx, path, false).await? {
                     if let Err(error) =
                         repair_opened_wal_under_maintenance_fence(pager, vfs, cx, path, &mut wal)
@@ -8237,7 +8327,23 @@ where
                 }
                 let create_flags =
                     VfsOpenFlags::READWRITE | VfsOpenFlags::CREATE | VfsOpenFlags::WAL;
-                let (file, _) = vfs.open(cx, Some(path), create_flags)?;
+                let (mut file, _) = vfs.open(cx, Some(path), create_flags)?;
+                // bd-jmode: until the caller has changed the header too, under
+                // a fence of its own, the database is in rollback mode. SQLite
+                // enters WAL mode at any WAL that is not empty, whatever the
+                // header says, so one with a header would split it from
+                // everybody else in between, and for good if the header cannot
+                // be changed. The first commit writes the WAL's header, as
+                // SQLite's does.
+                if rollback_mode
+                    && cfg!(all(feature = "native", unix))
+                    && vfs.supports_native_wal_shm()
+                {
+                    if file.file_size(cx)? != 0 {
+                        file.truncate(cx, 0)?;
+                    }
+                    return Ok(WalFile::open_headerless(file, *page_size));
+                }
                 // Random salts (GH #201) exclude frames from prior generations.
                 // Both the final inspection and physical creation are fenced.
                 let wal = WalFile::create(cx, file, *page_size, 0, WalSalts::generate()).await?;
@@ -8654,7 +8760,8 @@ fn headerless_wal_lacks_wal_index<V: Vfs>(vfs: &V, cx: &Cx, wal_path: &Path) -> 
     Ok(!vfs.access(cx, &shm_path, AccessFlags::EXISTS)?)
 }
 
-fn wal_file_present_with_vfs<V>(vfs: &V, cx: &Cx, wal_path: &Path) -> bool
+/// The size of the WAL file; 0 if there is none, or it cannot be read.
+fn wal_file_size_with_vfs<V>(vfs: &V, cx: &Cx, wal_path: &Path) -> u64
 where
     V: Vfs + Send + Sync + 'static,
 {
@@ -8662,7 +8769,7 @@ where
         .access(cx, wal_path, AccessFlags::EXISTS)
         .unwrap_or(false)
     {
-        return false;
+        return 0;
     }
 
     // bd-zna34 fix: Open READWRITE instead of READONLY for the WAL probe.
@@ -8675,15 +8782,15 @@ where
         // Fall back to READONLY if READWRITE fails (e.g., read-only filesystem).
         let ro_flags = VfsOpenFlags::READONLY | VfsOpenFlags::WAL;
         let Ok((mut file, _)) = vfs.open(cx, Some(wal_path), ro_flags) else {
-            return false;
+            return 0;
         };
-        let size = file.file_size(cx).ok();
+        let size = file.file_size(cx).unwrap_or(0);
         let _ = file.close(cx);
-        return size.is_some_and(|len| len >= 32);
+        return size;
     };
-    let size = file.file_size(cx).ok();
+    let size = file.file_size(cx).unwrap_or(0);
     let _ = file.close(cx);
-    size.is_some_and(|len| len >= 32)
+    size
 }
 
 /// Build a [`FunctionRegistry`] populated with all built-in scalar,
@@ -18992,6 +19099,9 @@ pub struct Connection {
     cached_autocommit_publication: Cell<Option<BoundPagerPublication>>,
     cached_autocommit_publication_epoch: Cell<u64>,
     cached_autocommit_publication_cookie: Cell<u32>,
+    /// Set once the connection is open and follows a peer that changes the
+    /// journal mode (bd-jmode); see [`Self::watch_peer_journal_mode`].
+    watches_peer_journal_mode: Cell<bool>,
     /// Cached write transaction for `:memory:` autocommit fast path.
     ///
     /// After a successful autocommit write on `:memory:`, the transaction is
@@ -22171,6 +22281,7 @@ impl Connection {
             cached_autocommit_publication: Cell::new(None),
             cached_autocommit_publication_epoch: Cell::new(0),
             cached_autocommit_publication_cookie: Cell::new(0),
+            watches_peer_journal_mode: Cell::new(false),
             cached_write_txn: RefCell::new(None),
             cached_write_txn_cookie: Cell::new(0),
             cached_write_txn_memdb_row_mirror_exact: Cell::new(false),
@@ -22605,6 +22716,7 @@ impl Connection {
             // connection generation only at the final success boundary.
             op_cx.checkpoint().map_err(|_| FrankenError::Abort)?;
             conn.pager.finish_namespace_bootstrap()?;
+            conn.watch_peer_journal_mode();
             Ok(())
         }
         .await;
@@ -23480,6 +23592,7 @@ impl Connection {
             cached_autocommit_publication: Cell::new(None),
             cached_autocommit_publication_epoch: Cell::new(0),
             cached_autocommit_publication_cookie: Cell::new(0),
+            watches_peer_journal_mode: Cell::new(false),
             cached_write_txn: RefCell::new(None),
             cached_write_txn_cookie: Cell::new(0),
             cached_write_txn_memdb_row_mirror_exact: Cell::new(false),
@@ -23988,6 +24101,7 @@ impl Connection {
             // this final successful Connection boundary.
             op_cx.checkpoint().map_err(|_| FrankenError::Abort)?;
             conn.pager.finish_namespace_bootstrap()?;
+            conn.watch_peer_journal_mode();
             // bd-zywqc.5: one-time idempotent repair pass on the first open of a
             // database created by a version predating the issue-#70 recovery
             // work. No-op for :memory:, freshly-created databases (stamped at
@@ -24246,6 +24360,7 @@ impl Connection {
                         };
                         return Err(err);
                     }
+                    self.watch_peer_journal_mode();
                     tracing::info!(
                         target: "fsqlite.encryption",
                         mode = "unlock",
@@ -38764,20 +38879,13 @@ impl Connection {
             let snapshot = if scenario_id == "clean_file_backed_memdb_staleness_check" {
                 self.pager
                     .refresh_published_snapshot_for_clean_wal_read(cx)
-                    .await?
+                    .await
             } else {
-                self.pager.refresh_published_snapshot(cx).await?
+                self.pager.refresh_published_snapshot(cx).await
             };
-            let snapshot = if self.pager.journal_mode() == JournalMode::Delete
-                && !self.pager.is_immutable()
-                && !self.in_transaction.get()
-                && (self.readonly_shm || self.pager.is_readonly())
-                && self.pager.disk_header_requests_wal()
-            {
-                boxed_future(|| self.adopt_external_wal_mode_if_needed(cx, snapshot)).await?
-            } else {
-                snapshot
-            };
+            let snapshot = self
+                .published_snapshot_in_file_mode(cx, snapshot)
+                .await?;
             BoundPagerPublication {
                 snapshot,
                 read_retry_count: self.pager.published_read_retry_count(),
@@ -38804,49 +38912,162 @@ impl Connection {
         Ok(publication)
     }
 
-    /// bd-cf0be: catch up an idle rollback-journal connection when another
-    /// connection switched the database file header to WAL mode (`(2, 2)`).
-    async fn adopt_external_wal_mode_if_needed(
+    /// `refreshed`, or a second refresh once this connection has joined the
+    /// journal mode the first one found the database file in.
+    async fn published_snapshot_in_file_mode(
         &self,
         cx: &Cx,
-        snapshot: PagerPublishedSnapshot,
+        refreshed: Result<PagerPublishedSnapshot>,
     ) -> Result<PagerPublishedSnapshot> {
-        // bd-gfx4q: a private image has no peer to switch it, and adopting
-        // would build the `-wal`/`-shm` pair its publication refuses.
-        if self.private_image_open
-            || self.pager.is_memory()
-            || self.pager.is_immutable()
-            || self.pager.journal_mode() != JournalMode::Delete
-            || self.in_transaction.get()
-            || !self.pager.disk_header_requests_wal()
-        {
-            return Ok(snapshot);
+        let may_follow = match &refreshed {
+            // A read-only pager reads the main file until it joins the WAL.
+            Ok(snapshot) => {
+                snapshot.journal_mode == JournalMode::Delete
+                    && (self.readonly_shm || self.pager.is_readonly())
+            }
+            Err(FrankenError::Busy) => true,
+            Err(_) => false,
+        };
+        if may_follow && boxed_future(|| self.follow_peer_journal_mode(cx)).await? {
+            self.pager.refresh_published_snapshot(cx).await
+        } else {
+            refreshed
         }
-        if !self.readonly_shm && !self.pager.is_readonly() {
-            return Ok(snapshot);
-        }
+    }
 
-        let force_readonly_shm = self.readonly_shm || self.pager.reads_shm_readonly();
-        let installed = self
-            .pager
-            .install_existing_wal_backend_allow_readonly_with_shm_mode(
-                cx,
-                &self.path,
-                force_readonly_shm,
-            )
-            .await?;
-        if self.readonly_shm {
-            self.pager.downgrade_to_readonly_shm()?;
+    /// From here on, a begin or refresh that finds the database file in the
+    /// other journal mode is refused until this connection has followed; see
+    /// [`Self::follow_peer_journal_mode`].
+    fn watch_peer_journal_mode(&self) {
+        if self.can_follow_peer_journal_mode() {
+            self.pager.refuse_other_journal_mode();
+            self.watches_peer_journal_mode.set(true);
         }
-        if installed {
-            self.pager.set_journal_mode(cx, JournalMode::Wal).await?;
+    }
+
+    /// bd-gfx4q: a private image has no peer to switch it, and joining the WAL
+    /// would build the `-wal`/`-shm` pair its publication refuses.
+    fn can_follow_peer_journal_mode(&self) -> bool {
+        !self.private_image_open && !self.pager.is_memory() && !self.pager.is_immutable()
+    }
+
+    /// Join the journal mode another connection gave the database file, if the
+    /// last begin or refresh found the file in the other one (bd-cf0be,
+    /// bd-jmode). `true` when the refused step should be tried again.
+    ///
+    /// SQLite's journal mode belongs to the file, and every connection looks
+    /// it up as it starts to read. A connection that stayed in the old mode
+    /// would write where its peers do not look for commits, and not see
+    /// theirs: committed rows would be lost.
+    async fn follow_peer_journal_mode(&self, cx: &Cx) -> Result<bool> {
+        if !self.can_follow_peer_journal_mode() || self.in_transaction.get() {
+            return Ok(false);
         }
-        "wal".clone_into(&mut self.pragma_state.borrow_mut().journal_mode);
+        let Some(mode) = self.pager.peer_journal_mode() else {
+            return Ok(false);
+        };
+        let mut joined = true;
+        if mode == JournalMode::Delete {
+            self.pager.follow_peer_journal_mode(cx, mode).await?;
+            self.pager.set_rollback_cleanup(RollbackCleanup::Delete)?;
+        } else if self.readonly_shm || self.pager.is_readonly() {
+            let force_readonly_shm = self.readonly_shm || self.pager.reads_shm_readonly();
+            let installed = self
+                .pager
+                .install_existing_wal_backend_allow_readonly_with_shm_mode(
+                    cx,
+                    &self.path,
+                    force_readonly_shm,
+                )
+                .await;
+            if !matches!(installed, Ok(true)) {
+                self.pager.give_up_unjoined_wal(cx).await;
+            }
+            joined = installed?;
+            if self.readonly_shm {
+                self.pager.downgrade_to_readonly_shm()?;
+            }
+            if joined {
+                self.pager.follow_peer_journal_mode(cx, mode).await?;
+            }
+        } else {
+            if !self.pager.has_wal_backend()
+                && let Err(error) = self.pager.install_wal_backend(cx, &self.path).await
+            {
+                // The installation claims the WAL before it is sure of it.
+                self.pager.give_up_unjoined_wal(cx).await;
+                return Err(error);
+            }
+            self.pager.follow_peer_journal_mode(cx, mode).await?;
+        }
+        let name = if mode == JournalMode::Wal {
+            self.empty_db_page_size_mutable.set(false);
+            "wal"
+        } else {
+            "delete"
+        };
+        name.clone_into(&mut self.pragma_state.borrow_mut().journal_mode);
+        if !joined {
+            // There is no WAL to read, so nothing has changed for a read-only
+            // pager. One that `readonly_shm=1` has just made read-only is no
+            // longer refused.
+            return Ok(self.readonly_shm);
+        }
         self.cached_autocommit_publication.set(None);
         self.cached_autocommit_publication_epoch.set(0);
         self.cached_autocommit_publication_cookie.set(0);
         *self.memdb_visible_commit_seq.borrow_mut() = CommitSeq::ZERO;
-        self.pager.refresh_published_snapshot(cx).await
+        // Last, because it can fail: the pager has joined by now.
+        #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+        if mode == JournalMode::Wal && !self.readonly_shm && !self.pager.is_readonly() {
+            self.ensure_wal_fec_pipeline(cx).await?;
+        }
+        Ok(true)
+    }
+
+    /// Whether the transaction just begun reads the main file although a peer
+    /// has switched the database to WAL mode.
+    ///
+    /// A writable pager is refused then, and follows. A read-only one is not,
+    /// because there may be no WAL it can join (bd-cf0be). A connection still
+    /// being opened reads the header this way before it installs its own WAL.
+    fn reads_beside_peers_wal(&self, cx: &Cx) -> bool {
+        self.watches_peer_journal_mode.get()
+            && self.pager.journal_mode() == JournalMode::Delete
+            && self.pager.is_readonly()
+            && self.pager.peer_journal_mode() == Some(JournalMode::Wal)
+            && matches!(self.pager.wal_file_present(cx, &self.path), Ok(true))
+    }
+
+    /// Begin again in WAL mode, if there is a WAL to join, in place of `txn`,
+    /// which [`Self::reads_beside_peers_wal`]. Left as it is, a read-only
+    /// connection would not see a peer's commit for as long as it is open
+    /// (bd-jmode).
+    async fn begin_in_peers_wal(
+        &self,
+        cx: &Cx,
+        mode: TransactionMode,
+        recycled: &mut Option<TransactionKind>,
+        mut txn: TransactionKind,
+    ) -> Result<TransactionKind> {
+        // The pager joins the WAL only while it is idle.
+        txn.rollback(cx).await?;
+        drop(txn);
+        self.follow_peer_journal_mode(cx).await?;
+        self.pager.begin_reusing(cx, mode, recycled).await
+    }
+
+    /// [`Self::follow_peer_journal_mode`] for a begin that answered
+    /// `refusal`. Whatever keeps this connection from following for now is
+    /// waited for like any other busy lock.
+    async fn follow_after_busy_begin(&self, cx: &Cx, refusal: &FrankenError) -> Result<bool> {
+        if !matches!(refusal, FrankenError::Busy) || self.pager.peer_journal_mode().is_none() {
+            return Ok(false);
+        }
+        match boxed_future(|| self.follow_peer_journal_mode(cx)).await {
+            Err(FrankenError::Busy | FrankenError::BusyRecovery) => Ok(false),
+            followed => followed,
+        }
     }
 
     /// bd-cf0be: before a write guard runs on a writable `readonly_shm=1`
@@ -38863,11 +39084,10 @@ impl Connection {
         {
             return Ok(());
         }
-        let snapshot = self.pager.refresh_published_snapshot(cx).await?;
-        let _ = self
-            .adopt_external_wal_mode_if_needed(cx, snapshot)
-            .await?;
-        Ok(())
+        let refreshed = self.pager.refresh_published_snapshot(cx).await;
+        self.published_snapshot_in_file_mode(cx, refreshed)
+            .await
+            .map(|_| ())
     }
 
     fn cached_autocommit_publication(
@@ -39389,7 +39609,7 @@ impl Connection {
         // Callers take the snapshot from the transaction returned here, so it
         // may bind commits published since (bd-w4pr1.8), as the awaited begin
         // does.
-        let first_attempt = match pager.try_begin_reusing_sync(
+        let mut first_attempt = match pager.try_begin_reusing_sync(
             cx,
             mode,
             &mut recycled,
@@ -39398,6 +39618,17 @@ impl Connection {
             Some(result) => result,
             None => pager.begin_reusing(cx, mode, &mut recycled).await,
         };
+        if let Err(refusal) = &first_attempt
+            && use_main_shell
+            && self.follow_after_busy_begin(cx, refusal).await?
+        {
+            first_attempt = pager.begin_reusing(cx, mode, &mut recycled).await;
+        }
+        if use_main_shell && first_attempt.is_ok() && self.reads_beside_peers_wal(cx) {
+            let txn = first_attempt?;
+            first_attempt =
+                boxed_future(|| self.begin_in_peers_wal(cx, mode, &mut recycled, txn)).await;
+        }
         let mut last_was_recovery = match first_attempt {
             Ok(mut txn) => {
                 if use_main_shell && let Some(unused) = recycled {
@@ -39444,7 +39675,13 @@ impl Connection {
                 self.refresh_memdb_if_stale(cx).await?;
             }
             cx.checkpoint().map_err(|_| FrankenError::Abort)?;
-            match pager.begin_reusing(cx, mode, &mut recycled).await {
+            let mut attempt = pager.begin_reusing(cx, mode, &mut recycled).await;
+            if use_main_shell && attempt.is_ok() && self.reads_beside_peers_wal(cx) {
+                let txn = attempt?;
+                attempt =
+                    boxed_future(|| self.begin_in_peers_wal(cx, mode, &mut recycled, txn)).await;
+            }
+            match attempt {
                 Ok(mut txn) => {
                     if use_main_shell && let Some(unused) = recycled {
                         *self.recycled_txn.borrow_mut() = Some(unused);
@@ -39454,7 +39691,13 @@ impl Connection {
                     return Ok(txn);
                 }
                 Err(FrankenError::BusyRecovery) => last_was_recovery = true,
-                Err(FrankenError::Busy) => last_was_recovery = false,
+                Err(refusal @ FrankenError::Busy) => {
+                    last_was_recovery = false;
+                    if use_main_shell {
+                        // The next attempt begins in the mode joined here.
+                        self.follow_after_busy_begin(cx, &refusal).await?;
+                    }
+                }
                 Err(err) => {
                     if use_main_shell && let Some(unused) = recycled {
                         *self.recycled_txn.borrow_mut() = Some(unused);
@@ -39755,8 +39998,26 @@ impl Connection {
             .as_ref()
             .is_some_and(|header| header.write_version == 2 || header.read_version == 2);
         let op_cx = self.op_cx()?;
-        let wal_file_present = self.pager.wal_file_present(&op_cx, &self.path)?;
-        let wal_sidecar_requests_wal = wal_file_present && header.is_none();
+        let wal_size = self.pager.wal_file_size(&op_cx, &self.path)?;
+        let wal_header_size = fsqlite_wal::WAL_HEADER_SIZE as u64;
+        let wal_sidecar_requests_wal = wal_size >= wal_header_size && header.is_none();
+        let wal_holds_no_frame = (1..=wal_header_size).contains(&wal_size);
+        if wal_holds_no_frame && header.is_some() && !header_requests_wal {
+            // bd-jmode: a crash of an earlier version while it left WAL mode.
+            // Whoever keeps it from being cut now does not keep this open.
+            match self.pager.cut_stray_empty_wal(&op_cx, &self.path).await {
+                Ok(true) => tracing::warn!(
+                    path = %self.path,
+                    "cut an empty WAL beside a database in rollback mode"
+                ),
+                Ok(false) => {}
+                Err(error) => tracing::warn!(
+                    path = %self.path,
+                    %error,
+                    "a WAL beside a database in rollback mode could not be cut"
+                ),
+            }
+        }
         let mut pragma_state = self.pragma_state.borrow_mut();
         if header_requests_wal || wal_sidecar_requests_wal || storage_was_empty {
             "wal".clone_into(&mut pragma_state.journal_mode);
@@ -122483,6 +122744,17 @@ impl Connection {
                 values: vec![SqliteValue::Text("memory".into())],
             }]);
         }
+        // The mode belongs to the file: answer, or change, the one a peer has
+        // given it (bd-jmode). Looking is best effort, since asking for the
+        // mode never waits for a lock; a mode change reports its own refusal.
+        if pragma_name == "journal_mode"
+            && self.can_follow_peer_journal_mode()
+            && !self.in_transaction.get()
+        {
+            let cx = self.op_cx()?;
+            let refreshed = self.pager.refresh_published_snapshot(&cx).await;
+            let _ = self.published_snapshot_in_file_mode(&cx, refreshed).await;
+        }
         if matches!(pragma_schema.as_deref(), None | Some("fsqlite"))
             && matches!(
                 pragma_name.as_str(),
@@ -126525,19 +126797,23 @@ impl Connection {
         };
 
         if requested_mode == JournalMode::Wal {
-            if !self.pager.has_wal_backend() {
-                self.pager.install_wal_backend(&cx, &self.path).await?;
-                self.pager.set_journal_mode(&cx, JournalMode::Wal).await?;
-            } else {
-                match self.pager.set_journal_mode(&cx, JournalMode::Wal).await {
-                    Ok(_) => Ok(()),
-                    Err(FrankenError::Unsupported) => {
-                        self.pager.install_wal_backend(&cx, &self.path).await?;
-                        self.pager.set_journal_mode(&cx, JournalMode::Wal).await?;
-                        Ok(())
+            let entered = async {
+                if self.pager.has_wal_backend() {
+                    match self.pager.set_journal_mode(&cx, JournalMode::Wal).await {
+                        Err(FrankenError::Unsupported) => {}
+                        entered => return entered,
                     }
-                    Err(err) => Err(err),
-                }?;
+                }
+                self.pager.install_wal_backend(&cx, &self.path).await?;
+                self.pager.set_journal_mode(&cx, JournalMode::Wal).await
+            }
+            .await;
+            if let Err(error) = entered {
+                // bd-jmode: a claim on the WAL would keep rollback-mode writers
+                // of other processes out for as long as this pager stays in
+                // that mode.
+                self.pager.give_up_unjoined_wal(&cx).await;
+                return Err(error);
             }
             #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
             self.ensure_wal_fec_pipeline(&cx).await?;
@@ -233060,7 +233336,7 @@ mod tests {
         set_trigger_depth_limit_override, statement_contains_rewritable_subquery,
         substitute_outer_refs_in_select, take_trigger_stack_probe, trigger_depth_limit,
         trigger_program_depth_limit, validate_named_window_definitions,
-        visit_select_qualified_names, wal_file_present_with_vfs, wal_path_for_db_path,
+        visit_select_qualified_names, wal_file_size_with_vfs, wal_path_for_db_path,
         FlatRows, TableRowSink, WindowKeyRows, WindowKeys, WindowResultSlots, WindowScanRows,
         window_key_row_column, window_scan_named_columns,
     };
@@ -290054,24 +290330,24 @@ mod tests {
     }
 
     #[test]
-    fn test_wal_file_present_with_vfs_requires_header_sized_artifact() {
+    fn test_wal_file_size_with_vfs_is_that_of_the_artifact() {
         asupersync::test_utils::run_test(|| async {
             let cx = Cx::new();
             let vfs = MemoryVfs::new();
             let wal_path = wal_path_for_db_path("/wal_present.db");
             let open_flags = VfsOpenFlags::READWRITE | VfsOpenFlags::CREATE | VfsOpenFlags::WAL;
 
-            assert!(!wal_file_present_with_vfs(&vfs, &cx, &wal_path));
+            assert_eq!(wal_file_size_with_vfs(&vfs, &cx, &wal_path), 0);
 
             let (mut short_file, _) = vfs.open(&cx, Some(&wal_path), open_flags).unwrap();
             short_file.write(&cx, &[0_u8; 31], 0).await.unwrap();
             short_file.close(&cx).unwrap();
-            assert!(!wal_file_present_with_vfs(&vfs, &cx, &wal_path));
+            assert_eq!(wal_file_size_with_vfs(&vfs, &cx, &wal_path), 31);
 
             let (mut full_file, _) = vfs.open(&cx, Some(&wal_path), open_flags).unwrap();
             full_file.write(&cx, &[0_u8; 32], 0).await.unwrap();
             full_file.close(&cx).unwrap();
-            assert!(wal_file_present_with_vfs(&vfs, &cx, &wal_path));
+            assert_eq!(wal_file_size_with_vfs(&vfs, &cx, &wal_path), 32);
         });
     }
 
@@ -290390,13 +290666,13 @@ mod tests {
     }
 
     #[test]
-    fn test_wal_file_present_with_vfs_accepts_read_only_probe_open() {
+    fn test_wal_file_size_with_vfs_accepts_read_only_probe_open() {
         let cx = Cx::new();
         let vfs = ReadOnlyWalProbeVfs;
         let wal_path = wal_path_for_db_path("/probe.db");
 
         assert!(
-            wal_file_present_with_vfs(&vfs, &cx, &wal_path),
+            wal_file_size_with_vfs(&vfs, &cx, &wal_path) >= 32,
             "WAL presence probe should not require read-write open access"
         );
     }
@@ -291178,6 +291454,176 @@ mod tests {
         });
     }
 
+    /// bd-jmode: SQLite enters WAL mode at any WAL that is not empty, whatever
+    /// the header says. So a WAL with a header must not lie beside a database
+    /// in rollback mode: not when the peer this pager was following has gone
+    /// back to rollback mode, and not before this pager has changed the header
+    /// itself. In both cases SQLite's commits would be in a WAL nobody else
+    /// looks at.
+    #[cfg(all(unix, feature = "native"))]
+    #[test]
+    fn bd_jmode_no_wal_with_a_header_beside_a_database_in_rollback_mode() {
+        use fsqlite_pager::{JournalMode, MvccPager as _, TransactionHandle as _};
+
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db_path = dir.path().join("back_again.db");
+            let db_str = db_path.to_str().expect("utf8 db path");
+            let wal_path = wal_path_for_db_path(db_str);
+            let wal_bytes = || std::fs::metadata(&wal_path).map_or(0, |wal| wal.len());
+            let peer = Connection::open(db_str).await.expect("peer opens");
+            for sql in ["PRAGMA journal_mode = DELETE", "CREATE TABLE t(a)"] {
+                peer.execute(sql).await.expect(sql);
+            }
+
+            let cx = Cx::new();
+            let vfs = UnixVfs::new();
+            let pager = Arc::new(
+                SimplePager::open_with_cx(&cx, vfs, &db_path, PageSize::DEFAULT)
+                    .await
+                    .expect("open"),
+            );
+            pager.finish_namespace_bootstrap().expect("opened");
+            pager.refuse_other_journal_mode();
+            peer.execute("PRAGMA journal_mode = WAL").await.expect("to WAL");
+            let refused = pager.begin(&cx, TransactionMode::ReadOnly).await.err();
+            assert!(matches!(refused, Some(FrankenError::Busy)), "{refused:?}");
+            assert_eq!(pager.peer_journal_mode(), Some(JournalMode::Wal));
+            pager
+                .quiesce_pending_group_commit_finalization()
+                .await
+                .expect("the refused begin lets go of the file");
+            peer.execute("PRAGMA journal_mode = DELETE").await.expect("and back");
+            assert_eq!(wal_bytes(), 0);
+
+            // As a connection follows. What the peer left behind decides which
+            // of the two steps finds out; the claim on the WAL goes either way.
+            let mut followed =
+                super::install_wal_backend_with_vfs(&pager, vfs, &cx, &wal_path).await;
+            if followed.is_ok() {
+                followed = pager.follow_peer_journal_mode(&cx, JournalMode::Wal).await;
+            } else {
+                pager.give_up_unjoined_wal(&cx).await.expect("give the WAL up");
+            }
+            assert!(matches!(followed, Err(FrankenError::Busy)), "{followed:?}");
+            assert_eq!(wal_bytes(), 0, "a WAL was made for a database in rollback mode");
+            assert!(!pager.has_wal_backend());
+            // SQLite takes the whole file to commit in rollback mode. A claim
+            // left on the WAL would refuse it for as long as the pager lives.
+            let stock = rusqlite::Connection::open(&db_path).expect("SQLite opens");
+            stock
+                .execute("INSERT INTO t VALUES (0)", [])
+                .expect("nobody claims the WAL");
+            drop(stock);
+            let mut txn = pager
+                .begin(&cx, TransactionMode::ReadOnly)
+                .await
+                .expect("reads on in rollback mode");
+            txn.rollback(&cx).await.expect("end the read");
+            assert_eq!(pager.peer_journal_mode(), None);
+
+            // Its own change makes the WAL first, but one without a header.
+            super::install_wal_backend_with_vfs(&pager, vfs, &cx, &wal_path)
+                .await
+                .expect("make the WAL");
+            assert_eq!(wal_bytes(), 0, "a WAL with a header before the change");
+            pager
+                .set_journal_mode(&cx, JournalMode::Wal)
+                .await
+                .expect("change the header");
+            for sql in ["INSERT INTO t VALUES (1)", "INSERT INTO t VALUES (2)"] {
+                peer.execute(sql).await.expect(sql);
+            }
+            assert!(wal_bytes() > 32, "the peer's commits are in the WAL");
+            let rows = peer.query("SELECT a FROM t").await.expect("read");
+            assert_eq!(rows.len(), 3);
+            peer.close().await.expect("peer closes");
+        });
+    }
+
+    /// bd-jmode: two connections of one process turn WAL mode on together. One
+    /// has made the empty WAL when the other changes the header and commits.
+    /// The first must not publish the index of an empty WAL then: SQLite goes
+    /// by the index, would miss the row, and write its next commit over it.
+    /// Nor may it change the header beside the journal of a writer that died
+    /// in between.
+    #[cfg(all(unix, feature = "native"))]
+    #[test]
+    fn bd_jmode_a_sibling_commits_between_the_wal_and_the_header() {
+        use fsqlite_pager::{JournalMode, MvccPager as _, TransactionHandle as _};
+
+        const HOT_JOURNAL: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
+
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db_path = dir.path().join("together.db");
+            let db_str = db_path.to_str().expect("utf8 db path");
+            let wal_path = wal_path_for_db_path(db_str);
+            let sibling = Connection::open(db_str).await.expect("the sibling opens");
+            for sql in ["PRAGMA journal_mode = DELETE", "CREATE TABLE t(a)"] {
+                sibling.execute(sql).await.expect(sql);
+            }
+
+            let cx = Cx::new();
+            let vfs = UnixVfs::new();
+            let pager = Arc::new(
+                SimplePager::open_with_cx(&cx, vfs, &db_path, PageSize::DEFAULT)
+                    .await
+                    .expect("open"),
+            );
+            pager.finish_namespace_bootstrap().expect("opened");
+            super::install_wal_backend_with_vfs(&pager, vfs, &cx, &wal_path)
+                .await
+                .expect("make the WAL");
+
+            let format = || std::fs::read(&db_path).expect("the database")[18..20].to_vec();
+            let journal = dir.path().join("together.db-journal");
+            std::fs::write(&journal, HOT_JOURNAL).expect("a writer dies");
+            let refused = pager.set_journal_mode(&cx, JournalMode::Wal).await;
+            assert!(
+                matches!(refused, Err(FrankenError::BusyRecovery)),
+                "{refused:?}"
+            );
+            assert_eq!(format(), [1, 1]);
+            std::fs::remove_file(&journal).expect("somebody recovers it");
+            pager
+                .quiesce_pending_group_commit_finalization()
+                .await
+                .expect("the refused change lets go of the file");
+
+            for sql in ["PRAGMA journal_mode = WAL", "INSERT INTO t VALUES (1)"] {
+                sibling.query(sql).await.expect(sql);
+            }
+            assert_eq!(format(), [2, 2]);
+            pager
+                .set_journal_mode(&cx, JournalMode::Wal)
+                .await
+                .expect("the header says so already");
+
+            let index = std::fs::read(dir.path().join("together.db-shm")).expect("the index");
+            let max_frame = u32::from_ne_bytes(index[16..20].try_into().expect("four bytes"));
+            assert!(max_frame > 0, "the sibling's commit is in the index");
+            let stock = rusqlite::Connection::open(&db_path).expect("SQLite opens");
+            let count = "SELECT count(*) FROM t";
+            let seen: i64 = stock
+                .query_row(count, [], |row| row.get(0))
+                .expect("SQLite reads");
+            assert_eq!(seen, 1);
+            stock
+                .execute("INSERT INTO t VALUES (2)", [])
+                .expect("SQLite writes");
+            drop(stock);
+            let mut txn = pager
+                .begin(&cx, TransactionMode::ReadOnly)
+                .await
+                .expect("the late one reads by the index too");
+            txn.rollback(&cx).await.expect("end the read");
+            let rows = sibling.query("SELECT a FROM t").await.expect("read");
+            assert_eq!(rows.len(), 2);
+            sibling.close().await.expect("the sibling closes");
+        });
+    }
+
     #[test]
     fn test_install_wal_backend_rejects_existing_wal_with_page_size_mismatch() {
         asupersync::test_utils::run_test(|| async {
@@ -291275,6 +291721,12 @@ mod tests {
             };
             let vfs = memory_pager.vfs_handle();
             let (mut wal_file, _) = vfs.open(&cx, Some(&wal_path), open_flags).unwrap();
+            assert!(!backend.wal_file_present(&cx, ":memory:").unwrap());
+            wal_file.write(&cx, &[0_u8; 31], 0).await.unwrap();
+            assert!(
+                !backend.wal_file_present(&cx, ":memory:").unwrap(),
+                "a WAL starts with a whole header"
+            );
             wal_file.write(&cx, &[0_u8; 32], 0).await.unwrap();
             wal_file.close(&cx).unwrap();
 
@@ -297901,6 +298353,13 @@ mod autocommit_txn_tests {
             self.inner.retire_empty_wal(cx)
         }
 
+        fn publish_index_of_empty_wal<'a>(
+            &'a mut self,
+            cx: &'a Cx,
+        ) -> fsqlite_pager::traits::WalFuture<'a, ()> {
+            self.inner.publish_index_of_empty_wal(cx)
+        }
+
         fn begin_transaction<'a>(
             &'a mut self,
             cx: &'a Cx,
@@ -298214,6 +298673,13 @@ mod autocommit_txn_tests {
             cx: &'a Cx,
         ) -> fsqlite_pager::traits::WalFuture<'a, ()> {
             self.inner.retire_empty_wal(cx)
+        }
+
+        fn publish_index_of_empty_wal<'a>(
+            &'a mut self,
+            cx: &'a Cx,
+        ) -> fsqlite_pager::traits::WalFuture<'a, ()> {
+            self.inner.publish_index_of_empty_wal(cx)
         }
 
         fn begin_transaction<'a>(

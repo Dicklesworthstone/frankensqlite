@@ -1215,6 +1215,14 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         );
     }
 
+    /// Drop all this adapter remembers of the frames in its WAL.
+    fn forget_wal_contents(&mut self) {
+        self.invalidate_publication();
+        self.appended_tail_index = None;
+        self.checkpoint_backfill_watermark = None;
+        self.refresh_before_append = true;
+    }
+
     /// Publish an immutable visibility snapshot for the current committed WAL prefix.
     ///
     /// The commit path advances this plane directly, and readers pin a clone of
@@ -2653,6 +2661,61 @@ impl<F: VfsFile> WalBackendAdapter<F> {
         fsqlite_wal::fault_hooks::process_crash_point("index_recovery_before_header_publish");
         reset_shared_wal_index_recovery_marks(&region_zero, maximum_frame)?;
         publish_shared_wal_index_header(&region_zero, &target)?;
+        self.native_recovery_requested = None;
+        Ok(())
+    }
+
+    /// Replace whatever the shared index says by stock SQLite's initialized,
+    /// empty index, if this WAL has no frames (bd-jmode).
+    ///
+    /// The caller's whole-image fence keeps every other attachment out. A
+    /// sibling in this process may have committed to the WAL between this
+    /// handle's opening and the fence, so the file says whether it is empty.
+    /// A failed or dropped attempt leaves the header invalid, and the next
+    /// admission recovers the index.
+    async fn publish_index_without_frames(&mut self, cx: &Cx) -> Result<()> {
+        use fsqlite_wal::wal_index::{
+            WAL_INDEX_VERSION, WalIndexHdr, invalidate_shared_wal_index_header,
+            publish_shared_wal_index_header, reset_shared_wal_index_recovery_marks,
+        };
+
+        let Some(source) = self.wal_index_shm_source.clone() else {
+            return Ok(());
+        };
+        let known = (self.wal.generation_identity(), self.wal.frame_count());
+        self.wal.refresh(cx).await?;
+        if (self.wal.generation_identity(), self.wal.frame_count()) != known {
+            self.forget_wal_contents();
+        }
+        if self.wal.frame_count() != 0 {
+            return Ok(());
+        }
+        let region = source.map_region(cx, 0, true).await?;
+        // The index is not all zeros after this, so no later recovery may take
+        // the answer for itself.
+        source.take_first_attach_shm_was_empty(cx).await?;
+        let previous = read_shared_wal_index_header(&region)?;
+        if previous.is_some_and(|header| header.is_unindexed_empty() && header.n_page == 0) {
+            return Ok(());
+        }
+        let mut empty = WalIndexHdr {
+            i_version: WAL_INDEX_VERSION,
+            unused: 0,
+            i_change: previous.map_or(0, |header| header.i_change.wrapping_add(1)),
+            is_init: 1,
+            big_end_cksum: 0,
+            sz_page: 0,
+            mx_frame: 0,
+            n_page: 0,
+            a_frame_cksum: [0, 0],
+            a_salt: [0, 0],
+            a_cksum: [0, 0],
+        };
+        empty.update_checksum()?;
+        invalidate_shared_wal_index_header(&region)?;
+        self.invalidate_publication();
+        reset_shared_wal_index_recovery_marks(&region, 0)?;
+        publish_shared_wal_index_header(&region, &empty)?;
         self.native_recovery_requested = None;
         Ok(())
     }
@@ -5088,10 +5151,16 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
         Box::pin(async move {
             self.validate_empty_wal_for_retirement(cx).await?;
             self.wal.file_mut().truncate(cx, 0)?;
-            self.wal.file_mut().sync(cx, SyncFlags::FULL)?;
-            self.invalidate_publication();
-            Ok(())
+            // The mode change can still fail. This handle then serves the WAL
+            // as one that a peer truncated.
+            self.wal.note_observed_empty_headerless();
+            self.forget_wal_contents();
+            self.wal.file_mut().sync(cx, SyncFlags::FULL)
         })
+    }
+
+    fn publish_index_of_empty_wal<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, ()> {
+        Box::pin(self.publish_index_without_frames(cx))
     }
 
     fn checkpoint<'a>(
@@ -10352,6 +10421,10 @@ where
             self.validate_empty_wal_for_retirement(cx).await?;
             self.inner.retire_empty_wal(cx).await
         })
+    }
+
+    fn publish_index_of_empty_wal<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, ()> {
+        Box::pin(self.inner.publish_index_without_frames(cx))
     }
 
     fn publish_authorized_deferred_commit(&mut self, cx: &Cx) -> Result<()> {
@@ -21702,6 +21775,27 @@ mod tests {
             assert_eq!(backend.inner.wal.file().file_size(&cx).unwrap(), 0);
             assert!(!backend.inner.has_pending_publication());
             assert_eq!(region.lock().to_vec(), shared_before);
+            if case == "own_empty_wal" {
+                // bd-jmode: stock SQLite takes the size of the database from
+                // the index even without a frame, so the next WAL must not
+                // find the size an earlier one ended with.
+                let index = || {
+                    fsqlite_wal::wal_index::read_shared_wal_index_header(&region)
+                        .unwrap()
+                        .expect("a valid index")
+                };
+                assert_eq!(index().n_page, 1, "the size before");
+                backend
+                    .publish_index_of_empty_wal(&cx)
+                    .wait()
+                    .expect("publish the index of no frames");
+                assert!(index().is_unindexed_empty());
+                assert_eq!(index().n_page, 0, "the size after");
+                backend
+                    .validate_empty_wal_for_retirement(&cx)
+                    .wait()
+                    .expect("a mode change that failed can be tried again");
+            }
             let mut observed = vec![0; main_image.len()];
             assert_eq!(
                 main.read(&cx, &mut observed, 0).expect("read main"),
