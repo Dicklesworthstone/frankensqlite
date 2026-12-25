@@ -25,7 +25,8 @@
 //! use function MATCH in the requested context" (bd-b6sbq). Nor `f = 'query'`
 //! where SQLite does not ask the index and finds nothing (in WHERE on such a
 //! side, under OR or NOT) and `f('query')` in a FULL JOIN or a LEFT JOIN with
-//! USING: fsqlite refuses these.
+//! USING: fsqlite refuses these. It also refuses to group by `highlight()`,
+//! `snippet()` or `bm25()`, which SQLite does.
 
 use fsqlite_core::connection::{Connection, Row};
 use fsqlite_types::value::SqliteValue;
@@ -169,6 +170,60 @@ const STATEMENTS: &[&str] = &[
      JOIN @T@('hello', 'bm25(9.0, 1.0)') a ON a.rowid = @T@.rowid ORDER BY 1",
     "SELECT rowid FROM @T@('hello', 'nosuch()') ORDER BY 1",
     "SELECT rowid FROM @T@ WHERE rank = 5 ORDER BY 1",
+    // Aggregates and groups read rank. `*` does not show it, and another
+    // table's column or a result's name of that name is what it says.
+    "SELECT min(rank) < 0, count(*) FROM @T@ WHERE @T@ MATCH 'one'",
+    "SELECT round(min(rank), 9), round(avg(@T@.rank), 9) FROM @T@ WHERE @T@ MATCH 'one OR hello'",
+    "SELECT sum(rank) < 0 FROM @T@ WHERE @T@ MATCH 'one' HAVING count(*) > 1",
+    "SELECT count(*), typeof(min(rank)) FROM @T@ WHERE @T@ MATCH 'zzz'",
+    "SELECT rank < 0, count(*) FROM @T@ WHERE @T@ MATCH 'one' GROUP BY 1",
+    "SELECT count(DISTINCT rank) > 0, max(rank) FILTER (WHERE rowid > 1) < 0 FROM @T@ WHERE @T@ MATCH 'one'",
+    "SELECT max(d.id), min(rank) < 0, max(@T@.rank) < 0 FROM docs d JOIN @T@ ON @T@.rowid = d.id WHERE @T@ MATCH 'one'",
+    "SELECT d.kind, min(rank) < 0 FROM docs d JOIN @T@ ON @T@.rowid = d.id WHERE @T@ MATCH 'one' GROUP BY d.kind ORDER BY 1",
+    "SELECT d.kind, count(*) FROM docs d JOIN @T@ ON @T@.rowid = d.id WHERE @T@ MATCH 'one' \
+     GROUP BY d.kind HAVING min(rank) < 0 ORDER BY min(rank), 1",
+    "SELECT q.id, sum(@T@.rank) < 0 FROM q LEFT JOIN @T@ ON @T@ MATCH 'one' AND @T@.rowid = q.id GROUP BY q.id ORDER BY 1",
+    "SELECT * FROM (SELECT @T@.*, min(rank) < 0 FROM @T@ WHERE @T@ MATCH 'cafe')",
+    "SELECT max(p.rank), min(@T@.rank) < 0 FROM (SELECT 1 AS id, 5 AS rank) p JOIN @T@ ON @T@.rowid = p.id WHERE @T@ MATCH 'one'",
+    "SELECT -d.id AS rank FROM docs d JOIN @T@ ON @T@.rowid = d.id WHERE @T@ MATCH 'one' GROUP BY d.id ORDER BY rank",
+    "SELECT rowid, rank < 0, h FROM (SELECT rowid, rank, highlight(@T@, 0, '[', ']') AS h FROM @T@ WHERE @T@ MATCH 'one') \
+     WHERE h LIKE '[%' ORDER BY rank, 1",
+    // So do window functions, which can also rank and mark on their own.
+    "SELECT rowid, row_number() OVER (ORDER BY rowid) FROM @T@ WHERE @T@ MATCH 'one' ORDER BY 1",
+    "SELECT rowid, row_number() OVER (ORDER BY rank, rowid) FROM @T@ WHERE @T@ MATCH 'one' ORDER BY 2",
+    "SELECT rowid, rank() OVER (ORDER BY bm25(@T@, 1.0, 9.0), rowid) FROM @T@ WHERE @T@ MATCH 'one' ORDER BY 1",
+    "SELECT rowid, max(bm25(@T@)) OVER () < 0 FROM @T@ WHERE @T@ MATCH 'one' ORDER BY 1",
+    "SELECT rowid, count(*) OVER (PARTITION BY highlight(@T@, 0, '[', ']') LIKE '%[%') FROM @T@ WHERE @T@ MATCH 'one' ORDER BY 1",
+    "SELECT rowid, max(highlight(@T@, 0, '[', ']')) FILTER (WHERE rank < 0) OVER (ORDER BY rowid) FROM @T@ WHERE @T@ MATCH 'one' ORDER BY 1",
+    "SELECT d.id, max(rank) OVER () < 0 FROM docs d JOIN @T@ ON @T@.rowid = d.id WHERE @T@ MATCH 'one' ORDER BY 1",
+    "SELECT d.id, row_number() OVER (PARTITION BY d.kind ORDER BY rank, d.id) FROM docs d \
+     JOIN @T@ ON @T@.rowid = d.id WHERE @T@ MATCH 'one' ORDER BY 1",
+    "SELECT d.id FROM docs d JOIN @T@ ON @T@.rowid = d.id WHERE @T@ MATCH 'one' ORDER BY row_number() OVER (ORDER BY @T@.rank, d.id)",
+    "SELECT d.kind, count(*), rank() OVER (ORDER BY min(rank), d.kind) FROM docs d \
+     JOIN @T@ ON @T@.rowid = d.id WHERE @T@ MATCH 'one' GROUP BY d.kind ORDER BY 1",
+    "SELECT *, row_number() OVER (ORDER BY rank) FROM @T@ WHERE @T@ MATCH 'cafe'",
+    // No MATCH searches the table: nothing ranks, nothing is marked.
+    "SELECT rowid, rank, highlight(@T@, 0, '[', ']'), bm25(@T@), bm25(@T@, 2.0) FROM @T@ ORDER BY 1",
+    "SELECT rowid, snippet(@T@, 1, '[', ']', '~', 2), snippet(@T@, -1, '[', ']', '~', 2) FROM @T@ ORDER BY 1",
+    "SELECT rowid FROM @T@ ORDER BY bm25(@T@), rowid DESC",
+    "SELECT rowid, rank FROM @T@ ORDER BY rank, rowid DESC",
+    "SELECT count(*), min(rank), max(rank) FROM @T@",
+    "SELECT rowid FROM @T@ WHERE rank < 0",
+    "SELECT rowid FROM @T@ WHERE title LIKE '%one%' AND rank IS NULL ORDER BY 1",
+    "SELECT d.id, highlight(@T@, 0, '[', ']'), rank FROM docs d JOIN @T@ ON @T@.rowid = d.id ORDER BY 1",
+    "SELECT d.id, @T@.rank FROM docs d LEFT JOIN @T@ ON @T@.rowid = d.id AND d.id > 3 ORDER BY 1",
+    "SELECT a.rowid, a.rank < 0, b.rank FROM @T@ a JOIN @T@ b ON a.rowid = b.rowid WHERE a.@T@ MATCH 'one' ORDER BY 1",
+    // An argument is read as the type it stands for.
+    "SELECT rowid, highlight(@T@, 7, '[', ']'), highlight(@T@, -1, '[', ']'), highlight(@T@, NULL, '[', ']'), \
+     highlight(@T@, 0, NULL, ']'), highlight(@T@, 0, '[', NULL), highlight(@T@, 'x', 1, 2.5) \
+     FROM @T@ WHERE @T@ MATCH 'one' ORDER BY 1",
+    "SELECT rowid, snippet(@T@, NULL, NULL, ']', NULL, 1), snippet(@T@, 1, '[', ']', '~', 0), \
+     snippet(@T@, 0, '[', ']', '~', -3), snippet(@T@, 1, '[', ']', '~', 'x'), snippet(@T@, -5, '[', ']', '~', 100) \
+     FROM @T@ WHERE @T@ MATCH 'one' ORDER BY 1",
+    "SELECT rowid, round(bm25(@T@, NULL), 9), round(bm25(@T@, 'x', '2abc'), 9), round(bm25(@T@, 2, x'32', 9), 9) \
+     FROM @T@ WHERE @T@ MATCH 'one' ORDER BY 1",
+    "SELECT DISTINCT highlight(@T@, 0, '[', ']') FROM @T@ WHERE @T@ MATCH 'one' ORDER BY 1",
+    "SELECT rowid FROM @T@ WHERE @T@ MATCH 'one' AND highlight(@T@, 0, '[', ']') LIKE '[%' ORDER BY 1",
 ];
 
 const NO_MATCH: &str = "unable to use function MATCH in the requested context";
@@ -208,6 +263,40 @@ const REFUSED: &[(&str, &str)] = &[
     ("SELECT rowid FROM @T@('hello', NULL)", "parse error in rank function: "),
     ("SELECT rowid FROM @T@ WHERE @T@ MATCH 'hello' AND rank = 5", "parse error in rank function: 5"),
     ("SELECT rowid FROM @T@('hello', 'nosuch()') ORDER BY rank", "no such function: nosuch"),
+    ("SELECT min(rank) FROM @T@('hello', 'nosuch()')", "no such function: nosuch"),
+    (
+        "SELECT group_concat(highlight(@T@, 0, '[', ']')) FROM @T@ WHERE @T@ MATCH 'one'",
+        "unable to use function highlight in the requested context",
+    ),
+    (
+        "SELECT total(bm25(@T@)) FROM @T@ WHERE @T@ MATCH 'one'",
+        "unable to use function bm25 in the requested context",
+    ),
+    (
+        "SELECT highlight(@T@, 0, '[', ']'), row_number() OVER (ORDER BY rowid) FROM @T@ WHERE @T@ MATCH 'one'",
+        "unable to use function highlight in the requested context",
+    ),
+    (
+        "SELECT rank FROM @T@ a JOIN @T@ b ON a.rowid = b.rowid WHERE a.@T@ MATCH 'one'",
+        "ambiguous column name: rank",
+    ),
+    (
+        "SELECT max(rank) FROM (SELECT 1 AS id, 5 AS rank) p JOIN @T@ ON @T@.rowid = p.id WHERE @T@ MATCH 'one'",
+        "ambiguous column name: rank",
+    ),
+    (
+        "SELECT d.id, highlight(@T@, 0, '[', ']') FROM docs d LEFT JOIN @T@ ON @T@.rowid = d.id AND d.id > 3",
+        "no such cursor: 0",
+    ),
+    (
+        "SELECT highlight(@T@, 0, '[') FROM @T@ WHERE @T@ MATCH 'one'",
+        "wrong number of arguments to function highlight()",
+    ),
+    ("SELECT snippet(@T@, 1) FROM @T@", "wrong number of arguments to function snippet()"),
+    (
+        "SELECT snippet(@T@, 7, '[', ']', '~', 3) FROM @T@ WHERE @T@ MATCH 'one'",
+        "column index out of range",
+    ),
 ];
 
 /// Statements whose pattern is a parameter, with its values.

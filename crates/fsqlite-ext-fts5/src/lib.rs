@@ -10,7 +10,7 @@ mod unicode61_data;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::ops::AsyncFnMut;
+use std::ops::{AsyncFnMut, Range};
 use std::sync::Arc;
 
 use fsqlite_error::{FrankenError, Result};
@@ -11848,64 +11848,39 @@ struct Fts5AuxiliaryMatch {
     last_exclusive: usize,
 }
 
-#[derive(Debug, Default)]
-struct Fts5AuxiliaryWindowMatches {
-    phrases: BTreeMap<usize, usize>,
-    starts: BTreeMap<usize, usize>,
-    ends: BTreeMap<usize, usize>,
-    total: usize,
-}
-
-impl Fts5AuxiliaryWindowMatches {
-    fn insert(&mut self, matched: &Fts5AuxiliaryMatch) {
-        *self.phrases.entry(matched.phrase).or_default() += 1;
-        *self.starts.entry(matched.first).or_default() += 1;
-        *self.ends.entry(matched.last_exclusive).or_default() += 1;
-        self.total += 1;
-    }
-
-    fn remove(&mut self, matched: &Fts5AuxiliaryMatch) {
-        fn decrement(counts: &mut BTreeMap<usize, usize>, key: usize) {
-            if let Some(count) = counts.get_mut(&key) {
-                *count -= 1;
-                if *count == 0 {
-                    counts.remove(&key);
-                }
-            }
-        }
-        decrement(&mut self.phrases, matched.phrase);
-        decrement(&mut self.starts, matched.first);
-        decrement(&mut self.ends, matched.last_exclusive);
-        self.total -= 1;
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Fts5AuxiliaryWindow {
-    column: usize,
+/// The hits of one column that start in the window of `limit` tokens from
+/// `first` on, and what the window is worth to `snippet()`: 1000 for each
+/// phrase in it and 1 for each repetition.
+fn hits_in_window(
+    hits: &[Fts5AuxiliaryMatch],
     first: usize,
-    last_exclusive: usize,
-    score: (usize, bool, usize),
-    first_hit: usize,
-    balance: usize,
+    limit: usize,
+) -> (&[Fts5AuxiliaryMatch], usize) {
+    let from = hits.partition_point(|hit| hit.first < first);
+    let to = hits.partition_point(|hit| hit.first < first + limit);
+    let inside = &hits[from..to];
+    let phrases = inside
+        .iter()
+        .map(|hit| hit.phrase)
+        .collect::<BTreeSet<_>>()
+        .len();
+    (inside, phrases * 1000 + (inside.len() - phrases))
 }
 
-impl Fts5AuxiliaryWindow {
-    fn is_better_than(self, other: Self) -> bool {
-        if self.score != other.score {
-            return self.score > other.score;
-        }
-        if self.column != other.column {
-            return self.column < other.column;
-        }
-        if self.first_hit != other.first_hit {
-            return self.first_hit < other.first_hit;
-        }
-        if self.balance != other.balance {
-            return self.balance < other.balance;
-        }
-        self.first > other.first
-    }
+/// The first token of each sentence of a column, as `snippet()` sees them: its
+/// first token, and those that a full stop or a colon and white space precede.
+fn sentence_starts(text: &str, tokens: &[Fts5Token]) -> Vec<usize> {
+    let opens_sentence = |token: &Fts5Token| {
+        let before = &text[..token.start];
+        let sentence = before.trim_end_matches([' ', '\t', '\n', '\r']);
+        sentence.len() < before.len() && sentence.ends_with(['.', ':'])
+    };
+    tokens
+        .iter()
+        .enumerate()
+        .filter(|(index, token)| *index == 0 || opens_sentence(token))
+        .map(|(index, _)| index)
+        .collect()
 }
 
 impl Fts5AuxiliaryQuery {
@@ -11997,6 +11972,8 @@ impl Fts5AuxiliaryQuery {
         }
     }
 
+    /// The tokens of each column, and the phrase instances in the order of
+    /// their columns, positions and phrases.
     fn row_matches(
         &self,
         columns: &[Option<&str>],
@@ -12015,6 +11992,7 @@ impl Fts5AuxiliaryQuery {
             }
             matches.extend(query_matches);
         }
+        matches.sort_unstable_by_key(|hit| (hit.column, hit.first, hit.phrase));
         (tokens, matches)
     }
 
@@ -12029,21 +12007,25 @@ impl Fts5AuxiliaryQuery {
     ) -> Option<String> {
         let text = columns.get(column).copied().flatten()?;
         let (tokens, matches) = self.row_matches(columns);
-        Some(render_auxiliary_matches(
+        let runs = marked_runs(column_matches(&matches, column));
+        Some(render_marked_text(
             text,
             &tokens[column],
-            &matches,
-            column,
-            0,
-            text.len(),
+            &runs,
+            0..text.len(),
             open,
             close,
         ))
     }
 
-    /// Select a matching fragment, optionally choosing the column as well.
-    /// Distinct query phrases outrank repeated occurrences. Column and
-    /// sentence starts break ties before centering context around the hits.
+    /// Select the fragment of `max_tokens` tokens, at most 64, that SQLite's
+    /// `snippet()` selects, in one column or in the best one.
+    ///
+    /// Each hit proposes two fragments: one with the hits from there on in
+    /// its middle, and the start of the sentence it stands in. The latter gets
+    /// 120 points extra in the first sentence of a column and 100 in another,
+    /// far less than one more phrase brings. The first of the best ones wins.
+    /// The start of the first column stands in for a row without hits.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn snippet(
@@ -12055,159 +12037,130 @@ impl Fts5AuxiliaryQuery {
         ellipsis: &str,
         max_tokens: usize,
     ) -> Option<String> {
-        if max_tokens == 0 {
-            return None;
-        }
+        let limit = max_tokens.min(64);
         let (tokens, matches) = self.row_matches(columns);
-        let candidates = column.map_or(0..columns.len(), |column| column..column.saturating_add(1));
-        let mut best: Option<Fts5AuxiliaryWindow> = None;
-        for column in candidates {
-            let text = columns.get(column).copied().flatten().unwrap_or_default();
-            let column_tokens = tokens.get(column)?;
-            let mut by_start: Vec<_> = matches
-                .iter()
-                .filter(|matched| matched.column == column)
-                .collect();
-            by_start.sort_unstable_by_key(|matched| matched.first);
-            let mut by_end = by_start.clone();
-            by_end.sort_unstable_by_key(|matched| matched.last_exclusive);
-            let mut next_start = 0;
-            let mut next_end = 0;
-            let mut active = Fts5AuxiliaryWindowMatches::default();
-            for first in 0..column_tokens.len().max(1) {
-                let last = first.saturating_add(max_tokens).min(column_tokens.len());
-                // Each phrase instance enters and leaves the window once.
-                // Re-scanning every match for every token is quadratic for
-                // large documents containing a frequently queried term.
-                while next_start < by_start.len() && by_start[next_start].first < last {
-                    active.insert(by_start[next_start]);
-                    next_start += 1;
+        // Its score, its column and its first token.
+        let mut best = (0, column.unwrap_or(0), 0);
+        for column in column.map_or(0..columns.len(), |column| column..column.saturating_add(1)) {
+            let hits = column_matches(&matches, column);
+            if hits.is_empty() {
+                continue;
+            }
+            let text = columns.get(column).copied().flatten()?;
+            let count = tokens[column].len();
+            let sentences = sentence_starts(text, &tokens[column]);
+            for hit in hits {
+                let (inside, score) = hits_in_window(hits, hit.first, limit);
+                if score > best.0
+                    && let Some(last) = inside.last()
+                {
+                    let covered = last.last_exclusive - hit.first;
+                    let first = if covered > limit {
+                        hit.first + (covered - limit) / 2
+                    } else {
+                        hit.first.saturating_sub((limit - covered) / 2)
+                    };
+                    best = (score, column, first.min(count.saturating_sub(limit)));
                 }
-                while next_end < by_end.len() && by_end[next_end].last_exclusive <= first {
-                    active.remove(by_end[next_end]);
-                    next_end += 1;
-                }
-                if active.total == 0 && first > 0 {
-                    continue;
-                }
-                let sentence_start = first == 0
-                    || column_tokens.get(first).is_some_and(|token| {
-                        let previous_end = column_tokens[first - 1].end;
-                        text.get(previous_end..token.start)
-                            .is_some_and(|gap| gap.contains(['.', ':']))
-                    });
-                // Retain the requested context at the end of a column. A
-                // sentence boundary may deliberately yield a shorter fragment.
-                if first > column_tokens.len().saturating_sub(max_tokens) && !sentence_start {
-                    continue;
-                }
-                let first_hit = active
-                    .starts
-                    .first_key_value()
-                    .map_or(usize::MAX, |(position, _)| *position);
-                let last_hit = active
-                    .ends
-                    .last_key_value()
-                    .map_or(first, |(position, _)| *position);
-                let balance = first_hit
-                    .saturating_sub(first)
-                    .abs_diff(last.saturating_sub(last_hit));
-                let candidate = Fts5AuxiliaryWindow {
-                    column,
-                    first,
-                    last_exclusive: last,
-                    score: (active.phrases.len(), sentence_start, active.total),
-                    first_hit,
-                    balance,
-                };
-                if best.is_none_or(|best| candidate.is_better_than(best)) {
-                    best = Some(candidate);
+                let sentence = sentences.partition_point(|start| *start <= hit.first);
+                let sentence = sentences[sentence - 1];
+                if sentence < hit.first && count > limit {
+                    let bonus = if sentence == 0 { 120 } else { 100 };
+                    let score = hits_in_window(hits, sentence, limit).1 + bonus;
+                    if score > best.0 {
+                        best = (score, column, sentence);
+                    }
                 }
             }
         }
-        let Fts5AuxiliaryWindow {
-            column,
-            first,
-            last_exclusive: last,
-            ..
-        } = best?;
+
+        let (_, column, first) = best;
         let text = columns.get(column).copied().flatten()?;
-        let column_tokens = &tokens[column];
-        let start = if first == 0 {
-            0
-        } else {
-            column_tokens[first].start
-        };
-        let end = if last == column_tokens.len() {
+        let tokens = &tokens[column];
+        let last = first + limit;
+        // SQLite reads a limit of 0 at the start of a column as none at all,
+        // and stops at the last hit.
+        let unlimited = last == 0;
+        let mut runs = marked_runs(column_matches(&matches, column));
+        // A run that the start of the fragment cuts is not marked in it.
+        runs.retain(|run| run.start >= first && (unlimited || run.start < last));
+        let start = if first == 0 { 0 } else { tokens[first].start };
+        let end = if last >= tokens.len() {
             text.len()
+        } else if unlimited {
+            runs.last().map_or(0, |run| tokens[run.end - 1].end)
+        } else if limit == 0 {
+            start
         } else {
-            column_tokens[last.saturating_sub(1)].end
+            tokens[last - 1].end
         };
         let mut result = String::new();
         if first > 0 {
             result.push_str(ellipsis);
         }
-        result.push_str(&render_auxiliary_matches(
+        result.push_str(&render_marked_text(
             text,
-            column_tokens,
-            &matches,
-            column,
-            start,
-            end,
+            tokens,
+            &runs,
+            start..end,
             open,
             close,
         ));
-        if last < column_tokens.len() {
+        if last < tokens.len() {
             result.push_str(ellipsis);
         }
         Some(result)
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_auxiliary_matches(
+/// The part of the sorted `matches` that stands in `column`.
+fn column_matches(matches: &[Fts5AuxiliaryMatch], column: usize) -> &[Fts5AuxiliaryMatch] {
+    let from = matches.partition_point(|hit| hit.column < column);
+    let to = matches.partition_point(|hit| hit.column <= column);
+    &matches[from..to]
+}
+
+/// The tokens to mark in a column. Instances that share a token are one run.
+fn marked_runs(hits: &[Fts5AuxiliaryMatch]) -> Vec<Range<usize>> {
+    let mut runs: Vec<Range<usize>> = Vec::new();
+    for hit in hits {
+        match runs.last_mut() {
+            Some(run) if hit.first < run.end => run.end = run.end.max(hit.last_exclusive),
+            _ => runs.push(hit.first..hit.last_exclusive),
+        }
+    }
+    runs
+}
+
+/// The bytes `shown` of `text` with the runs of tokens marked in them.
+fn render_marked_text(
     text: &str,
     tokens: &[Fts5Token],
-    matches: &[Fts5AuxiliaryMatch],
-    column: usize,
-    start: usize,
-    end: usize,
+    runs: &[Range<usize>],
+    shown: Range<usize>,
     open: &str,
     close: &str,
 ) -> String {
-    let mut spans: Vec<(usize, usize)> = matches
-        .iter()
-        .filter(|matched| matched.column == column)
-        .filter_map(|matched| {
-            let first = tokens.get(matched.first)?.start.max(start);
-            let last = tokens
-                .get(matched.last_exclusive.checked_sub(1)?)?
-                .end
-                .min(end);
-            (first < last).then_some((first, last))
-        })
-        .collect();
-    spans.sort_unstable();
-    let mut merged: Vec<(usize, usize)> = Vec::new();
-    for (first, last) in spans {
-        if let Some((_, previous_end)) = merged.last_mut()
-            && first < *previous_end
-        {
-            *previous_end = (*previous_end).max(last);
-        } else {
-            merged.push((first, last));
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    for run in runs {
+        let first = tokens[run.start].start;
+        let last = tokens[run.end - 1].end.min(shown.end);
+        match spans.last_mut() {
+            // Runs with no text between them, as of trigrams, share a mark.
+            Some(span) if first <= span.end => span.end = span.end.max(last),
+            _ => spans.push(first..last),
         }
     }
     let mut result = String::new();
-    let mut offset = start;
-    for (first, last) in merged {
-        result.push_str(&text[offset..first]);
+    let mut offset = shown.start;
+    for Range { start, end } in spans {
+        result.push_str(&text[offset..start]);
         result.push_str(open);
-        result.push_str(&text[first..last]);
+        result.push_str(&text[start..end]);
         result.push_str(close);
-        offset = last;
+        offset = end;
     }
-    result.push_str(&text[offset..end]);
+    result.push_str(&text[offset..shown.end]);
     result
 }
 

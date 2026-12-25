@@ -33557,13 +33557,9 @@ impl Connection {
         queries: &[Fts5MatchQuery<'_>],
         rank_spec: Option<String>,
     ) -> Result<Option<Fts5AuxTableContext>> {
-        if queries.is_empty() {
-            return Ok(None);
-        }
-
         let key = src.table_name.to_ascii_uppercase();
 
-        let (is_lazy, text_query, saved_rank) = {
+        let (is_lazy, text_query, saved_rank, column_count) = {
             let instances = self.vtab_instances.borrow();
             match instances
                 .get(&key)
@@ -33573,6 +33569,7 @@ impl Connection {
                     fts5.is_lazy_on_disk(),
                     fts5.auxiliary_text_query(queries)?,
                     fts5.config_metadata().rank,
+                    fts5.columns().len(),
                 ),
                 None => return Ok(None),
             }
@@ -33583,16 +33580,18 @@ impl Connection {
         // (bd-fts5-lazy) that is point-read, instead of rebuilding the whole
         // corpus in memory. Text auxiliaries evaluate the same parsed
         // restrictions against just the projected row.
-        let (score_snapshot, column_count) = if is_lazy {
+        let score_snapshot = if queries.is_empty() {
+            None
+        } else if is_lazy {
             // Clone the (empty-index) lazy instance so no vtab borrow is held
             // across the reader await; the clone is cheap for a lazy table.
-            let (fts5_clone, column_count) = {
+            let fts5_clone = {
                 let instances = self.vtab_instances.borrow();
                 match instances
                     .get(&key)
                     .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
                 {
-                    Some(fts5) => (fts5.clone(), fts5.columns().len()),
+                    Some(fts5) => fts5.clone(),
                     None => return Ok(None),
                 }
             };
@@ -33601,7 +33600,7 @@ impl Connection {
                     Ok(fts5_clone.lazy_auxiliary_score_snapshot(reader, queries).await?)
                 })
                 .await?;
-            (snapshot, column_count)
+            Some(snapshot)
         } else {
             let instances = self.vtab_instances.borrow();
             let Some(fts5) = instances
@@ -33610,7 +33609,7 @@ impl Connection {
             else {
                 return Ok(None);
             };
-            (fts5.auxiliary_score_snapshot(queries)?, fts5.columns().len())
+            Some(fts5.auxiliary_score_snapshot(queries)?)
         };
 
         // A query that does not set `rank` uses the table's saved mapping.
@@ -129773,7 +129772,8 @@ impl Connection {
         // Build a col_map with original table labels before materialization so
         // the internal join scan can project hidden rowid slots in the same
         // order later aggregation uses.
-        let col_map = self.build_join_col_map(select);
+        let mut col_map = self.build_join_col_map(select);
+        let rank_slots = self.append_fts5_rank_slots(select, &mut col_map);
         if let Some(mut rows) = self
             .try_execute_streaming_table_function_aggregate(select, params, &col_map)
             .await?
@@ -129864,8 +129864,10 @@ impl Connection {
         let mut join_rows = join_rows;
         self.reorder_grouped_join_rows_as_automatic_index(select, &col_map, &mut join_rows);
 
-        let column_collations = self.build_join_col_collations(select);
-        let column_affinities = self.build_join_col_affinities(select);
+        let mut column_collations = self.build_join_col_collations(select);
+        column_collations.resize(col_map.len(), None);
+        let mut column_affinities = self.build_join_col_affinities(select);
+        column_affinities.resize(col_map.len(), TypeAffinity::Blob);
         let (using_column_projections, coalesced_star_indices) = self
             .build_join_using_projections_and_coalesced_stars(
                 select,
@@ -129913,7 +129915,8 @@ impl Connection {
 
         // Step 4a: Expand Star / TableStar into explicit column references
         // using the col_map so GROUP BY can process them individually.
-        let hidden_columns = self.build_join_hidden_column_indices(select);
+        let mut hidden_columns = self.build_join_hidden_column_indices(select);
+        hidden_columns.extend(rank_slots);
         let expanded_columns = Self::expand_join_result_columns_from_layout(
             columns,
             &join_sources,
@@ -131627,6 +131630,70 @@ impl Connection {
     /// Build a col_map with original table labels for a SELECT with JOINs.
     fn build_join_col_map(&self, select: &SelectStatement) -> Vec<(String, String, bool)> {
         self.build_join_col_map_with_outer_ctes(select, &[])
+    }
+
+    /// Name and label of each FTS5 table that `from` reads directly.
+    fn fts5_sources<'a>(&self, from: &'a FromClause) -> Vec<(&'a str, &'a str)> {
+        std::iter::once(&from.source)
+            .chain(from.joins.iter().map(|join| &join.table))
+            .filter_map(|source| {
+                let source = match source {
+                    TableOrSubquery::ParenJoin(inner) => {
+                        let inner = unwrap_single_item_paren_join(inner);
+                        inner.joins.is_empty().then_some(&inner.source)?
+                    }
+                    source => source,
+                };
+                match source {
+                    TableOrSubquery::Table { name, alias, .. }
+                        if name.schema.as_deref().is_none_or(is_builtin_schema)
+                            && self.has_live_fts5_instance(&name.name) =>
+                    {
+                        Some((name.name.as_str(), alias.as_deref().unwrap_or(&name.name)))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// Add a slot for the hidden `rank` of each FTS5 table `select` reads, after
+    /// the columns of all its sources, if the statement names `rank` at all.
+    ///
+    /// Grouping and windows work on joined rows, which hold no hidden columns:
+    /// `rank` has to be read while the join runs. The new slots are returned
+    /// because `*` leaves them out.
+    fn append_fts5_rank_slots(
+        &self,
+        select: &SelectStatement,
+        col_map: &mut Vec<(String, String, bool)>,
+    ) -> std::ops::Range<usize> {
+        let start = col_map.len();
+        let SelectCore::Select {
+            from: Some(from), ..
+        } = &select.body.select
+        else {
+            return start..start;
+        };
+        let sources = self.fts5_sources(from);
+        // The window function `rank()` reads no column.
+        let names_rank = || {
+            let sql = select.to_string().to_ascii_lowercase().replace("rank(", "");
+            sql_mentions_word(&sql, "rank")
+        };
+        if sources.is_empty() || !names_rank() {
+            return start..start;
+        }
+        for (_, label) in sources {
+            // A CTE of the table's name brings its own columns.
+            let has_column = col_map.iter().any(|(table, column, _)| {
+                table.eq_ignore_ascii_case(label) && column.eq_ignore_ascii_case("rank")
+            });
+            if !has_column {
+                col_map.push((label.to_owned(), "rank".to_owned(), false));
+            }
+        }
+        start..col_map.len()
     }
 
     fn build_join_col_map_with_outer_ctes(
@@ -139497,7 +139564,10 @@ impl Connection {
         // finish before the window partitions are formed. A WHERE subquery
         // the compiled lanes cannot run (a correlated one outside their
         // subset) is evaluated per row by the materializer too (bd-k3ow1).
+        // Only the materializer hands a virtual table its constraints and can
+        // evaluate MATCH (bd-m7jnv).
         let has_join = self.time_travel_active.get()
+            || self.select_join_reads_virtual_table(select)
             || self.attached_select_requires_local_fallback(select)?
             || from.as_ref().is_some_and(|f| {
                 !f.joins.is_empty()
@@ -139522,11 +139592,14 @@ impl Connection {
         // (bd-window-using-column-guy4l).
         let (col_map, using_skip_indices, window_eval_collation_ctx, expanded_columns) = if has_join
         {
-            let cmap = self.build_join_col_map(select);
-            let hidden_columns = self.build_join_hidden_column_indices(select);
+            let mut cmap = self.build_join_col_map(select);
+            let mut hidden_columns = self.build_join_hidden_column_indices(select);
+            hidden_columns.extend(self.append_fts5_rank_slots(select, &mut cmap));
             let using_skip_indices = self.build_join_using_skip_indices(select);
-            let column_collations = self.build_join_col_collations(select);
-            let column_affinities = self.build_join_col_affinities(select);
+            let mut column_collations = self.build_join_col_collations(select);
+            column_collations.resize(cmap.len(), None);
+            let mut column_affinities = self.build_join_col_affinities(select);
+            column_affinities.resize(cmap.len(), TypeAffinity::Blob);
             let (using_column_projections, coalesced_star_indices) = self
                 .build_join_using_projections_and_coalesced_stars(
                     select,
@@ -139854,12 +139927,51 @@ impl Connection {
             }
         }
 
+        // FTS5 ranks a row and marks its text only while the scan stands on it,
+        // so a window argument, FILTER, PARTITION BY or ORDER BY term that asks
+        // for that is read along with the row's columns (bd-m7jnv).
+        #[cfg(feature = "ext-fts5")]
+        let scanned_window_inputs = {
+            let sources = from.as_ref().map_or_else(Vec::new, |from| self.fts5_sources(from));
+            let names: Vec<&str> =
+                sources.iter().flat_map(|(name, label)| [*name, *label]).collect();
+            let mut inputs = Vec::new();
+            if !names.is_empty() {
+                for_each_window_input(
+                    &mut win_args,
+                    &mut win_filters,
+                    &mut win_partition_by,
+                    &mut win_order_by,
+                    |mut expr| {
+                        if expr_needs_fts5_aux_context(expr, &names) {
+                            // The collation of an ORDER BY term stays with it.
+                            while let Expr::Collate { expr: operand, .. } = expr {
+                                expr = operand;
+                            }
+                            let column = lifted_window_input_column(col_map.len() + inputs.len());
+                            inputs.push(std::mem::replace(expr, column));
+                        }
+                    },
+                );
+            }
+            inputs
+        };
+        #[cfg(not(feature = "ext-fts5"))]
+        let scanned_window_inputs: Vec<Expr> = Vec::new();
+        let scanned_slots = col_map.len()..col_map.len() + scanned_window_inputs.len();
+
         // Window inputs use the same guard check as grouped scans.
         let mut raw_select = build_raw_scan_select(select);
         if let SelectCore::Select { columns, .. } = &mut raw_select.body.select {
             *columns = if has_join {
                 // A window query's json_each `value` has no subtype to look up.
-                join_raw_projection(select, &col_map, &[])
+                let mut projection = join_raw_projection(select, &col_map, &[]);
+                projection.extend(
+                    scanned_window_inputs
+                        .into_iter()
+                        .map(|expr| ResultColumn::Expr { expr, alias: None }),
+                );
+                projection
             } else {
                 col_map
                     .iter()
@@ -139873,6 +139985,10 @@ impl Connection {
                     .collect()
             };
         }
+        let mut col_map = col_map;
+        col_map.extend(
+            scanned_slots.map(|slot| (String::new(), lifted_window_input_name(slot), true)),
+        );
         // bd-w4pr1.12: the single-table scan streams its rows into one flat
         // buffer, `col_map.len()` values a row: one allocation instead of one
         // per row. The join materializer's rows keep their vectors, moved
@@ -139912,37 +140028,21 @@ impl Connection {
         // window several functions use: stock never finds two window specs
         // equal when a term holds a subquery, so a later window's JSON result
         // loses its subtype there (window_specs_share_outer_stage).
-        let mut col_map = col_map;
         let lifted_base_slot = col_map.len();
         let mut lifted_window_inputs: Vec<Expr> = Vec::new();
-        let mut lift_window_input = |expr: &mut Expr| {
-            if expr_has_any_subquery(expr) {
-                let slot = lifted_base_slot + lifted_window_inputs.len();
-                let column = Expr::Column(
-                    ColumnRef::qualified(
-                        join_col_map_slot_qualifier(slot),
-                        lifted_window_input_name(slot),
-                    ),
-                    Span::ZERO,
-                );
-                lifted_window_inputs.push(std::mem::replace(expr, column));
-            }
-        };
-        for (((args, filter), partition_by), order_by) in win_args
-            .iter_mut()
-            .zip(win_filters.iter_mut())
-            .zip(win_partition_by.iter_mut())
-            .zip(win_order_by.iter_mut())
-        {
-            args.iter_mut().for_each(&mut lift_window_input);
-            if let Some(filter) = filter {
-                lift_window_input(filter);
-            }
-            partition_by.iter_mut().for_each(&mut lift_window_input);
-            for term in order_by {
-                lift_window_input(&mut term.expr);
-            }
-        }
+        for_each_window_input(
+            &mut win_args,
+            &mut win_filters,
+            &mut win_partition_by,
+            &mut win_order_by,
+            |expr| {
+                if expr_has_any_subquery(expr) {
+                    let slot = lifted_base_slot + lifted_window_inputs.len();
+                    let column = lifted_window_input_column(slot);
+                    lifted_window_inputs.push(std::mem::replace(expr, column));
+                }
+            },
+        );
         if !lifted_window_inputs.is_empty() {
             let mut rows = Vec::with_capacity(row_values.len());
             for row in row_values.iter_rows() {
@@ -147728,12 +147828,34 @@ impl Connection {
             #[cfg(feature = "ext-fts5")]
             {
                 let mut context = Fts5AuxContext::default();
+                // Whether a MATCH anywhere in WHERE or ON searches a source.
+                let is_searched = |source: usize| -> Result<bool> {
+                    let mut terms = Vec::new();
+                    for expr in effective_where_clause_for_eval.into_iter().chain(
+                        from.joins.iter().filter_map(|join| match &join.constraint {
+                            Some(JoinConstraint::On(on_expr)) => Some(on_expr),
+                            _ => None,
+                        }),
+                    ) {
+                        collect_match_terms(expr, &mut terms);
+                    }
+                    for (operand, _) in terms {
+                        if self
+                            .fts5_match_operand_source(operand, &table_sources, &col_map)?
+                            .is_some_and(|(searched, _)| searched == source)
+                        {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                };
                 for (i, (src, plan)) in
                     table_sources.iter().zip(&live_vtab_scan_plans).enumerate()
                 {
-                    let Some(plan) = plan.as_ref().filter(|plan| {
-                        plan.idx_num == 1 && self.is_live_fts5_instance(&src.table_name)
-                    }) else {
+                    let Some(plan) = plan
+                        .as_ref()
+                        .filter(|_| self.is_live_fts5_instance(&src.table_name))
+                    else {
                         continue;
                     };
                     let mut fts5_source_names = vec![src.table_name.as_str()];
@@ -147755,6 +147877,16 @@ impl Connection {
                             matches!(&join.constraint, Some(JoinConstraint::On(on_expr))
                                 if needs_context(on_expr))
                         });
+                    if plan.idx_num != 1 {
+                        // `rank` and the functions work without a MATCH too.
+                        // One that the scan did not take scores differently
+                        // for each row, which nothing here can do.
+                        if is_scored && !is_searched(i)? {
+                            let built = self.build_fts5_aux_context_for_source(src, &[], None);
+                            context.tables.extend(lean_future(|| built).await?);
+                        }
+                        continue;
+                    }
                     // bd-pulz6: a `rank MATCH 'bm25(...)'` directive's column
                     // weights replace the default all-ones weighting of `rank`.
                     let label = src.alias.as_ref().unwrap_or(&src.table_name).as_str();
@@ -224089,8 +224221,9 @@ fn live_vtab_honors_conflict_replace(instance: &dyn ErasedVtabInstance) -> bool 
 #[cfg(feature = "ext-fts5")]
 #[derive(Debug, Clone)]
 struct Fts5AuxTableContext {
-    /// Drives bm25 and rank.
-    score_snapshot: Fts5ScoreSnapshot,
+    /// Drives bm25 and rank. None if no MATCH searches the table: `rank` is
+    /// NULL then, and `bm25()` has no phrase to count.
+    score_snapshot: Option<Fts5ScoreSnapshot>,
     /// The same MATCH queries, for markup.
     text_query: Fts5AuxiliaryQuery,
     column_count: usize,
@@ -224104,9 +224237,26 @@ struct Fts5AuxTableContext {
 }
 
 #[cfg(feature = "ext-fts5")]
+impl Fts5AuxTableContext {
+    /// Whether [`Self::bm25`] needs what the columns of the row contain.
+    fn needs_row_values(&self) -> bool {
+        self.score_snapshot.as_ref().is_some_and(Fts5ScoreSnapshot::needs_row_values)
+    }
+
+    fn bm25(&self, rowid: i64, weights: &[f64], values: &[&SqliteValue]) -> Result<SqliteValue> {
+        // SQLite negates the sum it made, here of nothing.
+        let score = match &self.score_snapshot {
+            Some(snapshot) => snapshot.bm25(rowid, weights, values)?,
+            None => -0.0,
+        };
+        Ok(SqliteValue::Float(score))
+    }
+}
+
+#[cfg(feature = "ext-fts5")]
 #[derive(Debug, Clone, Default)]
 struct Fts5AuxContext {
-    /// One for each FTS5 table of the FROM clause that a MATCH searches.
+    /// One for each FTS5 table of the FROM clause.
     tables: Vec<Fts5AuxTableContext>,
     missing: Option<Arc<Fts5MissingContent>>,
 }
@@ -228015,7 +228165,7 @@ fn try_eval_fts5_rank_column(
         let Some(rowid) = current_fts5_rowid(&table_ctx.row_table_label, row, col_map) else {
             return Ok(None);
         };
-        if rowid.is_null() {
+        if rowid.is_null() || table_ctx.score_snapshot.is_none() {
             return Ok(Some(SqliteValue::Null));
         }
         let rowid = rowid.to_integer();
@@ -228028,7 +228178,7 @@ fn try_eval_fts5_rank_column(
             Some(Ok(weights)) => weights.clone(),
             Some(Err(error)) => return Err(FrankenError::function_error(error.clone())),
         };
-        let values = if table_ctx.score_snapshot.needs_row_values() {
+        let values = if table_ctx.needs_row_values() {
             if let Some(missing) = &ctx.missing {
                 missing.check(rowid, true)?;
             }
@@ -228036,8 +228186,7 @@ fn try_eval_fts5_rank_column(
         } else {
             Vec::new()
         };
-        let score = table_ctx.score_snapshot.bm25(rowid, &weights, &values)?;
-        Ok(Some(SqliteValue::Float(score)))
+        table_ctx.bm25(rowid, &weights, &values).map(Some)
     })
 }
 
@@ -228053,16 +228202,6 @@ fn try_eval_fts5_rank_column(
 #[cfg(feature = "ext-fts5")]
 fn fts5_text_columns(columns: &[&SqliteValue]) -> Vec<Option<String>> {
     columns.iter().map(|value| (!value.is_null()).then(|| value.to_text())).collect()
-}
-
-#[cfg(feature = "ext-fts5")]
-fn sqlite_value_as_f64(value: &SqliteValue) -> Option<f64> {
-    match value {
-        SqliteValue::Integer(i) => Some(*i as f64),
-        SqliteValue::Float(f) => Some(*f),
-        SqliteValue::Text(text) => text.parse::<f64>().ok(),
-        SqliteValue::Blob(_) | SqliteValue::Null => None,
-    }
 }
 
 #[cfg(feature = "ext-fts5")]
@@ -228107,7 +228246,7 @@ fn eval_fts5_aux_function(
         }
         let rowid = rowid.to_integer();
         if (matches!(name, "highlight" | "snippet")
-            || (name == "bm25" && table_ctx.score_snapshot.needs_row_values()))
+            || (name == "bm25" && table_ctx.needs_row_values()))
             && let Some(missing) = &ctx.missing
         {
             missing.check(rowid, true)?;
@@ -228115,23 +228254,16 @@ fn eval_fts5_aux_function(
         let visible_columns =
             current_fts5_visible_columns(&table_ctx.row_table_label, row, col_map);
 
+        // As in stock, arguments are read as the type they stand for: a NULL
+        // column is column 0, a NULL marker is empty text and a weight that is
+        // no number is 0.0.
         match name {
             "bm25" => {
-                let mut weights = Vec::new();
-                for expr in &arguments[1..] {
-                    let value = eval_join_expr(expr, row, col_map)?;
-                    if value.is_null() {
-                        return Ok(SqliteValue::Null);
-                    }
-                    let Some(weight) = sqlite_value_as_f64(&value) else {
-                        return Err(FrankenError::function_error(
-                            "bm25 column weight must be numeric",
-                        ));
-                    };
-                    weights.push(weight);
-                }
-                let score = table_ctx.score_snapshot.bm25(rowid, &weights, &visible_columns)?;
-                Ok(SqliteValue::Float(score))
+                let weights = arguments[1..]
+                    .iter()
+                    .map(|expr| Ok(eval_join_expr(expr, row, col_map)?.to_float()))
+                    .collect::<Result<Vec<f64>>>()?;
+                table_ctx.bm25(rowid, &weights, &visible_columns)
             }
             "highlight" => {
                 if arguments.len() != 4 {
@@ -228142,21 +228274,12 @@ fn eval_fts5_aux_function(
                 let col_value = eval_join_expr(&arguments[1], row, col_map)?;
                 let open_value = eval_join_expr(&arguments[2], row, col_map)?;
                 let close_value = eval_join_expr(&arguments[3], row, col_map)?;
-                if col_value.is_null() || open_value.is_null() || close_value.is_null() {
-                    return Ok(SqliteValue::Null);
-                }
-                let column_index = col_value.to_integer();
-                if column_index < 0 {
-                    return Err(FrankenError::function_error(
-                        "highlight column index must be non-negative",
-                    ));
-                }
-                let column_index = usize::try_from(column_index).map_err(|_| {
-                    FrankenError::function_error("highlight column index out of range")
-                })?;
-                if column_index >= table_ctx.column_count {
-                    return Err(FrankenError::function_error("highlight column index out of range"));
-                }
+                let Some(column_index) = usize::try_from(col_value.to_integer())
+                    .ok()
+                    .filter(|index| *index < table_ctx.column_count)
+                else {
+                    return Ok(SqliteValue::Text(String::new().into()));
+                };
                 let text = fts5_text_columns(&visible_columns);
                 let columns = text.iter().map(Option::as_deref).collect::<Vec<_>>();
                 Ok(table_ctx.text_query.highlight(
@@ -228174,25 +228297,17 @@ fn eval_fts5_aux_function(
                 let close_value = eval_join_expr(&arguments[3], row, col_map)?;
                 let ellipsis_value = eval_join_expr(&arguments[4], row, col_map)?;
                 let max_tokens_value = eval_join_expr(&arguments[5], row, col_map)?;
-                if col_value.is_null()
-                    || open_value.is_null()
-                    || close_value.is_null()
-                    || ellipsis_value.is_null()
-                    || max_tokens_value.is_null()
-                {
-                    return Ok(SqliteValue::Null);
-                }
-                let max_tokens = usize::try_from(max_tokens_value.to_integer()).map_err(|_| {
-                    FrankenError::function_error("snippet token limit must be positive")
-                })?;
-                if !(1..=64).contains(&max_tokens) {
-                    return Err(FrankenError::function_error(
-                        "snippet token limit must be between 1 and 64",
-                    ));
-                }
-                let column_index = usize::try_from(col_value.to_integer()).ok();
+                let max_tokens =
+                    usize::try_from(max_tokens_value.to_integer().clamp(0, 64)).unwrap_or(0);
+                // A negative column stands for the best one.
+                let column = col_value.to_integer();
+                let column_index =
+                    (column >= 0).then(|| usize::try_from(column).unwrap_or(usize::MAX));
                 if column_index.is_some_and(|index| index >= table_ctx.column_count) {
-                    return Err(FrankenError::function_error("snippet column index out of range"));
+                    return Err(FrankenError::FunctionResultCode {
+                        code: ErrorCode::Range as i32,
+                        message: "column index out of range".to_owned(),
+                    });
                 }
                 let text = fts5_text_columns(&visible_columns);
                 let columns = text.iter().map(Option::as_deref).collect::<Vec<_>>();
@@ -229952,10 +230067,38 @@ fn join_col_map_slot_qualifier(slot: usize) -> String {
     format!("{JOIN_COL_MAP_SLOT_QUALIFIER_PREFIX}{slot}")
 }
 
-/// The name of the hidden column that a window input holding a subquery is
-/// lifted into (bd-k3ow1). The column is read through its slot qualifier.
+/// The name of the hidden column that a window input is lifted into, because it
+/// holds a subquery (bd-k3ow1) or asks FTS5 about the scanned row (bd-m7jnv).
+/// The column is read through its slot qualifier.
 fn lifted_window_input_name(slot: usize) -> String {
     format!("window input {slot}")
+}
+
+/// What takes the place of a window input lifted into `slot`.
+fn lifted_window_input_column(slot: usize) -> Expr {
+    let column =
+        ColumnRef::qualified(join_col_map_slot_qualifier(slot), lifted_window_input_name(slot));
+    Expr::Column(column, Span::ZERO)
+}
+
+/// Visit every expression that window functions read from a scanned row:
+/// arguments, FILTER, PARTITION BY and ORDER BY of one after the other.
+fn for_each_window_input(
+    args: &mut [Vec<Expr>],
+    filters: &mut [Option<Expr>],
+    partition_by: &mut [Vec<Expr>],
+    order_by: &mut [Vec<OrderingTerm>],
+    mut visit: impl FnMut(&mut Expr),
+) {
+    for (((args, filter), partition_by), order_by) in
+        args.iter_mut().zip(filters).zip(partition_by).zip(order_by)
+    {
+        args.iter_mut()
+            .chain(filter)
+            .chain(partition_by)
+            .chain(order_by.iter_mut().map(|term| &mut term.expr))
+            .for_each(&mut visit);
+    }
 }
 
 fn parse_join_col_map_slot_qualifier(prefix: &str) -> Option<usize> {

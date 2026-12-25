@@ -3890,6 +3890,127 @@ fn made_up_queries_match_rusqlite_reference() {
     }
 }
 
+/// Which fragment `snippet()` picks depends on where hits, sentences and the
+/// ends of a column stand to each other, so the texts are made up: they have
+/// sentences and what only looks like one, repeated words, hits that overlap,
+/// columns that are empty, NULL or shorter than the fragment.
+#[test]
+fn made_up_fragments_match_rusqlite_reference() {
+    const GAPS: [&str; 14] = [
+        " ", " ", " ", " ", " ", " ", ". ", ": ", ".\n", ", ", ".", " .", "\t", "! ",
+    ];
+    const LENGTHS: [usize; 8] = [0, 1, 3, 8, 15, 30, 70, 120];
+    const WORDS: &[&str] = &[
+        "aa", "bb", "cc", "xx", "yy", "running", "ran", "zz", "vv", "ww",
+    ];
+    const QUERIES: &[&str] = &[
+        "aa",
+        "aa bb",
+        "aa OR bb OR cc",
+        "\"aa bb\" OR cc",
+        "\"aa bb cc\" OR \"bb cc\" OR \"aa aa\"",
+        "NEAR(aa bb, 2)",
+        "aa NOT vv",
+        "title:aa OR bb",
+        "^aa OR bb",
+        "r* OR run",
+    ];
+    const LETTERS: &[&str] = &["abcabc", "abcd", "bcda", "xyz", "xyzabc", "pq", "cabbage"];
+    const PARTS: &[&str] = &[
+        "abc",
+        "abc OR bcd",
+        "\"abcabc\" OR xyz",
+        "abc OR xyza",
+        "cab*",
+    ];
+
+    for (tokenizer, words, queries) in [
+        ("tokenize='unicode61'", WORDS, QUERIES),
+        ("tokenize='porter'", WORDS, QUERIES),
+        ("tokenize='trigram'", LETTERS, PARTS),
+    ] {
+        let mut maker = QueryMaker(0x9E37_79B9_7F4A_7C15);
+        let mut text = || {
+            let length = LENGTHS[maker.below(LENGTHS.len())];
+            let words = (0..length).map(|_| [maker.pick(words), maker.pick(&GAPS)].concat());
+            let text = words.collect::<String>();
+            (maker.below(12) > 0).then_some(text)
+        };
+        let docs: Vec<[Option<String>; 2]> = (0..80).map(|_| [text(), text()]).collect();
+
+        let sqlite = Connection::open_in_memory().expect("open rusqlite");
+        sqlite
+            .execute_batch(&format!(
+                "CREATE VIRTUAL TABLE docs USING fts5(title, body, {tokenizer})"
+            ))
+            .expect("create rusqlite FTS5 table");
+        for [title, body] in &docs {
+            sqlite
+                .execute("INSERT INTO docs VALUES (?1, ?2)", [title, body])
+                .expect("insert rusqlite FTS5 row");
+        }
+        let franken = Fts5Table::connect(
+            &Cx::new(),
+            &["fts5", "main", "docs", "title", "body", tokenizer],
+        )
+        .expect("connect FrankenSQLite FTS5 table");
+
+        let mut compared = 0;
+        let mut differences = Vec::new();
+        for query in queries {
+            let marks = franken
+                .auxiliary_text_query(&[*query])
+                .expect("parse the query");
+            for limit in [0_u8, 1, 2, 3, 4, 5, 8, 16, 31, 64, 100] {
+                let mut statement = sqlite
+                    .prepare(
+                        "SELECT rowid, snippet(docs, -1, '[', ']', '~', ?2), \
+                         snippet(docs, 0, '[', ']', '~', ?2), snippet(docs, 1, '[', ']', '~', ?2), \
+                         highlight(docs, 0, '[', ']'), highlight(docs, 1, '[', ']') \
+                         FROM docs WHERE docs MATCH ?1 ORDER BY rowid",
+                    )
+                    .expect("prepare rusqlite fragments");
+                let mut rows = statement
+                    .query(rusqlite::params![query, limit])
+                    .expect("query rusqlite fragments");
+                while let Some(row) = rows.next().expect("read rusqlite fragments") {
+                    let rowid: i64 = row.get(0).expect("rowid");
+                    let expected: Vec<Option<String>> = (1..6)
+                        .map(|index| row.get(index).expect("fragment"))
+                        .collect();
+                    let doc = usize::try_from(rowid - 1).expect("rowids start at 1");
+                    let columns = docs[doc].each_ref().map(Option::as_deref);
+                    let fragment =
+                        |column| marks.snippet(&columns, column, "[", "]", "~", usize::from(limit));
+                    let answer = vec![
+                        fragment(None),
+                        fragment(Some(0)),
+                        fragment(Some(1)),
+                        marks.highlight(&columns, 0, "[", "]"),
+                        marks.highlight(&columns, 1, "[", "]"),
+                    ];
+                    compared += 1;
+                    if answer != expected {
+                        differences.push(format!(
+                            "{query}, {limit} tokens of {columns:?}\n  ours: {answer:?}\n  SQLite: {expected:?}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            compared > 1000,
+            "{tokenizer}: only {compared} rows compared"
+        );
+        assert!(
+            differences.is_empty(),
+            "{tokenizer}: {} of {compared} rows differ\n{}",
+            differences.len(),
+            differences[..differences.len().min(20)].join("\n")
+        );
+    }
+}
+
 #[test]
 fn multi_token_query_literals_match_rusqlite_reference() {
     let texts = [
