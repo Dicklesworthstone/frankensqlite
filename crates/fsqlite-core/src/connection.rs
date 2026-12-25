@@ -151189,6 +151189,8 @@ impl Connection {
 
     /// Only report a forced DML index when the rowid collection actually
     /// reads it. Every maintained index can also have an OpenWrite cursor.
+    /// P1 names a cursor in some opcodes and a register in others, so only
+    /// those that place or read a cursor count.
     fn dml_index_eqp_detail(
         target: &fsqlite_ast::QualifiedTableRef,
         program: &VdbeProgram,
@@ -151202,15 +151204,18 @@ impl Connection {
             if op.opcode != Opcode::OpenRead || !index.eq_ignore_ascii_case(hint) {
                 continue;
             }
-            let mut cursor = ops[pos + 1..].iter()
+            let mut on_cursor = ops[pos + 1..]
+                .iter()
                 .filter(|next| next.p1 == op.p1)
                 .take_while(|next| next.opcode != Opcode::Close);
-            let access = match cursor.next()?.opcode {
-                Opcode::Rewind => "SCAN",
-                Opcode::SeekGE => "SEARCH",
-                _ => continue,
+            let Some(access) = on_cursor.find_map(|next| match next.opcode {
+                Opcode::Rewind | Opcode::Last => Some("SCAN"),
+                Opcode::SeekGE | Opcode::SeekGT | Opcode::SeekLE | Opcode::SeekLT => Some("SEARCH"),
+                _ => None,
+            }) else {
+                continue;
             };
-            if cursor.any(|next| next.opcode == Opcode::IdxRowid) {
+            if on_cursor.any(|next| next.opcode == Opcode::IdxRowid) {
                 let name = target.alias.as_deref().unwrap_or(&target.name.name);
                 return Some(format!("{access} {name} USING INDEX {index}"));
             }

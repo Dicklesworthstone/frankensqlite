@@ -14170,47 +14170,74 @@ struct VtabCursorState {
     projection: Option<Box<VtabRecordProjection>>,
 }
 
-/// A set of rowids for RowSetAdd/RowSetRead/RowSetTest opcodes.
+/// A set of rowids for the RowSetAdd/RowSetRead/RowSetTest opcodes, read back
+/// in ascending order without duplicates.
 ///
-/// Used by OR-optimized queries and IN subquery evaluation.
-/// SQLite implements this as a sorted unique set of i64 rowids.
+/// A scan adds rowids in order, an index walk in any order, so adding only
+/// appends and the first read sorts. Keeping the set sorted at every add moved
+/// half of it for each rowid an index walk added.
 struct RowSet {
-    /// Sorted, deduplicated set of rowids.
+    /// The rowids added; ascending and unique while `sorted` holds.
     entries: Vec<i64>,
+    sorted: bool,
+    /// The same rowids, once a RowSetTest has asked for one.
+    members: Option<HashSet<i64>>,
     /// Current read position for `RowSetRead`.
     read_pos: usize,
 }
 
 impl RowSet {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             entries: Vec::new(),
+            sorted: true,
+            members: None,
             read_pos: 0,
         }
     }
 
-    /// Add a rowid to the set (maintains sorted order, deduplicates).
+    /// Add a rowid to the set.
     fn add(&mut self, rowid: i64) {
-        match self.entries.binary_search(&rowid) {
-            Ok(_) => {} // Already present
-            Err(pos) => self.entries.insert(pos, rowid),
+        if let Some(members) = &mut self.members {
+            members.insert(rowid);
         }
+        self.append(rowid);
+    }
+
+    fn append(&mut self, rowid: i64) {
+        if let Some(&last) = self.entries.last() {
+            if last == rowid {
+                return;
+            }
+            self.sorted &= last < rowid;
+        }
+        self.entries.push(rowid);
     }
 
     /// Read the next rowid. Returns `None` when exhausted.
     fn read_next(&mut self) -> Option<i64> {
-        if self.read_pos < self.entries.len() {
-            let val = self.entries[self.read_pos];
-            self.read_pos += 1;
-            Some(val)
-        } else {
-            None
+        if !self.sorted {
+            self.entries.drain(..self.read_pos);
+            self.read_pos = 0;
+            self.entries.sort_unstable();
+            self.entries.dedup();
+            self.sorted = true;
         }
+        let rowid = self.entries.get(self.read_pos).copied()?;
+        self.read_pos += 1;
+        Some(rowid)
     }
 
-    /// Test if a rowid exists in the set.
-    fn contains(&self, rowid: i64) -> bool {
-        self.entries.binary_search(&rowid).is_ok()
+    /// Add a rowid and tell whether the set already held it.
+    fn test_and_add(&mut self, rowid: i64) -> bool {
+        let added = self
+            .members
+            .get_or_insert_with(|| self.entries.iter().copied().collect())
+            .insert(rowid);
+        if added {
+            self.append(rowid);
+        }
+        !added
     }
 }
 
@@ -26361,16 +26388,13 @@ impl VdbeEngine {
                     let rowset_reg = op.p1;
                     let val = self.get_reg(op.p3).to_integer();
                     let found = self
-                        .cold_state()
-                        .and_then(|cold_state| cold_state.rowsets.get(&rowset_reg))
-                        .is_some_and(|rs| rs.contains(val));
+                        .ensure_cold_state_for(StatementColdState::ROWSETS)
+                        .rowsets
+                        .entry_or_insert_with(rowset_reg, RowSet::new)
+                        .test_and_add(val);
                     if found {
                         pc = op.p2 as usize;
                     } else {
-                        self.ensure_cold_state_for(StatementColdState::ROWSETS)
-                            .rowsets
-                            .entry_or_insert_with(rowset_reg, RowSet::new)
-                            .add(val);
                         pc += 1;
                     }
                 }
@@ -57842,7 +57866,7 @@ mod tests {
 
     #[test]
     fn test_rowset_deduplicates() {
-        // Add the same value twice; read should return it once.
+        // Equal values, next to each other or not, are read back once.
         let rows = run_program(|b| {
             let end = b.emit_label();
             let exhausted = b.emit_label();
@@ -57853,7 +57877,7 @@ mod tests {
             let r_out = b.alloc_reg();
             let rowset_reg = b.alloc_reg();
 
-            for v in [5, 5, 5] {
+            for v in [5, 5, 9, 2, 5, 9] {
                 b.emit_op(Opcode::Integer, v, r_val, 0, P4::None, 0);
                 b.emit_op(Opcode::RowSetAdd, rowset_reg, r_val, 0, P4::None, 0);
             }
@@ -57875,8 +57899,34 @@ mod tests {
             b.resolve_label(end);
         });
 
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0][0].to_integer(), 5);
+        let vals: Vec<i64> = rows.into_iter().map(|row| row[0].to_integer()).collect();
+        assert_eq!(vals, vec![2, 5, 9]);
+    }
+
+    #[test]
+    fn rowset_tests_see_adds_from_before_and_after_the_first_test() {
+        let mut set = RowSet::new();
+        set.add(7);
+        set.add(3);
+        assert!(set.test_and_add(7), "added before the first test");
+        assert!(!set.test_and_add(5));
+        set.add(1);
+        assert!(set.test_and_add(1), "added after the first test");
+        assert!(set.test_and_add(5), "added by a test");
+        let read: Vec<i64> = std::iter::from_fn(|| set.read_next()).collect();
+        assert_eq!(read, [1, 3, 5, 7]);
+    }
+
+    #[test]
+    fn rowset_read_continues_over_rowids_added_meanwhile() {
+        let mut set = RowSet::new();
+        for rowid in [4, 2, 8] {
+            set.add(rowid);
+        }
+        assert_eq!((set.read_next(), set.read_next()), (Some(2), Some(4)));
+        set.add(6);
+        assert_eq!((set.read_next(), set.read_next()), (Some(6), Some(8)));
+        assert_eq!(set.read_next(), None);
     }
 
     #[test]

@@ -119,8 +119,7 @@ fn agg_rowid_range_residual_matches_sqlite() {
             .await,
             "SUM rowid range + residual must seek the range (SeekGT)"
         );
-        // A bound parameter in the RESIDUAL is fine (literal rowid bound -> probe emits no placeholders, so
-        // the residual filter numbers `?` exactly as the scan path). The seek fires.
+        // A bound parameter in the RESIDUAL keeps the seek.
         assert!(
             has_op(
                 &f,
@@ -130,15 +129,40 @@ fn agg_rowid_range_residual_matches_sqlite() {
             .await,
             "rowid range (literal bound) + parameterized residual must still seek the range"
         );
-        // A parameterized rowid BOUND declines (the probe must be a literal).
-        assert!(
-            !has_op(
-                &f,
-                "SELECT COUNT(*) FROM t WHERE id > ? AND x = 5",
-                "SeekGT"
-            )
-            .await,
-            "a parameterized rowid bound must decline (probe must be a literal)"
-        );
+        // So does one that bounds the rowid (bd-w4pr1.38.38), whatever type its value has.
+        use rusqlite::types::Value;
+        for sql in [
+            "SELECT COUNT(*) FROM t WHERE id > ? AND x = 5",
+            "SELECT SUM(x + y) FROM t WHERE id > ? AND x > 5",
+        ] {
+            assert!(
+                has_op(&f, sql, "SeekGT").await,
+                "a parameterized rowid bound must seek the range: `{sql}`"
+            );
+            for (bound, stock_bound) in [
+                (SqliteValue::Integer(500), Value::Integer(500)),
+                (SqliteValue::Integer(-3), Value::Integer(-3)),
+                (SqliteValue::Integer(i64::MAX), Value::Integer(i64::MAX)),
+                (SqliteValue::Float(499.5), Value::Real(499.5)),
+                (
+                    SqliteValue::Text("500".into()),
+                    Value::Text("500".to_owned()),
+                ),
+                (SqliteValue::Text("x".into()), Value::Text("x".to_owned())),
+                (SqliteValue::Null, Value::Null),
+            ] {
+                let ours = f
+                    .query_with_params(sql, std::slice::from_ref(&bound))
+                    .await
+                    .unwrap();
+                let stock: Option<i64> =
+                    r.query_row(sql, [&stock_bound], |row| row.get(0)).unwrap();
+                assert_eq!(
+                    render(&ours[0].values()[0]),
+                    stock.map_or_else(|| "NULL".to_owned(), |sum| sum.to_string()),
+                    "diverged: `{sql}` with {bound:?}"
+                );
+            }
+        }
     });
 }

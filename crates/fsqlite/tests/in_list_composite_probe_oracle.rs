@@ -115,11 +115,11 @@ async fn program(c: &Connection, sql: &str) -> Vec<(String, i64, i64, i64)> {
         .collect()
 }
 
-/// The widest record a `SeekGE` probes with: the field count of the
-/// `MakeRecord` that writes its key register.
+/// The widest record a `SeekGE` or `SeekGT` probes with: the field count of
+/// the `MakeRecord` that writes its key register.
 fn widest_probe(ops: &[(String, i64, i64, i64)]) -> i64 {
     ops.iter()
-        .filter(|(op, ..)| op == "SeekGE")
+        .filter(|(op, ..)| op == "SeekGE" || op == "SeekGT")
         .filter_map(|(_, _, _, key)| {
             ops.iter()
                 .filter(|(op, _, _, dest)| op == "MakeRecord" && dest == key)
@@ -558,18 +558,18 @@ fn second_in_list_or_range_on_the_next_key_term_extends_the_composite_probe() {
                 3,
                 true,
             ),
-            // No lower bound: the seek is the pinned prefix, NULL keys are
-            // skipped and the upper bound ends each run.
+            // No lower bound: the seek lands past the NULL keys and the upper
+            // bound ends each run.
             (
                 "SELECT id FROM t WHERE a IN (3, 17) AND b < 3",
                 vec![],
-                1,
+                2,
                 true,
             ),
             (
                 "SELECT id FROM t WHERE a IN (3, 17) AND b <= 3",
                 vec![],
-                1,
+                2,
                 true,
             ),
             // Aggregates the probe answers alone, and one with a residual.
@@ -588,7 +588,7 @@ fn second_in_list_or_range_on_the_next_key_term_extends_the_composite_probe() {
             (
                 "SELECT count(*) FROM t WHERE a IN (3, 17) AND b < 3",
                 vec![],
-                1,
+                2,
                 true,
             ),
             (
@@ -645,15 +645,6 @@ fn second_in_list_or_range_on_the_next_key_term_extends_the_composite_probe() {
                     "`{sql}`: the index {} every column read: {ops:?}",
                     if *covered { "holds" } else { "lacks" }
                 );
-                // Without a lower bound the seek key is the pinned prefix; the
-                // composite probe set serves it, not the integer IN walk that
-                // filters every entry of each member's run.
-                if *width == 1 {
-                    assert!(
-                        ops.iter().any(|(op, ..)| op == "SorterOpen"),
-                        "`{sql}` must take the composite probe: {ops:?}"
-                    );
-                }
             }
             for sql in &unchanged {
                 assert_eq!(

@@ -4059,19 +4059,21 @@ pub fn codegen_select(
     // bd-nonagg-rowid-range-residual: `rowid <range> AND <residual>` — walk only the [lower, upper] slice
     // (rowid order = full-scan order) and re-apply the whole WHERE per row, instead of full-scanning. The
     // bare range (no residual) is owned by `rowid_range` above; this handles ONLY the conjunction case
-    // (`has_residual`). Gated so nothing before the residual filter emits a placeholder (the
-    // detector already requires integer-literal bounds), keeping the residual `?` numbering
-    // trivial: no LIMIT, or an integer-literal LIMIT and OFFSET (bd-qdve2: the keyset page
-    // `rowid > N AND <filter> LIMIT n`).
-    let limit_is_literal = stmt.limit.as_ref().is_none_or(|clause| {
-        matches!(clause.limit, Expr::Literal(Literal::Integer(_), _))
-            && clause
-                .offset
-                .as_ref()
-                .is_none_or(|offset| matches!(offset, Expr::Literal(Literal::Integer(_), _)))
+    // (`has_residual`). LIMIT and OFFSET are emitted before the residual filter too (bd-qdve2: the
+    // keyset page `rowid > N AND <filter> LIMIT n`), so either they are integer literals or, as for
+    // the bounds, every parameter is numbered.
+    let limit_keeps_parameter_slots = stmt.limit.as_ref().is_none_or(|clause| {
+        let mut exprs = std::iter::once(&clause.limit).chain(clause.offset.as_ref());
+        exprs
+            .clone()
+            .all(|expr| matches!(expr, Expr::Literal(Literal::Integer(_), _)))
+            || !(exprs.any(expr_contains_non_numbered_placeholder)
+                || where_clause
+                    .as_deref()
+                    .is_some_and(expr_contains_non_numbered_placeholder))
     });
     let rowid_range_residual =
-        if rowid_range_allowed && rowid_range.is_none() && limit_is_literal {
+        if rowid_range_allowed && rowid_range.is_none() && limit_keeps_parameter_slots {
             extract_rowid_range_residual_target(where_clause.as_deref(), table, table_alias)
                 .filter(|(_, has_residual)| *has_residual)
                 .map(|(range, _)| range)
@@ -4270,8 +4272,8 @@ pub fn codegen_select(
     // two and also serves `ORDER BY <rowid>` ASC or DESC without a sorter, as
     // stock's `SEARCH ... USING INDEX (a=? AND rowid>?)` does. Same gates as
     // `eq_residual`, except that a rowid ORDER BY is allowed (`rowid_range_residual`
-    // already declines any other ORDER BY), and only integer-literal rowid bounds.
-    let eq_rowid_bounded: Option<(&IndexSchema, &Expr, IndexEqRowidBounds)> = if from_index_hint
+    // already declines any other ORDER BY), and the key may be a parameter too.
+    let eq_rowid_bounded: Option<(&IndexSchema, &Expr, RowidRangeTarget<'_>)> = if from_index_hint
         .is_some()
         || time_travel.is_some()
         || has_window_columns(columns)
@@ -4282,15 +4284,14 @@ pub fn codegen_select(
     {
         None
     } else {
-        rowid_range_residual.and_then(|range| {
-            let bounds = IndexEqRowidBounds::from_range(&range)?;
+        rowid_range_residual.and_then(|bounds| {
             let (idx, prefix) = aggregate_index_prefix_residual_target(
                 where_clause.as_deref(),
                 table,
                 table_alias,
                 schema,
                 PrefixIndexShape::SingleColumn,
-                PrefixProbe::Literal,
+                PrefixProbe::LiteralOrNumberedParameter,
                 None,
             )?;
             (prefix.len() == 1).then(|| (idx, prefix[0], bounds))
@@ -5617,7 +5618,8 @@ pub fn codegen_select(
                                 // emitter with the FULL WHERE re-applied per row
                                 // (`residual_filter = true`), so the remaining conjuncts
                                 // stay enforced. bd-73em1: so does a conjunct whose explicit
-                                // COLLATE names the key's collation.
+                                // COLLATE names the key's collation. bd-z3a05: a rowid range
+                                // among the conjuncts bounds the walk of the key's entries.
                                 log_planner_select_directive_outcome(
                                     directive,
                                     "honored",
@@ -5641,7 +5643,12 @@ pub fn codegen_select(
                                     conjunct_target_expr,
                                     true,
                                     false,
-                                    None,
+                                    extract_rowid_range_residual_target(
+                                        where_clause.as_deref(),
+                                        table,
+                                        table_alias,
+                                    )
+                                    .map(|(bounds, _)| bounds),
                                 );
                             } else {
                                 Some("index_equality_target_missing")
@@ -5841,10 +5848,11 @@ pub fn codegen_select(
             matches!(rowid_order, Some(SortDirection::Desc)),
             Some(bounds),
         )
-    } else if let Some(rr) = rowid_range_residual {
+    } else if let Some(rr) = rowid_range_residual.filter(|_| rowid_order.is_none()) {
         // bd-nonagg-rowid-range-residual: the planner SUPPRESSES the directive for an IPK range (returns
         // None) so the VDBE picks its bounded seek here in the heuristic fallback — same path the bare
-        // range uses. Walk the [lower, upper] slice and re-apply the whole WHERE per row.
+        // range uses. Walk the [lower, upper] slice and re-apply the whole WHERE per row. With an
+        // ORDER BY the choice is made below, beside the seeks that compete with this walk.
         codegen_select_rowid_range_scan(
             b,
             cursor,
@@ -6041,7 +6049,8 @@ pub fn codegen_select(
         let rowid_walk_dir = rowid_order.filter(|_| {
             ordered_eq_seek.is_none()
                 && rowid_range_allowed
-                && where_clause.as_deref().is_none_or(where_is_plain_scan_safe)
+                && (rowid_range_residual.is_some()
+                    || where_clause.as_deref().is_none_or(where_is_plain_scan_safe))
         });
         // bd-odxzh / bd-mdnfh: a constant IN list (or same-column OR chain) on an indexed column
         // with ORDER BY probes the index instead of scanning the whole table or ORDER BY index.
@@ -6182,7 +6191,29 @@ pub fn codegen_select(
         // Both directions use the SAME scan emitter: `codegen_select_full_scan` walks ascending
         // (`Rewind`+`Next`) or descending (`Last`+`Prev`) and applies the WHERE + LIMIT/OFFSET the same
         // way the sorter path would, so it is byte-identical output with the sort elided.
+        // A rowid range beside other terms bounds the walk (`id < ?1 AND note <> 'x' ORDER BY id DESC
+        // LIMIT 20`, a keyset page).
         if let Some(dir) = rowid_walk_dir {
+            if let Some(range) = rowid_range_residual {
+                return codegen_select_rowid_range_scan(
+                    b,
+                    cursor,
+                    table,
+                    table_alias,
+                    time_travel,
+                    schema,
+                    columns,
+                    stmt.limit.as_ref(),
+                    out_regs,
+                    out_col_count,
+                    done_label,
+                    end_label,
+                    range,
+                    dir == SortDirection::Desc,
+                    where_clause.as_deref(),
+                    true,
+                );
+            }
             return codegen_select_full_scan(
                 b,
                 cursor,
@@ -7033,42 +7064,75 @@ fn composite_equality_scan_extra_prefix<'e>(
     extra
 }
 
-/// bd-z3a05: integer-literal rowid bounds an index-equality walk applies as
-/// key bounds. A single-column ASC index stores one key value's entries in
-/// rowid order (the key is `(value, rowid)`), so the walk starts at the lower
-/// bound (descending: the upper) and leaves once the rowid passes the other,
-/// as stock does for `SEARCH ... USING INDEX i (a=? AND rowid>?)`. Consumers
-/// retaining a residual filter may use an inclusive superset. A covering
-/// aggregate must apply the recorded inclusivity exactly (bd-qrn03).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct IndexEqRowidBounds {
-    lower: Option<i64>,
-    upper: Option<i64>,
-    lower_inclusive: bool,
-    upper_inclusive: bool,
+/// bd-z3a05: a rowid bound that a walk of index entries applies to the rowid
+/// ending each entry. An index whose key terms an equality pins stores the
+/// entries of one key in rowid order (the key is `(value, rowid)`), so the
+/// walk starts at the lower bound (descending: the upper) and leaves once the
+/// rowid passes the other, as stock does for `SEARCH ... USING INDEX i (a=?
+/// AND rowid>?)`. Consumers retaining a residual filter may use an inclusive
+/// superset. A covering aggregate must apply the recorded inclusivity exactly
+/// (bd-qrn03).
+#[derive(Clone, Copy)]
+struct EntryRowidBound {
+    value: EntryRowidBoundValue,
+    inclusive: bool,
 }
 
-impl IndexEqRowidBounds {
-    fn from_range(range: &RowidRangeTarget<'_>) -> Option<Self> {
-        const fn integer_literal(expr: &Expr) -> Option<i64> {
-            match expr {
-                Expr::Literal(Literal::Integer(value), _) => Some(*value),
-                _ => None,
+#[derive(Clone, Copy)]
+enum EntryRowidBoundValue {
+    Literal(i64),
+    /// Evaluated once, before the walk.
+    Register(i32),
+}
+
+impl EntryRowidBound {
+    /// Evaluate `bound` unless it is an integer literal. A NULL one matches no
+    /// row and jumps to `null_label`. The value takes the affinity a comparison
+    /// with a rowid applies, after which its order as the last field of a key
+    /// record is the order of that comparison: `'7'` bounds as 7, 7.5 falls
+    /// between two rowids, and other text or a blob sorts after every rowid.
+    fn emit(
+        b: &mut ProgramBuilder,
+        bound: RowidRangeBound<'_>,
+        null_label: crate::Label,
+    ) -> Self {
+        let value = if let Expr::Literal(Literal::Integer(value), _) = bound.expr {
+            EntryRowidBoundValue::Literal(*value)
+        } else {
+            let reg = b.alloc_reg();
+            emit_expr(b, bound.expr, reg, None);
+            b.emit_jump_to_label(Opcode::IsNull, reg, 0, null_label, P4::None, 0);
+            emit_single_column_affinity(b, reg, 'C');
+            EntryRowidBoundValue::Register(reg)
+        };
+        Self {
+            value,
+            inclusive: bound.inclusive,
+        }
+    }
+
+    /// Put the bound into `reg`, a field of a key record.
+    fn emit_into(self, b: &mut ProgramBuilder, reg: i32) {
+        match self.value {
+            EntryRowidBoundValue::Literal(value) => {
+                b.emit_op(Opcode::Int64, 0, reg, 0, P4::Int64(value), 0);
+            }
+            EntryRowidBoundValue::Register(bound_reg) => {
+                b.emit_op(Opcode::Copy, bound_reg, reg, 0, P4::None, 0);
             }
         }
-        let bounds = Self {
-            lower: range
-                .lower
-                .as_ref()
-                .and_then(|bound| integer_literal(bound.expr)),
-            upper: range
-                .upper
-                .as_ref()
-                .and_then(|bound| integer_literal(bound.expr)),
-            lower_inclusive: range.lower.is_some_and(|bound| bound.inclusive),
-            upper_inclusive: range.upper.is_some_and(|bound| bound.inclusive),
-        };
-        (bounds.lower.is_some() || bounds.upper.is_some()).then_some(bounds)
+    }
+
+    /// A register holding the bound, to compare rowids with.
+    fn register(self, b: &mut ProgramBuilder) -> i32 {
+        match self.value {
+            EntryRowidBoundValue::Literal(_) => {
+                let reg = b.alloc_reg();
+                self.emit_into(b, reg);
+                reg
+            }
+            EntryRowidBoundValue::Register(reg) => reg,
+        }
     }
 }
 
@@ -7116,12 +7180,12 @@ fn codegen_select_index_equality_scan(
     // bd-z3a05: rowid bounds from a `rowid <range>` conjunct of the WHERE (which the residual filter
     // still applies exactly). Used only by the single-key `(value, rowid)` probe of a rowid table:
     // the seek starts at the near bound instead of the end of the value's block, and the walk leaves
-    // once the rowid passes the far bound. `None` is byte-identical to the unbounded emission.
-    rowid_bounds: Option<IndexEqRowidBounds>,
+    // once the rowid passes the far bound. An index or a probe that cannot use them ignores them;
+    // `None` is byte-identical to the unbounded emission.
+    rowid_bounds: Option<RowidRangeTarget<'_>>,
 ) -> Result<(), CodegenError> {
     let idx_cursor = 1_i32;
     let duplicate_run_done = b.emit_label();
-    let rowid_bounds = rowid_bounds.filter(|_| !table.without_rowid);
     let where_placeholder_base = b.current_anon_placeholder();
     // WITHOUT ROWID index entries carry a PK suffix instead of a trailing
     // rowid (bd-rjaff): covering resolution is rowid-table shaped, so route
@@ -7289,40 +7353,32 @@ fn codegen_select_index_equality_scan(
     let saw_index_match_reg = b.alloc_reg();
     b.emit_op(Opcode::Integer, 0, saw_index_match_reg, 0, P4::None, 0);
 
-    // bd-z3a05: the far rowid bound (ascending: upper; descending: lower), in
-    // a register the walk compares each entry's rowid against.
-    let rowid_far_bound_reg = if prefix_probe {
-        None
-    } else {
-        rowid_bounds
-            .and_then(|bounds| if descending { bounds.lower } else { bounds.upper })
-            .map(|far| {
-                let reg = b.alloc_reg();
-                b.emit_op(Opcode::Int64, 0, reg, 0, P4::Int64(far), 0);
-                reg
-            })
-    };
+    // bd-z3a05: the near rowid bound (ascending: lower; descending: upper)
+    // starts the walk and the far one ends it, in a register the walk compares
+    // each entry's rowid against. Not for a probe that may fall back to the
+    // table scan: rows it finds keep the scan away, and a bound could hide them.
+    let [near_bound, far_bound] = rowid_bounds
+        .filter(|_| !prefix_probe && exact_seek)
+        .map_or([None, None], |bounds| {
+            if descending {
+                [bounds.upper, bounds.lower]
+            } else {
+                [bounds.lower, bounds.upper]
+            }
+        })
+        .map(|bound| bound.map(|bound| EntryRowidBound::emit(b, bound, fast_path_done_label)));
+    let rowid_far_bound_reg = far_bound.map(|far| far.register(b));
     if !prefix_probe {
-        let rowid_floor_reg = probe_key_regs + 1;
         // Ascending seeks to `(val, i64::MIN)` (lowest rowid of the value)
         // then walks up; descending seeks to `(val, i64::MAX)` (highest
         // rowid) then walks down with `Prev`. A rowid bound moves the start
         // to that bound (bd-z3a05).
-        let near_bound = rowid_bounds.and_then(|bounds| {
-            if descending {
-                bounds.upper
-            } else {
-                bounds.lower
-            }
-        });
-        b.emit_op(
-            Opcode::Int64,
-            0,
-            rowid_floor_reg,
-            0,
-            P4::Int64(near_bound.unwrap_or(if descending { i64::MAX } else { i64::MIN })),
-            0,
-        );
+        near_bound
+            .unwrap_or(EntryRowidBound {
+                value: EntryRowidBoundValue::Literal(if descending { i64::MAX } else { i64::MIN }),
+                inclusive: true,
+            })
+            .emit_into(b, probe_key_regs + 1);
     }
     let probe_record_reg = b.alloc_reg();
     b.emit_op(
@@ -9221,9 +9277,9 @@ fn codegen_select_rowid_range_scan(
     // When true, the full `where_clause` is applied as a per-row residual filter inside the walk — for
     // `rowid <range> AND <residual>`. The walk visits the `[lower, upper]` slice (a superset of the
     // matches) in rowid order; the residual narrows it. Byte-identical to the full scan (same rows, same
-    // order, fewer visited). `false` for the plain-range callers → byte-identical. The residual hoist
-    // requires integer-literal bounds and LIMIT/OFFSET, so nothing before the filter emits a
-    // placeholder. bd-nonagg-rowid-range-residual.
+    // order, fewer visited). `false` for the plain-range callers → byte-identical. The bounds, LIMIT and
+    // OFFSET are emitted before the filter: a caller passes integer literals there, or a statement whose
+    // parameters are all numbered. bd-nonagg-rowid-range-residual.
     residual_filter: bool,
 ) -> Result<(), CodegenError> {
     // Captured before any placeholder-emitting op so the re-applied WHERE re-numbers a residual `?` from
@@ -10549,7 +10605,9 @@ fn rowid_range_bound_is_seek_safe(expr: &Expr) -> bool {
         return true;
     }
     match expr {
-        Expr::Literal(Literal::Integer(_), _)
+        // So is a number or a string: the seek and the stop test take every storage class a
+        // parameter can bind (`table_seek_target`).
+        Expr::Literal(Literal::Integer(_) | Literal::Float(_) | Literal::String(_), _)
         | Expr::Placeholder(
             fsqlite_ast::PlaceholderType::Numbered(_)
             | fsqlite_ast::PlaceholderType::ColonNamed(_)
@@ -17673,19 +17731,19 @@ fn emit_outer_loop_start(
     seek: Option<&OuterEqualitySeek<'_>>,
     left_cursor: i32,
     done: crate::Label,
-    scan_floor: Option<(i64, bool)>,
+    scan_floor: Option<(&Expr, bool)>,
     covering_outer: Option<(&TableSchema, &[usize])>,
 ) -> OuterLoop {
     match seek {
         None => {
             // A scan the WHERE bounds from below starts at the bound: the
-            // first rowid at or after it (inclusive) or after it.
+            // first rowid at or after it (inclusive) or after it. No rowid
+            // compares with a NULL parameter.
             if let Some((floor, inclusive)) = scan_floor {
                 let floor_reg = b.alloc_reg();
-                if let Ok(small) = i32::try_from(floor) {
-                    b.emit_op(Opcode::Integer, small, floor_reg, 0, P4::None, 0);
-                } else {
-                    b.emit_op(Opcode::Int64, 0, floor_reg, 0, P4::Int64(floor), 0);
+                emit_expr(b, floor, floor_reg, None);
+                if !matches!(floor, Expr::Literal(..)) {
+                    b.emit_jump_to_label(Opcode::IsNull, floor_reg, 0, done, P4::None, 0);
                 }
                 let seek_opcode = if inclusive {
                     Opcode::SeekGE
@@ -18229,12 +18287,7 @@ fn codegen_single_join_lookup_select(
         collect_conjunctive_terms(comparisons, &mut outer_row_terms);
     }
     outer_row_terms.retain(|term| !expr_references_scan(term, right_table, right_alias));
-    // The tightest integer lower bound those terms put on the outer rowid:
-    // the larger bound, and of two equal ones the exclusive.
-    let scan_floor = outer_row_terms
-        .iter()
-        .filter_map(|term| outer_rowid_integer_floor(term, &tables))
-        .max_by_key(|(bound, inclusive)| (*bound, !*inclusive));
+    let scan_floor = outer_scan_floor(&outer_row_terms, &tables);
     let outer_loop = emit_outer_loop_start(
         b,
         outer_seek.as_ref(),
@@ -19319,7 +19372,8 @@ fn connected_inner_join_order<'a>(
             eq_terms.iter().any(|(left, right)| {
                 [(left, right), (right, left)].iter().any(|(column, value)| {
                     is_rowid_expr(column, Some(table), alias)
-                        && matches!(value, Expr::Literal(Literal::Integer(_), _))
+                        && is_rowid_range_constant(value)
+                        && !expr_contains_non_numbered_placeholder(value)
                 })
             })
         })
@@ -19722,14 +19776,14 @@ fn expr_max_join_table_index(expr: &Expr, all_tables: &[(&TableSchema, Option<&s
 ///
 /// Returns `(range, covers_all_terms)` where `covers_all_terms == true` means
 /// every term in `terms` was an exact non-overlapping rowid range bound and
-/// does not need to be re-evaluated inside the loop. When `covers_all_terms`
-/// is false (or `allow_non_literal` is false), only integer-literal bounds are
-/// accepted so anonymous `?` parameter indices are never perturbed.
+/// does not need to be re-evaluated inside the loop; `allow_covering == false`
+/// never claims that. The bounds are evaluated before the loop, so one that is
+/// not an integer literal needs every parameter of `terms` to be numbered.
 #[allow(clippy::too_many_lines)]
 fn extract_multi_join_driver_rowid_range<'a>(
     terms: &[&'a Expr],
     all_tables: &[(&TableSchema, Option<&str>)],
-    allow_non_literal: bool,
+    allow_covering: bool,
 ) -> Option<(RowidRangeTarget<'a>, bool)> {
     let (driver_table, driver_alias) = *all_tables.first()?;
     if driver_table.without_rowid || terms.is_empty() {
@@ -19762,8 +19816,7 @@ fn extract_multi_join_driver_rowid_range<'a>(
                 op: fsqlite_ast::BinaryOp::Eq,
                 right,
                 ..
-            } if is_unambiguous_driver_rowid(left)
-                && matches!(right.as_ref(), Expr::Literal(Literal::Integer(_), _)) =>
+            } if is_unambiguous_driver_rowid(left) && is_rowid_range_constant(right) =>
             {
                 let exact_lower = target.lower.is_none();
                 let exact_upper = target.upper.is_none();
@@ -19783,8 +19836,7 @@ fn extract_multi_join_driver_rowid_range<'a>(
                 op: fsqlite_ast::BinaryOp::Eq,
                 right,
                 ..
-            } if is_unambiguous_driver_rowid(right)
-                && matches!(left.as_ref(), Expr::Literal(Literal::Integer(_), _)) =>
+            } if is_unambiguous_driver_rowid(right) && is_rowid_range_constant(left) =>
             {
                 let exact_lower = target.lower.is_none();
                 let exact_upper = target.upper.is_none();
@@ -19862,16 +19914,18 @@ fn extract_multi_join_driver_rowid_range<'a>(
     if target.lower.is_none() && target.upper.is_none() {
         return None;
     }
-    // Require integer-literal bounds so driver range seeks never alter
-    // parameter numbering or non-integer bound coercion (e.g. `WHERE id > ?1`).
-    let is_int_lit = |b: &Option<RowidRangeBound<'a>>| {
-        b.as_ref()
-            .is_none_or(|bound| matches!(bound.expr, Expr::Literal(Literal::Integer(_), _)))
-    };
-    if !is_int_lit(&target.lower) || !is_int_lit(&target.upper) {
+    let all_literal = [target.lower, target.upper]
+        .into_iter()
+        .flatten()
+        .all(|bound| matches!(bound.expr, Expr::Literal(Literal::Integer(_), _)));
+    if !all_literal
+        && terms
+            .iter()
+            .any(|term| expr_contains_non_numbered_placeholder(term))
+    {
         return None;
     }
-    let covers_all = allow_non_literal && !has_residual;
+    let covers_all = allow_covering && !has_residual;
     rowid_range_fast_path_is_safe(target).then_some((target, covers_all))
 }
 
@@ -21787,14 +21841,14 @@ fn is_outer_rowid_column(expr: &Expr, tables: &[(&TableSchema, Option<&str>)]) -
     }
 }
 
-/// The integer literal `term` bounds the outer table's rowid from below by,
-/// and whether the bound is inclusive: `t.id > 5`, `t.id >= 5`, `5 < t.id`,
-/// `5 <= t.id` (bd-w4pr1.13.16). The outer scan can start there.
-fn outer_rowid_integer_floor(
-    term: &Expr,
+/// The integer literal or the parameter `term` bounds the outer table's rowid
+/// from below by, and whether the bound is inclusive: `t.id > 5`, `t.id >= ?1`,
+/// `5 < t.id`, `?1 <= t.id` (bd-w4pr1.13.16). The outer scan can start there.
+fn outer_rowid_floor<'a>(
+    term: &'a Expr,
     tables: &[(&TableSchema, Option<&str>)],
-) -> Option<(i64, bool)> {
-    use fsqlite_ast::BinaryOp;
+) -> Option<(&'a Expr, bool)> {
+    use fsqlite_ast::{BinaryOp, PlaceholderType};
 
     let Expr::BinaryOp {
         left, op, right, ..
@@ -21802,18 +21856,41 @@ fn outer_rowid_integer_floor(
     else {
         return None;
     };
-    let integer = |expr: &Expr| match expr {
-        Expr::Literal(Literal::Integer(value), _) => Some(*value),
-        _ => None,
-    };
     let (bound, rowid, inclusive) = match op {
-        BinaryOp::Gt => (integer(right)?, left, false),
-        BinaryOp::Ge => (integer(right)?, left, true),
-        BinaryOp::Lt => (integer(left)?, right, false),
-        BinaryOp::Le => (integer(left)?, right, true),
+        BinaryOp::Gt => (right, left, false),
+        BinaryOp::Ge => (right, left, true),
+        BinaryOp::Lt => (left, right, false),
+        BinaryOp::Le => (left, right, true),
         _ => return None,
     };
-    is_outer_rowid_column(rowid, tables).then_some((bound, inclusive))
+    (matches!(
+        bound.as_ref(),
+        Expr::Literal(Literal::Integer(_), _) | Expr::Placeholder(PlaceholderType::Numbered(_), _)
+    ) && is_outer_rowid_column(rowid, tables))
+    .then_some((bound.as_ref(), inclusive))
+}
+
+/// Where the outer scan starts, of the lower bounds `terms` put on its rowid:
+/// the tightest integer (the larger, and of two equal ones the exclusive), or
+/// without one the first parameter. The terms still filter each row.
+fn outer_scan_floor<'a>(
+    terms: &[&'a Expr],
+    tables: &[(&TableSchema, Option<&str>)],
+) -> Option<(&'a Expr, bool)> {
+    let floors = || {
+        terms
+            .iter()
+            .filter_map(|term| outer_rowid_floor(term, tables))
+    };
+    let tightest = floors()
+        .filter_map(|(bound, inclusive)| match bound {
+            Expr::Literal(Literal::Integer(value), _) => Some((*value, !inclusive, bound)),
+            _ => None,
+        })
+        .max_by_key(|(value, exclusive, _)| (*value, *exclusive));
+    tightest
+        .map(|(_, exclusive, bound)| (bound, !exclusive))
+        .or_else(|| floors().next())
 }
 
 fn resolve_join_column_ref(
@@ -28934,7 +29011,7 @@ enum CountIndexRange<'e> {
     /// `IdxCountBefore` bound apply those exact rowid bounds (bd-qrn03).
     Prefix {
         values: Vec<(&'e Expr, Option<char>)>,
-        rowid_bounds: Option<IndexEqRowidBounds>,
+        rowid_bounds: Option<RowidRangeTarget<'e>>,
     },
     /// bd-qyd3s: distinct integer values of the leading key column, each
     /// counted as its own run.
@@ -28951,7 +29028,7 @@ enum CountIndexRange<'e> {
 /// ([`aggregate_index_eq_seek_target`]) when every pinned value is exact after
 /// index-key affinity coercion ([`index_eq_term_probe_plan`]): the prefix is
 /// then the inclusive range from the coerced values to themselves. bd-qrn03:
-/// also a full-key equality prefix plus exact integer-literal rowid bounds
+/// also a full-key equality prefix plus exact rowid bounds
 /// (`index_prefix_rowid_bounds_cover_where`), counting the `(prefix, rowid)`
 /// slice straight from the index's leaves.
 /// bd-qyd3s: and a WHERE that is exactly `col IN (<integer literals>)` on an
@@ -29005,16 +29082,15 @@ fn count_star_index_range_target<'t, 'e>(
         }
     }
     if !table.without_rowid
-        && let Some((rowid_range, true)) =
+        && let Some((bounds, true)) =
             extract_rowid_range_residual_target(where_clause, table, table_alias)
-        && let Some(bounds) = IndexEqRowidBounds::from_range(&rowid_range)
         && let Some((index, values)) = aggregate_index_prefix_residual_target(
             where_clause,
             table,
             table_alias,
             schema,
             PrefixIndexShape::FullKey,
-            PrefixProbe::Literal,
+            PrefixProbe::LiteralOrNumberedParameter,
             required_index,
         )
         && index.where_clause.is_none()
@@ -29206,17 +29282,12 @@ fn codegen_select_count_star_index_range(
                 }
             }
             if let Some(bounds) = rowid_bounds {
+                let [lower, upper] = [bounds.lower, bounds.upper]
+                    .map(|bound| bound.map(|bound| EntryRowidBound::emit(b, bound, done_label)));
                 // Emit `upper` before `start` so the `MakeRecord` immediately
                 // preceding `SeekGE`/`SeekGT` is always the start seek probe.
-                let upper = if let Some(upper_rowid) = bounds.upper {
-                    b.emit_op(
-                        Opcode::Int64,
-                        0,
-                        base + prefix_len,
-                        0,
-                        P4::Int64(upper_rowid),
-                        0,
-                    );
+                let upper = if let Some(upper) = upper {
+                    upper.emit_into(b, base + prefix_len);
                     let upper_record = b.alloc_reg();
                     b.emit_op(
                         Opcode::MakeRecord,
@@ -29226,14 +29297,14 @@ fn codegen_select_count_star_index_range(
                         P4::None,
                         0,
                     );
-                    (upper_record, bounds.upper_inclusive)
+                    (upper_record, upper.inclusive)
                 } else {
                     let upper_record = b.alloc_reg();
                     b.emit_op(Opcode::MakeRecord, base, prefix_len, upper_record, P4::None, 0);
                     (upper_record, true)
                 };
-                let start = if let Some(lower) = bounds.lower {
-                    b.emit_op(Opcode::Int64, 0, base + prefix_len, 0, P4::Int64(lower), 0);
+                let start = if let Some(lower) = lower {
+                    lower.emit_into(b, base + prefix_len);
                     let start_record = b.alloc_reg();
                     b.emit_op(
                         Opcode::MakeRecord,
@@ -29245,7 +29316,7 @@ fn codegen_select_count_star_index_range(
                     );
                     (
                         start_record,
-                        if bounds.lower_inclusive {
+                        if lower.inclusive {
                             Opcode::SeekGE
                         } else {
                             Opcode::SeekGT
@@ -29536,17 +29607,16 @@ fn aggregate_index_prefix_residual_target<'t, 'e>(
 /// Whether the pinned equality prefix and rowid bounds enforce every WHERE
 /// conjunct, allowing a covering aggregate to omit the table read and filter.
 /// Only the exact equality terms selected for the probe are consumed here:
-/// a second equality on the same column may contradict the first. Rowid
-/// bounds must all be integer literals, with at most one per side. The
-/// residual extractor may merge repeated bounds or retain only a literal
-/// side, neither of which proves that the entire predicate was enforced.
+/// a second equality on the same column may contradict the first. The WHERE
+/// must hold at most one rowid bound per side, the walk's: the residual
+/// extractor keeps one of several, which does not enforce the others.
 fn index_prefix_rowid_bounds_cover_where(
     where_clause: Option<&Expr>,
     table: &TableSchema,
     table_alias: Option<&str>,
     index: &IndexSchema,
     prefix: &[&Expr],
-    bounds: IndexEqRowidBounds,
+    bounds: RowidRangeTarget<'_>,
 ) -> bool {
     let Some(where_expr) = where_clause else {
         return false;
@@ -29567,11 +29637,15 @@ fn index_prefix_rowid_bounds_cover_where(
             return false;
         }
     }
-    [range.lower, range.upper]
+    [(range.lower, bounds.lower), (range.upper, bounds.upper)]
         .into_iter()
-        .flatten()
-        .all(|bound| matches!(bound.expr, Expr::Literal(Literal::Integer(_), _)))
-        && IndexEqRowidBounds::from_range(&range) == Some(bounds)
+        .all(|(term, bound)| match (term, bound) {
+            (Some(term), Some(bound)) => {
+                std::ptr::eq(term.expr, bound.expr) && term.inclusive == bound.inclusive
+            }
+            (None, None) => true,
+            _ => false,
+        })
 }
 
 fn expr_contains_function_call(expr: &Expr) -> bool {
@@ -30163,8 +30237,8 @@ fn query_conjunct_proves_is_not_null(
 /// [`index_integer_in_list_target`] makes the probe exact, and de-duplicated values keep the runs
 /// disjoint. When `covering`, the aggregates read only the indexed column (or are COUNT(*)/SUM(rowid))
 /// so each entry accumulates straight from the index — no `IdxRowid`/`SeekRowid` and no table cursor.
-/// `rowid_bounds` (bd-z3a05, single-column index and not `covering`) starts each run at its rowid
-/// floor and leaves it past its ceiling: a value's entries are in rowid order.
+/// `rowid_bounds` (bd-z3a05: floor, ceiling; for a single-column index and not `covering`) starts
+/// each run at its rowid floor and leaves it past its ceiling: a value's entries are in rowid order.
 #[allow(clippy::too_many_arguments)]
 fn emit_aggregate_index_value_seek(
     b: &mut ProgramBuilder,
@@ -30182,7 +30256,7 @@ fn emit_aggregate_index_value_seek(
     value: i64,
     covering: bool,
     residual_where: Option<&Expr>,
-    rowid_bounds: Option<IndexEqRowidBounds>,
+    [rowid_floor, rowid_ceiling]: [Option<EntryRowidBound>; 2],
     break_inner_loop: bool,
 ) {
     // bd-in-list-composite-prefix-probe: a composite `(a, …)` index is probed with a 1-field PREFIX
@@ -30192,31 +30266,21 @@ fn emit_aggregate_index_value_seek(
     let prefix_probe = idx_schema.key_term_count() > 1;
     // The rowid bounds need the rowid as the next field and the table row read
     // for each entry; the caller passes them only then.
-    let rowid_bounds = rowid_bounds.filter(|_| !prefix_probe && !covering);
+    debug_assert!(
+        (rowid_floor.is_none() && rowid_ceiling.is_none()) || (!prefix_probe && !covering)
+    );
     let n_probe: i32 = if prefix_probe { 1 } else { 2 };
     let probe_key_regs = b.alloc_regs(n_probe);
     b.emit_op(Opcode::Int64, 0, probe_key_regs, 0, P4::Int64(value), 0);
     if !prefix_probe {
-        b.emit_op(
-            Opcode::Int64,
-            0,
-            probe_key_regs + 1,
-            0,
-            P4::Int64(
-                rowid_bounds
-                    .and_then(|bounds| bounds.lower)
-                    .unwrap_or(i64::MIN),
-            ),
-            0,
-        );
+        rowid_floor
+            .unwrap_or(EntryRowidBound {
+                value: EntryRowidBoundValue::Literal(i64::MIN),
+                inclusive: true,
+            })
+            .emit_into(b, probe_key_regs + 1);
     }
-    let rowid_ceiling_reg = rowid_bounds
-        .and_then(|bounds| bounds.upper)
-        .map(|ceiling| {
-            let reg = b.alloc_reg();
-            b.emit_op(Opcode::Int64, 0, reg, 0, P4::Int64(ceiling), 0);
-            reg
-        });
+    let rowid_ceiling_reg = rowid_ceiling.map(|ceiling| ceiling.register(b));
     let probe_record_reg = b.alloc_reg();
     b.emit_op(
         Opcode::MakeRecord,
@@ -30315,28 +30379,36 @@ fn emit_aggregate_index_value_seek(
     b.resolve_label(next_value);
 }
 
-/// The registers of a [`ProbeRange`] for [`emit_index_prefix_rows`]: a lower
-/// bound sits right after the prefix keys (it ends the seek record), an upper
-/// bound in its own register; both already carry the key's affinity.
-struct ProbeRangeRegs {
-    lower_inclusive: Option<bool>,
-    upper: Option<(i32, bool)>,
+/// What [`emit_index_prefix_rows`] admits on the (ascending) key term after
+/// the prefix. A range's lower bound sits right after the prefix keys (it ends
+/// the seek record), its upper bound in a register of its own; both already
+/// carry the key's affinity. The caller allocates the lower bound's register
+/// even for a range without one.
+enum NextKeyRegs {
+    /// `key IS NULL`.
+    Null,
+    /// bd-5i6zm: a range, on a BINARY key term.
+    Range {
+        lower_inclusive: Option<bool>,
+        upper: Option<(i32, bool)>,
+    },
 }
 
 /// Visit an equality-prefix run of an already-open index. The caller supplies
 /// affinity-coerced key registers and the action for each matching entry.
 /// A partial record is the lower bound of the run, including NULL/DESC suffixes.
-/// bd-5i6zm: with `range`, the run is also bounded on the key term after the
-/// prefix (ascending, BINARY): the seek starts at the lower bound, an entry at
-/// an exclusive lower bound or with a NULL key (no lower bound) is skipped, and
-/// the first entry past the upper bound ends the run.
+/// With `next_key` the run is also bounded on the key term after the prefix:
+/// the seek lands on the first entry within a range (past an exclusive lower
+/// bound, or past the NULL keys, which sort first and match no range), and the
+/// first entry past the upper bound, or not NULL, ends the run. An empty prefix
+/// is allowed with `next_key`.
 fn emit_index_prefix_rows<R>(
     b: &mut ProgramBuilder,
     idx_cursor: i32,
     idx_schema: &IndexSchema,
     probe_key_regs: i32,
     prefix_len: i32,
-    range: Option<&ProbeRangeRegs>,
+    next_key: Option<&NextKeyRegs>,
     emit_row: impl FnOnce(&mut ProgramBuilder, crate::Label) -> R,
 ) -> R {
     emit_index_prefix_rows_directed(
@@ -30345,7 +30417,7 @@ fn emit_index_prefix_rows<R>(
         idx_schema,
         probe_key_regs,
         prefix_len,
-        range,
+        next_key,
         false,
         emit_row,
     )
@@ -30358,11 +30430,12 @@ fn emit_index_prefix_rows_directed<R>(
     idx_schema: &IndexSchema,
     probe_key_regs: i32,
     prefix_len: i32,
-    range: Option<&ProbeRangeRegs>,
+    next_key: Option<&NextKeyRegs>,
     reverse: bool,
     emit_row: impl FnOnce(&mut ProgramBuilder, crate::Label) -> R,
 ) -> R {
-    debug_assert!(!reverse || range.is_none());
+    debug_assert!(!reverse || next_key.is_none());
+    debug_assert!(prefix_len > 0 || next_key.is_some());
     let next_value = b.emit_label();
     for offset in 0..prefix_len {
         b.emit_jump_to_label(
@@ -30374,41 +30447,47 @@ fn emit_index_prefix_rows_directed<R>(
             0,
         );
     }
-    // A NULL bound makes the comparison NULL for every row.
     let lower_reg = probe_key_regs + prefix_len;
-    let seek_fields = match range {
-        Some(range) => {
-            if range.lower_inclusive.is_some() {
-                b.emit_jump_to_label(Opcode::IsNull, lower_reg, 0, next_value, P4::None, 0);
-            }
-            if let Some((upper_reg, _)) = range.upper {
-                b.emit_jump_to_label(Opcode::IsNull, upper_reg, 0, next_value, P4::None, 0);
-            }
-            prefix_len + i32::from(range.lower_inclusive.is_some())
-        }
-        None => prefix_len,
+    let mut seek_fields = prefix_len;
+    let mut seek = if reverse {
+        Opcode::SeekLE
+    } else {
+        Opcode::SeekGE
     };
-    let probe_record_reg = b.alloc_reg();
-    b.emit_op(
-        Opcode::MakeRecord,
-        probe_key_regs,
-        seek_fields,
-        probe_record_reg,
-        P4::None,
-        0,
-    );
-    b.emit_jump_to_label(
-        if reverse {
-            Opcode::SeekLE
+    if let Some(NextKeyRegs::Range {
+        lower_inclusive,
+        upper,
+    }) = next_key
+    {
+        seek_fields += 1;
+        if lower_inclusive.is_some() {
+            // A NULL bound makes the comparison NULL for every row.
+            b.emit_jump_to_label(Opcode::IsNull, lower_reg, 0, next_value, P4::None, 0);
         } else {
-            Opcode::SeekGE
-        },
-        idx_cursor,
-        probe_record_reg,
-        next_value,
-        P4::None,
-        0,
-    );
+            b.emit_op(Opcode::Null, 0, lower_reg, 0, P4::None, 0);
+        }
+        if *lower_inclusive != Some(true) {
+            seek = Opcode::SeekGT;
+        }
+        if let Some((upper_reg, _)) = upper {
+            b.emit_jump_to_label(Opcode::IsNull, *upper_reg, 0, next_value, P4::None, 0);
+        }
+    }
+    if seek_fields == 0 {
+        // The NULL keys of a leading column are the index's first entries.
+        b.emit_jump_to_label(Opcode::Rewind, idx_cursor, 0, next_value, P4::None, 0);
+    } else {
+        let probe_record_reg = b.alloc_reg();
+        b.emit_op(
+            Opcode::MakeRecord,
+            probe_key_regs,
+            seek_fields,
+            probe_record_reg,
+            P4::None,
+            0,
+        );
+        b.emit_jump_to_label(seek, idx_cursor, probe_record_reg, next_value, P4::None, 0);
+    }
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
     let run_top = b.current_addr() as i32;
     let idx_key_reg = b.alloc_reg();
@@ -30427,24 +30506,22 @@ fn emit_index_prefix_rows_directed<R>(
             0x10,
         );
     }
-    let skip_row = b.emit_label();
-    if let Some(range) = range {
-        let range_key_reg = b.alloc_reg();
-        b.emit_op(Opcode::Column, idx_cursor, prefix_len, range_key_reg, P4::None, 0);
-        match range.lower_inclusive {
-            None => {
-                b.emit_jump_to_label(Opcode::IsNull, range_key_reg, 0, skip_row, P4::None, 0);
-            }
-            Some(false) => {
-                b.emit_jump_to_label(Opcode::Le, lower_reg, range_key_reg, skip_row, P4::None, 0);
-            }
-            Some(true) => {}
+    match next_key {
+        Some(NextKeyRegs::Null) => {
+            b.emit_op(Opcode::Column, idx_cursor, prefix_len, idx_key_reg, P4::None, 0);
+            b.emit_jump_to_label(Opcode::NotNull, idx_key_reg, 0, next_value, P4::None, 0);
         }
-        if let Some((upper_reg, inclusive)) = range.upper {
-            let past = if inclusive { Opcode::Gt } else { Opcode::Ge };
-            b.emit_jump_to_label(past, upper_reg, range_key_reg, next_value, P4::None, 0);
+        Some(NextKeyRegs::Range {
+            upper: Some((upper_reg, inclusive)),
+            ..
+        }) => {
+            b.emit_op(Opcode::Column, idx_cursor, prefix_len, idx_key_reg, P4::None, 0);
+            let past = if *inclusive { Opcode::Gt } else { Opcode::Ge };
+            b.emit_jump_to_label(past, *upper_reg, idx_key_reg, next_value, P4::None, 0);
         }
+        Some(NextKeyRegs::Range { upper: None, .. }) | None => {}
     }
+    let skip_row = b.emit_label();
     let result = emit_row(b, skip_row);
     b.resolve_label(skip_row);
     b.emit_op(
@@ -30499,15 +30576,7 @@ fn emit_index_const_list_rows_directed<R>(
     // around the member is computed once and takes its key term's affinity.
     let pins = target.prefix.len() + 1 + target.suffix.len();
     let prefix_len = i32::try_from(pins).expect("an index has fewer than i32::MAX key terms");
-    let probe = b.alloc_regs(
-        prefix_len
-            + i32::from(
-                target
-                    .range
-                    .as_ref()
-                    .is_some_and(|range| range.bounds.lower.is_some()),
-            ),
-    );
+    let probe = b.alloc_regs(prefix_len + i32::from(target.range.is_some()));
     // The key position, register, members and affinity of each IN list, in key
     // order, and the register, value and affinity of each pinned equality.
     let mut lists: Vec<(usize, i32, &[&Expr], char)> = Vec::new();
@@ -30562,7 +30631,7 @@ fn emit_index_const_list_rows_directed<R>(
             emit_bound(b, upper, reg);
             (reg, upper.inclusive)
         });
-        ProbeRangeRegs {
+        NextKeyRegs::Range {
             lower_inclusive,
             upper,
         }
@@ -31473,8 +31542,8 @@ fn codegen_select_aggregate(
         None
     };
 
-    // Optional integer-literal rowid range bounds reused by bd-z3a05 (`a = <lit> AND id < <int>`,
-    // `a IN (5, 7) AND id < <int>`) and by the pure-range tier below.
+    // Optional rowid range bounds reused by bd-z3a05 (`a = 5 AND id < 100`, `a IN (5, 7) AND id < ?1`)
+    // and by the pure-range tier below.
     let raw_rowid_range = if allow_rowid_seek
         && having.is_none()
         && index_eq_seek.is_none()
@@ -31490,9 +31559,8 @@ fn codegen_select_aggregate(
     };
 
     // Tier 4d: equality-prefix seek + residual (`WHERE a = <lit|?N> AND <residual>`).
-    // When integer-literal rowid bounds are also present (bd-z3a05), prefer a full-key literal
-    // prefix so the walk seeks `(prefix, rowid_bounds)` directly instead of scanning the full
-    // prefix run.
+    // When rowid bounds are also present (bd-z3a05), prefer a full-key prefix so the walk seeks
+    // `(prefix, rowid_bounds)` directly instead of scanning the full prefix run.
     let index_prefix_residual_seek = if allow_index_seek
         && having.is_none()
         && index_eq_seek.is_none()
@@ -31502,17 +31570,28 @@ fn codegen_select_aggregate(
         && index_is_null_seek.is_none()
         && index_const_in_composite.is_none()
     {
-        let full_key_rowid_bounded = raw_rowid_range.as_ref().and_then(|(range, _)| {
-            let bounds = IndexEqRowidBounds::from_range(range)?;
+        let full_key_rowid_bounded = raw_rowid_range.and_then(|(bounds, _)| {
             let (idx, prefix) = aggregate_index_prefix_residual_target(
                 where_clause,
                 table,
                 table_alias,
                 schema,
                 PrefixIndexShape::FullKey,
-                PrefixProbe::Literal,
+                PrefixProbe::LiteralOrNumberedParameter,
                 required_index,
-            )?;
+            )
+            .or_else(|| {
+                // An anonymous `?` in the residual leaves literal keys usable.
+                aggregate_index_prefix_residual_target(
+                    where_clause,
+                    table,
+                    table_alias,
+                    schema,
+                    PrefixIndexShape::FullKey,
+                    PrefixProbe::Literal,
+                    required_index,
+                )
+            })?;
             Some((idx, prefix, Some(bounds)))
         });
         full_key_rowid_bounded.or_else(|| {
@@ -31544,7 +31623,7 @@ fn codegen_select_aggregate(
     };
 
     // Tier 3a (bd-2dgf5 / bd-z3a05): INTEGER-affinity index IN-list seek, optionally bounded by
-    // integer-literal rowid bounds on a single-column index.
+    // rowid bounds on a single-column index.
     let index_in_seek = if allow_index_seek
         && having.is_none()
         && index_eq_seek.is_none()
@@ -31557,13 +31636,9 @@ fn codegen_select_aggregate(
     {
         index_integer_in_list_residual_target(where_clause, table, table_alias, required_index).map(
             |(idx, values, has_residual)| {
-                let bounds = if idx.key_term_count() == 1 {
-                    raw_rowid_range
-                        .as_ref()
-                        .and_then(|(range, _)| IndexEqRowidBounds::from_range(range))
-                } else {
-                    None
-                };
+                let bounds = raw_rowid_range
+                    .filter(|_| idx.key_term_count() == 1)
+                    .map(|(bounds, _)| bounds);
                 (idx, values, has_residual, bounds)
             },
         )
@@ -31612,6 +31687,24 @@ fn codegen_select_aggregate(
     } else {
         None
     };
+    // The same list with a parameter or another constant among its members (GH #415).
+    let rowid_const_in_seek = if allow_rowid_seek
+        && having.is_none()
+        && index_eq_seek.is_none()
+        && rowid_eq_seek.is_none()
+        && rowid_eq_residual_seek.is_none()
+        && composite_prefix_range_with_prefix.is_none()
+        && index_is_null_seek.is_none()
+        && index_prefix_residual_seek.is_none()
+        && index_in_seek.is_none()
+        && index_const_in_seek.is_none()
+        && rowid_in_seek.is_none()
+        && !table.without_rowid
+    {
+        extract_rowid_in_const_list_residual_target(where_clause, table, table_alias)
+    } else {
+        None
+    };
 
     // Tier 2 / Tier 0: pure range seeks (rowid range, single-col / covering-WHERE index range,
     // empty-prefix composite range). A two-sided range (`BETWEEN` / lower + upper) strictly beats
@@ -31624,7 +31717,8 @@ fn codegen_select_aggregate(
         || index_prefix_residual_seek.is_some()
         || index_in_seek.is_some()
         || index_const_in_seek.is_some()
-        || rowid_in_seek.is_some();
+        || rowid_in_seek.is_some()
+        || rowid_const_in_seek.is_some();
 
     let raw_rowid_range_opt = raw_rowid_range.filter(|_| !higher_tier_matched);
     let raw_index_range_opt = if allow_index_seek && having.is_none() && !higher_tier_matched {
@@ -31707,7 +31801,7 @@ fn codegen_select_aggregate(
         } else {
             (4, target.prefix.len() + 1 + target.suffix.len(), false)
         }
-    } else if index_in_seek.is_some() || rowid_in_seek.is_some() {
+    } else if index_in_seek.is_some() || rowid_in_seek.is_some() || rowid_const_in_seek.is_some() {
         (3, 1, false)
     } else if rowid_range_seek
         .as_ref()
@@ -31732,9 +31826,12 @@ fn codegen_select_aggregate(
         || composite_prefix_range_seek.is_some()
         || index_prefix_residual_seek.is_some()
         || rowid_in_seek.is_some()
+        || rowid_const_in_seek.is_some()
         || rowid_eq_residual_seek.is_some();
-    let rowid_eq_pinned =
-        rowid_eq_seek.is_some() || rowid_eq_residual_seek.is_some() || rowid_in_seek.is_some();
+    let rowid_eq_pinned = rowid_eq_seek.is_some()
+        || rowid_eq_residual_seek.is_some()
+        || rowid_in_seek.is_some()
+        || rowid_const_in_seek.is_some();
     let lone_minmax_selected = lone_minmax_plan(
         &agg_columns,
         table,
@@ -32145,6 +32242,9 @@ fn codegen_select_aggregate(
             && rowid_bounds.is_none()
             && aggregate_seek_is_covering(&agg_columns, idx_schema, table);
         let residual_where = has_residual.then_some(where_clause).flatten();
+        let rowid_bounds = rowid_bounds
+            .map_or([None, None], |bounds| [bounds.lower, bounds.upper])
+            .map(|bound| bound.map(|bound| EntryRowidBound::emit(b, bound, finalize_label)));
         if !covering {
             b.emit_op(
                 Opcode::OpenRead,
@@ -32726,8 +32826,8 @@ fn codegen_select_aggregate(
         let duplicate_run_done = b.emit_label();
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let prefix_len = prefix_exprs.len() as i32;
-        let rowid_floor = rowid_bounds.and_then(|bounds| bounds.lower);
-        let probe_field_count = prefix_len + i32::from(rowid_floor.is_some());
+        let has_rowid_floor = rowid_bounds.is_some_and(|bounds| bounds.lower.is_some());
+        let probe_field_count = prefix_len + i32::from(has_rowid_floor);
         // bd-79p0a / bd-text-probe-numeric-index-qk7vd: each pinned key term
         // passed `index_eq_term_probe_plan`, so coercing it with its index-capped
         // affinity before `SeekGE` makes the prefix walk exact with no scan
@@ -32763,23 +32863,13 @@ fn codegen_select_aggregate(
         // trailing key (and at the wrong end of a DESC key), silently dropping
         // matching entries. The rowid floor is a real bound on the rowid
         // field, which is never NULL.
+        let [rowid_floor, rowid_ceiling] = rowid_bounds
+            .map_or([None, None], |bounds| [bounds.lower, bounds.upper])
+            .map(|bound| bound.map(|bound| EntryRowidBound::emit(b, bound, finalize_label)));
         if let Some(floor) = rowid_floor {
-            b.emit_op(
-                Opcode::Int64,
-                0,
-                probe_key_regs + prefix_len,
-                0,
-                P4::Int64(floor),
-                0,
-            );
+            floor.emit_into(b, probe_key_regs + prefix_len);
         }
-        let rowid_ceiling_reg = rowid_bounds
-            .and_then(|bounds| bounds.upper)
-            .map(|ceiling| {
-                let reg = b.alloc_reg();
-                b.emit_op(Opcode::Int64, 0, reg, 0, P4::Int64(ceiling), 0);
-                reg
-            });
+        let rowid_ceiling_reg = rowid_ceiling.map(|ceiling| ceiling.register(b));
         let probe_record_reg = b.alloc_reg();
         b.emit_op(
             Opcode::MakeRecord,
@@ -32809,9 +32899,7 @@ fn codegen_select_aggregate(
             0,
         );
         b.emit_jump_to_label(
-            if rowid_floor.is_some()
-                && rowid_bounds.is_some_and(|bounds| !bounds.lower_inclusive)
-            {
+            if rowid_floor.is_some_and(|floor| !floor.inclusive) {
                 Opcode::SeekGT
             } else {
                 Opcode::SeekGE
@@ -32852,7 +32940,7 @@ fn codegen_select_aggregate(
         // passes the ceiling no later entry can satisfy the WHERE.
         if let Some(ceiling_reg) = rowid_ceiling_reg {
             b.emit_jump_to_label(
-                if rowid_bounds.is_some_and(|bounds| bounds.upper_inclusive) {
+                if rowid_ceiling.is_some_and(|ceiling| ceiling.inclusive) {
                     Opcode::Gt
                 } else {
                     Opcode::Ge
@@ -32984,6 +33072,66 @@ fn codegen_select_aggregate(
             );
             b.resolve_label(skip_label);
         }
+        skip_scan = true;
+    } else if let Some(target) = &rowid_const_in_seek {
+        // The same walk over members known only at bind time: they go through a sorted, distinct
+        // probe set first, as in the row SELECT (`codegen_select_rowid_in_const_scan`).
+        let probe_cursor = 2_i32;
+        b.emit_op(
+            Opcode::OpenRead,
+            cursor,
+            table.root_page,
+            0,
+            P4::Table(table.name.clone()),
+            0,
+        );
+        emit_rowid_const_list_probe_set(
+            b,
+            probe_cursor,
+            &target.values,
+            where_placeholder_base + target.anon_offset,
+        );
+        b.set_next_anon_placeholder(
+            where_placeholder_base + where_clause.map_or(0, count_anon_placeholders),
+        );
+        let rowid_reg = b.alloc_reg();
+        b.emit_jump_to_label(Opcode::Rewind, probe_cursor, 0, finalize_label, P4::None, 0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let loop_top = b.current_addr() as i32;
+        b.emit_op(Opcode::Column, probe_cursor, 0, rowid_reg, P4::None, 0);
+        let next_value = b.emit_label();
+        b.emit_jump_to_label(
+            Opcode::SeekRowid,
+            cursor,
+            rowid_reg,
+            next_value,
+            P4::None,
+            0,
+        );
+        if target.has_residual && let Some(where_expr) = where_clause {
+            b.set_next_anon_placeholder(where_placeholder_base);
+            emit_where_filter(
+                b,
+                where_expr,
+                cursor,
+                table,
+                table_alias,
+                schema,
+                next_value,
+            );
+        }
+        emit_aggregate_accumulate_body(
+            b,
+            cursor,
+            table,
+            table_alias,
+            schema,
+            &agg_columns,
+            accum_base,
+            bare_capture,
+        );
+        b.resolve_label(next_value);
+        b.emit_op(Opcode::Next, probe_cursor, loop_top, 0, P4::None, 0);
         skip_scan = true;
     } else if let Some(rowid_rhs) = rowid_eq_residual_seek {
         // bd-agg-rowid-eq-residual: seek the single `rowid = <int>` row and re-apply the residual; a
@@ -40098,33 +40246,12 @@ pub fn codegen_update(
     } else {
         None
     };
-    // bd-update-rowid-range: `UPDATE ... WHERE <rowid> <range>` collects the [lower, upper] slice with a
-    // bounded seek+walk instead of full-scanning. Bare range, integer-literal bounds only (so Pass 1 emits
-    // no anon placeholders — the SET placeholders are numbered in Pass 2 as before).
-    let rowid_range = if rowid_target.is_none()
-        && rowid_in_list.is_none()
-        && rowid_in_const_list.is_none()
-    {
-        extract_rowid_range_target(
-            rowid_where,
-            Some(table),
-            stmt.table.alias.as_deref(),
-        )
-        .filter(|range| {
-            range.lower.is_some()
-                && rowid_range_fast_path_is_safe(*range)
-                && rowid_range_bounds_are_int_literals(range)
-        })
-    } else {
-        None
-    };
     // bd-update-rowid-eq-residual: `UPDATE ... WHERE <rowid> = <const> AND <residual>` seeks the single
     // target row and applies the residual — the common optimistic-lock shape (`WHERE id = ? AND version =
     // ?`), routed through the two-pass collect so the RowSet path (and its Halloween safety) is reused.
     let rowid_eq_residual = if rowid_target.is_none()
         && rowid_in_list.is_none()
         && rowid_in_const_list.is_none()
-        && rowid_range.is_none()
     {
         extract_rowid_eq_residual_target(
             rowid_where,
@@ -40134,22 +40261,29 @@ pub fn codegen_update(
     } else {
         None
     };
-    // bd-update-index-eq(-residual): `UPDATE ... WHERE <single-col-int-indexed> = <int> [AND <residual>]`
-    // seeks the index for the candidate rowids (fresh read cursor), applies the residual per candidate,
-    // instead of full-scanning. After all rowid cases decline.
+    let names_rowids = rowid_target.is_some()
+        || rowid_in_list.is_some()
+        || rowid_in_const_list.is_some()
+        || rowid_eq_residual.is_some();
+    // bd-update-rowid-range: rowid bounds, alone or beside other terms, start and stop the scan.
+    let rowid_range = if names_rowids {
+        None
+    } else {
+        dml_rowid_range(rowid_where, table, stmt.table.alias.as_deref())
+    };
     // TEMP tables back their DML-maintained indexes in `MemDatabase` (which
     // supports point probes/writes, not ordered index-range scans), so never
     // plan an index-seek scan on a MemTable root.
-    let index_eq = if !b.writes_mem_table(table.root_page)
-        && rowid_target.is_none()
-        && rowid_in_list.is_none()
-        && rowid_in_const_list.is_none()
-        && rowid_range.is_none()
-        && rowid_eq_residual.is_none()
-    {
-        dml_index_target(&stmt.table, stmt.where_clause.as_ref(), table)?
-    } else {
+    let index_seek = if names_rowids || b.writes_mem_table(table.root_page) {
         None
+    } else {
+        dml_index_target(
+            &stmt.table,
+            stmt.where_clause.as_ref(),
+            table,
+            schema,
+            rowid_range.map(|(range, _)| range),
+        )?
     };
 
     let set_placeholder_count: u32 = stmt
@@ -40163,17 +40297,30 @@ pub fn codegen_update(
         .as_ref()
         .map_or(0, count_anon_placeholders);
 
-    // A full-table scan rewrites each matching row while it stands on it (as
+    // A table scan rewrites each matching row while it stands on it (as
     // stock's ONEPASS_MULTI does) when the second pass could not answer
     // differently; see `update_scan_can_run_in_one_pass`.
-    let scan_updates_in_one_pass = rowid_target.is_none()
-        && rowid_in_list.is_none()
-        && rowid_in_const_list.is_none()
-        && rowid_range.is_none()
-        && rowid_eq_residual.is_none()
-        && index_eq.is_none()
+    let scan_updates_in_one_pass = !names_rowids
+        && index_seek.is_none()
         && update_scan_can_run_in_one_pass(stmt, table, &assignment_targets, ctx);
     let mut one_pass_scan = None;
+    let scan = ScanCtx {
+        cursor: table_cursor,
+        table,
+        table_alias: stmt.table.alias.as_deref(),
+        schema: Some(schema),
+        register_base: None,
+        secondaries: &[],
+    };
+    // The filter of a scan, which the bounds of a rowid range that is the
+    // whole WHERE enforce.
+    let scan_filter = stmt
+        .where_clause
+        .as_ref()
+        .filter(|_| !matches!(rowid_range, Some((_, false))));
+    // The filter of the rows an index seek reaches, when pass 2 tests it: it
+    // seeks each of them anyway, and in rowid order.
+    let mut pass_two_filter = None;
 
     let matched_rowid_reg;
     let apply_done_label = b.emit_label();
@@ -40211,24 +40358,16 @@ pub fn codegen_update(
         let scan_done_label = b.emit_label();
         let scan_skip_label = b.emit_label();
         // bd-w4pr1.13.22: a constant-false term rewrites no row.
-        let per_row_where =
-            emit_loop_invariant_where_terms(b, stmt.where_clause.as_ref(), scan_done_label);
-        b.emit_jump_to_label(
-            Opcode::Rewind,
-            table_cursor,
-            0,
-            scan_done_label,
-            P4::None,
-            0,
-        );
-        let scan = ScanCtx {
-            cursor: table_cursor,
+        let per_row_where = emit_loop_invariant_where_terms(b, scan_filter, scan_done_label);
+        let stop = emit_dml_scan_start(
+            b,
             table,
-            table_alias: stmt.table.alias.as_deref(),
-            schema: Some(schema),
-            register_base: None,
-            secondaries: &[],
-        };
+            stmt.table.alias.as_deref(),
+            schema,
+            table_cursor,
+            rowid_range.map(|(range, _)| range),
+            scan_done_label,
+        );
         let (hoisted_comparisons, per_row_where) = emit_hoisted_where_comparisons_after_rewind(
             b,
             per_row_where.as_deref(),
@@ -40237,6 +40376,7 @@ pub fn codegen_update(
         );
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let scan_body = b.current_addr() as i32;
+        emit_dml_scan_stop(b, stop, table_cursor, scan_done_label);
         emit_hoisted_where_comparison_checks(b, &hoisted_comparisons, &scan, scan_skip_label);
         if let Some(where_expr) = per_row_where.as_deref() {
             b.set_next_anon_placeholder(set_placeholder_count + 1);
@@ -40358,18 +40498,6 @@ pub fn codegen_update(
             b.emit_op(Opcode::Next, probe_cursor, loop_top, 0, P4::None, 0);
             b.resolve_label(collect_loop_done);
             b.emit_op(Opcode::Close, probe_cursor, 0, 0, P4::None, 0);
-        } else if let Some(range) = rowid_range {
-            emit_rowid_range_rowset_collect(
-                b,
-                table,
-                stmt.table.alias.as_deref(),
-                schema,
-                table_cursor,
-                rowset_reg,
-                matched_rowid_reg,
-                collect_done_label,
-                range,
-            );
         } else if let Some(target_expr) = rowid_eq_residual {
             // Seek the single target row; a miss or a residual failure jumps to collect_done (no update).
             // The `rowid = <const>` probe and the re-applied residual both number from
@@ -40404,46 +40532,51 @@ pub fn codegen_update(
                 P4::None,
                 0,
             );
-        } else if let Some((idx_schema, targets, has_residual)) = index_eq {
-            // Fresh read cursor beyond the table + registered index-maintenance cursors. The probe and the
-            // residual (if any) number from set_placeholder_count + 1, after the SET placeholders (Pass 2).
+        } else if let Some(seek) = &index_seek {
+            // The WHERE's `?`s number after the SET placeholders (Pass 2).
+            let filter = stmt
+                .where_clause
+                .as_ref()
+                .filter(|_| seek.has_residual)
+                .map(|filter| DmlRowFilter {
+                    filter,
+                    placeholder_base: set_placeholder_count + 1,
+                });
+            // Pass 2 must not meet a row this statement moved to a rowid
+            // whose own row was collected and rejected, or let a subquery
+            // read the rows it changed.
+            let pass_one_filter;
+            (pass_one_filter, pass_two_filter) = if update_moves_rows(table, &assignment_targets, ctx)
+                || filter.is_some_and(|row| expr_contains_nested_subquery(row.filter))
+            {
+                (filter, None)
+            } else {
+                (None, filter)
+            };
+            // Fresh read cursors beyond the table + registered index-maintenance cursors.
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-            let idx_read_cursor = table_cursor + 1 + table.indexes.len() as i32;
-            emit_index_rowset_collect(
+            let read_cursor = table_cursor + 1 + table.indexes.len() as i32;
+            emit_dml_index_collect(
                 b,
-                idx_read_cursor,
-                idx_schema,
-                &targets,
+                seek,
+                &scan,
+                read_cursor,
                 rowset_reg,
                 matched_rowid_reg,
+                pass_one_filter,
+            );
+        } else {
+            // bd-w4pr1.13.22: a constant-false term collects no row.
+            let per_row_where = emit_loop_invariant_where_terms(b, scan_filter, collect_done_label);
+            let stop = emit_dml_scan_start(
+                b,
                 table,
                 stmt.table.alias.as_deref(),
                 schema,
                 table_cursor,
-                stmt.where_clause.as_ref(),
-                set_placeholder_count + 1,
-                has_residual,
-            );
-        } else {
-            // bd-w4pr1.13.22: a constant-false term collects no row.
-            let per_row_where =
-                emit_loop_invariant_where_terms(b, stmt.where_clause.as_ref(), collect_done_label);
-            b.emit_jump_to_label(
-                Opcode::Rewind,
-                table_cursor,
-                0,
+                rowid_range.map(|(range, _)| range),
                 collect_done_label,
-                P4::None,
-                0,
             );
-            let scan = ScanCtx {
-                cursor: table_cursor,
-                table,
-                table_alias: stmt.table.alias.as_deref(),
-                schema: Some(schema),
-                register_base: None,
-                secondaries: &[],
-            };
             let (hoisted_comparisons, per_row_where) = emit_hoisted_where_comparisons_after_rewind(
                 b,
                 per_row_where.as_deref(),
@@ -40452,6 +40585,7 @@ pub fn codegen_update(
             );
             #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
             let collect_body = b.current_addr() as i32;
+            emit_dml_scan_stop(b, stop, table_cursor, collect_done_label);
 
             let collect_skip_label = b.emit_label();
             emit_hoisted_where_comparison_checks(
@@ -40505,6 +40639,9 @@ pub fn codegen_update(
             P4::None,
             0,
         );
+        if let Some(filter) = pass_two_filter {
+            filter.emit(b, &scan, apply_seek_miss_label);
+        }
         (Some(apply_seek_miss_label), Some(apply_loop))
     };
 
@@ -40840,7 +40977,21 @@ pub fn codegen_update(
     Ok(())
 }
 
-/// Whether a full-table-scan UPDATE may rewrite each matching row while the
+/// Whether an UPDATE assigns the rowid, by itself or through its INTEGER
+/// PRIMARY KEY alias.
+fn update_moves_rows(
+    table: &TableSchema,
+    assignment_targets: &UpdateAssignmentTargets,
+    ctx: &CodegenContext,
+) -> bool {
+    assignment_targets.assigns_hidden_rowid
+        || ctx
+            .rowid_alias_col_idx
+            .or_else(|| table.columns.iter().position(|col| col.is_ipk))
+            .is_some_and(|idx| assignment_targets.columns.contains(&idx))
+}
+
+/// Whether a table-scan UPDATE may rewrite each matching row while the
 /// scan stands on it instead of collecting the rowids first.
 ///
 /// The two passes exist so that nothing the rewrite does is seen by the scan
@@ -40869,13 +41020,8 @@ fn update_scan_can_run_in_one_pass(
     let observes = |action: Option<&ConflictAction>| {
         matches!(action, Some(ConflictAction::Ignore | ConflictAction::Replace))
     };
-    let assigns_rowid_alias = ctx
-        .rowid_alias_col_idx
-        .or_else(|| table.columns.iter().position(|col| col.is_ipk))
-        .is_some_and(|idx| assignment_targets.columns.contains(&idx));
     stmt.returning.is_empty()
-        && !assignment_targets.assigns_hidden_rowid
-        && !assigns_rowid_alias
+        && !update_moves_rows(table, assignment_targets, ctx)
         && !observes(stmt.or_conflict.as_ref())
         && !table
             .columns
@@ -41962,253 +42108,377 @@ fn codegen_update_from(
 // DELETE codegen
 // ---------------------------------------------------------------------------
 
-/// True when every present bound of `range` is an integer literal — so a Pass-1 rowid-range collection
-/// emits the bounds as constants (no anonymous placeholders) and the seek+stop bounds are exact (no WHERE
-/// filter needed). bd-delete-rowid-range / bd-update-rowid-range.
-fn rowid_range_bounds_are_int_literals(range: &RowidRangeTarget<'_>) -> bool {
-    let is_int = |bound: Option<RowidRangeBound<'_>>| {
-        bound.is_none_or(|b| matches!(b.expr, Expr::Literal(Literal::Integer(_), _)))
-    };
-    is_int(range.lower) && is_int(range.upper)
+/// The rowid bounds a DELETE or UPDATE scan of `table` can start and stop at,
+/// and whether the WHERE holds other terms to test on each row.
+///
+/// The bounds are evaluated before any row is read, so a filter whose
+/// parameters are numbered by emission order keeps the plain scan.
+fn dml_rowid_range<'a>(
+    filter: Option<&'a Expr>,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+) -> Option<(RowidRangeTarget<'a>, bool)> {
+    if filter.is_some_and(expr_contains_non_numbered_placeholder) {
+        return None;
+    }
+    rowid_range_and_residual(filter, table, table_alias)
 }
 
-/// DELETE/UPDATE Pass-1 rowid-range collection: position at the lower bound (`SeekGE`/`SeekGT`, or
-/// `Rewind` when unbounded below), walk forward adding each rowid to the RowSet, and stop once past the
-/// upper bound (`Gt`/`Ge`). Mirrors the ascending walk of `codegen_select_rowid_range_scan` but collects
-/// rowids instead of emitting rows. Requires integer-literal bounds (`rowid_range_bounds_are_int_literals`),
-/// so it emits no anonymous placeholders and needs no WHERE filter (the bounds are exact). The caller
-/// resolves `collect_done_label` after this returns (the trailing `Next` falls through to it on
-/// exhaustion). bd-delete-rowid-range / bd-update-rowid-range.
-#[allow(clippy::too_many_arguments)]
-fn emit_rowid_range_rowset_collect(
+/// The upper rowid bound of a scan [`emit_dml_scan_start`] started.
+struct DmlScanStop {
+    bound_reg: i32,
+    past: Opcode,
+    comparison: ResolvedComparisonInfo,
+}
+
+/// Position a DELETE or UPDATE scan on its first row: the first rowid within
+/// `range`, or the first of the table. `done_label` is taken when there is
+/// none, and for a NULL bound, which no rowid satisfies.
+fn emit_dml_scan_start(
     b: &mut ProgramBuilder,
     table: &TableSchema,
     table_alias: Option<&str>,
     schema: &[TableSchema],
     table_cursor: i32,
-    rowset_reg: i32,
-    rowid_reg: i32,
-    collect_done_label: crate::Label,
-    range: RowidRangeTarget<'_>,
-) {
-    let lower_reg = range.lower.map(|bound| {
-        let r = b.alloc_reg();
-        emit_expr(b, bound.expr, r, None);
-        r
-    });
-    let upper_reg = range.upper.map(|bound| {
-        let r = b.alloc_reg();
-        emit_expr(b, bound.expr, r, None);
-        r
-    });
-    let upper_comparison = range
-        .upper
-        .map(|bound| resolved_rowid_range_comparison(table, table_alias, schema, bound));
-
-    let collect_start = b.current_addr();
-    if let Some(bound) = range.lower {
-        let seek_opcode = if bound.inclusive {
-            Opcode::SeekGE
-        } else {
-            Opcode::SeekGT
-        };
-        b.emit_jump_to_label(
-            seek_opcode,
-            table_cursor,
-            lower_reg.expect("lower bound register should exist"),
-            collect_done_label,
-            P4::None,
-            0,
-        );
-    } else {
-        b.emit_jump_to_label(
-            Opcode::Rewind,
-            table_cursor,
-            0,
-            collect_done_label,
-            P4::None,
-            0,
-        );
-    }
-
-    // Loop body (collect_start + 1): read the rowid, stop once past the upper bound, else add it.
-    b.emit_op(Opcode::Rowid, table_cursor, rowid_reg, 0, P4::None, 0);
-    if let Some(bound) = range.upper {
-        let stop_opcode = if bound.inclusive {
-            Opcode::Gt
-        } else {
-            Opcode::Ge
-        };
-        b.emit_jump_to_label(
-            stop_opcode,
-            upper_reg.expect("upper bound register should exist"),
-            rowid_reg,
-            collect_done_label,
-            upper_comparison
-                .as_ref()
-                .map_or(P4::None, |c| c.collation_p4.clone()),
-            upper_comparison.as_ref().map_or(0, |c| c.cmp_p5),
-        );
-    }
-    b.emit_op(Opcode::RowSetAdd, rowset_reg, rowid_reg, 0, P4::None, 0);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let collect_body = (collect_start + 1) as i32;
-    b.emit_op(Opcode::Next, table_cursor, collect_body, 0, P4::None, 0);
-}
-
-/// `(index, target)` for a DELETE/UPDATE `WHERE <col> = <value>` served by a single-column ASCENDING
-/// INTEGER-affinity ('D') index. The value is a literal OR a placeholder (`is_simple_constant`): the
-/// collect coerces the probe to the column's affinity (`Opcode::Affinity`, like the index-range path) so
-/// a runtime-typed bound seeks identically to the full-scan filter — the seek is then authoritative with
-/// no affinity fallback. Bare eq only (`extract_column_eq_target` needs a top-level `col = <expr>`). The
-/// rowid case is handled earlier and the IPK has no secondary index, so this never fires for it.
-/// bd-delete-index-eq / bd-update-index-eq.
-fn index_eq_seek_target<'a, 't>(
-    where_clause: Option<&'a Expr>,
-    table: &'t TableSchema,
-    table_alias: Option<&str>,
-) -> Option<(&'t IndexSchema, &'a Expr, char)> {
-    let (col_name, target_expr) = extract_column_eq_target(where_clause, table, table_alias)?;
-    if !is_simple_constant(target_expr) {
-        return None;
-    }
-    let col_idx = table.column_index(&col_name)?;
-    // INTEGER ('D'), NUMERIC ('C'), REAL ('E'), or BINARY-TEXT ('B') affinity: the collect coerces the
-    // probe to this affinity so a runtime-typed bound seeks like the affinity-applying full-scan filter.
-    let column = table.columns.get(col_idx)?;
-    let affinity = column.affinity;
-    if !matches!(affinity, 'D' | 'C' | 'E' | 'B') {
-        return None;
-    }
-    // The seek and its end test compare BINARY. That is this comparison only on a BINARY column, and
-    // finds its rows only in an index with BINARY keys (bd-ixcol). A numeric column can hold text too.
-    if column
-        .collation
-        .as_deref()
-        .is_some_and(|c| !c.eq_ignore_ascii_case("BINARY"))
-    {
-        return None;
-    }
-    let idx = table.indexes.iter().find(|idx| {
-        idx.supports_direct_column_lookup()
-            && idx.key_term_count() == 1
-            && !idx.key_term_descending(0)
-            && index_key_is_binary(idx, 0)
-            && idx
-                .columns
-                .first()
-                .is_some_and(|c| c.eq_ignore_ascii_case(&col_name))
-    })?;
-    Some((idx, target_expr, affinity))
-}
-
-/// `(index, target, affinity, has_residual)` — like [`index_eq_seek_target`] but also admits the eq as a
-/// CONJUNCT alongside other predicates the index seek cannot enforce: `<col> = <value> AND <residual>`.
-/// The caller applies the full WHERE per candidate (via the table row) before adding it.
-/// `has_residual == false` is the bare eq. bd-delete-index-eq-residual / bd-update-index-eq-residual.
-fn index_eq_residual_seek_target<'a, 't>(
-    where_clause: Option<&'a Expr>,
-    table: &'t TableSchema,
-    table_alias: Option<&str>,
-) -> Option<(&'t IndexSchema, &'a Expr, char, bool)> {
-    if let Some((idx, target, aff)) = index_eq_seek_target(where_clause, table, table_alias) {
-        return Some((idx, target, aff, false));
-    }
-    let where_expr = where_clause?;
-    let mut conjuncts = Vec::new();
-    collect_conjunctive_terms(where_expr, &mut conjuncts);
-    if conjuncts.len() < 2 {
-        return None;
-    }
-    for term in conjuncts {
-        if let Some((idx, target, aff)) = index_eq_seek_target(Some(term), table, table_alias) {
-            return Some((idx, target, aff, true));
+    range: Option<RowidRangeTarget<'_>>,
+    done_label: crate::Label,
+) -> Option<DmlScanStop> {
+    let range = range.unwrap_or_default();
+    let mut emit_bound = |bound: RowidRangeBound<'_>| {
+        let reg = b.alloc_reg();
+        emit_expr(b, bound.expr, reg, None);
+        if !matches!(bound.expr, Expr::Literal(Literal::Integer(_), _)) {
+            b.emit_jump_to_label(Opcode::IsNull, reg, 0, done_label, P4::None, 0);
         }
-    }
-    None
+        reg
+    };
+    let lower = range.lower.map(|bound| (bound.inclusive, emit_bound(bound)));
+    let stop = range.upper.map(|bound| DmlScanStop {
+        bound_reg: emit_bound(bound),
+        past: if bound.inclusive { Opcode::Gt } else { Opcode::Ge },
+        comparison: resolved_rowid_range_comparison(table, table_alias, schema, bound),
+    });
+    let (start, key_reg) = match lower {
+        Some((true, reg)) => (Opcode::SeekGE, reg),
+        Some((false, reg)) => (Opcode::SeekGT, reg),
+        None => (Opcode::Rewind, 0),
+    };
+    b.emit_jump_to_label(start, table_cursor, key_reg, done_label, P4::None, 0);
+    stop
 }
 
-/// An index seek for DELETE/UPDATE: the index, the probe value and affinity
-/// of each leading key column, and whether other WHERE terms remain.
-type IndexEqSeekTarget<'a, 't> = (&'t IndexSchema, Vec<(&'a Expr, char)>, bool);
+/// End a DELETE or UPDATE scan at the first row past its upper bound. Goes
+/// first in the body of the scan's loop.
+fn emit_dml_scan_stop(
+    b: &mut ProgramBuilder,
+    stop: Option<DmlScanStop>,
+    table_cursor: i32,
+    done_label: crate::Label,
+) {
+    let Some(stop) = stop else {
+        return;
+    };
+    let rowid_reg = b.alloc_reg();
+    b.emit_op(Opcode::Rowid, table_cursor, rowid_reg, 0, P4::None, 0);
+    b.emit_jump_to_label(
+        stop.past,
+        stop.bound_reg,
+        rowid_reg,
+        done_label,
+        stop.comparison.collation_p4,
+        stop.comparison.cmp_p5,
+    );
+}
 
-/// [`index_eq_residual_seek_target`], extended (GH#434) to an index whose
-/// every key column is pinned by an equality with a literal, a numbered
-/// parameter, or a constant expression over those (bd-aavtp), such as
-/// the autoindex of a composite PRIMARY KEY.
-///
-/// Only the full key qualifies: the probe `(v1, ..., vn, i64::MIN)` then
-/// compares its trailing field with the rowid. After a partial prefix it
-/// would compare with the next key column, where NULLs sort first. Key
-/// columns must compare BINARY in both the index and the column, as for
-/// the single-column seek.
-fn index_key_eq_residual_seek_target<'a, 't>(
-    where_clause: Option<&'a Expr>,
-    table: &'t TableSchema,
+/// How a DELETE or UPDATE reaches, through the indexes of its table, every row
+/// its filter can accept. Pass 1 collects their rowids in a RowSet before
+/// anything is written, so changing an indexed key cannot revisit a row or
+/// skip the next one, and a row that several walks reach counts once.
+struct DmlIndexSeek<'a, 't> {
+    walks: Vec<DmlIndexWalk<'a, 't>>,
+    /// Whether the walks also reach rows the filter rejects.
+    has_residual: bool,
+}
+
+/// One of the walks of a [`DmlIndexSeek`].
+enum DmlIndexWalk<'a, 't> {
+    /// Every entry of an `INDEXED BY` index that no term of the filter seeks.
+    All(&'t IndexSchema),
+    /// The entries whose leading keys equal `pins`, limited by `next_key` on
+    /// the key term after them.
+    Run {
+        index: &'t IndexSchema,
+        pins: Vec<&'a Expr>,
+        next_key: Option<DmlNextKey<'a>>,
+    },
+    /// One run per member of an IN list.
+    InList(Box<IndexConstInList<'t, 'a>>),
+    /// The row with this rowid (a term of an OR).
+    Rowid(&'a Expr),
+}
+
+/// What a [`DmlIndexWalk::Run`] admits on the key term after its pins.
+enum DmlNextKey<'a> {
+    Null,
+    Range(ColumnRangeTarget<'a>),
+}
+
+/// How well a [`DmlIndexSeek`] narrows the rows, compared in order: the points
+/// of its pinned and bounded key terms ([`EQUAL_KEY_POINTS`]), whether it
+/// needs no residual filter, and the fewest key terms. This is stock's order
+/// without `sqlite_stat1`: an equality beats any range, each further key term
+/// narrows more, a range with two ends beats one with a single end.
+type DmlSeekRank = (usize, bool, std::cmp::Reverse<usize>);
+
+const UNIQUE_KEY_POINTS: usize = 100;
+const EQUAL_KEY_POINTS: usize = 4;
+const IN_LIST_POINTS: usize = 3;
+/// `IS NULL`, `BETWEEN`, or a LIKE or GLOB prefix.
+const TWO_ENDED_RANGE_POINTS: usize = 2;
+const ONE_ENDED_RANGE_POINTS: usize = 1;
+
+const fn range_points(ends: usize) -> usize {
+    if ends > 1 {
+        TWO_ENDED_RANGE_POINTS
+    } else {
+        ONE_ENDED_RANGE_POINTS
+    }
+}
+
+/// The run of `index` that the AND terms `conjuncts` of `filter` select: its
+/// longest prefix of keys equal to constants, then `IS NULL`, a range, or a
+/// LIKE or GLOB prefix on the key term after it. `None` when they do not even
+/// limit the first key term. A LIKE or GLOB prefix is two runs, since it also
+/// matches BLOBs, which an index keeps after all text (bd-likeb).
+fn dml_index_run<'a, 't>(
+    index: &'t IndexSchema,
+    filter: &'a Expr,
+    conjuncts: &[&'a Expr],
+    table: &TableSchema,
     table_alias: Option<&str>,
-) -> Option<IndexEqSeekTarget<'a, 't>> {
-    // Index probes can emit a later WHERE term before earlier parameters
-    // (GH #541). Raw anonymous/named parameters need source-order emission;
-    // Connection compilation canonicalizes them to numbered slots first.
-    if where_clause.is_some_and(expr_contains_non_numbered_placeholder) {
+    schema: &[TableSchema],
+) -> Option<(DmlIndexSeek<'a, 't>, DmlSeekRank)> {
+    let (pins, mut enforced) =
+        extract_index_equality_prefix_with_consumed(index, table, table_alias, conjuncts);
+    let position = pins.len();
+    let next_column = index
+        .columns
+        .get(position)
+        .filter(|_| !index.key_term_descending(position));
+    let next_key = next_column.and_then(|column| {
+        let is_next_column = |operand: &Expr| {
+            column_name(operand, table, table_alias)
+                .is_some_and(|name| name.eq_ignore_ascii_case(column))
+        };
+        let is_seekable = |range: &ColumnRangeTarget<'_>| {
+            index_range_fast_path_is_safe(table, table_alias, schema, index, position, range)
+        };
+        if let Some(term) = conjuncts.iter().position(|term| {
+            matches!(term, Expr::IsNull { expr, not: false, .. } if is_next_column(expr))
+        }) {
+            enforced.push(term);
+            return Some(DmlNextKey::Null);
+        }
+        if let Some(range) =
+            extract_named_column_range(filter, table, table_alias, column).filter(is_seekable)
+        {
+            enforced.extend(conjuncts.iter().enumerate().filter_map(|(term, conjunct)| {
+                conjunct_is_range_bound_on_column(conjunct, column, table, table_alias)
+                    .then_some(term)
+            }));
+            return Some(DmlNextKey::Range(range));
+        }
+        // The filter tests the pattern itself on each row between its bounds.
+        conjuncts.iter().find_map(|conjunct| {
+            let Expr::Like {
+                expr,
+                pattern,
+                op,
+                not: false,
+                escape,
+                ..
+            } = conjunct
+            else {
+                return None;
+            };
+            let (name, lower, upper) = extract_like_glob_prefix_range(
+                expr,
+                pattern,
+                *op,
+                escape.as_deref(),
+                table,
+                table_alias,
+            )?;
+            let range = ColumnRangeTarget {
+                lower: Some(lower),
+                upper: Some(upper),
+                like_prefix: true,
+                like_retest: None,
+            };
+            (name.eq_ignore_ascii_case(column) && is_seekable(&range))
+                .then_some(DmlNextKey::Range(range))
+        })
+    });
+    if pins.is_empty() && next_key.is_none() {
         return None;
     }
-    if let Some((idx, target, aff, has_residual)) =
-        index_eq_residual_seek_target(where_clause, table, table_alias)
+    let next_key_points = match &next_key {
+        None => 0,
+        Some(DmlNextKey::Null) => TWO_ENDED_RANGE_POINTS,
+        Some(DmlNextKey::Range(range)) => {
+            range_points(usize::from(range.lower.is_some()) + usize::from(range.upper.is_some()))
+        }
+    };
+    let points = if index.is_unique && position == index.key_term_count() {
+        UNIQUE_KEY_POINTS
+    } else {
+        EQUAL_KEY_POINTS * position + next_key_points
+    };
+    let has_residual = conjuncts.iter().enumerate().any(|(term, conjunct)| {
+        !enforced.contains(&term)
+            && !where_conjunct_is_discharged_by_partial_index(conjunct, index, table, table_alias)
+    });
+    let mut walks = Vec::new();
+    if let Some(DmlNextKey::Range(ColumnRangeTarget {
+        lower: Some(lower),
+        upper: Some(upper),
+        like_prefix: true,
+        like_retest: None,
+    })) = &next_key
     {
-        return Some((idx, vec![(target, aff)], has_residual));
+        let blob_bound = |bound: &ColumnRangeBound<'_>| {
+            Some(ColumnRangeBound {
+                expr: ColumnRangeExpr::Owned(Box::new(bound.as_blob()?)),
+                inclusive: bound.inclusive,
+            })
+        };
+        walks.push(DmlIndexWalk::Run {
+            index,
+            pins: pins.clone(),
+            next_key: Some(DmlNextKey::Range(ColumnRangeTarget {
+                lower: Some(blob_bound(lower)?),
+                upper: Some(blob_bound(upper)?),
+                like_prefix: true,
+                like_retest: None,
+            })),
+        });
     }
-    let where_expr = where_clause?;
+    walks.push(DmlIndexWalk::Run {
+        index,
+        pins,
+        next_key,
+    });
+    let seek = DmlIndexSeek {
+        walks,
+        has_residual,
+    };
+    let rank = (points, !has_residual, std::cmp::Reverse(index.key_term_count()));
+    Some((seek, rank))
+}
+
+/// The walks that reach every row an OR accepts, as stock's MULTI-INDEX OR
+/// does: one per term, each of which must name rowids or seek an index. It
+/// ranks as its least selective term.
+fn dml_or_seek<'a, 't>(
+    disjunction: &'a Expr,
+    table: &'t TableSchema,
+    table_alias: Option<&str>,
+    schema: &[TableSchema],
+    required_index: Option<&str>,
+) -> Option<(DmlIndexSeek<'a, 't>, DmlSeekRank)> {
+    let mut terms = Vec::new();
+    collect_disjunctive_terms(disjunction, &mut terms);
+    if terms.len() < 2 {
+        return None;
+    }
+    let mut walks = Vec::new();
+    let mut has_residual = false;
+    let mut points = UNIQUE_KEY_POINTS;
+    for term in terms {
+        let rowid = extract_rowid_target_expr(Some(term), Some(table), table_alias)
+            .filter(|_| required_index.is_none());
+        if let Some(rowid) = rowid {
+            walks.push(DmlIndexWalk::Rowid(rowid));
+            continue;
+        }
+        let (seek, (term_points, ..)) =
+            dml_index_seek(term, table, table_alias, schema, required_index)?;
+        walks.extend(seek.walks);
+        has_residual |= seek.has_residual;
+        points = points.min(term_points);
+    }
+    let seek = DmlIndexSeek {
+        walks,
+        has_residual,
+    };
+    // Below a single walk of that kind, and below the IN list that
+    // `a = 1 OR a = 2` also is.
+    Some((seek, (points - 1, false, std::cmp::Reverse(usize::MAX))))
+}
+
+/// The best [`DmlIndexSeek`] for `filter`, through `required_index` if given.
+fn dml_index_seek<'a, 't>(
+    filter: &'a Expr,
+    table: &'t TableSchema,
+    table_alias: Option<&str>,
+    schema: &[TableSchema],
+    required_index: Option<&str>,
+) -> Option<(DmlIndexSeek<'a, 't>, DmlSeekRank)> {
     let mut conjuncts = Vec::new();
-    collect_conjunctive_terms(where_expr, &mut conjuncts);
-    // (column, probe value, index of the conjunct that supplied it)
-    let equalities: Vec<(String, &'a Expr, usize)> = conjuncts
-        .iter()
-        .copied()
-        .enumerate()
-        .filter_map(|(conjunct, term)| {
-            extract_column_eq_target(Some(term), table, table_alias)
-                .map(|(column, target)| (column, target, conjunct))
-        })
-        .filter(|(_, target, _)| is_rowid_range_constant(target))
-        .collect();
-    table
+    collect_conjunctive_terms(filter, &mut conjuncts);
+    let runs = table
         .indexes
         .iter()
-        .filter(|idx| idx.supports_direct_column_lookup() && idx.key_term_count() >= 2)
-        .find_map(|idx| {
-            let mut targets = Vec::with_capacity(idx.key_term_count());
-            let mut consumed = Vec::with_capacity(idx.key_term_count());
-            for (term, column_name) in idx.columns.iter().enumerate() {
-                if idx.key_term_descending(term) {
-                    return None;
-                }
-                let (_, target, conjunct) = equalities
-                    .iter()
-                    .find(|(name, _, _)| name.eq_ignore_ascii_case(column_name))?;
-                if !consumed.contains(conjunct) {
-                    consumed.push(*conjunct);
-                }
-                let column = table.columns.get(table.column_index(column_name)?)?;
-                let affinity = column.affinity;
-                if !matches!(affinity, 'D' | 'C' | 'E' | 'B') {
-                    return None;
-                }
-                let column_is_binary = column
-                    .collation
-                    .as_deref()
-                    .is_none_or(|c| c.eq_ignore_ascii_case("BINARY"));
-                if !(column_is_binary && index_key_is_binary(idx, term)) {
-                    return None;
-                }
-                targets.push((*target, affinity));
-            }
-            // An index can repeat a column (`(a, a)`), so one conjunct may
-            // feed several key terms. The WHERE is fully enforced by the seek
-            // only when every conjunct fed a key term; otherwise the leftover
-            // terms (a gate, a contradictory `a = 2`) run as a residual.
-            Some((idx, targets, consumed.len() < conjuncts.len()))
+        .filter(|index| {
+            index_matches_required(index, required_index)
+                && index_supports_direct_lookup_for_conjuncts(index, &conjuncts, table, table_alias)
         })
+        .filter_map(|index| dml_index_run(index, filter, &conjuncts, table, table_alias, schema));
+    let in_list = index_const_in_list_residual_target(
+        Some(filter),
+        table,
+        table_alias,
+        schema,
+        required_index,
+    )
+    .map(|target| {
+        let pin_points: usize = target
+            .prefix
+            .iter()
+            .chain(&target.suffix)
+            .map(|pin| match pin {
+                KeyPin::Eq(..) => EQUAL_KEY_POINTS,
+                KeyPin::In(..) => IN_LIST_POINTS,
+            })
+            .sum();
+        let next_key_points = target.range.as_ref().map_or(0, |range| {
+            let ends = [&range.bounds.lower, &range.bounds.upper];
+            range_points(ends.into_iter().flatten().count())
+        });
+        let rank = (
+            pin_points + IN_LIST_POINTS + next_key_points,
+            !target.has_residual,
+            std::cmp::Reverse(target.index.key_term_count()),
+        );
+        let seek = DmlIndexSeek {
+            has_residual: target.has_residual,
+            walks: vec![DmlIndexWalk::InList(Box::new(target))],
+        };
+        (seek, rank)
+    });
+    let disjunctions = conjuncts.iter().filter_map(|conjunct| {
+        let (mut seek, rank) =
+            dml_or_seek(conjunct, table, table_alias, schema, required_index)?;
+        seek.has_residual |= conjuncts.len() > 1;
+        Some((seek, rank))
+    });
+    let mut best: Option<(DmlIndexSeek<'a, 't>, DmlSeekRank)> = None;
+    for candidate in runs.chain(in_list).chain(disjunctions) {
+        if best.as_ref().is_none_or(|(_, rank)| candidate.1 > *rank) {
+            best = Some(candidate);
+        }
+    }
+    best
 }
 
 /// A forced secondary index takes precedence even over a rowid equality.
@@ -42217,21 +42487,37 @@ fn dml_rowid_filter<'a>(target: &QualifiedTableRef, filter: Option<&'a Expr>) ->
     filter.filter(|_| !matches!(target.index_hint, Some(fsqlite_ast::IndexHint::IndexedBy(_))))
 }
 
-/// Reuse an equality seek only if it reads the requested index. Otherwise
-/// an empty key means walk the index and evaluate WHERE at each table row.
-/// Collect the rowids before writing so changing an indexed key cannot
-/// revisit a row or skip the next one.
+/// The index walks for a DELETE or UPDATE, unless a scan is better: of the
+/// table, or of the rowids within `rowid_range`. An `INDEXED BY` index that no
+/// term seeks is walked whole.
 fn dml_index_target<'a, 't>(
     target: &QualifiedTableRef,
     filter: Option<&'a Expr>,
     table: &'t TableSchema,
-) -> Result<Option<IndexEqSeekTarget<'a, 't>>, CodegenError> {
-    if matches!(target.index_hint, Some(fsqlite_ast::IndexHint::NotIndexed)) {
-        return Ok(None);
-    }
-    let seek = index_key_eq_residual_seek_target(filter, table, target.alias.as_deref());
-    if let Some(fsqlite_ast::IndexHint::IndexedBy(name)) = &target.index_hint
-        && !seek.as_ref().is_some_and(|(idx, _, _)| idx.name.eq_ignore_ascii_case(name))
+    schema: &[TableSchema],
+    rowid_range: Option<RowidRangeTarget<'_>>,
+) -> Result<Option<DmlIndexSeek<'a, 't>>, CodegenError> {
+    let required_index = match &target.index_hint {
+        Some(fsqlite_ast::IndexHint::NotIndexed) => return Ok(None),
+        Some(fsqlite_ast::IndexHint::IndexedBy(name)) => Some(name.as_str()),
+        None => None,
+    };
+    // Index probes can emit a later WHERE term before earlier parameters
+    // (GH #541). Raw anonymous/named parameters need source-order emission;
+    // Connection compilation canonicalizes them to numbered slots first.
+    let seek = filter
+        .filter(|filter| !expr_contains_non_numbered_placeholder(filter))
+        .and_then(|filter| {
+            dml_index_seek(
+                filter,
+                table,
+                target.alias.as_deref(),
+                schema,
+                required_index,
+            )
+        });
+    if let Some(name) = required_index
+        && seek.is_none()
     {
         let index = find_index_named(table, name)
             .ok_or_else(|| CodegenError::SqlError(format!("no such index: {name}")))?;
@@ -42241,154 +42527,171 @@ fn dml_index_target<'a, 't>(
         if filter.is_none() && index.where_clause.is_some() {
             return Ok(None);
         }
-        return Ok(Some((index, Vec::new(), true)));
+        return Ok(Some(DmlIndexSeek {
+            walks: vec![DmlIndexWalk::All(index)],
+            has_residual: filter.is_some(),
+        }));
     }
-    Ok(seek)
+    // Rowids in order cost less per row than index entries, so a rowid range
+    // that narrows as much stays the plan.
+    let scan_points = rowid_range.map(|range| {
+        range_points(usize::from(range.lower.is_some()) + usize::from(range.upper.is_some()))
+    });
+    Ok(seek
+        .filter(|(_, (points, ..))| scan_points.is_none_or(|scan| *points > scan))
+        .map(|(seek, _)| seek))
 }
 
-/// DELETE/UPDATE Pass-1 collection for an explicit index walk or
-/// `WHERE <single-col-ASC-integer-indexed> = <value> [AND
-/// <residual>]`: open a FRESH read cursor on the index (distinct from the table cursor and the registered
-/// index-maintenance cursors, so Pass 2 is unaffected), seek `(val, i64::MIN)`, walk the equal-value run
-/// adding each rowid to the RowSet, then close the cursor. The probe is coerced to the column's 'D'
-/// affinity (`Opcode::Affinity`) when it is not already a numeric literal — so a runtime-typed placeholder
-/// bound seeks identically to the full-scan filter and the seek is authoritative (no affinity fallback).
-/// When `residual_filter` is true, each candidate is positioned on the table cursor and the full WHERE is
-/// applied before `RowSetAdd` (no covering decision in a DML collect — the row is always read). Control
-/// falls through to `collect_done` (resolved by the caller). bd-delete-index-eq(-residual) /
-/// bd-update-index-eq(-residual).
-#[allow(clippy::too_many_arguments)]
-fn emit_index_rowset_collect(
+/// The filter of a DELETE or UPDATE as it is tested on one row under the table
+/// cursor.
+#[derive(Clone, Copy)]
+struct DmlRowFilter<'e> {
+    filter: &'e Expr,
+    /// The number of the filter's first anonymous `?`.
+    placeholder_base: u32,
+}
+
+impl DmlRowFilter<'_> {
+    fn emit(self, b: &mut ProgramBuilder, scan: &ScanCtx<'_>, skip_label: crate::Label) {
+        b.set_next_anon_placeholder(self.placeholder_base);
+        emit_where_filter_with_ctx(b, self.filter, scan, skip_label);
+    }
+}
+
+/// Pass 1 of a DELETE or UPDATE through `seek`: add the rowids its walks reach
+/// to the RowSet, or with `filter` only those of the rows it accepts, each read
+/// through the table cursor. The indexes are read through `read_cursor` (and
+/// an IN list's probes through the one after it), apart from the cursors that
+/// maintain them in pass 2.
+fn emit_dml_index_collect(
     b: &mut ProgramBuilder,
-    idx_read_cursor: i32,
-    idx_schema: &IndexSchema,
-    // One probe value per leading key column, with that column's affinity ('D' integer / 'C' numeric /
-    // 'E' real / 'B' binary-text) — coerced onto a runtime-typed probe so it seeks like the
-    // affinity-applying comparison would. More than one entry covers the index's full key (GH#434).
-    targets: &[(&Expr, char)],
+    seek: &DmlIndexSeek<'_, '_>,
+    scan: &ScanCtx<'_>,
+    read_cursor: i32,
     rowset_reg: i32,
     rowid_reg: i32,
-    table: &TableSchema,
-    table_alias: Option<&str>,
-    schema: &[TableSchema],
-    table_cursor: i32,
-    where_clause: Option<&Expr>,
-    // Reset target for the probe's / residual's anon placeholders (`current_anon_placeholder()` for
-    // DELETE, `set_placeholder_count + 1` for UPDATE). The probe `col = ?` and the re-applied residual
-    // both number from this base.
-    where_placeholder_base: u32,
-    residual_filter: bool,
+    filter: Option<DmlRowFilter<'_>>,
 ) {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let key_count = targets.len() as i32;
-    let probe_key_regs = b.alloc_regs(key_count + 1);
-    let min_rowid_reg = probe_key_regs + key_count;
-    // Emit the probe values, numbering an anon placeholder from the base, and coerce a runtime-typed bound
-    // to the column's affinity so the seek positions like the affinity-applying comparison would.
-    b.set_next_anon_placeholder(where_placeholder_base);
-    for (offset, (target_expr, affinity)) in (0..).zip(targets) {
-        emit_expr(b, target_expr, probe_key_regs + offset, None);
-        if !bound_matches_affinity(*affinity, target_expr) {
-            b.emit_op(
-                Opcode::Affinity,
-                probe_key_regs + offset,
-                1,
-                0,
-                P4::Affinity(index_key_affinity(*affinity).to_string()),
+    let table = scan.table;
+    // Add the rowid in `rowid_reg`, if the filter accepts its row.
+    let add_rowid = |b: &mut ProgramBuilder, skip_label: crate::Label| {
+        if let Some(filter) = filter {
+            b.emit_jump_to_label(
+                Opcode::SeekRowid,
+                scan.cursor,
+                rowid_reg,
+                skip_label,
+                P4::None,
                 0,
             );
+            filter.emit(b, scan, skip_label);
         }
-    }
-    let probe_record_reg = b.alloc_reg();
-    if !targets.is_empty() {
-        b.emit_op(Opcode::Int64, 0, min_rowid_reg, 0, P4::Int64(i64::MIN), 0);
+        b.emit_op(Opcode::RowSetAdd, rowset_reg, rowid_reg, 0, P4::None, 0);
+    };
+    let add_entry = |b: &mut ProgramBuilder, skip_label: crate::Label| {
+        b.emit_op(Opcode::IdxRowid, read_cursor, rowid_reg, 0, P4::None, 0);
+        add_rowid(b, skip_label);
+    };
+    let open_index = |b: &mut ProgramBuilder, index: &IndexSchema| {
         b.emit_op(
-            Opcode::MakeRecord,
-            probe_key_regs,
-            key_count + 1,
-            probe_record_reg,
-            P4::None,
+            Opcode::OpenRead,
+            read_cursor,
+            index.root_page,
+            0,
+            P4::Index(index.name.clone()),
             0,
         );
+    };
+    for walk in &seek.walks {
+        match walk {
+            DmlIndexWalk::Rowid(value) => {
+                // As for `WHERE rowid = <value>`: a key that is no integer names no row.
+                let next_walk = b.emit_label();
+                emit_expr(b, value, rowid_reg, None);
+                if !matches!(value, Expr::Literal(Literal::Integer(_), _)) {
+                    b.emit_jump_to_label(Opcode::MustBeInt, rowid_reg, 0, next_walk, P4::None, 0);
+                }
+                add_rowid(b, next_walk);
+                b.resolve_label(next_walk);
+                continue;
+            }
+            DmlIndexWalk::All(index) => {
+                open_index(b, index);
+                let walk_done = b.emit_label();
+                b.emit_jump_to_label(Opcode::Rewind, read_cursor, 0, walk_done, P4::None, 0);
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                let walk_top = b.current_addr() as i32;
+                let next_entry = b.emit_label();
+                add_entry(b, next_entry);
+                b.resolve_label(next_entry);
+                b.emit_op(Opcode::Next, read_cursor, walk_top, 0, P4::None, 0);
+                b.resolve_label(walk_done);
+            }
+            DmlIndexWalk::InList(target) => {
+                open_index(b, target.index);
+                emit_index_const_list_rows(b, read_cursor, read_cursor + 1, target, 1, add_entry);
+            }
+            DmlIndexWalk::Run {
+                index,
+                pins,
+                next_key,
+            } => {
+                open_index(b, index);
+                let prefix_len =
+                    i32::try_from(pins.len()).expect("an index has fewer than i32::MAX key terms");
+                let is_range = matches!(next_key, Some(DmlNextKey::Range(_)));
+                let keys = b.alloc_regs(prefix_len + i32::from(is_range));
+                // The comparison gives a value the key column's affinity.
+                let emit_key = |b: &mut ProgramBuilder, value: &Expr, position: usize, reg: i32| {
+                    emit_expr(b, value, reg, None);
+                    let affinity = index
+                        .columns
+                        .get(position)
+                        .and_then(|name| table.column_index(name))
+                        .and_then(|column| table.columns.get(column))
+                        .map_or('A', |column| index_key_affinity(column.affinity));
+                    if affinity != 'A' && !bound_matches_affinity(affinity, value) {
+                        b.emit_op(Opcode::Affinity, reg, 1, 0, P4::Affinity(affinity.to_string()), 0);
+                    }
+                };
+                for ((position, value), reg) in pins.iter().enumerate().zip(keys..) {
+                    emit_key(b, value, position, reg);
+                }
+                let next_key = next_key.as_ref().map(|next_key| match next_key {
+                    DmlNextKey::Null => NextKeyRegs::Null,
+                    DmlNextKey::Range(range) => NextKeyRegs::Range {
+                        lower_inclusive: range.lower.as_ref().map(|lower| {
+                            emit_key(b, lower.expr(), pins.len(), keys + prefix_len);
+                            lower.inclusive
+                        }),
+                        upper: range.upper.as_ref().map(|upper| {
+                            let reg = b.alloc_reg();
+                            emit_key(b, upper.expr(), pins.len(), reg);
+                            (reg, upper.inclusive)
+                        }),
+                    },
+                });
+                emit_index_prefix_rows(
+                    b,
+                    read_cursor,
+                    index,
+                    keys,
+                    prefix_len,
+                    next_key.as_ref(),
+                    add_entry,
+                );
+            }
+        }
+        b.emit_op(Opcode::Close, read_cursor, 0, 0, P4::None, 0);
     }
-    b.emit_op(
-        Opcode::OpenRead,
-        idx_read_cursor,
-        idx_schema.root_page,
-        0,
-        P4::Index(idx_schema.name.clone()),
-        0,
-    );
-    let close_label = b.emit_label();
-    if targets.is_empty() {
-        b.emit_jump_to_label(Opcode::Rewind, idx_read_cursor, 0, close_label, P4::None, 0);
-    } else {
-        b.emit_jump_to_label(
-            Opcode::SeekGE,
-            idx_read_cursor,
-            probe_record_reg,
-            close_label,
-            P4::None,
-            0,
-        );
-    }
-    let loop_top = b.current_addr();
-    let skip_label = b.emit_label();
-    // Stop at the first entry whose key differs from the probe in any column. Key columns after the
-    // first compare BINARY (enforced by index_key_eq_residual_seek_target).
-    let idx_key_reg = b.alloc_reg();
-    for offset in 0..key_count {
-        b.emit_op(Opcode::Column, idx_read_cursor, offset, idx_key_reg, P4::None, 0);
-        b.emit_jump_to_label(
-            Opcode::Ne,
-            probe_key_regs + offset,
-            idx_key_reg,
-            close_label,
-            if offset == 0 {
-                direct_lookup_index_comparison_p4(idx_schema)
-            } else {
-                P4::None
-            },
-            0x10,
-        );
-    }
-    b.emit_op(Opcode::IdxRowid, idx_read_cursor, rowid_reg, 0, P4::None, 0);
-    if residual_filter && let Some(where_expr) = where_clause {
-        // Position the table cursor on the candidate row and apply the full WHERE; a residual miss skips
-        // to the next index entry (skip_label = the Next).
-        b.emit_jump_to_label(
-            Opcode::SeekRowid,
-            table_cursor,
-            rowid_reg,
-            skip_label,
-            P4::None,
-            0,
-        );
-        b.set_next_anon_placeholder(where_placeholder_base);
-        emit_where_filter(
-            b,
-            where_expr,
-            table_cursor,
-            table,
-            table_alias,
-            schema,
-            skip_label,
-        );
-    }
-    b.emit_op(Opcode::RowSetAdd, rowset_reg, rowid_reg, 0, P4::None, 0);
-    b.resolve_label(skip_label);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    let loop_body = loop_top as i32;
-    b.emit_op(Opcode::Next, idx_read_cursor, loop_body, 0, P4::None, 0);
-    b.resolve_label(close_label);
-    b.emit_op(Opcode::Close, idx_read_cursor, 0, 0, P4::None, 0);
 }
 
 /// Generate VDBE bytecode for a DELETE statement.
 ///
-/// Uses a two-pass plan: collect exact matching rowids without mutating the table, then revisit those
-/// rowids to maintain indexes, emit `RETURNING`, and delete. Equality, literal-IN, and lower-bounded
-/// literal-range predicates use direct seeks; all other predicates use the general filtered table scan.
+/// A rowid equality and a table scan, bounded or not, delete each row where they stand on it unless
+/// something could observe that. Every other plan takes two passes: it collects rowids through rowid
+/// or index seeks without mutating the table, then revisits them to maintain indexes, emit
+/// `RETURNING`, and delete.
 pub fn codegen_delete(
     b: &mut ProgramBuilder,
     stmt: &DeleteStatement,
@@ -42472,7 +42775,11 @@ pub fn codegen_delete(
     let rowid_reg = b.alloc_reg();
     let collect_done_label = b.emit_label();
     let rowid_where = dml_rowid_filter(&stmt.table, stmt.where_clause.as_ref());
-    let rowid_target = extract_rowid_target_expr(rowid_where, Some(table), None);
+    let rowid_target = extract_rowid_target_expr(
+        rowid_where,
+        Some(table),
+        stmt.table.alias.as_deref(),
+    );
     // `WHERE rowid = <constant>` names at most one row, so it is deleted where
     // its seek lands, as stock does (ONEPASS_SINGLE): there is no second pass to
     // protect, since the constant is evaluated once before the seek. RETURNING
@@ -42509,33 +42816,11 @@ pub fn codegen_delete(
     } else {
         None
     };
-    // bd-delete-rowid-range: `DELETE ... WHERE <rowid> <range>` collects the [lower, upper] slice with a
-    // bounded seek+walk (SeekGE/SeekGT to the lower bound, stop past the upper) instead of full-scanning.
-    // Bare range only (no residual), integer-literal bounds only (so the walk emits no anon placeholders),
-    // and only after the eq / IN cases decline.
-    let rowid_range = if rowid_target.is_none()
-        && rowid_in_list.is_none()
-        && rowid_in_const_list.is_none()
-    {
-        extract_rowid_range_target(
-            rowid_where,
-            Some(table),
-            stmt.table.alias.as_deref(),
-        )
-        .filter(|range| {
-            range.lower.is_some()
-                && rowid_range_fast_path_is_safe(*range)
-                && rowid_range_bounds_are_int_literals(range)
-        })
-    } else {
-        None
-    };
     // bd-delete-rowid-eq-residual: `DELETE ... WHERE <rowid> = <const> AND <residual>` seeks the single
     // target row and applies the residual, instead of full-scanning — the common compare-and-delete shape.
     let rowid_eq_residual = if rowid_target.is_none()
         && rowid_in_list.is_none()
         && rowid_in_const_list.is_none()
-        && rowid_range.is_none()
     {
         extract_rowid_eq_residual_target(
             rowid_where,
@@ -42545,24 +42830,35 @@ pub fn codegen_delete(
     } else {
         None
     };
-    // bd-delete-index-eq(-residual): `DELETE ... WHERE <single-col-int-indexed> = <int> [AND <residual>]`
-    // seeks the index for the candidate rowids (fresh read cursor), applies the residual per candidate,
-    // instead of full-scanning. After all rowid cases decline.
+    let names_rowids = rowid_target.is_some()
+        || rowid_in_list.is_some()
+        || rowid_in_const_list.is_some()
+        || rowid_eq_residual.is_some();
+    // bd-delete-rowid-range: rowid bounds, alone or beside other terms, start and stop the scan.
+    let rowid_range = if names_rowids {
+        None
+    } else {
+        dml_rowid_range(rowid_where, table, stmt.table.alias.as_deref())
+    };
     // TEMP tables back their DML-maintained indexes in `MemDatabase` (which
     // supports point probes/writes, not ordered index-range scans), so never
     // plan an index-seek scan on a MemTable root.
-    let index_eq = if !b.writes_mem_table(table.root_page)
-        && rowid_target.is_none()
-        && rowid_in_list.is_none()
-        && rowid_in_const_list.is_none()
-        && rowid_range.is_none()
-        && rowid_eq_residual.is_none()
-    {
-        dml_index_target(&stmt.table, stmt.where_clause.as_ref(), table)?
-    } else {
+    let index_seek = if names_rowids || b.writes_mem_table(table.root_page) {
         None
+    } else {
+        dml_index_target(
+            &stmt.table,
+            stmt.where_clause.as_ref(),
+            table,
+            schema,
+            rowid_range.map(|(range, _)| range),
+        )?
     };
-    // A full-table scan deletes each matching row while it stands on it, as
+    let where_reads_a_table = stmt
+        .where_clause
+        .as_ref()
+        .is_some_and(expr_contains_nested_subquery);
+    // A table scan deletes each matching row while it stands on it, as
     // stock does (ONEPASS_MULTI), when nothing can observe the rows deleted
     // so far: the program runs no trigger and no foreign-key action (the
     // connection runs those around it), changes() moves only at statement
@@ -42570,17 +42866,21 @@ pub fn codegen_delete(
     // RETURNING stays on the two passes as in stock. The Delete leaves the
     // cursor on the next row and the Next after it does not move it. The
     // second pass cost a re-seek per deleted row (3,800 instructions).
-    let scan_deletes_in_one_pass = rowid_target.is_none()
-        && rowid_in_list.is_none()
-        && rowid_in_const_list.is_none()
-        && rowid_range.is_none()
-        && rowid_eq_residual.is_none()
-        && index_eq.is_none()
+    let scan_deletes_in_one_pass = !names_rowids
+        && index_seek.is_none()
         && stmt.returning.is_empty()
-        && !stmt
-            .where_clause
-            .as_ref()
-            .is_some_and(expr_contains_nested_subquery);
+        && !where_reads_a_table;
+    // The filter of the rows an index seek reaches, when pass 2 tests it: it
+    // seeks each of them anyway, and in rowid order.
+    let mut pass_two_filter = None;
+    let scan = ScanCtx {
+        cursor: table_cursor,
+        table,
+        table_alias: stmt.table.alias.as_deref(),
+        schema: Some(schema),
+        register_base: None,
+        secondaries: &[],
+    };
 
     if let Some(target_expr) = rowid_target {
         emit_expr(b, target_expr, rowid_reg, None);
@@ -42713,18 +43013,6 @@ pub fn codegen_delete(
                     .as_ref()
                     .map_or(0, count_anon_placeholders),
         );
-    } else if let Some(range) = rowid_range {
-        emit_rowid_range_rowset_collect(
-            b,
-            table,
-            stmt.table.alias.as_deref(),
-            schema,
-            table_cursor,
-            rowset_reg,
-            rowid_reg,
-            collect_done_label,
-            range,
-        );
     } else if let Some(target_expr) = rowid_eq_residual {
         // Seek the single target row; a miss or a residual failure jumps to collect_done (nothing to
         // delete). The placeholder base is reset before the re-applied WHERE so a `?` in the residual
@@ -42752,46 +43040,48 @@ pub fn codegen_delete(
             );
         }
         b.emit_op(Opcode::RowSetAdd, rowset_reg, rowid_reg, 0, P4::None, 0);
-    } else if let Some((idx_schema, targets, has_residual)) = index_eq {
-        // Fresh read cursor beyond the table + registered index-maintenance cursors.
+    } else if let Some(seek) = &index_seek {
+        let filter = stmt
+            .where_clause
+            .as_ref()
+            .filter(|_| seek.has_residual)
+            .map(|filter| DmlRowFilter {
+                filter,
+                placeholder_base: b.current_anon_placeholder(),
+            });
+        let pass_one_filter;
+        (pass_one_filter, pass_two_filter) = if where_reads_a_table {
+            (filter, None)
+        } else {
+            (None, filter)
+        };
+        // Fresh read cursors beyond the table + registered index-maintenance cursors.
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let idx_read_cursor = table_cursor + 1 + table.indexes.len() as i32;
-        let where_base = b.current_anon_placeholder();
-        emit_index_rowset_collect(
+        let read_cursor = table_cursor + 1 + table.indexes.len() as i32;
+        emit_dml_index_collect(
             b,
-            idx_read_cursor,
-            idx_schema,
-            &targets,
+            seek,
+            &scan,
+            read_cursor,
             rowset_reg,
             rowid_reg,
+            pass_one_filter,
+        );
+    } else {
+        // The bounds of a range that is the whole WHERE enforce it.
+        let (rowid_range, has_residual) = rowid_range.unzip();
+        let filter = stmt.where_clause.as_ref().filter(|_| has_residual != Some(false));
+        // bd-w4pr1.13.22: a constant-false term deletes no row.
+        let per_row_where = emit_loop_invariant_where_terms(b, filter, collect_done_label);
+        let stop = emit_dml_scan_start(
+            b,
             table,
             stmt.table.alias.as_deref(),
             schema,
             table_cursor,
-            stmt.where_clause.as_ref(),
-            where_base,
-            has_residual,
-        );
-    } else {
-        // bd-w4pr1.13.22: a constant-false term deletes no row.
-        let per_row_where =
-            emit_loop_invariant_where_terms(b, stmt.where_clause.as_ref(), collect_done_label);
-        b.emit_jump_to_label(
-            Opcode::Rewind,
-            table_cursor,
-            0,
+            rowid_range,
             collect_done_label,
-            P4::None,
-            0,
         );
-        let scan = ScanCtx {
-            cursor: table_cursor,
-            table,
-            table_alias: stmt.table.alias.as_deref(),
-            schema: Some(schema),
-            register_base: None,
-            secondaries: &[],
-        };
         let (hoisted_comparisons, per_row_where) = emit_hoisted_where_comparisons_after_rewind(
             b,
             per_row_where.as_deref(),
@@ -42800,6 +43090,7 @@ pub fn codegen_delete(
         );
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         let collect_body = b.current_addr() as i32;
+        emit_dml_scan_stop(b, stop, table_cursor, collect_done_label);
 
         let collect_skip_label = b.emit_label();
         emit_hoisted_where_comparison_checks(
@@ -42837,7 +43128,7 @@ pub fn codegen_delete(
     b.resolve_label(collect_done_label);
 
     if !scan_deletes_in_one_pass && !rowid_deletes_in_one_pass {
-        emit_delete_collected_rowids(b, stmt, table, schema, table_cursor, rowset_reg, rowid_reg)?;
+        emit_delete_collected_rowids(b, stmt, &scan, schema, rowset_reg, rowid_reg, pass_two_filter)?;
     }
 
     // Close table cursor.
@@ -42891,16 +43182,17 @@ fn codegen_delete_truncate(b: &mut ProgramBuilder, table: &TableSchema) {
 
 /// Pass 2 of a two-pass DELETE: read each rowid pass 1 collected in
 /// `rowset_reg`, seek it, emit its RETURNING row, and delete it with its
-/// index entries.
+/// index entries, passing over a row that `filter` rejects.
 fn emit_delete_collected_rowids(
     b: &mut ProgramBuilder,
     stmt: &DeleteStatement,
-    table: &TableSchema,
+    scan: &ScanCtx<'_>,
     schema: &[TableSchema],
-    table_cursor: i32,
     rowset_reg: i32,
     rowid_reg: i32,
+    filter: Option<DmlRowFilter<'_>>,
 ) -> Result<(), CodegenError> {
+    let (table, table_cursor) = (scan.table, scan.cursor);
     let delete_done_label = b.emit_label();
     let delete_loop = b.current_addr();
     b.emit_jump_to_label(
@@ -42922,6 +43214,9 @@ fn emit_delete_collected_rowids(
         P4::None,
         0,
     );
+    if let Some(filter) = filter {
+        filter.emit(b, scan, seek_miss_label);
+    }
 
     // RETURNING clause: read columns before deletion (row is still present).
     if !stmt.returning.is_empty() {
@@ -52854,12 +53149,13 @@ fn extract_rowid_range_target<'a>(
 
 /// Returns `(range, has_residual)`. `has_residual == false` is the plain rowid-range case (whole WHERE
 /// is a rowid range). `has_residual == true` additionally allows a rowid range that coexists with OTHER
-/// (placeholder-free) predicates the seek cannot enforce: the rowid range visits a SUPERSET of the
-/// matching rows and the caller re-applies the whole WHERE as a residual filter per row. Aggregates are
+/// predicates the seek cannot enforce: the rowid range visits a SUPERSET of the matching rows and the
+/// caller re-applies the whole WHERE as a residual filter per row, having numbered its parameters or
+/// emitted none in the bounds. Aggregates are
 /// order-independent, so visiting a superset and filtering is byte-exact. Both cases require the range
 /// to pass `rowid_range_fast_path_is_safe`. In the residual case several bounds on one side are
 /// allowed: the seek uses one (`merge_residual_rowid_range_bound`), the filter enforces all.
-fn extract_rowid_range_residual_target<'a>(
+fn rowid_range_and_residual<'a>(
     where_clause: Option<&'a Expr>,
     table: &TableSchema,
     table_alias: Option<&str>,
@@ -52917,17 +53213,26 @@ fn extract_rowid_range_residual_target<'a>(
     if target.lower.is_none() && target.upper.is_none() {
         return None;
     }
-    // The seek probe emits the bound values, so require integer-LITERAL bounds: then it emits no
-    // anonymous placeholders and a `?` can appear only in the residual, where the filter numbers it
-    // identically to the scan path (bd-agg-param-residual). A placeholder bound (`id > ?`) declines.
-    let literal_bound = |b: &Option<RowidRangeBound<'a>>| {
-        b.as_ref()
-            .is_none_or(|bound| matches!(bound.expr, Expr::Literal(Literal::Integer(_), _)))
-    };
-    if !literal_bound(&target.lower) || !literal_bound(&target.upper) {
-        return None;
-    }
     rowid_range_fast_path_is_safe(target).then_some((target, true))
+}
+
+/// [`rowid_range_and_residual`] for a SELECT. Its walk evaluates the bounds before the filter reads
+/// the WHERE, so beside other predicates a bound that is not an integer literal needs every
+/// parameter of the WHERE to be numbered (`?NNN`, the spelling the connection gives each one).
+/// Integer-literal bounds emit no parameter, and the filter then numbers an anonymous `?` of the
+/// residual as the scan path does (bd-agg-param-residual).
+fn extract_rowid_range_residual_target<'a>(
+    where_clause: Option<&'a Expr>,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+) -> Option<(RowidRangeTarget<'a>, bool)> {
+    let (target, has_residual) = rowid_range_and_residual(where_clause, table, table_alias)?;
+    let is_literal =
+        |bound: RowidRangeBound<'_>| matches!(bound.expr, Expr::Literal(Literal::Integer(_), _));
+    (!has_residual
+        || [target.lower, target.upper].into_iter().flatten().all(is_literal)
+        || !where_clause.is_some_and(expr_contains_non_numbered_placeholder))
+    .then_some((target, has_residual))
 }
 
 fn collect_rowid_range_bounds<'a>(
@@ -53077,8 +53382,8 @@ fn extract_rowid_range_bound<'a>(
 /// `assign_rowid_range_bound` for the residual walk, which re-applies the whole WHERE to every
 /// row it visits: a second bound for a slot (`rowid > 100 AND id > 0`) is enforced by that
 /// filter, so it does not decline the walk. The seek takes an integer-literal bound over any
-/// other, since the walk requires literal bounds, and of two literals the one admitting fewer
-/// rows (bd-qdve2).
+/// other, since a SELECT's walk requires literal bounds, and of two literals the one admitting
+/// fewer rows (bd-qdve2).
 fn merge_residual_rowid_range_bound<'a>(
     target: &mut RowidRangeTarget<'a>,
     slot: RowidRangeSlot,
@@ -59911,12 +60216,13 @@ fn emit_scalar_subquery_ordered(
     b.emit_op(Opcode::Close, sorter_cursor, 0, 0, P4::None, 0);
 }
 
-/// Integer-literal rowid bounds among the WHERE's AND terms, for
+/// Constant rowid bounds among the WHERE's AND terms, for
 /// `emit_scalar_subquery_rows` to seek (bd-rl7ak).
 ///
-/// Only integer literals: a seek compares rowids as integers, which agrees
-/// with SQL `<`/`>` for them. The walk re-applies the whole WHERE, so the
-/// other terms (and any other bound on the same side) still filter.
+/// The walk evaluates them before it re-applies the whole WHERE, which keeps
+/// the other terms (and any other bound on the same side) filtering. So a
+/// bound that is not an integer literal needs every parameter of the WHERE to
+/// be numbered, even when the WHERE is only the range.
 fn scalar_subquery_rowid_range<'a>(
     where_clause: Option<&'a Expr>,
     table: &TableSchema,
@@ -59926,11 +60232,12 @@ fn scalar_subquery_rowid_range<'a>(
         return None;
     }
     let (range, _) = extract_rowid_range_residual_target(where_clause, table, table_alias)?;
-    [range.lower, range.upper]
+    ([range.lower, range.upper]
         .into_iter()
         .flatten()
         .all(|bound| matches!(bound.expr, Expr::Literal(Literal::Integer(_), _)))
-        .then_some(range)
+        || !where_clause.is_some_and(expr_contains_non_numbered_placeholder))
+    .then_some(range)
 }
 
 /// Walk the rows of a compiled scalar subquery's table that its WHERE
@@ -59941,7 +60248,7 @@ fn scalar_subquery_rowid_range<'a>(
 /// - a rowid equality seeks its one row;
 /// - an equality on a single-column index walks the equal keys, which the
 ///   index keeps in rowid order (GH#432);
-/// - integer-literal rowid bounds seek the low end and stop past the high end;
+/// - constant rowid bounds seek the low end and stop past the high end;
 /// - bounds on the column of a single-column index walk that slice of it;
 /// - equalities on the leading columns of a multi-column index, then bounds
 ///   on its next column, walk that slice of it. It goes ahead of the
@@ -60170,6 +60477,9 @@ fn emit_scalar_subquery_rows(
             bound.map(|bound| {
                 let reg = b.alloc_reg();
                 emit_expr(b, bound.expr, reg, None);
+                if !matches!(bound.expr, Expr::Literal(Literal::Integer(_), _)) {
+                    b.emit_jump_to_label(Opcode::IsNull, reg, 0, done_label, P4::None, 0);
+                }
                 (bound, reg)
             })
         });
@@ -66800,7 +67110,7 @@ mod tests {
     }
 
     #[test]
-    fn test_codegen_select_ipk_range_with_non_numeric_text_literal_falls_back() {
+    fn test_codegen_select_ipk_range_with_non_numeric_text_literal_seeks() {
         let stmt = simple_select(
             &["a"],
             "t",
@@ -66818,19 +67128,20 @@ mod tests {
         let prog = b.finish().unwrap();
         let ops = prog.ops();
 
+        // The seek itself finds that no rowid lies above a text
+        // (`table_seek_target`).
         assert!(
-            ops.iter().any(|op| op.opcode == Opcode::Rewind),
-            "non-numeric text rowid/IPK bounds must stay on the generic scan path"
+            ops.iter().any(|op| op.opcode == Opcode::SeekGT),
+            "a text rowid/IPK bound must position the cursor"
         );
         assert!(
-            !ops.iter()
-                .any(|op| matches!(op.opcode, Opcode::SeekGE | Opcode::SeekGT)),
-            "non-numeric text rowid/IPK bounds must not use the bounded seek fast path"
+            !ops.iter().any(|op| op.opcode == Opcode::Rewind),
+            "a text rowid/IPK bound must not read the table from its start"
         );
     }
 
     #[test]
-    fn test_codegen_select_ipk_range_with_quoted_numeric_bounds_falls_back() {
+    fn test_codegen_select_ipk_range_with_quoted_numeric_bounds_seeks() {
         let stmt = simple_select(
             &["a"],
             "t",
@@ -66857,13 +67168,21 @@ mod tests {
         let ops = prog.ops();
 
         assert!(
-            ops.iter().any(|op| op.opcode == Opcode::Rewind),
-            "quoted numeric rowid/IPK bounds must fall back until affinity-aware seeks exist"
+            ops.iter().any(|op| op.opcode == Opcode::SeekGE),
+            "a quoted number must position the cursor on the lower rowid/IPK bound"
         );
         assert!(
-            !ops.iter()
-                .any(|op| matches!(op.opcode, Opcode::SeekGE | Opcode::SeekGT)),
-            "quoted numeric rowid/IPK bounds must not use the bounded seek fast path"
+            !ops.iter().any(|op| op.opcode == Opcode::Rewind),
+            "quoted rowid/IPK bounds must not read the table from its start"
+        );
+        let stop = ops
+            .iter()
+            .find(|op| op.opcode == Opcode::Ge)
+            .expect("the upper bound must end the walk");
+        assert_eq!(
+            stop.p5 & 0x7f,
+            u16::from(b'C'),
+            "the stop test must compare a quoted number as a number"
         );
     }
 
@@ -77942,7 +78261,12 @@ mod tests {
         let ops = prog.ops();
         let count = |opcode| ops.iter().filter(|op| op.opcode == opcode).count();
 
-        assert_eq!(count(Opcode::Rewind), 1, "only the driver is scanned");
+        assert_eq!(count(Opcode::Rewind), 0, "no table is read from its start");
+        assert_eq!(
+            count(Opcode::SeekGT),
+            1,
+            "only the driver is walked, from its bound"
+        );
         assert_eq!(count(Opcode::SeekRowid), 3);
         assert_eq!(
             count(Opcode::AggStep),
@@ -77961,9 +78285,9 @@ mod tests {
                 .any(|op| op.opcode == Opcode::Column && op.p1 == 0 && op.p2 == 2),
             "the unreferenced messages.content column must never be decoded"
         );
-        let rewind = ops.iter().find(|op| op.opcode == Opcode::Rewind).unwrap();
+        let start = ops.iter().find(|op| op.opcode == Opcode::SeekGT).unwrap();
         assert_eq!(
-            ops[usize::try_from(rewind.p2).unwrap()].opcode,
+            ops[usize::try_from(start.p2).unwrap()].opcode,
             Opcode::AggFinal,
             "an empty driver must still finalize COUNT=0 and nullable aggregates"
         );
