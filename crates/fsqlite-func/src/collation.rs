@@ -18,7 +18,8 @@
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use tracing::{debug, info};
 
@@ -142,9 +143,56 @@ fn builtin_collation(name: &str) -> Option<Arc<dyn CollationFunction>> {
 ///
 /// Pre-populated with the three built-in collations: BINARY, NOCASE, RTRIM.
 /// Custom collations can be registered via [`CollationRegistry::register`].
+///
+/// Clones are snapshots of the registered collations. They share one
+/// [`UnresolvedCollation`], so a comparison made with a snapshot can still
+/// tell the statement that a name was missing.
 #[derive(Clone)]
 pub struct CollationRegistry {
     custom_collations: HashMap<String, Arc<dyn CollationFunction>>,
+    unresolved: UnresolvedCollation,
+}
+
+/// The first collation a comparison asked for and did not find.
+///
+/// A comparison returns an order and cannot fail, so
+/// [`CollationRegistry::find_for_comparison`] leaves the missing name here and
+/// the statement that made the comparison takes it and is refused. Its result
+/// would otherwise be the one BINARY gives.
+#[derive(Clone, Default)]
+pub struct UnresolvedCollation(Arc<UnresolvedCollationSlot>);
+
+#[derive(Default)]
+struct UnresolvedCollationSlot {
+    /// Whether `name` is set, so that a statement without a missing collation
+    /// never takes the lock.
+    is_set: AtomicBool,
+    name: Mutex<Option<String>>,
+}
+
+impl UnresolvedCollation {
+    /// Leave `name` here unless an earlier comparison left another.
+    pub fn note(&self, name: &str) {
+        self.0
+            .name
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert_with(|| name.to_owned());
+        self.0.is_set.store(true, AtomicOrdering::Release);
+    }
+
+    /// Take the missing name, if a comparison left one.
+    #[must_use]
+    pub fn take(&self) -> Option<String> {
+        if !self.0.is_set.swap(false, AtomicOrdering::AcqRel) {
+            return None;
+        }
+        self.0
+            .name
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
 }
 
 impl std::fmt::Debug for CollationRegistry {
@@ -167,6 +215,7 @@ impl CollationRegistry {
     pub fn new() -> Self {
         Self {
             custom_collations: HashMap::new(),
+            unresolved: UnresolvedCollation::default(),
         }
     }
 
@@ -222,6 +271,32 @@ impl CollationRegistry {
             "collation registry lookup"
         );
         result
+    }
+
+    /// Look up the collation a comparison uses. A missing one is noted in
+    /// [`Self::unresolved`], for the statement to be refused.
+    #[must_use]
+    pub fn find_for_comparison(&self, name: &str) -> Option<Arc<dyn CollationFunction>> {
+        let found = self.find(name);
+        if found.is_none() {
+            self.unresolved.note(name);
+        }
+        found
+    }
+
+    /// Note a missing collation for an operation that is refused without it
+    /// even if it has nothing to compare: `max(name)` of a single row.
+    pub fn require(&self, name: &str) {
+        if !self.uses_builtin_implementation(name) && !self.contains(name) {
+            self.unresolved.note(name);
+        }
+    }
+
+    /// Where comparisons made with this registry, or with any clone of it,
+    /// leave the name of a collation they did not find.
+    #[must_use]
+    pub fn unresolved(&self) -> UnresolvedCollation {
+        self.unresolved.clone()
     }
 
     /// Check whether a collation with the given name is registered.
@@ -600,6 +675,26 @@ mod tests {
         let reg = CollationRegistry::new();
         assert!(reg.find("NONEXISTENT").is_none());
         assert!(!reg.contains("NONEXISTENT"));
+    }
+
+    #[test]
+    fn a_comparison_notes_the_first_collation_it_does_not_find() {
+        let registry = CollationRegistry::new();
+        let unresolved = registry.unresolved();
+        assert!(registry.find_for_comparison("nocase").is_some());
+        assert!(registry.find("fold").is_none());
+        assert_eq!(unresolved.take(), None, "only a comparison notes a name");
+
+        let snapshot = registry.clone();
+        assert!(snapshot.find_for_comparison("fold").is_none());
+        assert!(snapshot.find_for_comparison("other").is_none());
+        assert_eq!(unresolved.take().as_deref(), Some("fold"));
+        assert_eq!(unresolved.take(), None);
+
+        snapshot.require("RTRIM");
+        assert_eq!(unresolved.take(), None);
+        snapshot.require("fold");
+        assert_eq!(unresolved.take().as_deref(), Some("fold"));
     }
 
     #[test]

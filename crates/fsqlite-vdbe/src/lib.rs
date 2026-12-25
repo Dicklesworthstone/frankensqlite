@@ -2130,6 +2130,28 @@ impl VdbeProgram {
             .filter_map(|(pc, op)| storage_root_usage_for_op(pc, op))
     }
 
+    /// Names of the collations the instructions compare text with, once per
+    /// mention. The collations of an index's key columns are not among them:
+    /// a cursor takes those from its root page (see
+    /// [`Self::storage_root_usages`]).
+    pub fn collation_names(&self) -> impl Iterator<Item = &str> {
+        self.ops.iter().flat_map(|op| {
+            let list = match &op.p4 {
+                P4::Collation(name) | P4::FuncNameCollated(_, name) => name.as_str(),
+                P4::Str(spec) => match op.opcode {
+                    // One order character per key column, `|`, one name each.
+                    Opcode::SorterOpen => spec.split_once('|').map_or("", |(_, names)| names),
+                    Opcode::OpenAutoindex | Opcode::Compare => spec.as_str(),
+                    _ => "",
+                },
+                _ => "",
+            };
+            list.split([',', '|', '\0'])
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        })
+    }
+
     pub(crate) fn shared_table_index_meta(&self) -> &Arc<TableIndexMetaMap> {
         &self.table_index_meta
     }

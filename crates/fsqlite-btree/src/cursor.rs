@@ -8125,7 +8125,7 @@ impl<P: PageReader> BtCursor<P> {
             if let Some(name) = coll_name
                 && !(name.eq_ignore_ascii_case("BINARY")
                     && registry.uses_builtin_implementation("BINARY"))
-                && let Some(collation) = registry.find(name)
+                && let Some(collation) = registry.find_for_comparison(name)
             {
                 return Some(collation.compare(left.as_bytes_direct(), right.as_bytes_direct()));
             }
@@ -8148,7 +8148,7 @@ impl<P: PageReader> BtCursor<P> {
                 if !(coll_name.eq_ignore_ascii_case("BINARY")
                     && registry.uses_builtin_implementation("BINARY")) =>
             {
-                registry.find(coll_name).map_or_else(
+                registry.find_for_comparison(coll_name).map_or_else(
                     || binary_text_cmp(left, right, encoding),
                     |collation| collation.compare(left, right),
                 )

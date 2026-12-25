@@ -34394,7 +34394,8 @@ fn compare_text_with_collation(
 ) -> Ordering {
     // BINARY compares in the DB storage encoding (bd-bld9w.4); NOCASE/RTRIM and
     // user-defined collations operate on canonical UTF-8 as before. An unknown
-    // collation falls back to BINARY, which is likewise encoding-aware.
+    // collation orders like BINARY, which is likewise encoding-aware, and is
+    // noted, so that the statement is refused.
     //
     // bd-4nuqo/bd-rwaxp: an application may override the built-in BINARY with a
     // custom comparator. The storage-encoding shortcut is only valid for the
@@ -34409,7 +34410,7 @@ fn compare_text_with_collation(
         return left.cmp_binary_in(right, enc);
     }
     collation_registry
-        .find(coll_name)
+        .find_for_comparison(coll_name)
         .map_or_else(|| left.cmp_binary_in(right, enc), |collation| collation.compare(left.as_bytes_direct(), right.as_bytes_direct()))
 }
 

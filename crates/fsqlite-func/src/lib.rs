@@ -114,7 +114,7 @@ pub use builtins::{
 };
 pub use collation::{
     BinaryCollation, CollationAnnotation, CollationFunction, CollationRegistry, CollationSource,
-    NoCaseCollation, RtrimCollation, resolve_collation,
+    NoCaseCollation, RtrimCollation, UnresolvedCollation, resolve_collation,
 };
 pub use datetime::register_datetime_builtins;
 pub use math::register_math_builtins;

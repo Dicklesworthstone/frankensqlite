@@ -172,7 +172,7 @@ use fsqlite_func::builtins::{
     reset_statement_now, set_case_sensitive_like, set_change_tracking_state,
     set_statement_text_encoding, statement_text_encoding,
 };
-use fsqlite_func::collation::{CollationFunction, CollationRegistry};
+use fsqlite_func::collation::{CollationFunction, CollationRegistry, UnresolvedCollation};
 use fsqlite_func::vtab::{
     ColumnContext, ConstraintOp, ErasedVtabCursor, ErasedVtabInstance, IndexConstraint, IndexInfo,
     VirtualTable, VirtualTableCursor, VtabModuleFactory, VtabRiskLevel, module_factory_from,
@@ -19469,6 +19469,9 @@ pub struct Connection {
     function_registry_generation: Cell<u64>,
     /// Shared collation registry consulted by fallback paths and the VDBE.
     collation_registry: Arc<Mutex<CollationRegistry>>,
+    /// Where comparisons made with that registry leave the name of a
+    /// collation it does not have.
+    unresolved_collation: UnresolvedCollation,
     /// Whether an explicit transaction is active (BEGIN without matching COMMIT/ROLLBACK).
     in_transaction: Cell<bool>,
     /// Snapshot taken at BEGIN time, restored on ROLLBACK.
@@ -22279,7 +22282,9 @@ impl Connection {
         #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
         let ambient_io_runtime_handle = capture_ambient_io_native_cx(&root_cx).await;
 
-        let collation_registry = Arc::new(Mutex::new(default_collation_registry()));
+        let collation_registry = default_collation_registry();
+        let unresolved_collation = collation_registry.unresolved();
+        let collation_registry = Arc::new(Mutex::new(collation_registry));
         let mut conn = Self {
             path,
             db: Arc::new(SharedOwnerCell::new(MemDatabase::new())),
@@ -22352,6 +22357,7 @@ impl Connection {
             triggers: TxnRestorableCell::new(Vec::new()),
             triggers_by_name: RefCell::new(HashMap::new()),
             trigger_frame_stack: RefCell::new(Vec::new()),
+            unresolved_collation,
             func_registry: RefCell::new(default_function_registry(&collation_registry)),
             scalar_function_overridden: Cell::new(false),
             // With ext-icu the default registry already differs from the
@@ -23590,7 +23596,9 @@ impl Connection {
         let ambient_io_runtime_handle = capture_ambient_io_native_cx(&root_cx).await;
 
         let eager_memdb_rows = pager_is_memory;
-        let collation_registry = Arc::new(Mutex::new(default_collation_registry()));
+        let collation_registry = default_collation_registry();
+        let unresolved_collation = collation_registry.unresolved();
+        let collation_registry = Arc::new(Mutex::new(collation_registry));
         let mut conn = Self {
             path,
             db: Arc::new(SharedOwnerCell::new(MemDatabase::new())),
@@ -23663,6 +23671,7 @@ impl Connection {
             triggers: TxnRestorableCell::new(Vec::new()),
             triggers_by_name: RefCell::new(HashMap::new()),
             trigger_frame_stack: RefCell::new(Vec::new()),
+            unresolved_collation,
             func_registry: RefCell::new(default_function_registry(&collation_registry)),
             scalar_function_overridden: Cell::new(false),
             // With ext-icu the default registry already differs from the
@@ -26684,7 +26693,7 @@ impl Connection {
                 &rhs[idx],
             ) {
                 (Some(coll_name), SqliteValue::Text(left), SqliteValue::Text(right)) => {
-                    match registry.find(coll_name) {
+                    match registry.find_for_comparison(coll_name) {
                         Some(collation) => collation.compare(left.as_bytes(), right.as_bytes()),
                         None => left.as_bytes().cmp(right.as_bytes()),
                     }
@@ -59428,6 +59437,8 @@ impl Connection {
                 Some(cx.clone()),
             )
         });
+        // What a statement around this one left stays that statement's.
+        let unresolved_before = self.unresolved_collation.take();
         let outcome = self
             .execute_statement_dispatch_with_fk_scope_inner(
                 cx,
@@ -59437,6 +59448,10 @@ impl Connection {
                 derived_storage_log_select,
             )
             .await;
+        let outcome = self.refuse_unresolved_collation(outcome);
+        if let Some(name) = unresolved_before {
+            self.unresolved_collation.note(&name);
+        }
         if let Some(scope) = route_scope {
             let report = scope.finish();
             if active_route_depth() == 0 {
@@ -59448,6 +59463,18 @@ impl Connection {
             }
         }
         outcome
+    }
+
+    /// Refuse a statement whose rows were compared with a collation this
+    /// connection does not have (`require_registered_collations` refuses a
+    /// compiled one before it runs; this is for those the row evaluators
+    /// answer). It is an error of the statement, whose writes are undone.
+    fn refuse_unresolved_collation<T>(&self, outcome: Result<T>) -> Result<T> {
+        let missing = self.unresolved_collation.take();
+        match (outcome, missing) {
+            (Ok(_), Some(name)) => Err(FrankenError::NoSuchCollation { name }),
+            (outcome, _) => outcome,
+        }
     }
 
     async fn execute_statement_dispatch_with_fk_scope_inner(
@@ -59977,11 +60004,11 @@ impl Connection {
                 } else {
                     Vec::new()
                 };
-                let distinct_coll_snap = if distinct {
+                // Copied where a DISTINCT compares rows: this is on the way of
+                // every SELECT, and a registry costs an allocation.
+                let distinct_coll_snap = std::cell::LazyCell::new(|| {
                     lock_unpoisoned(self.collation_registry.as_ref()).clone()
-                } else {
-                    CollationRegistry::default()
-                };
+                });
                 let ordered_aggregate = has_ordered_aggregate(select);
                 let implicit_aggregate = self.has_implicit_aggregation_with_registry(select);
                 let custom_implicit_aggregate =
@@ -70564,12 +70591,7 @@ impl Connection {
                 let program = Arc::new(compile_expression_select(select, compile_registry, false)?);
                 let expression_postprocess = Some(build_expression_postprocess(select));
                 let prep_distinct = is_distinct_select(select);
-                let prep_collations = if prep_distinct {
-                    let schemas = self.schema.borrow().clone();
-                    self.select_result_collations_for_connection(select, &schemas)
-                } else {
-                    Vec::new()
-                };
+                let prep_collations = self.prepared_distinct_collations(select)?;
                 Ok(PreparedStatement {
                     sql: Arc::<str>::from(sql),
                     original_sql: Arc::<str>::from(original_sql),
@@ -70602,12 +70624,7 @@ impl Connection {
                 let canonical_select =
                     canonicalize_select_placeholders(alias_select.as_ref().unwrap_or(select))?;
                 let distinct = is_distinct_select(select);
-                let prep_collations = if distinct {
-                    let schemas = self.schema.borrow().clone();
-                    self.select_result_collations_for_connection(select, &schemas)
-                } else {
-                    Vec::new()
-                };
+                let prep_collations = self.prepared_distinct_collations(select)?;
                 let sql_key = Self::sql_hash(sql);
                 let program = match self
                     .compile_with_cache(sql_key, sql, async |conn| {
@@ -120603,7 +120620,7 @@ impl Connection {
                 {
                     let left = canonical_bytes(left, text_encoding);
                     let right = canonical_bytes(right, text_encoding);
-                    match registry.find(coll_name) {
+                    match registry.find_for_comparison(coll_name) {
                         Some(collation) => collation.compare(&left, &right),
                         None => binary_text_cmp(&left, &right, text_encoding),
                     }
@@ -128863,8 +128880,45 @@ impl Connection {
                 usage.root_page
             )));
         }
+        drop(materialized_roots);
+        self.require_registered_collations(&program)?;
         program.route_storage_roots_to_temp_database(temp_roots.iter().copied());
         Ok(program)
+    }
+
+    /// Refuse a program that compares text with a collation this connection
+    /// does not have, as stock does when it prepares the statement: a column
+    /// may be declared with an application's collation and the file opened
+    /// without it, or the collation removed since. The engine's comparisons
+    /// cannot fail and would take BINARY for it, so `WHERE name = 'A'` found
+    /// other rows and an UPDATE changed them.
+    fn require_registered_collations(&self, program: &VdbeProgram) -> Result<()> {
+        let is_builtin = |name: &str| {
+            ["BINARY", "NOCASE", "RTRIM"]
+                .iter()
+                .any(|builtin| name.eq_ignore_ascii_case(builtin))
+        };
+        let require = |name: &str| {
+            if is_builtin(name) {
+                return Ok(());
+            }
+            validate_registered_collation(name, &lock_unpoisoned(self.collation_registry.as_ref()))
+        };
+        program.collation_names().try_for_each(require)?;
+        // An index is searched and kept in the order of its key columns. One
+        // opened only for the number of its entries (`count(*)`) is neither.
+        let metadata = self.table_execution_metadata();
+        program
+            .storage_root_usages()
+            .filter(|usage| {
+                program.ops().get(usage.pc + 1).is_none_or(|next| {
+                    next.opcode != Opcode::Count || next.p1 != usage.cursor_id
+                })
+            })
+            .filter_map(|usage| metadata.index_collations_by_root_page.get(&usage.root_page))
+            .flatten()
+            .flatten()
+            .try_for_each(|name| require(name))
     }
 
     /// Compile a table-backed SELECT through the VDBE codegen.
@@ -130493,6 +130547,9 @@ impl Connection {
 
         // Snapshot collation registry once before the O(N log N) sorts.
         let coll_snap = lock_unpoisoned(self.collation_registry.as_ref()).clone();
+        for collation in group_collations.iter().flatten() {
+            coll_snap.require(collation);
+        }
 
         let group_order = GroupOrder::of_join(
             select,
@@ -132711,6 +132768,26 @@ impl Connection {
             .into_iter()
             .map(|column| column.collation)
             .collect()
+    }
+
+    /// The collations a prepared SELECT DISTINCT tells its rows apart with
+    /// (none without DISTINCT), all of which the connection must have.
+    fn prepared_distinct_collations(
+        &self,
+        select: &SelectStatement,
+    ) -> Result<Vec<Option<String>>> {
+        if !is_distinct_select(select) {
+            return Ok(Vec::new());
+        }
+        let schemas = self.schema.borrow().clone();
+        let collations = self.select_result_collations_for_connection(select, &schemas);
+        let registry = lock_unpoisoned(self.collation_registry.as_ref());
+        collations
+            .iter()
+            .flatten()
+            .try_for_each(|name| validate_registered_collation(name, &registry))?;
+        drop(registry);
+        Ok(collations)
     }
 
     fn select_result_affinities_for_connection(
@@ -137304,6 +137381,9 @@ impl Connection {
 
         // Snapshot collation registry once before the O(N log N) sort.
         let coll_snap = lock_unpoisoned(self.collation_registry.as_ref()).clone();
+        for collation in group_collations.iter().flatten() {
+            coll_snap.require(collation);
+        }
         keyed_rows.sort_by(|(k1, _), (k2, _)| {
             for (i, (av, bv)) in k1.iter().zip(k2.iter()).enumerate() {
                 let coll = group_collations.get(i).and_then(|c| c.as_deref());
@@ -186405,6 +186485,9 @@ fn eval_group_agg_join_expr(
                     // here with the same strict-comparison tie-break as the row
                     // site (first occurrence wins ties).
                     if collated_builtin_extremum {
+                        if let Some(collation) = distinct_collation.as_deref() {
+                            collation_registry.require(collation);
+                        }
                         let is_max = func == "max";
                         let extremum = aggregate_args
                             .iter()
@@ -197564,7 +197647,7 @@ impl CompiledScanBuilder<'_> {
                 CompiledCollation::RtrimBuiltin
             }
             Some(name) => {
-                if let Some(func) = context.registry.find(name) {
+                if let Some(func) = context.registry.find_for_comparison(name) {
                     CompiledCollation::Custom {
                         name: name.to_owned(),
                         func,
@@ -200027,6 +200110,9 @@ fn first_distinct_flags<T>(
     collation: Option<&str>,
     registry: &CollationRegistry,
 ) -> Vec<bool> {
+    if let Some(collation) = collation {
+        registry.require(collation);
+    }
     let mut positions: Vec<usize> = items
         .iter()
         .enumerate()
@@ -200065,12 +200151,15 @@ struct MinMaxBareTracker<'a> {
 }
 
 impl<'a> MinMaxBareTracker<'a> {
-    const fn new(
+    fn new(
         is_max: bool,
         has_filter: bool,
         collation: Option<&'a str>,
         coll_snap: &'a CollationRegistry,
     ) -> Self {
+        if let Some(collation) = collation {
+            coll_snap.require(collation);
+        }
         Self {
             is_max,
             has_filter,
@@ -200150,6 +200239,7 @@ fn compute_aggregate_ext_collated(
             effective_collation.map(|coll| (coll, registry.clone()))
         };
         if let Some((effective_collation, snap)) = custom_snap {
+            snap.require(effective_collation);
             let filtered = values.iter().filter(|v| !matches!(v, SqliteValue::Null));
             let result = if name == "min" {
                 // `Iterator::min_by` keeps the FIRST minimal element on ties, which
@@ -200224,9 +200314,11 @@ fn cmp_sqlite_values(a: &SqliteValue, b: &SqliteValue) -> std::cmp::Ordering {
 }
 
 /// BINARY-or-registry TEXT compare on canonical values: the built-in BINARY
-/// (and an unregistered name, which SQLite resolves to BINARY) orders in the
-/// statement's database encoding like stock; any other collation, including
-/// an application override of BINARY, decides through the registry.
+/// orders in the statement's database encoding like stock; any other
+/// collation, including an application override of BINARY, decides through the
+/// registry. A name the registry does not have orders like BINARY and is
+/// noted, so that the statement is refused
+/// (`Connection::refuse_unresolved_collation`).
 fn compare_text_with_registry(
     left: &fsqlite_types::SmallText,
     right: &fsqlite_types::SmallText,
@@ -200237,7 +200329,7 @@ fn compare_text_with_registry(
         return left.cmp_binary_in(right, statement_text_encoding());
     }
     registry
-        .find(collation)
+        .find_for_comparison(collation)
         .map_or_else(|| left.cmp_binary_in(right, statement_text_encoding()),
             |coll_fn| coll_fn.compare(left.as_bytes_direct(), right.as_bytes_direct()))
 }
