@@ -46438,29 +46438,30 @@ impl Connection {
     /// [`Self::statement_retry_is_idempotent`] but works from a
     /// [`PreparedStatement`], whose AST may have been dropped at prepare time on
     /// the precompiled fast paths.
+    ///
+    /// Only a function the statement calls bars the retry, not one that is
+    /// merely registered (bd-udfrt): Python's ORMs register dozens of them on
+    /// every connection, and all their plain writes lost the retry.
     fn prepared_retry_is_idempotent(&self, stmt: &PreparedStatement<'_>) -> bool {
-        // Fast path (the overwhelmingly common case): with no application
-        // function registered on the connection, no statement can invoke one, so
-        // a retry can never re-run a user function — every built-in is
-        // side-effect-free. Cheap enough to gate the whole check.
-        if !self.func_registry.borrow().has_application_functions() {
+        // Fast path: with no application function registered on the connection,
+        // no statement can invoke one, so a retry can never re-run a user
+        // function — every built-in is side-effect-free. Cheap enough to gate
+        // the whole check.
+        let registry = self.func_registry.borrow();
+        if !registry.has_application_functions() {
             return true;
         }
-        // Application functions exist. Inspect the retained AST when the prepared
-        // statement kept one (the deferred DML / deferred query paths).
-        if let Some(statement) = stmt.deferred_dml_statement() {
-            return self.statement_retry_is_idempotent(statement);
-        }
-        if let Some(statement) = stmt.deferred_query_statement.as_deref() {
-            return self.statement_retry_is_idempotent(statement);
-        }
-        // Precompiled / fast-path statements dropped the AST at prepare time, and
-        // precompile eligibility does NOT exclude application-function calls
-        // (a precompiled `UPDATE .. SET x = udf()` is admitted). We cannot prove
-        // idempotence without the AST, so — with application functions in play —
-        // conservatively surface the transient instead of possibly re-running a
-        // side-effecting function.
-        false
+        // The deferred paths kept the AST. A precompiled statement did not, and
+        // precompile eligibility does NOT exclude application-function calls (a
+        // precompiled `UPDATE .. SET x = udf()` is admitted), but its program
+        // names every function it calls.
+        stmt.deferred_dml_statement()
+            .or(stmt.deferred_query_statement.as_deref())
+            .is_none_or(|statement| self.statement_retry_is_idempotent(statement))
+            && !stmt
+                .program
+                .function_names()
+                .any(|name| registry.contains_application_function(name))
     }
 
     /// GH #333: execute a prepared statement, transparently re-executing it on
@@ -166516,14 +166517,18 @@ fn any_function_call_in_window_spec(
 /// bd-oo4s5: whether any function call anywhere in `statement` satisfies `pred`.
 /// Generalizes [`any_function_call_in_select`] to every DML shape so the
 /// autocommit conflict-retry idempotence guard can detect a referenced
-/// application function in `INSERT`/`UPDATE`/`DELETE` as well as `SELECT`. DDL,
-/// transaction control, and PRAGMA carry no user expressions on the retry path,
-/// so they report `false`.
+/// application function in `INSERT`/`UPDATE`/`DELETE` as well as `SELECT`. Of
+/// the schema statements only `CREATE TABLE .. AS SELECT` is looked into; the
+/// others, transaction control and PRAGMA report `false`.
 fn any_function_call_in_statement(
     statement: &Statement,
     pred: &mut impl FnMut(&str, &FunctionArgs) -> bool,
 ) -> bool {
     match statement {
+        Statement::CreateTable(create) => match &create.body {
+            CreateTableBody::AsSelect(select) => any_function_call_in_select(select, pred),
+            CreateTableBody::Columns { .. } => false,
+        },
         Statement::Select(select) => any_function_call_in_select(select, pred),
         Statement::Insert(insert) => any_function_call_in_insert(insert, pred),
         Statement::Update(update) => any_function_call_in_update(update, pred),
@@ -300767,9 +300772,9 @@ mod autocommit_txn_tests {
             }
 
             // (C) Integration through the prepared-path guard: a prepared DML
-            // that references the application function is barred (deferred AST is
-            // walked; a precompiled statement whose AST was dropped is
-            // conservatively barred while application functions are in play).
+            // that references the application function is barred (a deferred AST
+            // is walked; a precompiled statement dropped it, but its program
+            // names the functions it calls).
             let prepared = conn
                 .prepare("UPDATE t SET x = side_effect(id) WHERE id = ?")
                 .await
@@ -330250,6 +330255,100 @@ mod pager_routing_tests {
                         assert_eq!(rows.iter().map(text).collect::<Vec<_>>(), [returned.as_str()], "{label}");
                         assert_eq!(text(&conn.query_row(COUNTERS).await.unwrap()), counters, "{label}");
                         assert_eq!(ask(&stock, CONTENT), content, "{label}");
+                    }
+                }
+            }
+        });
+    }
+
+    /// bd-udfrt: a function that the application registered and the statement
+    /// does not call leaves the retry of a refused commit alone. One that it
+    /// calls bars the retry and so runs no more often than in one execution.
+    #[cfg(feature = "native")]
+    #[test]
+    fn only_a_called_application_function_bars_the_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        const SETUP: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT);
+             INSERT INTO t(v) VALUES('a'),('b');
+             CREATE TABLE checked(v TEXT CHECK(noted(v) IS NOT NULL))";
+        const CONTENT: &str = "SELECT (SELECT group_concat(id || v) FROM t) || '/'
+             || (SELECT count(*) FROM checked) || '/'
+             || (SELECT count(*) FROM sqlite_schema)";
+
+        /// Returns its argument and counts its calls.
+        struct Noted(Arc<AtomicUsize>);
+        impl fsqlite_func::ScalarFunction for Noted {
+            fn invoke(&self, args: &[SqliteValue]) -> Result<SqliteValue> {
+                self.0.fetch_add(1, AtomicOrdering::Relaxed);
+                Ok(args.first().cloned().unwrap_or(SqliteValue::Null))
+            }
+            fn num_args(&self) -> i32 {
+                1
+            }
+            fn name(&self) -> &str {
+                "noted"
+            }
+        }
+
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            for (case, (sql, retried)) in [
+                ("INSERT INTO t(v) VALUES('once')", true),
+                ("INSERT INTO t(v) VALUES(upper('once'))", true),
+                ("INSERT INTO t(v) SELECT v FROM t", true),
+                ("UPDATE t SET v = v || '!' WHERE id = 2", true),
+                ("DELETE FROM t WHERE id = 1", true),
+                ("INSERT INTO t(v) VALUES(noted('once'))", false),
+                ("INSERT INTO t(v) SELECT noted(v) FROM t", false),
+                ("UPDATE t SET v = noted(v) WHERE id = 2", false),
+                ("DELETE FROM t WHERE noted(id) = 1", false),
+                ("CREATE TABLE copied AS SELECT noted(v) AS v FROM t", false),
+                ("INSERT INTO checked VALUES('once')", false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                for prepared in [true, false] {
+                    // Without a program there is only the statement to look at,
+                    // which does not show what a table's CHECK calls.
+                    if !prepared && sql.starts_with("INSERT INTO checked") {
+                        continue;
+                    }
+                    let label = format!("{sql}, prepared {prepared}");
+                    // The content afterwards and the calls the statement made.
+                    let run = async |refused_once: bool| {
+                        let path = dir.path().join(format!("{case}-{prepared}-{refused_once}.db"));
+                        let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+                        let calls = Arc::new(AtomicUsize::new(0));
+                        conn.register_nondeterministic_scalar_function(Noted(Arc::clone(&calls)));
+                        conn.execute_batch(&format!("PRAGMA busy_timeout=2000; {SETUP}"))
+                            .await
+                            .unwrap();
+                        let stmt = conn.prepare(sql).await.unwrap();
+                        calls.store(0, AtomicOrdering::Relaxed);
+                        conn.fail_autocommit_commit_once.set(refused_once);
+                        let result = if prepared {
+                            stmt.execute().await
+                        } else {
+                            conn.execute(sql).await
+                        };
+                        let made = calls.load(AtomicOrdering::Relaxed);
+                        assert!(!conn.fail_autocommit_commit_once.get(), "{label}");
+                        let content = conn.query_row(CONTENT).await.unwrap().values().to_vec();
+                        (result, made, content)
+                    };
+                    let (undisturbed, calls, after) = run(false).await;
+                    let (result, calls_when_refused, content) = run(true).await;
+                    undisturbed.unwrap_or_else(|error| panic!("{label}: {error}"));
+                    assert_eq!(calls == 0, retried, "{label}");
+                    assert_eq!(calls_when_refused, calls, "{label}");
+                    if retried {
+                        result.unwrap_or_else(|error| panic!("{label}: {error}"));
+                        assert_eq!(content, after, "{label}");
+                    } else {
+                        assert!(matches!(result, Err(FrankenError::Busy)), "{label}: {result:?}");
+                        assert_eq!(content, [SqliteValue::Text("1a,2b/0/2".into())], "{label}");
                     }
                 }
             }

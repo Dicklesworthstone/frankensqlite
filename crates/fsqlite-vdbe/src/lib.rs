@@ -2152,6 +2152,16 @@ impl VdbeProgram {
         })
     }
 
+    /// Names of the functions the instructions call, once per call. Those that
+    /// the program calls for a constraint, a default, a generated column or an
+    /// index are among them.
+    pub fn function_names(&self) -> impl Iterator<Item = &str> {
+        self.ops.iter().filter_map(|op| match &op.p4 {
+            P4::FuncName(name) | P4::FuncNameCollated(name, _) => Some(name.as_str()),
+            _ => None,
+        })
+    }
+
     pub(crate) fn shared_table_index_meta(&self) -> &Arc<TableIndexMetaMap> {
         &self.table_index_meta
     }
