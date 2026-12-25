@@ -1952,6 +1952,56 @@ mod tests {
     }
 
     #[test]
+    fn a_function_result_code_keeps_its_primary_and_extended_code() {
+        let error = FrankenError::FunctionResultCode {
+            code: 2067,
+            message: "taken".to_owned(),
+        };
+        assert_eq!(error.error_code(), ErrorCode::Constraint);
+        assert_eq!(error.extended_error_code(), 2067);
+        assert_eq!(error.to_string(), "taken");
+
+        for code in (0..=28).chain([100, 101]) {
+            assert_eq!(ErrorCode::from_result_code(code) as i32, code);
+        }
+        for undefined in [29, 99, 255, -1] {
+            assert_eq!(
+                ErrorCode::from_result_code(undefined),
+                ErrorCode::Error,
+                "{undefined}"
+            );
+        }
+    }
+
+    /// The texts are those `sqlite3_errstr` of SQLite 3.54.1 returned for
+    /// these codes.
+    #[test]
+    fn result_code_messages_are_sqlites() {
+        for (code, message) in [
+            (0, "not an error"),
+            (1, "SQL logic error"),
+            (2, "unknown error"),
+            (5, "database is locked"),
+            (16, "unknown error"),
+            (21, "bad parameter or other API misuse"),
+            (22, "unknown error"),
+            (24, "unknown error"),
+            (28, "warning message"),
+            (29, "unknown error"),
+            (100, "another row available"),
+            (101, "no more rows available"),
+            // An extended code has its primary code's text, except this one.
+            (261, "database is locked"),
+            (2067, "constraint failed"),
+            (516, "abort due to ROLLBACK"),
+            (100 | (1 << 8), "unknown error"),
+            (-1, "unknown error"),
+        ] {
+            assert_eq!(ErrorCode::message(code), message, "{code}");
+        }
+    }
+
+    #[test]
     fn error_code_enum_repr_values() {
         // Verify all ErrorCode numeric values match C SQLite
         assert_eq!(ErrorCode::Internal as i32, 2);

@@ -42,6 +42,15 @@ const SCRIPT: &[&str] = &[
     "PRAGMA table_xinfo(vgood)",
     "SELECT name, type FROM pragma_table_info('v')",
     "PRAGMA table_info(nosuch)",
+    // A scalar subquery has the type of its result column, read from the last
+    // SELECT of a compound.
+    "CREATE VIEW vscalar AS SELECT (SELECT b FROM t) AS inner_column, \
+     (SELECT max(b) FROM t) AS expression, (SELECT o.a) AS outer_column, \
+     (SELECT b FROM t) COLLATE nocase AS collated, \
+     (SELECT a FROM t UNION SELECT 1) AS last_arm_untyped, \
+     (SELECT 1 UNION SELECT b FROM t) AS last_arm_typed, \
+     (SELECT rowid FROM t) AS row_id FROM t AS o",
+    "PRAGMA table_info(vscalar)",
     "DROP TABLE t",
     "PRAGMA table_info(v)",
     "SELECT * FROM pragma_table_info('v')",

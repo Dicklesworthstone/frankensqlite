@@ -77017,7 +77017,7 @@ impl Connection {
                         collated = true;
                         inner = wrapped;
                     }
-                    let rowid_alias_type = match (inner, from) {
+                    let scoped_type = match (inner, from) {
                         (Expr::Column(col_ref, _), Some(from_clause)) => self
                             .view_rowid_alias_decltype(
                                 col_ref,
@@ -77025,26 +77025,134 @@ impl Connection {
                                 &visible_ctes,
                                 &sources,
                                 &joined_columns,
-                            )
-                            .map(|column_type| {
-                                if collated {
-                                    ViewColumnType {
-                                        declaration: None,
-                                        affinity: column_type.affinity,
-                                    }
-                                } else {
-                                    column_type
-                                }
-                            }),
+                            ),
+                        (Expr::Subquery(subquery, _), _) => {
+                            Some(self.view_scalar_subquery_decltype(
+                                subquery,
+                                &visible_ctes,
+                                &sources,
+                                &joined_columns,
+                                depth,
+                            ))
+                        }
                         _ => None,
-                    };
-                    out.push(rowid_alias_type.unwrap_or_else(|| {
+                    }
+                    .map(|column_type| {
+                        if collated {
+                            ViewColumnType {
+                                declaration: None,
+                                affinity: column_type.affinity,
+                            }
+                        } else {
+                            column_type
+                        }
+                    });
+                    out.push(scoped_type.unwrap_or_else(|| {
                         Self::resolve_view_expr_decltype(expr, &sources, &joined_columns)
                     }));
                 }
             }
         }
         out
+    }
+
+    /// The declared type of each column that `statement` returns, as
+    /// `sqlite3_column_decltype` reports it: the type a table column was
+    /// declared with, and `None` for any other expression. Empty for a
+    /// statement whose columns are not a SELECT list or a RETURNING clause.
+    #[must_use]
+    pub fn result_column_decltypes(&self, statement: &Statement) -> Vec<Option<String>> {
+        // RETURNING sees the changed table alone.
+        let returned = |table: &QualifiedName, columns: &[ResultColumn]| {
+            (!columns.is_empty()).then(|| {
+                Cow::Owned(SelectStatement {
+                    with: None,
+                    body: SelectBody {
+                        select: SelectCore::Select {
+                            distinct: Distinctness::All,
+                            columns: columns.to_vec(),
+                            from: Some(FromClause {
+                                source: TableOrSubquery::Table {
+                                    name: table.clone(),
+                                    alias: None,
+                                    index_hint: None,
+                                    time_travel: None,
+                                },
+                                joins: Vec::new(),
+                            }),
+                            where_clause: None,
+                            group_by: Vec::new(),
+                            having: None,
+                            windows: Vec::new(),
+                        },
+                        compounds: Vec::new(),
+                    },
+                    order_by: Vec::new(),
+                    limit: None,
+                })
+            })
+        };
+        let query = match statement {
+            Statement::Select(select) => Some(self.rewrite_bare_pragma_table_functions(select)),
+            Statement::Insert(insert) => returned(&insert.table, &insert.returning),
+            Statement::Update(update) => returned(&update.table.name, &update.returning),
+            Statement::Delete(delete) => returned(&delete.table.name, &delete.returning),
+            _ => None,
+        };
+        let Some(query) = query else {
+            return Vec::new();
+        };
+        self.view_result_column_decltypes(&query, &[], 0)
+            .into_iter()
+            .map(|column| column.declaration.filter(|declared| !declared.is_empty()))
+            .collect()
+    }
+
+    /// The type of a scalar subquery: that of its result column, which stock's
+    /// columnType reads from the last SELECT of a compound. A column the
+    /// subquery does not find itself belongs to the query around it.
+    fn view_scalar_subquery_decltype(
+        &self,
+        subquery: &SelectStatement,
+        visible_ctes: &[&[fsqlite_ast::Cte]],
+        sources: &[ResolvedViewFromSource],
+        joined_columns: &[(String, ViewColumnType)],
+        depth: usize,
+    ) -> ViewColumnType {
+        let last_arm;
+        let query = match subquery.body.compounds.last() {
+            None => subquery,
+            Some((_, core)) => {
+                last_arm = SelectStatement {
+                    with: subquery.with.clone(),
+                    body: SelectBody {
+                        select: core.clone(),
+                        compounds: Vec::new(),
+                    },
+                    order_by: Vec::new(),
+                    limit: None,
+                };
+                &last_arm
+            }
+        };
+        let own = self
+            .view_result_column_decltypes(query, visible_ctes, depth + 1)
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        if own.affinity.is_some() {
+            return own;
+        }
+        match &query.body.select {
+            SelectCore::Select { columns, .. } => match columns.first() {
+                Some(ResultColumn::Expr {
+                    expr: expr @ Expr::Column(..),
+                    ..
+                }) => Self::resolve_view_expr_decltype(expr, sources, joined_columns),
+                _ => own,
+            },
+            SelectCore::Values(_) => own,
+        }
     }
 
     /// The type of a rowid alias that no FROM column claims, as stock's

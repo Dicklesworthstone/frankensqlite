@@ -6575,25 +6575,27 @@ mod tests {
 
         let opened = dir.path().join("opened.db");
         let (identity, paths) = seed_cleanup_fixture(&opened, None);
-        for claim in paths.iter().filter(|path| **path != opened) {
-            let database = dir.path().join("claimed.db");
-            let suffix = claim
-                .to_string_lossy()
-                .strip_prefix(&*opened.to_string_lossy())
-                .expect("companion of the database")
-                .to_owned();
-            let claimed = create_database(&database, b"staged pages");
-            fs::write(sidecar_path(&database, &suffix), b"claim").expect("seed companion");
-            assert!(
-                !remove_unopened_private_file(&database, claimed).expect("claimed"),
-                "{suffix} must keep the file"
-            );
-            assert!(database.exists() && sidecar_path(&database, &suffix).exists());
-            fs::remove_file(sidecar_path(&database, &suffix)).expect("drop the claim");
-            assert!(remove_unopened_private_file(&database, claimed).expect("unclaimed"));
-        }
         assert!(!remove_unopened_private_file(&opened, identity).expect("opened"));
         assert!(paths.iter().all(|path| path.exists()));
+
+        // Each file that an open leaves beside a database keeps it by itself.
+        let database = dir.path().join("claimed.db");
+        let mut companions = cleanup_companion_paths(&database);
+        companions.push(sidecar_path(&database, USE_SUFFIX));
+        companions.push(sidecar_path(&database, GATE_SUFFIX));
+        assert_eq!(companions.len() + 1, paths.len());
+        for claim in companions {
+            let claimed = create_database(&database, b"staged pages");
+            fs::write(&claim, b"claim").expect("seed companion");
+            assert!(
+                !remove_unopened_private_file(&database, claimed).expect("claimed"),
+                "{} must keep the file",
+                claim.display()
+            );
+            assert!(database.exists() && claim.exists());
+            fs::remove_file(&claim).expect("drop the claim");
+            assert!(remove_unopened_private_file(&database, claimed).expect("unclaimed"));
+        }
 
         let replaced = dir.path().join("replaced.db");
         let identity = create_database(&replaced, b"staged pages");
