@@ -71356,10 +71356,13 @@ impl Connection {
         else {
             return Ok(None);
         };
-        // Narrow gate: no CHECK, no without-rowid, no generated, no strict.
+        // Narrow gate: no CHECK, no without-rowid, no generated, no strict, and
+        // no TEMP table: this lane looks for `root_page` in the pager, which
+        // holds none of its rows (`prepared_direct_simple_insert_plan`).
         // The caller builds this lane only for an UPDATE that can change no
         // foreign key (`foreign_key_work`).
-        if table.without_rowid
+        if self.is_memdb_only_root_page(table.root_page)
+            || table.without_rowid
             || !table.check_constraints.is_empty()
             || table.columns.iter().any(|c| {
                 c.generated_expr.is_some()
@@ -71539,7 +71542,8 @@ impl Connection {
         else {
             return Ok(None);
         };
-        if table.without_rowid
+        if self.is_memdb_only_root_page(table.root_page)
+            || table.without_rowid
             || !table.indexes.is_empty()
             || !table.check_constraints.is_empty()
             || !table.foreign_keys.is_empty()
@@ -141602,6 +141606,14 @@ impl Connection {
         let category_column_index = outer_table.column_index(&outer_join_col.column)?;
         let sum_column_index = outer_table.column_index(&sum_col.column)?;
         if sum_column_index != price_column_index {
+            return None;
+        }
+        // The rows this reads may hold NULL in place of the INTEGER PRIMARY KEY.
+        let rowid_column = outer_table.rowid_alias_column();
+        if [category_column_index, name_column_index, price_column_index]
+            .into_iter()
+            .any(|column| rowid_column == Some(column))
+        {
             return None;
         }
 

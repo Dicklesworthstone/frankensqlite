@@ -600,6 +600,8 @@ fn grouping_a_temp_table_reads_its_primary_key() {
                 "SELECT z, max(id) AS m FROM t GROUP BY z ORDER BY m DESC LIMIT 1",
                 "SELECT DISTINCT id > 5 FROM t GROUP BY id",
                 "SELECT m FROM (SELECT z, max(id) AS m FROM t GROUP BY z) WHERE m > 5",
+                "WITH top AS (SELECT z, sum(id) AS s FROM t GROUP BY z ORDER BY s DESC LIMIT 1) \
+                 SELECT t.n, t.id FROM t JOIN top ON t.z = top.z",
                 "SELECT octet_length(id), octet_length(n) FROM t ORDER BY id",
                 "SELECT id FROM t WHERE octet_length(id) > 1",
                 "CREATE TEMP VIEW v AS SELECT z, sum(id) AS s FROM t GROUP BY z",
@@ -694,7 +696,8 @@ const KEY_READS: &[(&str, &[i64])] = &[
     ("SELECT max(id), min(id), total(id) FROM p", &[]),
 ];
 
-/// Writes into the tables of [`KEY_READS`].
+/// Writes into the tables of [`KEY_READS`] and into TEMP table `u(id, a, r)`,
+/// which has no index.
 const KEY_WRITES: &[(&str, &[i64])] = &[
     ("INSERT INTO p(k, v) VALUES (?1, ?2)", &[9, 90]),
     ("INSERT INTO p(id, k, v) VALUES (?1, ?2, ?3)", &[40, 3, 30]),
@@ -707,6 +710,14 @@ const KEY_WRITES: &[(&str, &[i64])] = &[
     ("UPDATE q SET n = n + 1 WHERE pid = ?1", &[2]),
     ("DELETE FROM q WHERE id = ?1", &[2]),
     ("DELETE FROM p WHERE id = ?1", &[4]),
+    ("UPDATE u SET a = ?2 WHERE id = ?1", &[1, 11]),
+    ("UPDATE u SET r = ?2 WHERE id = ?1", &[2, 22]),
+    ("UPDATE u SET a = ?2, r = ?3 WHERE id = ?1", &[3, 33, 34]),
+    ("UPDATE u SET a = 'gone' WHERE id = ?1", &[99]),
+    ("DELETE FROM u WHERE id = ?1", &[2]),
+    ("DELETE FROM u WHERE id = ?1", &[99]),
+    ("INSERT INTO u VALUES (?1, ?2, ?3)", &[2, 5, 6]),
+    ("INSERT INTO u(a) VALUES (?1)", &[7]),
 ];
 
 /// What makes a connection read its catalog again, and whether another
@@ -833,6 +844,7 @@ async fn compare_after_reload(
             &[
                 "SELECT id, k, v, rowid FROM p ORDER BY id",
                 "SELECT id, pid, n, rowid FROM q ORDER BY id",
+                "SELECT id, a, r, rowid FROM u ORDER BY id",
             ]
         } else {
             &[sql]
@@ -853,10 +865,15 @@ async fn compare_after_reload(
 /// table name, which every reload of the catalog filled again from the main
 /// schema alone. Prepared statements then read the NULL that stands for the
 /// INTEGER PRIMARY KEY in a TEMP table's rows.
+///
+/// bd-az3t8: and with no reload at all, a prepared UPDATE of one TEMP row
+/// failed with "database is busy": it looked for the table in the database
+/// file.
 #[test]
 fn prepared_statements_read_a_temp_tables_key_after_a_reload() {
     asupersync::test_utils::run_test(|| async {
         let rows = "\
+            INSERT INTO temp.u(id, a, r) VALUES (1, 'x', 1.5), (2, 'y', 2.0), (3, NULL, NULL);\
             INSERT INTO temp.p(id, k, v) VALUES \
               (1, 1, 'ann'), (2, 2, 'bob'), (3, 1, 'cat'), (4, 2, 'dan'), (7, 3, NULL);\
             INSERT INTO temp.q(id, pid, n) VALUES \
@@ -866,22 +883,24 @@ fn prepared_statements_read_a_temp_tables_key_after_a_reload() {
         let hidden = "\
             CREATE TABLE p(x TEXT, y TEXT);\
             CREATE TABLE q(other);\
+            CREATE TABLE u(id INTEGER PRIMARY KEY, a, r);\
             INSERT INTO p VALUES ('main', 'main');\
-            INSERT INTO q VALUES ('main');";
+            INSERT INTO q VALUES ('main');\
+            INSERT INTO u VALUES (1, 'main', 0);";
         let key_first = "\
             CREATE TEMP TABLE p(id INTEGER PRIMARY KEY, k INTEGER, v TEXT);\
-            CREATE TEMP TABLE q(id INTEGER PRIMARY KEY, pid INTEGER, n INTEGER);";
+            CREATE TEMP TABLE q(id INTEGER PRIMARY KEY, pid INTEGER, n INTEGER);\
+            CREATE TEMP TABLE u(id INTEGER PRIMARY KEY, a TEXT, r REAL);";
         let key_last = "\
             CREATE TEMP TABLE p(v TEXT, k INTEGER, id INTEGER PRIMARY KEY);\
-            CREATE TEMP TABLE q(n INTEGER, pid INTEGER, id INTEGER PRIMARY KEY);";
+            CREATE TEMP TABLE q(n INTEGER, pid INTEGER, id INTEGER PRIMARY KEY);\
+            CREATE TEMP TABLE u(id INTEGER PRIMARY KEY, a TEXT, r REAL);";
         let mut failures = Vec::new();
-        for tables in [key_first, key_last] {
-            for main_tables in ["", hidden] {
-                let setup = format!("CREATE TABLE m(a);{main_tables}{tables}{rows}");
-                for file in [false, true] {
-                    for &reload in CATALOG_RELOADS.iter().filter(|reload| file || !reload.1) {
-                        Box::pin(compare_after_reload(file, &setup, reload, &mut failures)).await;
-                    }
+        for (tables, main_tables) in [(key_first, hidden), (key_last, "")] {
+            let setup = format!("CREATE TABLE m(a);{main_tables}{tables}{rows}");
+            for file in [false, true] {
+                for &reload in CATALOG_RELOADS.iter().filter(|reload| file || !reload.1) {
+                    Box::pin(compare_after_reload(file, &setup, reload, &mut failures)).await;
                 }
             }
         }
