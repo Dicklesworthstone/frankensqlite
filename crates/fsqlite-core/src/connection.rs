@@ -40538,6 +40538,63 @@ impl Connection {
         drop(displaced_registry);
     }
 
+    /// Remove the function `name` registered for `num_args` arguments, or for
+    /// any number of them if that is `-1`, as `sqlite3_create_function` without
+    /// callbacks does.
+    ///
+    /// A built-in function can be removed too. A call that would have reached
+    /// the removed function then finds no function until another one is
+    /// registered under the same key. Removing a function that does not exist
+    /// does nothing.
+    pub fn remove_function(&self, name: &str, num_args: i32) {
+        if num_args < -1 || !self.func_registry.borrow().declares_function(name, num_args) {
+            return;
+        }
+        let mut registry = {
+            let published = self.func_registry.borrow();
+            FunctionRegistry::clone_from_arc(&published)
+        };
+        let displaced_function = registry.remove_application_function(name, num_args);
+        let displaced_registry = {
+            let mut published = self.func_registry.borrow_mut();
+            std::mem::replace(&mut *published, Arc::new(registry))
+        };
+        let application_key = (name.trim().to_ascii_lowercase(), num_args);
+        let displaced_custom_window = self
+            .custom_window_functions
+            .borrow_mut()
+            .remove(&application_key);
+        let has_custom_aggregate = {
+            let mut custom_aggregate_keys = self.custom_aggregate_keys.borrow_mut();
+            let custom_aggregate_keys = Arc::make_mut(&mut *custom_aggregate_keys);
+            custom_aggregate_keys.remove(&application_key);
+            !custom_aggregate_keys.is_empty()
+        };
+        self.custom_aggregate_registered.set(has_custom_aggregate);
+        self.scalar_function_overridden.set(true);
+        if matches!(application_key.0.as_str(), "like" | "glob") {
+            self.like_or_glob_overridden.set(true);
+        }
+        // As for a registration: publish first, then let the removed
+        // function's Drop run.
+        self.note_function_registry_changed();
+        drop(displaced_custom_window);
+        drop(displaced_function);
+        drop(displaced_registry);
+    }
+
+    /// Remove the collation registered as `name`, as
+    /// `sqlite3_create_collation` without a callback does. Removing one that
+    /// does not exist does nothing. A built-in collation cannot be removed: it
+    /// is back in effect once the one that replaced it is gone.
+    pub fn remove_collation(&self, name: &str) {
+        let displaced = lock_unpoisoned(self.collation_registry.as_ref()).remove(name);
+        if displaced.is_some() {
+            self.note_function_registry_changed();
+        }
+        drop(displaced);
+    }
+
     /// Whether SQLite would load `function` as an extension rather than build it
     /// in: one the application registered, or ext-misc's `decimal_sum`. Its
     /// frames move by xStep and xInverse on one state, which a result can show:
@@ -161080,6 +161137,18 @@ fn validate_function_call_resolution(
 ) -> Result<()> {
     validate_likelihood_probability_arg(name, args)?;
     let num_args = aggregate_args_len_for_lookup(args);
+    // Before the name-only special cases below, which would still find the
+    // built-in one.
+    if let Some(has_overload) = with_current_sync_function_registry(|registry| {
+        registry.and_then(|registry| registry.removed_function_has_overload(name, num_args))
+    }) {
+        mark_error_offset(offending_span);
+        return Err(FrankenError::FunctionError(if has_overload {
+            format!("wrong number of arguments to function {name}()")
+        } else {
+            format!("no such function: {name}")
+        }));
+    }
     let application_kind = current_application_function_kind(name, num_args);
     if over.is_some() && application_kind.is_some_and(|kind| !kind.is_window_callable()) {
         mark_error_offset(offending_span);

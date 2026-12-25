@@ -607,14 +607,18 @@ enum ApplicationFunction {
         arity: FunctionArity,
         trust: FunctionTrust,
     },
+    /// What [`FunctionRegistry::remove_application_function`] leaves: a call
+    /// that finds it finds no function, not even a built-in.
+    Removed { arity: FunctionArity },
 }
 
 impl ApplicationFunction {
-    const fn kind(&self) -> ApplicationFunctionKind {
+    const fn kind(&self) -> Option<ApplicationFunctionKind> {
         match self {
-            Self::Scalar { .. } => ApplicationFunctionKind::Scalar,
-            Self::Aggregate { .. } => ApplicationFunctionKind::Aggregate,
-            Self::Window { .. } => ApplicationFunctionKind::Window,
+            Self::Scalar { .. } => Some(ApplicationFunctionKind::Scalar),
+            Self::Aggregate { .. } => Some(ApplicationFunctionKind::Aggregate),
+            Self::Window { .. } => Some(ApplicationFunctionKind::Window),
+            Self::Removed { .. } => None,
         }
     }
 
@@ -622,23 +626,29 @@ impl ApplicationFunction {
         match self {
             Self::Scalar { arity, .. }
             | Self::Aggregate { arity, .. }
-            | Self::Window { arity, .. } => *arity,
+            | Self::Window { arity, .. }
+            | Self::Removed { arity } => *arity,
         }
     }
 
-    const fn trust(&self) -> FunctionTrust {
+    const fn resolution(&self) -> Option<ApplicationFunctionResolution> {
         match self {
-            Self::Scalar { trust, .. }
-            | Self::Aggregate { trust, .. }
-            | Self::Window { trust, .. } => *trust,
-        }
-    }
-
-    const fn resolution(&self) -> ApplicationFunctionResolution {
-        ApplicationFunctionResolution {
-            kind: self.kind(),
-            arity: self.arity(),
-            trust: self.trust(),
+            Self::Scalar { arity, trust, .. } => Some(ApplicationFunctionResolution {
+                kind: ApplicationFunctionKind::Scalar,
+                arity: *arity,
+                trust: *trust,
+            }),
+            Self::Aggregate { arity, trust, .. } => Some(ApplicationFunctionResolution {
+                kind: ApplicationFunctionKind::Aggregate,
+                arity: *arity,
+                trust: *trust,
+            }),
+            Self::Window { arity, trust, .. } => Some(ApplicationFunctionResolution {
+                kind: ApplicationFunctionKind::Window,
+                arity: *arity,
+                trust: *trust,
+            }),
+            Self::Removed { .. } => None,
         }
     }
 }
@@ -681,6 +691,7 @@ impl Clone for ApplicationFunction {
                 arity: *arity,
                 trust: *trust,
             },
+            Self::Removed { arity } => Self::Removed { arity: *arity },
         }
     }
 }
@@ -1018,6 +1029,7 @@ impl FunctionRegistry {
                         ApplicationFunction::Window { .. } => {
                             (BuiltinFunctionFamily::Window, false)
                         }
+                        ApplicationFunction::Removed { .. } => continue,
                     };
                     for num_args in function_list_arg_counts(function.arity(), false, true) {
                         entries.push(FunctionListEntry {
@@ -1152,7 +1164,7 @@ impl FunctionRegistry {
             .is_some_and(|overloads| {
                 overloads
                     .values()
-                    .any(|function| matches_kind(function.kind()))
+                    .any(|function| function.kind().is_some_and(matches_kind))
             })
             || self.base.as_deref().is_some_and(|base| {
                 base.application_name_has_kind_precanonical(canonical, matches_kind)
@@ -1225,9 +1237,11 @@ impl FunctionRegistry {
             self.application_functions
                 .iter()
                 .filter(|(_, overloads)| {
-                    overloads
-                        .values()
-                        .any(|function| function.kind().is_aggregate_callable())
+                    overloads.values().any(|function| {
+                        function
+                            .kind()
+                            .is_some_and(ApplicationFunctionKind::is_aggregate_callable)
+                    })
                 })
                 .map(|(name, _)| name.to_ascii_lowercase()),
         );
@@ -1259,7 +1273,99 @@ impl FunctionRegistry {
         num_args: i32,
     ) -> Option<ApplicationFunctionResolution> {
         self.application_function_precanonical(canonical, num_args)
-            .map(ApplicationFunction::resolution)
+            .and_then(ApplicationFunction::resolution)
+    }
+
+    /// Whether a function with the declared arity `num_args` (`-1` for one
+    /// that takes any number) is what a removal by that key would take away,
+    /// as `sqlite3_create_function` without callbacks finds it.
+    #[must_use]
+    pub fn declares_function(&self, name: &str, num_args: i32) -> bool {
+        let canonical = canonical_name(name);
+        let application = if num_args < 0 {
+            self.application_entry_precanonical(&canonical, num_args)
+        } else {
+            self.application_function_precanonical(&canonical, num_args)
+        };
+        if let Some(function) = application {
+            return function.kind().is_some() && function.arity().declared_args() == num_args;
+        }
+        self.declares_builtin_precanonical(&canonical, num_args)
+    }
+
+    fn application_entry_precanonical(
+        &self,
+        canonical: &str,
+        declared_args: i32,
+    ) -> Option<&ApplicationFunction> {
+        self.application_functions
+            .get(canonical)
+            .and_then(|overloads| overloads.get(&declared_args))
+            .or_else(|| {
+                self.base
+                    .as_deref()
+                    .and_then(|base| base.application_entry_precanonical(canonical, declared_args))
+            })
+    }
+
+    /// A built-in with a range of argument counts is one function for each
+    /// count in stock SQLite, unless the range is open.
+    fn declares_builtin_precanonical(&self, canonical: &str, num_args: i32) -> bool {
+        self.scalar_arities
+            .iter()
+            .chain(&self.aggregate_arities)
+            .chain(&self.window_arities)
+            .any(|(key, arity)| {
+                key.name == canonical
+                    && if num_args < 0 {
+                        arity.min_args() == 0 && arity.max_args().is_none()
+                    } else {
+                        arity.max_args().is_some() && arity.accepts(num_args)
+                    }
+            })
+            || self
+                .base
+                .as_deref()
+                .is_some_and(|base| base.declares_builtin_precanonical(canonical, num_args))
+    }
+
+    /// Remove the function `(name, num_args)`, whether an application's or a
+    /// built-in one: a call that would have reached it finds no function.
+    /// Registering another function under the same key ends that.
+    ///
+    /// The caller checks [`Self::declares_function`] first: removing a
+    /// function that does not exist does nothing in SQLite, while this would
+    /// hide whatever takes such calls.
+    pub fn remove_application_function(
+        &mut self,
+        name: &str,
+        num_args: i32,
+    ) -> Option<DisplacedApplicationFunction> {
+        self.replace_application_function(
+            FunctionKey::new(name, num_args),
+            ApplicationFunction::Removed {
+                arity: FunctionArity::from_declared_args(num_args, || (0, None)),
+            },
+        )
+    }
+
+    /// Whether a call reaches a removed function, and if so, whether the name
+    /// still has another overload. SQLite reports the wrong number of
+    /// arguments if it has one, and no such function if not.
+    #[must_use]
+    pub fn removed_function_has_overload(&self, name: &str, num_args: i32) -> Option<bool> {
+        let canonical = canonical_name(name);
+        match self.application_function_precanonical(&canonical, num_args) {
+            Some(ApplicationFunction::Removed { .. }) => Some(self.has_function_name(&canonical)),
+            _ => None,
+        }
+    }
+
+    fn has_function_name(&self, canonical: &str) -> bool {
+        self.has_builtin_scalar_name(canonical)
+            || self.has_builtin_aggregate_name(canonical)
+            || self.has_builtin_window_name(canonical)
+            || self.application_name_has_kind_precanonical(canonical, |_| true)
     }
 
     /// Whether any application overload is registered under this name.
@@ -1708,6 +1814,16 @@ impl FunctionRegistry {
                     debug!(name = %canonical, arity = num_args, kind = "scalar", hit = "shadowed_by_application", "registry lookup");
                     None
                 }
+                ApplicationFunction::Removed { .. } => {
+                    debug!(name = %canonical, arity = num_args, kind = "scalar", hit = "removed", "registry lookup");
+                    self.has_function_name(canonical)
+                        .then(|| ResolvedScalarFunction {
+                            function: Arc::new(WrongArgCountScalarFunction::new(canonical)),
+                            schema_safety: ScalarSchemaSafety::Never,
+                            query_constancy: ScalarQueryConstancy::Volatile,
+                            consumes_argument_collation: false,
+                        })
+                }
             };
         }
         let exact = FunctionKey {
@@ -1853,6 +1969,15 @@ impl FunctionRegistry {
                     debug!(name = %canonical, arity = num_args, kind = "aggregate", hit = "shadowed_by_application", "registry lookup");
                     None
                 }
+                ApplicationFunction::Removed { .. } => {
+                    debug!(name = %canonical, arity = num_args, kind = "aggregate", hit = "removed", "registry lookup");
+                    self.has_function_name(canonical)
+                        .then(|| -> Arc<ErasedAggregateFunction> {
+                            Arc::new(AggregateAdapter::new(WrongArgCountAggregateFunction::new(
+                                canonical,
+                            )))
+                        })
+                }
             };
         }
         let exact = FunctionKey {
@@ -1930,6 +2055,13 @@ impl FunctionRegistry {
                 ApplicationFunction::Scalar { .. } | ApplicationFunction::Aggregate { .. } => {
                     debug!(name = %canon, arity = num_args, kind = "window", hit = "shadowed_by_application", "registry lookup");
                     None
+                }
+                ApplicationFunction::Removed { .. } => {
+                    debug!(name = %canon, arity = num_args, kind = "window", hit = "removed", "registry lookup");
+                    self.has_function_name(&canon)
+                        .then(|| -> Arc<ErasedWindowFunction> {
+                            Arc::new(WindowAdapter::new(WrongArgCountWindowFunction::new(&canon)))
+                        })
                 }
             };
         }
@@ -2035,7 +2167,13 @@ impl FunctionRegistry {
     pub fn scalar_accepts_arg_count(&self, name: &str, num_args: i32) -> Option<bool> {
         let canon = canonical_name(name);
         if let Some(application) = self.application_function_precanonical(&canon, num_args) {
-            return matches!(application, ApplicationFunction::Scalar { .. }).then_some(true);
+            return match application {
+                ApplicationFunction::Scalar { .. } => Some(true),
+                ApplicationFunction::Aggregate { .. } | ApplicationFunction::Window { .. } => None,
+                ApplicationFunction::Removed { .. } => {
+                    self.has_function_name(&canon).then_some(false)
+                }
+            };
         }
         let exact = FunctionKey {
             name: canon.clone(),
@@ -2090,7 +2228,9 @@ impl FunctionRegistry {
         if let Some(application) = self.application_function_precanonical(canonical, num_args) {
             return match application {
                 ApplicationFunction::Scalar { schema_safety, .. } => Some(*schema_safety),
-                ApplicationFunction::Aggregate { .. } | ApplicationFunction::Window { .. } => None,
+                ApplicationFunction::Aggregate { .. }
+                | ApplicationFunction::Window { .. }
+                | ApplicationFunction::Removed { .. } => None,
             };
         }
         let exact = FunctionKey {
@@ -2168,7 +2308,9 @@ impl FunctionRegistry {
                     consumes_argument_collation,
                     ..
                 } => Some(*consumes_argument_collation),
-                ApplicationFunction::Aggregate { .. } | ApplicationFunction::Window { .. } => None,
+                ApplicationFunction::Aggregate { .. }
+                | ApplicationFunction::Window { .. }
+                | ApplicationFunction::Removed { .. } => None,
             };
         }
         let exact = FunctionKey {
@@ -2224,7 +2366,15 @@ impl FunctionRegistry {
     pub fn aggregate_accepts_arg_count(&self, name: &str, num_args: i32) -> Option<bool> {
         let canon = canonical_name(name);
         if let Some(application) = self.application_function_precanonical(&canon, num_args) {
-            return application.kind().is_aggregate_callable().then_some(true);
+            return match application {
+                ApplicationFunction::Aggregate { .. } | ApplicationFunction::Window { .. } => {
+                    Some(true)
+                }
+                ApplicationFunction::Scalar { .. } => None,
+                ApplicationFunction::Removed { .. } => {
+                    self.has_function_name(&canon).then_some(false)
+                }
+            };
         }
         let exact = FunctionKey {
             name: canon.clone(),
@@ -2269,7 +2419,13 @@ impl FunctionRegistry {
     pub fn window_accepts_arg_count(&self, name: &str, num_args: i32) -> Option<bool> {
         let canon = canonical_name(name);
         if let Some(application) = self.application_function_precanonical(&canon, num_args) {
-            return (application.kind() == ApplicationFunctionKind::Window).then_some(true);
+            return match application {
+                ApplicationFunction::Window { .. } => Some(true),
+                ApplicationFunction::Scalar { .. } | ApplicationFunction::Aggregate { .. } => None,
+                ApplicationFunction::Removed { .. } => {
+                    self.has_function_name(&canon).then_some(false)
+                }
+            };
         }
         let exact = FunctionKey {
             name: canon.clone(),
@@ -3306,6 +3462,127 @@ mod tests {
                 .resolve_application_function("app_precedence", 2)
                 .map(ApplicationFunctionResolution::kind),
             Some(ApplicationFunctionKind::Scalar)
+        );
+    }
+
+    #[test]
+    fn removed_function_hides_every_layer_under_its_key() {
+        let mut builtins = FunctionRegistry::new();
+        builtins.register_scalar(TaggedScalar {
+            name: "layered",
+            num_args: 1,
+            tag: 1_000,
+        });
+        builtins.register_scalar(TaggedScalar {
+            name: "alone",
+            num_args: 1,
+            tag: 2_000,
+        });
+        let mut registry = FunctionRegistry::clone_from_arc(&Arc::new(builtins));
+        let variadic = |tag| TaggedScalar {
+            name: "layered",
+            num_args: -1,
+            tag,
+        };
+        let call = |registry: &FunctionRegistry, name: &str, args: &[SqliteValue]| {
+            registry
+                .find_scalar(name, i32::try_from(args.len()).unwrap())
+                .map(|function| {
+                    function
+                        .invoke(args)
+                        .map_err(|error| error.to_string())
+                        .map(|value| value.to_integer())
+                })
+        };
+        let one = [SqliteValue::Integer(7)];
+        let two = [SqliteValue::Integer(7), SqliteValue::Integer(8)];
+        let wrong_count = Some(Err(wrong_arg_count_message("layered")));
+
+        // Only a function with exactly that key can be removed.
+        assert!(registry.declares_function("LAYERED", 1));
+        assert!(!registry.declares_function("layered", 2));
+        assert!(!registry.declares_function("layered", -1));
+        assert!(!registry.declares_function("nosuch", 1));
+
+        registry.register_application_scalar_captured(
+            "layered",
+            FunctionArity::variadic(0, None),
+            true,
+            false,
+            FunctionTrust::default(),
+            variadic(3_000),
+        );
+        // The application's variadic function takes the call, so there is no
+        // function of one argument to remove.
+        assert!(!registry.declares_function("layered", 1));
+        assert!(registry.declares_function("layered", -1));
+        assert_eq!(call(&registry, "layered", &one), Some(Ok(3_007)));
+
+        // Removing it does not bring the built-in back.
+        assert!(
+            registry
+                .remove_application_function("Layered", -1)
+                .is_some()
+        );
+        assert!(!registry.declares_function("layered", -1));
+        assert_eq!(registry.resolve_application_function("layered", 1), None);
+        assert_eq!(call(&registry, "layered", &one), wrong_count);
+        assert_eq!(call(&registry, "layered", &two), wrong_count);
+        assert_eq!(registry.scalar_accepts_arg_count("layered", 1), Some(false));
+        assert_eq!(
+            registry.removed_function_has_overload("layered", 1),
+            Some(true)
+        );
+
+        // Another registration under the key ends the removal.
+        registry.register_application_scalar_captured(
+            "layered",
+            FunctionArity::variadic(0, None),
+            true,
+            false,
+            FunctionTrust::default(),
+            variadic(4_000),
+        );
+        assert_eq!(call(&registry, "layered", &two), Some(Ok(4_015)));
+        assert_eq!(registry.removed_function_has_overload("layered", 2), None);
+
+        // An application function that was the name's only one leaves nothing.
+        registry.register_application_aggregate_captured(
+            "app_only",
+            FunctionArity::exact(1),
+            FunctionTrust::default(),
+            TaggedAggregate {
+                name: "app_only",
+                num_args: 1,
+                tag: 5_000,
+            },
+        );
+        assert!(registry.contains_aggregate("app_only"));
+        assert!(
+            registry
+                .remove_application_function("app_only", 1)
+                .is_some()
+        );
+        assert!(!registry.contains_aggregate("app_only"));
+        assert!(registry.find_aggregate("app_only", 1).is_none());
+        assert!(registry.find_scalar("app_only", 1).is_none());
+        assert!(registry.find_window("app_only", 1).is_none());
+        assert_eq!(registry.aggregate_accepts_arg_count("app_only", 1), None);
+        assert_eq!(
+            registry.removed_function_has_overload("app_only", 1),
+            Some(false)
+        );
+        assert!(
+            !registry
+                .aggregate_names_lowercase()
+                .contains(&"app_only".to_owned())
+        );
+
+        // Removing a built-in displaces nothing and leaves its neighbours.
+        assert!(registry.remove_application_function("alone", 1).is_none());
+        assert_eq!(
+            call(&registry, "alone", &one),
+            Some(Err(wrong_arg_count_message("alone")))
         );
     }
 

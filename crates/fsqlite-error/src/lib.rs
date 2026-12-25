@@ -423,6 +423,11 @@ pub enum FrankenError {
     #[error("{0}")]
     FunctionError(String),
 
+    /// An application function that failed with a result code of its own, as
+    /// `sqlite3_result_error_code` sets. `code` may be an extended code.
+    #[error("{message}")]
+    FunctionResultCode { code: i32, message: String },
+
     /// `RAISE(FAIL, msg)` (and, semantically, `INSERT/UPDATE OR FAIL`): the
     /// current statement fails, but rows already changed earlier in the same
     /// statement are KEPT — no statement-level rollback. This differs from
@@ -542,6 +547,89 @@ pub enum ErrorCode {
     Row = 100,
     /// `sqlite3_step()` has finished executing.
     Done = 101,
+}
+
+impl ErrorCode {
+    /// The primary code of a possibly extended result code. A code SQLite does
+    /// not define counts as [`Self::Error`].
+    #[must_use]
+    pub const fn from_result_code(code: i32) -> Self {
+        match code & 0xff {
+            0 => Self::Ok,
+            2 => Self::Internal,
+            3 => Self::Perm,
+            4 => Self::Abort,
+            5 => Self::Busy,
+            6 => Self::Locked,
+            7 => Self::NoMem,
+            8 => Self::ReadOnly,
+            9 => Self::Interrupt,
+            10 => Self::IoErr,
+            11 => Self::Corrupt,
+            12 => Self::NotFound,
+            13 => Self::Full,
+            14 => Self::CantOpen,
+            15 => Self::Protocol,
+            16 => Self::Empty,
+            17 => Self::Schema,
+            18 => Self::TooBig,
+            19 => Self::Constraint,
+            20 => Self::Mismatch,
+            21 => Self::Misuse,
+            22 => Self::NoLfs,
+            23 => Self::Auth,
+            24 => Self::Format,
+            25 => Self::Range,
+            26 => Self::NotADb,
+            27 => Self::Notice,
+            28 => Self::Warning,
+            100 => Self::Row,
+            101 => Self::Done,
+            _ => Self::Error,
+        }
+    }
+
+    /// The text `sqlite3_errstr` has for a possibly extended result code.
+    #[must_use]
+    pub const fn message(code: i32) -> &'static str {
+        // The codes SQLite compares whole: SQLITE_ABORT_ROLLBACK is the one
+        // extended code with a text of its own, and an extended form of ROW or
+        // DONE has none.
+        match code {
+            516 => return "abort due to ROLLBACK",
+            100 => return "another row available",
+            101 => return "no more rows available",
+            _ => {}
+        }
+        match code & 0xff {
+            0 => "not an error",
+            1 => "SQL logic error",
+            3 => "access permission denied",
+            4 => "query aborted",
+            5 => "database is locked",
+            6 => "database table is locked",
+            7 => "out of memory",
+            8 => "attempt to write a readonly database",
+            9 => "interrupted",
+            10 => "disk I/O error",
+            11 => "database disk image is malformed",
+            12 => "unknown operation",
+            13 => "database or disk is full",
+            14 => "unable to open database file",
+            15 => "locking protocol",
+            17 => "database schema has changed",
+            18 => "string or blob too big",
+            19 => "constraint failed",
+            20 => "datatype mismatch",
+            21 => "bad parameter or other API misuse",
+            23 => "authorization denied",
+            25 => "column index out of range",
+            26 => "file is not a database",
+            27 => "notification message",
+            28 => "warning message",
+            _ => "unknown error",
+        }
+    }
 }
 
 /// Extended result code for a refused open due to a newer on-disk `.fsqlite`
@@ -708,6 +796,7 @@ impl FrankenError {
             Self::ReadOnly => ErrorCode::ReadOnly,
             Self::Interrupt => ErrorCode::Interrupt,
             Self::VdbeExecutionError { .. } => ErrorCode::Error,
+            Self::FunctionResultCode { code, .. } => ErrorCode::from_result_code(*code),
         }
     }
 
@@ -861,6 +950,7 @@ impl FrankenError {
             Self::IncompatiblePeerEngine { .. } => SQLITE_OPEN_INCOMPATIBLE_PEER,
             // 11 | (0x7D << 8) = 32011
             Self::RepairBudgetExceeded { .. } => SQLITE_CORRUPT_REPAIR_BUDGET,
+            Self::FunctionResultCode { code, .. } => *code,
             _ => self.error_code() as i32,
         }
     }

@@ -199,6 +199,12 @@ impl CollationRegistry {
             .or_else(|| builtin_collation(&name))
     }
 
+    /// Remove a custom collation and return it. A built-in one it replaced is
+    /// back in effect.
+    pub fn remove(&mut self, name: &str) -> Option<Arc<dyn CollationFunction>> {
+        self.custom_collations.remove(&name.to_ascii_uppercase())
+    }
+
     /// Look up a collation by name (case-insensitive).
     ///
     /// Returns `None` if no collation with the given name is registered.

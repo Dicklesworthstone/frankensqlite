@@ -2677,6 +2677,24 @@ impl Connection {
         Ok(())
     }
 
+    /// Remove the SQL function `fn_name` registered for `n_arg` arguments. A
+    /// built-in function can be removed too. Removing a function that does not
+    /// exist does nothing.
+    pub fn remove_function<N: Name>(&self, fn_name: N, n_arg: i32) -> Result<()> {
+        let name = fn_name.as_schema()?;
+        validate_function_name_arity(&name, n_arg)?;
+        self.as_async().remove_function(&name, n_arg);
+        Ok(())
+    }
+
+    /// Remove the collation `collation_name`. Removing one that does not exist
+    /// does nothing. A built-in collation that it replaced is back in effect.
+    pub fn remove_collation<N: Name>(&self, collation_name: N) -> Result<()> {
+        self.as_async()
+            .remove_collation(&collation_name.as_schema()?);
+        Ok(())
+    }
+
     /// Close the connection: roll back an open transaction and checkpoint.
     /// Dropping it does the same; `close` reports a failure.
     #[allow(clippy::result_large_err)] // rusqlite's signature: a failed close returns the connection.
@@ -6071,6 +6089,60 @@ mod tests {
                     .err()
                     .and_then(|error| error.sqlite_error_code())
             ));
+            // Removing functions: an overload, a built-in, and what is not there.
+            let message = |sql: &str| match conn.query_row(sql, [], |row| row.get::<_, Value>(0)) {
+                Ok(value) => format!("ok {value:?}"),
+                Err(
+                    $m::Error::SqlInputError { msg, .. } | $m::Error::SqliteFailure(_, Some(msg)),
+                ) => msg,
+                Err(other) => format!("other {other}"),
+            };
+            let owned = Arc::new(());
+            {
+                let owned = Arc::clone(&owned);
+                conn.create_scalar_function("nargs", 1, pure, move |_ctx| {
+                    Ok(i64::try_from(Arc::strong_count(&owned)).unwrap() + 98)
+                })
+                .unwrap();
+            }
+            trace.push(message("SELECT nargs('one')"));
+            trace.push(format!("held {}", Arc::strong_count(&owned)));
+            conn.remove_function("NARGS", 1).unwrap();
+            trace.push(format!("held {}", Arc::strong_count(&owned)));
+            trace.push(message("SELECT nargs('one')"));
+            trace.push(message("SELECT nargs('one', 'two')"));
+            conn.remove_function("nargs", 1).unwrap();
+            conn.remove_function("nargs", 2).unwrap();
+            trace.push(message("SELECT nargs('one', 'two')"));
+            conn.remove_function("nargs", -1).unwrap();
+            trace.push(message("SELECT nargs('one', 'two')"));
+            trace.push(message("SELECT nargs('one')"));
+            conn.remove_function("upper", 1).unwrap();
+            conn.remove_function("lower", 1).unwrap();
+            conn.remove_function("sum", 1).unwrap();
+            conn.remove_function("nosuch", 1).unwrap();
+            for sql in [
+                "SELECT upper('a')",
+                "SELECT lower('A')",
+                "SELECT sum(1)",
+                "SELECT total(1)",
+                "SELECT max(1), max(1, 2)",
+                "SELECT nosuch(1)",
+            ] {
+                trace.push(message(sql));
+            }
+            trace.push(message(
+                "SELECT count(*) FROM pragma_function_list WHERE name = 'nargs'",
+            ));
+            conn.create_scalar_function("lower", 1, pure, |_ctx| Ok("back"))
+                .unwrap();
+            trace.push(message("SELECT lower('A')"));
+            trace.push(format!(
+                "misuse {:?}",
+                conn.remove_function("lower", -2)
+                    .err()
+                    .and_then(|error| error.sqlite_error_code())
+            ));
             trace
         }};
     }
@@ -6091,6 +6163,9 @@ mod tests {
             "unwinding panic",
             "ok Integer(2)",
             "misuse Some(ApiMisuse)",
+            "wrong number of arguments to function nargs()",
+            "wrong number of arguments to function upper()",
+            "no such function: nargs",
         ] {
             assert!(
                 theirs.iter().any(|line| line.contains(needle)),
@@ -7273,6 +7348,24 @@ mod tests {
                     })
                     .is_err()
             );
+
+            conn.remove_collation("FOLD").unwrap();
+            conn.remove_collation("nosuch").unwrap();
+            for sql in [
+                "SELECT 'a' COLLATE fold < 'b'",
+                "SELECT value FROM items ORDER BY value",
+                "INSERT INTO items VALUES ('c') RETURNING value",
+            ] {
+                let error = conn
+                    .query_row(sql, [], |row| row.get::<_, $m::types::Value>(0))
+                    .unwrap_err()
+                    .to_string();
+                assert!(
+                    error.contains("no such collation sequence: fold"),
+                    "{sql}: {error}"
+                );
+            }
+            assert_eq!(integer(&conn, "SELECT count(*) FROM duplicates"), 6);
         }};
     }
 
