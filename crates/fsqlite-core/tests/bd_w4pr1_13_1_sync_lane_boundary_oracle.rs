@@ -471,14 +471,14 @@ fn scans_and_column_reads_match_sqlite_on_both_sides_of_every_sync_lane_boundary
 /// bd-w4pr1.13.8 lever G2: `Column` on a sorter cursor runs on the
 /// synchronous lane. On a file database under strict mode each GROUP BY below
 /// runs its sorter program (including descending `ORDER BY` over the grouping
-/// key, promoted onto the substrate by `bd-vbqub` / `d5ae43248`). An ordinal
-/// `ORDER BY 1` over an expression key exercises strict `group_by_fallback`
-/// refusal on the same connection (`bd-gqns8`). The queries read sorter key and
-/// non-key columns over NULL, INTEGER, REAL, TEXT and BLOB keys and several
-/// key columns, on rows that change from one sorter row to the next (a lane
-/// that kept a previous row's decoded column, or read a non-key column from
-/// the key prefix, fails here).
-const SORTER_COLUMN_QUERIES: [&str; 11] = [
+/// key, promoted onto the substrate by `bd-vbqub` / `d5ae43248`, and an ordinal
+/// `ORDER BY 1` over an expression key). Groups under a collation exercise
+/// strict `group_by_fallback` refusal on the same connection (`bd-gqns8`). The
+/// queries read sorter key and non-key columns over NULL, INTEGER, REAL, TEXT
+/// and BLOB keys and several key columns, on rows that change from one sorter
+/// row to the next (a lane that kept a previous row's decoded column, or read a
+/// non-key column from the key prefix, fails here).
+const SORTER_COLUMN_QUERIES: [&str; 13] = [
     "SELECT k, count(*) FROM g GROUP BY k HAVING count(*) > 1 ORDER BY k",
     "SELECT k, count(*) FROM g GROUP BY k HAVING count(*) + 0 > 1 ORDER BY k",
     "SELECT k, count(*), sum(n), min(r), max(r) FROM g GROUP BY k ORDER BY k",
@@ -490,17 +490,19 @@ const SORTER_COLUMN_QUERIES: [&str; 11] = [
     "SELECT b, k, min(n), max(r), count(r) FROM g GROUP BY b, k ORDER BY b, k",
     "SELECT n, min(k), max(k), total(r) FROM g GROUP BY n ORDER BY n",
     "SELECT n, count(*), sum(length(s)), max(s) FROM g GROUP BY n ORDER BY n DESC",
-];
-
-/// GROUP BY shapes that strict mode still refuses on the same file (expression
-/// keys with ordinal `ORDER BY 1` and grouped derived tables): they do not run
-/// the sorter program, so they are compared with strict mode off, as plain
-/// answers. (`GROUP BY s` over the NOCASE column is left out: on main it prints
-/// the first row's spelling of a group where stock prints the last row's, a
-/// divergence of the grouped evaluator reported on bd-w4pr1.13.8.)
-const SORTER_REFUSED_IN_STRICT_QUERIES: [&str; 4] = [
     "SELECT n % 7, count(DISTINCT k), sum(DISTINCT n), avg(r) FROM g GROUP BY n % 7 ORDER BY 1",
     "SELECT typeof(k), count(*), min(k), max(k) FROM g GROUP BY typeof(k) ORDER BY 1",
+];
+
+/// GROUP BY shapes that strict mode still refuses on the same file (groups
+/// under the NOCASE collation of `s`, and grouped derived tables): they do not
+/// run the sorter program, so they are compared with strict mode off, as plain
+/// answers. (The key `s` itself is left out: on main it prints the first row's
+/// spelling of a group where stock prints the last row's, a divergence of the
+/// grouped evaluator reported on bd-w4pr1.13.8.)
+const SORTER_REFUSED_IN_STRICT_QUERIES: [&str; 4] = [
+    "SELECT count(*), sum(n) FROM g GROUP BY s",
+    "SELECT k, count(*) FROM g GROUP BY k, s",
     "SELECT count(*), sum(c) FROM (SELECT n, count(*) c FROM g GROUP BY n)",
     "SELECT count(*), sum(c) FROM (SELECT k, s, count(*) c FROM g GROUP BY k, s)",
 ];
@@ -563,7 +565,7 @@ fn sorter_column_reads_match_sqlite_on_a_strict_file_database() {
             let error = frank
                 .query(refused_sql)
                 .await
-                .expect_err("ordinal ORDER BY over expression key must hit grouped fallback");
+                .expect_err("groups under a collation must hit grouped fallback");
             assert!(
                 error
                     .to_string()
@@ -644,7 +646,7 @@ const SORTER_RUNS_SETUP: &str = "
                  ELSE 'NAME' || (i % 5) END
     FROM seq;";
 
-const SORTER_RUNS_QUERIES: [&str; 30] = [
+const SORTER_RUNS_QUERIES: [&str; 32] = [
     "SELECT a, count(*) FROM r GROUP BY a HAVING count(*) > 1 ORDER BY a",
     "SELECT a, count(*) FROM r GROUP BY a HAVING count(*) + 0 > 1 ORDER BY a",
     "SELECT a, count(*), min(a), max(a), sum(a) FROM r GROUP BY a ORDER BY a",
@@ -675,11 +677,13 @@ const SORTER_RUNS_QUERIES: [&str; 30] = [
     "SELECT DISTINCT t, n FROM r ORDER BY t, n",
     "SELECT t, count(*), min(t), max(t) FROM r WHERE a > 3 GROUP BY t ORDER BY t",
     "SELECT a, count(*) FROM r GROUP BY a ORDER BY a DESC",
+    "SELECT a % 5, count(*) FROM r GROUP BY a % 5 ORDER BY 1",
+    "SELECT k1, count(*), typeof(k1) FROM r GROUP BY k1 ORDER BY k1",
 ];
 
 const SORTER_RUNS_REFUSED_IN_STRICT_QUERIES: [&str; 5] = [
-    "SELECT a % 5, count(*) FROM r GROUP BY a % 5 ORDER BY 1",
-    "SELECT k1, count(*), typeof(k1) FROM r GROUP BY k1 ORDER BY k1",
+    "SELECT count(*), sum(p) FROM r GROUP BY s",
+    "SELECT a, count(*) FROM r GROUP BY a, s",
     "SELECT count(*), sum(c2) FROM (SELECT a, count(*) c2 FROM r GROUP BY a)",
     "SELECT count(*) FROM (SELECT s FROM r GROUP BY s)",
     "SELECT count(*) FROM (SELECT DISTINCT s FROM r)",
@@ -726,7 +730,7 @@ fn sorter_runs_match_sqlite_on_a_strict_file_database() {
             let error = frank
                 .query(refused_sql)
                 .await
-                .expect_err("ordinal ORDER BY / computed projection must hit grouped fallback");
+                .expect_err("groups under a collation must hit grouped fallback");
             assert!(
                 error
                     .to_string()

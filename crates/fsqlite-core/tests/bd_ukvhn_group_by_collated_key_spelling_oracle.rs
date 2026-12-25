@@ -258,15 +258,19 @@ const MIXED_SPELLING_STRICT: &[&str] = &[
     "SELECT a, count(*) FROM mi GROUP BY a",
     "SELECT a, max(n) FROM mi GROUP BY a LIMIT 100",
     "SELECT a, min(n) FROM mi GROUP BY a ORDER BY a LIMIT 100",
+    "SELECT a + 0, count(*) FROM @T@ GROUP BY a",
+    "SELECT a + 0, max(n) FROM @T@ GROUP BY a",
+    "SELECT a || '', min(n), a FROM @T@ GROUP BY a",
+    "SELECT a, max(n) FROM @T@ GROUP BY a ORDER BY max(n), a",
+    "SELECT a, max(n) FROM @T@ GROUP BY a ORDER BY max(n) DESC",
 ];
 
 /// `@T@` is replaced by `m` and by `w`.
 ///
 /// Not covered, and not claimed: a max() beside the key in a shape strict
-/// mode refuses (`SELECT a + 0, max(n) ... GROUP BY a`,
-/// `... ORDER BY max(n), a`). Those run on the connection's grouped
-/// evaluator, which prints a tied or later extremum row's spelling (8.0 where
-/// stock prints 8), the same with or without the fix to the program.
+/// mode refuses. Those run on the connection's grouped evaluator, which prints
+/// a tied or later extremum row's spelling (8.0 where stock prints 8), the
+/// same with or without the fix to the program.
 const MIXED_SPELLING_STRICT_OFF: &[&str] = &[
     "SELECT a, count(*) FROM @T@ GROUP BY a HAVING count(*) + 0 > 1 ORDER BY a",
     "SELECT a, count(*) FROM @T@ GROUP BY a HAVING count(*) > 1 ORDER BY a",
@@ -287,14 +291,13 @@ fn mixed_integer_real_group_by_key_spelling_matches_stock_on_a_strict_file_datab
         f.execute("PRAGMA fsqlite.parity_cert_strict = ON")
             .await
             .unwrap();
-        // bd-m1shk: since d5ae43248 (bd-vbqub) the GROUP BY program takes an
-        // ORDER BY naming the GROUP BY terms in DESC as well (it runs under
-        // strict mode in the first list below); a result expression of the
-        // key, which the program cannot compile, is still refused.
+        // bd-m1shk: the first list below runs under strict mode, which refuses
+        // the grouped evaluator, as here for a column that is no key inside a
+        // result expression.
         let error = f
-            .query("SELECT a + 0, count(*) FROM m GROUP BY a")
+            .query("SELECT b + 0, count(*) FROM m GROUP BY a")
             .await
-            .expect_err("a key expression in the result needs the grouped evaluator");
+            .expect_err("an expression over a bare column needs the grouped evaluator");
         assert!(
             error
                 .to_string()

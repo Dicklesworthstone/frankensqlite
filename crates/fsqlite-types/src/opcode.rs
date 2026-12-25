@@ -671,7 +671,8 @@ pub enum Opcode {
     /// Order the groups of table P1 as the sorter orders their keys and make
     /// the first current: its keys in registers P3.. (P5 of them), its
     /// accumulators in the slots of the accumulator registers. Jump to P2
-    /// when the table holds no group.
+    /// when the table holds no group. P4 names each key's direction as
+    /// `SorterOpen`'s does; without it every key ascends.
     HashAggSort = 204,
 
     /// Make the next group of table P1 current as `HashAggSort` does and jump

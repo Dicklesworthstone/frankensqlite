@@ -12,11 +12,12 @@
 //! rusqlite's bundled SQLite (rows in order, or the error message), in memory
 //! and file-backed, ad hoc and prepared: one table and joins, two keys in one
 //! direction and in mixed ones, HAVING, WHERE, LIMIT and OFFSET, a subquery in
-//! the ORDER BY, an expression key, a COLLATE the column lacks, NULL keys.
+//! the ORDER BY, an expression key, a COLLATE the column lacks, NULL keys,
+//! DISTINCT, which keeps the groups in the order they are formed in.
 //! Negative cases, where the groups stay forward in stock: an index, a unique
 //! column, the rowid or a WITHOUT ROWID key delivers the key (also an index
 //! column a WHERE pins the columns before), the ORDER BY has another number of
-//! terms, every term is ASC, DISTINCT. `stock_pins` holds stock's answers for
+//! terms, every term is ASC. `stock_pins` holds stock's answers for
 //! one statement of each kind, so the comparison cannot pass by both sides
 //! changing.
 
@@ -83,6 +84,12 @@ const SORTED_CASES: &[&str] = &[
      ORDER BY count(*) > 0 DESC",
     "SELECT i.ord, t.t FROM item AS i JOIN tag AS t ON t.prod = i.prod GROUP BY i.ord, t.t \
      ORDER BY count(*) DESC, 1 = 1",
+    // DISTINCT.
+    "SELECT DISTINCT ord FROM item GROUP BY ord ORDER BY count(*) > 0 DESC",
+    "SELECT DISTINCT ord, count(*) > 0 FROM item GROUP BY ord ORDER BY 2 DESC",
+    "SELECT DISTINCT ord FROM item GROUP BY ord ORDER BY count(*) > 0 DESC LIMIT 1 OFFSET 1",
+    "SELECT DISTINCT tag.t FROM item JOIN tag ON tag.prod = item.prod GROUP BY tag.t \
+     ORDER BY count(*) > 0 DESC",
 ];
 
 /// Negative cases: the groups stay forward in stock.
@@ -98,7 +105,7 @@ const FORWARD_CASES: &[&str] = &[
     "SELECT ord FROM item GROUP BY ord ORDER BY count(*) > 0 DESC, ord",
     "SELECT ord FROM item GROUP BY ord ORDER BY count(*) > 0",
     "SELECT g FROM nk GROUP BY g ORDER BY count(*) > 0",
-    "SELECT DISTINCT v FROM nk GROUP BY v ORDER BY count(*) DESC",
+    "SELECT DISTINCT k FROM w GROUP BY k ORDER BY count(*) > 0 DESC",
     "SELECT DISTINCT ord FROM item ORDER BY ord > 0 DESC",
     "SELECT x FROM big GROUP BY x ORDER BY count(*) LIMIT 8",
     "SELECT ord FROM item GROUP BY ord ORDER BY ord DESC",
@@ -129,6 +136,10 @@ const STOCK_PINS: &[(&str, &str)] = &[
     (
         "SELECT item.ord FROM item JOIN w ON w.k = item.ord GROUP BY item.ord \
          ORDER BY count(*) > 0 DESC",
+        "int:3;int:2;int:1",
+    ),
+    (
+        "SELECT DISTINCT ord FROM item GROUP BY ord ORDER BY count(*) > 0 DESC",
         "int:3;int:2;int:1",
     ),
     (

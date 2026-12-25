@@ -2958,6 +2958,19 @@ enum SortKeyOrder {
     DescNullsFirst,
 }
 
+impl SortKeyOrder {
+    /// The order a direction character of a `SorterOpen` or `HashAggSort`
+    /// P4 names.
+    const fn from_direction_char(direction: char) -> Self {
+        match direction {
+            '-' => Self::Desc,
+            '>' => Self::AscNullsLast,
+            '<' => Self::DescNullsFirst,
+            _ => Self::Asc,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DecodeCacheInvalidationReason {
     PositionChange,
@@ -14897,11 +14910,18 @@ impl HashGroupTable {
             .collect()
     }
 
-    /// Order the groups as a sorter of their keys (every key ascending, no
-    /// collation, the database's text encoding) orders them.
+    /// Order the groups as a sorter of their keys (in the directions `orders`,
+    /// ascending past its end, no collation, the database's text encoding)
+    /// orders them.
     #[allow(clippy::cast_possible_truncation)]
-    fn sort_groups(&mut self, collation_registry: &CollationRegistry, encoding: TextEncoding) {
+    fn sort_groups(
+        &mut self,
+        mut orders: Vec<SortKeyOrder>,
+        collation_registry: &CollationRegistry,
+        encoding: TextEncoding,
+    ) {
         let key_count = self.key_count;
+        orders.resize(key_count, SortKeyOrder::Asc);
         let keys = &self.keys;
         let mut order: Vec<u32> = (0..self.group_count as u32).collect();
         if key_count == 1
@@ -14913,9 +14933,15 @@ impl HashGroupTable {
                 SqliteValue::Integer(n) => n,
                 _ => 0,
             };
+            // No two groups have one key.
             order.sort_unstable_by_key(|&group| integer(group));
+            if matches!(
+                orders[0],
+                SortKeyOrder::Desc | SortKeyOrder::DescNullsFirst
+            ) {
+                order.reverse();
+            }
         } else {
-            let orders = vec![SortKeyOrder::Asc; key_count];
             let key_of = |group: u32| {
                 let at = group as usize * key_count;
                 &keys[at..at + key_count]
@@ -22300,12 +22326,7 @@ impl VdbeEngine {
                     let sort_key_orders: Vec<SortKeyOrder> = order_str
                         .chars()
                         .take(key_columns)
-                        .map(|ch| match ch {
-                            '-' => SortKeyOrder::Desc,
-                            '>' => SortKeyOrder::AscNullsLast,
-                            '<' => SortKeyOrder::DescNullsFirst,
-                            _ => SortKeyOrder::Asc,
-                        })
+                        .map(SortKeyOrder::from_direction_char)
                         .collect();
                     let collations: Vec<Option<String>> = if let Some(cs) = collation_str {
                         cs.split(',')
@@ -28060,11 +28081,18 @@ impl VdbeEngine {
             *pc = op.p2 as usize;
             return Ok(());
         }
+        let orders = match &op.p4 {
+            P4::Str(directions) => directions
+                .chars()
+                .map(SortKeyOrder::from_direction_char)
+                .collect(),
+            _ => Vec::new(),
+        };
         {
             let registry = collation_registry
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            table.sort_groups(&registry, text_encoding);
+            table.sort_groups(orders, &registry, text_encoding);
         }
         self.load_hash_group(op)?;
         *pc += 1;

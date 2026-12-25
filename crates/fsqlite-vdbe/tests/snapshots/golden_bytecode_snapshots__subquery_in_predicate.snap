@@ -7,7 +7,7 @@ sql: SELECT id, title FROM docs WHERE category_id IN (SELECT id FROM categories 
 status: ok
 registers: 14
 bind_parameters: 0
-requires_attached_memdb: true
+requires_attached_memdb: false
 requires_version_store: false
 
 addr  opcode           p1    p2    p3    p4                 p5

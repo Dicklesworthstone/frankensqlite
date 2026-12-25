@@ -1589,6 +1589,11 @@ fn compute_attached_memdb_requirement_reason(ops: &[VdbeOp]) -> Option<&'static 
             // A TEMP Clear empties a MemDatabase table; a main-database one
             // empties the pager b-tree and needs none (bd-pjuj8).
             Opcode::Clear if op.p2 != 0 => return Some("temp_database_cursor"),
+            // The engine holds a membership set's keys itself. Any other
+            // automatic index numbers its root from the MemDatabase.
+            Opcode::OpenAutoindex if op.p5 & codegen::OPFLAG_MEMBERSHIP_SET != 0 => {
+                storage_cursor_ids.insert(op.p1);
+            }
             Opcode::OpenEphemeral
             | Opcode::OpenAutoindex
             | Opcode::OpenPseudo
@@ -5342,6 +5347,24 @@ mod tests {
             !prog.requires_attached_memdb(),
             "sorter-backed temp/exchange state is owned by VDBE and should not force a MemDatabase handoff"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn test_only_a_membership_set_autoindex_does_without_the_memdb() -> Result<()> {
+        for (flags, needs_memdb) in [(codegen::OPFLAG_MEMBERSHIP_SET, false), (0, true)] {
+            let mut b = ProgramBuilder::new();
+            let end = b.emit_label();
+            b.emit_jump_to_label(Opcode::Init, 0, 0, end, P4::None, 0);
+            b.emit_op(Opcode::OpenAutoindex, 0, 1, 0, P4::None, flags);
+            b.emit_jump_to_label(Opcode::Found, 0, 1, end, P4::None, 1);
+            b.emit_op(Opcode::IdxInsert, 0, 1, 0, P4::None, 0);
+            b.resolve_label(end);
+            b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+
+            let prog = b.finish()?;
+            assert_eq!(prog.requires_attached_memdb(), needs_memdb, "p5 {flags}");
+        }
         Ok(())
     }
 

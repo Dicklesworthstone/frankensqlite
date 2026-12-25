@@ -251,7 +251,7 @@ const OPFLAG_ROWDATA_FEEDS_INSERT: u16 = 0x01;
 /// only `IdxInsert` and `Found` with [`OPFLAG_PROBE_MEMBERSHIP_ONLY`] on the
 /// cursor (and `Close`), so the engine may hold its keys in a hash set
 /// instead of a b-tree (bd-w4pr1.13.15).
-const OPFLAG_MEMBERSHIP_SET: u16 = 0x01;
+pub(crate) const OPFLAG_MEMBERSHIP_SET: u16 = 0x01;
 /// On `OpenAutoindex`: the site fills the ephemeral index with plain
 /// `IdxInsert`s and then emits `IdxBulkLoad` with P3 = P1 before anything
 /// reads the cursor, so the engine may stage the records and build the index
@@ -5961,6 +5961,7 @@ pub fn codegen_select(
             end_label,
             from_index_hint,
             &stmt.order_by,
+            distinct == Distinctness::Distinct,
         )
     } else if is_simple_count_star(columns)
         && stmt.limit.is_none()
@@ -16699,6 +16700,12 @@ fn sorter_order_char(term: &OrderingTerm) -> char {
     }
 }
 
+/// The sorter's direction character for a key with SQLite's default NULLS
+/// placement (see [`sorter_order_char`]).
+const fn direction_char(descending: bool) -> char {
+    if descending { '-' } else { '+' }
+}
+
 /// The result column a join's ORDER BY term names: an in-range integer ordinal
 /// (counting columns expanded from `*`), or a bare identifier equal to a result
 /// alias, which SQLite resolves before any table column.
@@ -27233,6 +27240,10 @@ fn stock_preferred_equality_index<'t, 'e>(
     best.map(|(_, candidate)| candidate)
 }
 
+/// The 1,048,576 rows stock assumes a table without sqlite_stat1 data has, as
+/// ten times their binary logarithm.
+const STOCK_TABLE_ROWS: i16 = 200;
+
 /// Stock's `rRun` for reading all of `index` in key order without
 /// sqlite_stat1 data ("Full scan via index" in `whereLoopAddBtree`):
 /// `rSize + 1 + 15 * szIdxRow / szTabRow` over the default 1,048,576 rows, and
@@ -27240,15 +27251,29 @@ fn stock_preferred_equality_index<'t, 'e>(
 /// the bd-af27p table costs 224 and `tgv(g, v)` 225, as the pinned driver's
 /// EXPLAIN QUERY PLAN prints them.
 fn stock_index_full_scan_cost(table: &TableSchema, index: &IndexSchema, covering: bool) -> i16 {
-    const TABLE_ROWS: i16 = 200;
-    let scan = TABLE_ROWS
+    stock_index_scan_cost(table, index, covering, STOCK_TABLE_ROWS)
+}
+
+/// [`stock_index_full_scan_cost`] for a scan of `rows` of the index's entries.
+fn stock_index_scan_cost(
+    table: &TableSchema,
+    index: &IndexSchema,
+    covering: bool,
+    rows: i16,
+) -> i16 {
+    let scan = rows
         + 1
         + (15 * stock_index_row_log_est(index, table)) / stock_table_row_log_est(table);
     if covering {
         scan
     } else {
-        stock_log_est_add(scan, TABLE_ROWS + 16)
+        stock_log_est_add(scan, stock_table_scan_cost(rows))
     }
+}
+
+/// What reading `rows` of a table's rows costs stock.
+const fn stock_table_scan_cost(rows: i16) -> i16 {
+    rows + 16
 }
 
 /// Whether every column of `table` that `expr` reads is one stock's planner
@@ -27345,17 +27370,15 @@ fn index_stores_expr_columns(
 /// Whether rows read in `index`'s order (forward when `reverse == false`,
 /// backward via `Last`/`Prev` when `reverse == true`) arrive grouped by
 /// `group_by_keys`, past an equality prefix of `prefix_len` key columns: each
-/// key is a plain BINARY column pinned by the prefix or one of the index's
-/// next BINARY keys. The keys `order_by` names come first, in order, matching
-/// each key term's effective direction (`key_term_descending ^ reverse`); the
-/// rest fill the following index positions in any order and direction. Groups
-/// then form as rows arrive, in index order (bd-gazf2 / bd-vbqub), so a LIMIT
-/// ends the walk after its last group.
+/// key is a plain BINARY column pinned by the prefix or the index's next BINARY
+/// key, and `descending` holds the direction its term is read in
+/// (`key_term_descending ^ reverse`). Groups then form as rows arrive, in index
+/// order (bd-gazf2 / bd-vbqub), so a LIMIT ends the walk after its last group.
 fn index_groups_keys_in_order_dir(
     index: &IndexSchema,
     table: &TableSchema,
     group_by_keys: &[GroupByKey],
-    order_by: &[OrderingTerm],
+    descending: &[bool],
     prefix_len: usize,
     reverse: bool,
 ) -> bool {
@@ -27365,8 +27388,7 @@ fn index_groups_keys_in_order_dir(
         return false;
     }
     let mut next_key = prefix_len;
-    let mut free_positions = Vec::new();
-    for (key_pos, key) in group_by_keys.iter().enumerate() {
+    for (key, &want_desc) in group_by_keys.iter().zip(descending) {
         let GroupByKey::Column(column) = key else {
             return false;
         };
@@ -27378,34 +27400,19 @@ fn index_groups_keys_in_order_dir(
         if !is_binary(table.columns[*column].collation.as_deref()) {
             return false;
         }
-        if position < prefix_len {
+        // Pinned, or a key given twice.
+        if position < next_key {
             continue;
         }
-        if !is_binary(index.key_term_collation(position)) {
+        if position != next_key
+            || !is_binary(index.key_term_collation(position))
+            || (index.key_term_descending(position) ^ reverse) != want_desc
+        {
             return false;
         }
-        if let Some(term) = order_by.get(key_pos) {
-            if term.nulls.is_some() || position != next_key {
-                return false;
-            }
-            let want_desc = matches!(term.direction, Some(SortDirection::Desc));
-            let effective_desc = index.key_term_descending(position) ^ reverse;
-            if effective_desc != want_desc {
-                return false;
-            }
-            next_key += 1;
-        } else {
-            free_positions.push(position);
-        }
+        next_key += 1;
     }
-    // The keys past the ORDER BY fill the next index positions in any order:
-    // rows equal on all of them are still adjacent.
-    free_positions.sort_unstable();
-    free_positions.dedup();
-    free_positions
-        .iter()
-        .enumerate()
-        .all(|(offset, &position)| position == next_key + offset)
+    true
 }
 
 /// The direction in which reading `index` groups `group_by_keys` (see
@@ -27415,11 +27422,11 @@ fn index_groups_keys_in_order(
     index: &IndexSchema,
     table: &TableSchema,
     group_by_keys: &[GroupByKey],
-    order_by: &[OrderingTerm],
+    descending: &[bool],
     prefix_len: usize,
 ) -> Option<bool> {
     [false, true].into_iter().find(|&reverse| {
-        index_groups_keys_in_order_dir(index, table, group_by_keys, order_by, prefix_len, reverse)
+        index_groups_keys_in_order_dir(index, table, group_by_keys, descending, prefix_len, reverse)
     })
 }
 
@@ -27436,7 +27443,7 @@ fn index_groups_keys_in_order(
 fn stock_group_walk_index<'t>(
     table: &'t TableSchema,
     group_by_keys: &[GroupByKey],
-    order_by: &[OrderingTerm],
+    descending: &[bool],
     required_index: Option<&str>,
     covering: impl Fn(&IndexSchema) -> bool,
 ) -> Option<(&'t IndexSchema, bool)> {
@@ -27446,7 +27453,7 @@ fn stock_group_walk_index<'t>(
         {
             continue;
         }
-        let Some(reverse) = index_groups_keys_in_order(index, table, group_by_keys, order_by, 0)
+        let Some(reverse) = index_groups_keys_in_order(index, table, group_by_keys, descending, 0)
         else {
             continue;
         };
@@ -27481,6 +27488,471 @@ fn stock_covering_scan_index<'t>(
         }
     }
     best.map(|(_, index)| index)
+}
+
+/// Whether stock counts `index` as storing every column a single-table SELECT
+/// reads. The GROUP BY terms are the resolved ones
+/// ([`resolve_group_by_terms`]).
+#[allow(clippy::too_many_arguments)]
+fn stock_index_covers_select(
+    index: &IndexSchema,
+    columns: &[ResultColumn],
+    where_clause: Option<&Expr>,
+    group_by: &[Expr],
+    having: Option<&Expr>,
+    order_by: &[OrderingTerm],
+    table: &TableSchema,
+    table_alias: Option<&str>,
+) -> bool {
+    let stores = |expr: &Expr| index_stores_expr_columns(expr, table, table_alias, index);
+    let stores_unaliased =
+        |expr: &Expr| stores(&rewrite_having_select_aliases(expr, columns, table));
+    columns.iter().all(|column| match column {
+        ResultColumn::Expr { expr, .. } => stores(expr),
+        ResultColumn::Star | ResultColumn::TableStar(_) => {
+            table.columns.iter().enumerate().all(|(position, info)| {
+                info.is_ipk
+                    || (info.generated_expr.is_none()
+                        && index_key_position_of(index, table, position).is_some())
+            })
+        }
+    }) && group_by.iter().all(stores)
+        && having.is_none_or(stores_unaliased)
+        && where_clause.is_none_or(stores)
+        && order_by.iter().all(|term| {
+            resolve_order_by_output_slot(&term.expr, columns, table, table_alias).is_some()
+                || stores_unaliased(&term.expr)
+        })
+}
+
+/// What a WHERE gives stock's planner to seek an index's key term with, from
+/// the weakest to the strongest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum StockKeySeek {
+    /// Nothing.
+    Weak,
+    /// One end of a range.
+    HalfRange,
+    /// Both ends of a range.
+    Range,
+    /// The members of an IN list or of an OR of equalities.
+    Members,
+    /// IS, which finds NULLs too: any number of them even in a UNIQUE index.
+    Is,
+    /// An equality.
+    Equal,
+}
+
+/// A term of a GROUP BY, or of the order an index's entries are in.
+struct StockKeyTerm<'t> {
+    key: SortKeySource,
+    collation: &'t str,
+    descending: bool,
+    nullable: bool,
+}
+
+impl<'t> StockKeyTerm<'t> {
+    /// `expr` as an ascending term under `collation`, or without one under
+    /// the collation of its column.
+    fn new(
+        expr: &Expr,
+        collation: Option<&'t str>,
+        table: &'t TableSchema,
+        table_alias: Option<&str>,
+    ) -> Self {
+        let key = stock_key_source(expr, table, table_alias);
+        let column = match key {
+            SortKeySource::Column(column) => Some(&table.columns[column]),
+            SortKeySource::Rowid | SortKeySource::Expression(_) => None,
+        };
+        Self {
+            collation: collation
+                .or_else(|| column.and_then(|column| column.collation.as_deref()))
+                .unwrap_or("BINARY"),
+            descending: false,
+            nullable: !matches!(key, SortKeySource::Rowid)
+                && column.is_none_or(|column| !column.notnull),
+            key,
+        }
+    }
+
+    fn holds(&self, other: &Self, table: &TableSchema, table_alias: Option<&str>) -> bool {
+        stock_same_key(&self.key, &other.key, table, table_alias)
+            && self.collation.eq_ignore_ascii_case(other.collation)
+    }
+}
+
+fn stock_key_source(expr: &Expr, table: &TableSchema, table_alias: Option<&str>) -> SortKeySource {
+    let expr = strip_collate_wrappers(expr);
+    resolve_column_ref(expr, table, table_alias)
+        .unwrap_or_else(|| SortKeySource::Expression(Box::new(expr.clone())))
+}
+
+fn stock_same_key(
+    left: &SortKeySource,
+    right: &SortKeySource,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+) -> bool {
+    match (left, right) {
+        (SortKeySource::Column(left), SortKeySource::Column(right)) => left == right,
+        (SortKeySource::Rowid, SortKeySource::Rowid) => true,
+        (SortKeySource::Expression(left), SortKeySource::Expression(right)) => {
+            left == right || having_exprs_match(left, right, table, table_alias)
+        }
+        _ => false,
+    }
+}
+
+/// What the WHERE's `conjuncts` offer stock to seek `term` with.
+fn stock_key_seek(
+    conjuncts: &[&Expr],
+    term: &StockKeyTerm<'_>,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+) -> StockKeySeek {
+    use fsqlite_ast::BinaryOp;
+
+    let is_key = |expr: &Expr| {
+        stock_same_key(
+            &stock_key_source(expr, table, table_alias),
+            &term.key,
+            table,
+            table_alias,
+        )
+    };
+    let is_value =
+        |expr: &Expr| is_index_range_constant(expr) || matches!(expr, Expr::BoundOuterValue { .. });
+    let compares_in_order = |left: &Expr, right: &Expr| {
+        extract_collation(left)
+            .or_else(|| extract_collation(right))
+            .or_else(|| column_collation(left, table, table_alias))
+            .or_else(|| column_collation(right, table, table_alias))
+            .unwrap_or("BINARY")
+            .eq_ignore_ascii_case(term.collation)
+    };
+    let (mut lower, mut upper) = (false, false);
+    let mut best = StockKeySeek::Weak;
+    for conjunct in conjuncts {
+        let seek = match conjunct {
+            Expr::BinaryOp {
+                op: BinaryOp::Or, ..
+            } => {
+                let mut leaves = Vec::new();
+                if collect_or_const_eq_leaves(conjunct, &mut leaves)
+                    && leaves
+                        .iter()
+                        .all(|(key, value)| is_key(key) && compares_in_order(key, value))
+                {
+                    StockKeySeek::Members
+                } else {
+                    StockKeySeek::Weak
+                }
+            }
+            Expr::BinaryOp {
+                left, op, right, ..
+            } => {
+                let key_first = is_key(left) && is_value(right);
+                if !(key_first || (is_key(right) && is_value(left)))
+                    || !compares_in_order(left, right)
+                {
+                    continue;
+                }
+                match op {
+                    BinaryOp::Eq => StockKeySeek::Equal,
+                    BinaryOp::Is => StockKeySeek::Is,
+                    BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+                        if matches!(op, BinaryOp::Lt | BinaryOp::Le) == key_first {
+                            upper = true;
+                        } else {
+                            lower = true;
+                        }
+                        StockKeySeek::HalfRange
+                    }
+                    _ => StockKeySeek::Weak,
+                }
+            }
+            Expr::IsNull {
+                expr, not: false, ..
+            } if is_key(expr) => StockKeySeek::Is,
+            Expr::In {
+                expr,
+                set,
+                not: false,
+                ..
+            } if is_key(expr) && compares_in_order(expr, expr) => match set {
+                fsqlite_ast::InSet::List(values) if values.len() == 1 => StockKeySeek::Equal,
+                _ => StockKeySeek::Members,
+            },
+            Expr::Between {
+                expr,
+                low,
+                high,
+                not: false,
+                ..
+            } if is_key(expr) && is_value(low) && is_value(high) && compares_in_order(expr, low) => {
+                StockKeySeek::Range
+            }
+            _ => StockKeySeek::Weak,
+        };
+        best = best.max(seek);
+    }
+    if lower && upper {
+        best = best.max(StockKeySeek::Range);
+    }
+    best
+}
+
+/// The PRIMARY KEY of a WITHOUT ROWID table, whose rows are in its order.
+fn stock_primary_key_terms(table: &TableSchema) -> Vec<StockKeyTerm<'_>> {
+    without_rowid_pk_indices(table)
+        .unwrap_or_default()
+        .into_iter()
+        .enumerate()
+        .map(|(slot, column)| {
+            let name = Expr::Column(
+                ColumnRef::bare(table.columns[column].name.as_str()),
+                Span::ZERO,
+            );
+            StockKeyTerm {
+                descending: matches!(
+                    table.without_rowid_pk_terms.get(slot),
+                    Some((_, SortDirection::Desc))
+                ),
+                nullable: false,
+                ..StockKeyTerm::new(
+                    &name,
+                    table.without_rowid_pk_collation(slot, column),
+                    table,
+                    None,
+                )
+            }
+        })
+        .collect()
+}
+
+/// The terms `index`'s entries are ordered by: its key terms, and then the
+/// rowid, or the PRIMARY KEY columns it does not hold of a WITHOUT ROWID
+/// table. `None` when a key term cannot be read.
+fn stock_index_terms<'t>(
+    index: &'t IndexSchema,
+    table: &'t TableSchema,
+) -> Option<Vec<StockKeyTerm<'t>>> {
+    let mut terms = (0..index.key_term_count())
+        .map(|slot| {
+            let expr = index.key_term_expr(slot)?;
+            Some(StockKeyTerm {
+                descending: index.key_term_descending(slot),
+                ..StockKeyTerm::new(&expr, index.key_term_collation(slot), table, None)
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if table.without_rowid {
+        for term in stock_primary_key_terms(table) {
+            if !terms.iter().any(|held| held.holds(&term, table, None)) {
+                terms.push(term);
+            }
+        }
+    } else {
+        terms.push(STOCK_ROWID_TERM);
+    }
+    Some(terms)
+}
+
+const STOCK_ROWID_TERM: StockKeyTerm<'static> = StockKeyTerm {
+    key: SortKeySource::Rowid,
+    collation: "BINARY",
+    descending: false,
+    nullable: false,
+};
+
+/// The order stock forms the groups of a single-table GROUP BY in.
+///
+/// It is also their order among the rows that an ORDER BY of its own ties.
+/// Given as the positions in `group_by`, whose resolved terms these are
+/// ([`resolve_group_by_terms`]), each with whether its values descend.
+///
+/// Stock walks an index, the rowids or a WITHOUT ROWID table's PRIMARY KEY
+/// where that delivers the groups together, and they come in the order of the
+/// walk, forward: `GROUP BY b, a` over an index on `(a DESC, b)` descends by
+/// `a` first. A term the WHERE pins to one value need not be in the index.
+/// Otherwise it sorts the rows by the terms, each in the direction of the
+/// ORDER BY's term in its place when the two lists are equally long
+/// (sqlite3CopySortOrder).
+///
+/// Its planner's estimates without sqlite_stat1 data come to this choice: an
+/// equality, an IN list or an OR of terms that indexes hold decides which
+/// index is read, then a range with both ends does, whether or not the walk
+/// delivers the groups; without one, any walk that does beats the sort, and
+/// the cheapest is taken, which a range with one end helps a walk to be.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn stock_group_order(
+    columns: &[ResultColumn],
+    where_clause: Option<&Expr>,
+    group_by: &[Expr],
+    having: Option<&Expr>,
+    order_by: &[OrderingTerm],
+    table: &TableSchema,
+    table_alias: Option<&str>,
+    index_hint: Option<&fsqlite_ast::IndexHint>,
+) -> Vec<(usize, bool)> {
+    /// One end of a range leaves stock a quarter of the rows.
+    const HALF_RANGE_ROWS: i16 = STOCK_TABLE_ROWS - 20;
+
+    let mut conjuncts = Vec::new();
+    if let Some(where_clause) = where_clause {
+        collect_conjunctive_terms(where_clause, &mut conjuncts);
+    }
+    let seek = |term: &StockKeyTerm<'_>, conjuncts: &[&Expr]| {
+        stock_key_seek(conjuncts, term, table, table_alias)
+    };
+    let keys: Vec<StockKeyTerm<'_>> = group_by
+        .iter()
+        .map(|term| StockKeyTerm::new(term, extract_collation(term), table, table_alias))
+        .collect();
+    // Only a column counts as pinned, not an expression.
+    let pinned: Vec<bool> = keys
+        .iter()
+        .map(|key| {
+            !matches!(key.key, SortKeySource::Expression(_))
+                && seek(key, &conjuncts) >= StockKeySeek::Is
+        })
+        .collect();
+
+    // The walks open to the planner: the terms each one is in the order of,
+    // how many of them tell any two rows apart (for a UNIQUE index, if none
+    // of them is NULL), and its cost. Newest index first, as stock costs them.
+    let hint = aggregate_index_seek_constraint(index_hint);
+    let leading_seek = |terms: &[StockKeyTerm<'_>]| {
+        terms
+            .first()
+            .map_or(StockKeySeek::Weak, |term| seek(term, &conjuncts))
+    };
+    let rows_read = |terms: &[StockKeyTerm<'_>]| {
+        if leading_seek(terms) == StockKeySeek::HalfRange {
+            HALF_RANGE_ROWS
+        } else {
+            STOCK_TABLE_ROWS
+        }
+    };
+    let mut walks: Vec<(Vec<StockKeyTerm<'_>>, Option<usize>, i16)> = Vec::new();
+    if hint.required_index().is_none() && (table.without_rowid || !table.declared_without_rowid()) {
+        let terms = if table.without_rowid {
+            stock_primary_key_terms(table)
+        } else {
+            vec![STOCK_ROWID_TERM]
+        };
+        let unique = Some(terms.len());
+        let cost = stock_table_scan_cost(rows_read(&terms));
+        walks.push((terms, unique, cost));
+    }
+    for index in table.indexes.iter().rev() {
+        if hint.allows_index_seek()
+            && index_matches_required(index, hint.required_index())
+            && index_partial_predicate_is_covered_by_query_conjuncts(
+                index,
+                &conjuncts,
+                table,
+                table_alias,
+            )
+            && let Some(terms) = stock_index_terms(index, table)
+        {
+            let covering = stock_index_covers_select(
+                index,
+                columns,
+                where_clause,
+                group_by,
+                having,
+                order_by,
+                table,
+                table_alias,
+            );
+            let unique = index.is_unique.then(|| index.key_term_count());
+            let cost = stock_index_scan_cost(table, index, covering, rows_read(&terms));
+            walks.push((terms, unique, cost));
+        }
+    }
+
+    // The groups' order in a walk (wherePathSatisfiesOrderBy), if it delivers
+    // them together.
+    let group_order = |terms: &[StockKeyTerm<'_>], unique: Option<usize>| {
+        let mut left: Vec<usize> = (0..keys.len()).filter(|&key| !pinned[key]).collect();
+        let mut order = Vec::with_capacity(keys.len());
+        let mut sought = true;
+        let mut nullable = false;
+        for position in 0.. {
+            if left.is_empty() || (unique == Some(position) && !nullable) {
+                break;
+            }
+            let term = terms.get(position)?;
+            let term_seek = seek(term, &conjuncts);
+            sought &= term_seek >= StockKeySeek::Members;
+            if sought && term_seek >= StockKeySeek::Is {
+                nullable |= term_seek == StockKeySeek::Is;
+                continue;
+            }
+            let found = left
+                .iter()
+                .position(|&key| keys[key].holds(term, table, table_alias))?;
+            order.push((left.remove(found), term.descending));
+            if matches!(term.key, SortKeySource::Rowid) {
+                break;
+            }
+            nullable |= term.nullable;
+        }
+        // The rest has one value in a group of these.
+        for key in 0..keys.len() {
+            if !order.iter().any(|&(placed, _)| placed == key) {
+                order.push((key, false));
+            }
+        }
+        Some(order)
+    };
+    let mut best = ((StockKeySeek::Weak, 0, false), i16::MAX, None);
+    for (terms, unique, cost) in &walks {
+        let sought = terms
+            .iter()
+            .take_while(|term| seek(term, &conjuncts) >= StockKeySeek::Members)
+            .count();
+        // One end of a range counts in the cost alone.
+        let leading = match leading_seek(terms) {
+            StockKeySeek::HalfRange => StockKeySeek::Weak,
+            decisive => decisive,
+        };
+        let order = group_order(terms, *unique);
+        let rank = (leading, sought, order.is_some());
+        if rank > best.0 || (rank == best.0 && *cost < best.1) {
+            best = (rank, *cost, order);
+        }
+    }
+    let ((leading, _, _), _, order) = best;
+    // An OR whose every arm has an index of its own reads the rows through
+    // those.
+    let reads_or_arms = leading < StockKeySeek::Range
+        && conjuncts.iter().any(|conjunct| {
+            let mut arms = Vec::new();
+            collect_disjunctive_terms(conjunct, &mut arms);
+            arms.len() > 1
+                && arms.iter().all(|arm| {
+                    let mut terms = Vec::new();
+                    collect_conjunctive_terms(arm, &mut terms);
+                    walks.iter().any(|(walk, _, _)| {
+                        walk.first()
+                            .is_some_and(|term| seek(term, &terms) >= StockKeySeek::Range)
+                    })
+                })
+        });
+    order.filter(|_| !reads_or_arms).unwrap_or_else(|| {
+        let copies_directions = order_by.len() == group_by.len();
+        (0..group_by.len())
+            .map(|key| {
+                let descending = copies_directions
+                    && matches!(order_by[key].direction, Some(SortDirection::Desc));
+                (key, descending)
+            })
+            .collect()
+    })
 }
 
 /// A sort-only key of a GROUP BY sorter that takes the order of an index walk
@@ -34867,6 +35339,196 @@ enum GroupByOutputCol {
         sorter_col: usize,
         is_ipk: bool,
     },
+    /// An expression over the group's finished aggregates and its keys:
+    /// `round(avg(x), 2)`, `a + 1`, `'total'`. HAVING's rewrite reads both from
+    /// the group's registers ([`emit_over_finished_group`]).
+    Computed(Box<Expr>),
+}
+
+/// How the groups of a GROUP BY come out in the order of its ORDER BY.
+enum GroupedOrder {
+    /// The grouping gives the order: the terms name its first keys, one after
+    /// the other, and each of these is `true` where its key descends. There may
+    /// be none.
+    ByKeys(Vec<bool>),
+    /// The finished groups are sorted by these keys. Groups that tie come out
+    /// in the grouping's order.
+    Sorted(Vec<FinishedGroupKey>),
+}
+
+/// A key the finished groups of a GROUP BY are sorted by.
+struct FinishedGroupKey {
+    value: FinishedGroupValue,
+    /// See [`sorter_order_char`].
+    direction: char,
+    /// Empty for BINARY.
+    collation: String,
+}
+
+enum FinishedGroupValue {
+    /// The value of this output column.
+    Output(usize),
+    /// An expression over the group's keys and aggregates.
+    Computed(Box<Expr>),
+}
+
+/// `inner` under the COLLATE operators written around `term`.
+fn under_collations_of(term: &Expr, inner: Expr) -> Expr {
+    match term {
+        Expr::Collate {
+            expr,
+            collation,
+            span,
+        } => Expr::Collate {
+            expr: Box::new(under_collations_of(expr, inner)),
+            collation: collation.clone(),
+            span: *span,
+        },
+        _ => inner,
+    }
+}
+
+/// The expression of result column `slot`, counting the columns a `*` stands
+/// for.
+fn result_slot_expr(columns: &[ResultColumn], table: &TableSchema, slot: usize) -> Option<Expr> {
+    let mut start = 0usize;
+    for column in columns {
+        match column {
+            ResultColumn::Expr { expr, .. } if start == slot => return Some(expr.clone()),
+            ResultColumn::Expr { .. } => start += 1,
+            ResultColumn::Star | ResultColumn::TableStar(_) => {
+                if let Some(column) = table.columns.get(slot - start) {
+                    let name = ColumnRef::bare(column.name.as_str());
+                    return Some(Expr::Column(name, Span::ZERO));
+                }
+                start += table.columns.len();
+            }
+        }
+    }
+    None
+}
+
+/// The GROUP BY terms of a single-table SELECT as the expressions they stand
+/// for.
+///
+/// As SQLite resolves them (sqlite3ResolveOrderGroupBy), an ordinal is the
+/// result column it counts to, and a name that no column of the table has is
+/// the result column of that alias. `None` when an ordinal names no result
+/// column, or a term holds an aggregate, which SQLite rejects.
+#[must_use]
+pub fn resolve_group_by_terms(
+    group_by: &[Expr],
+    columns: &[ResultColumn],
+    table: &TableSchema,
+) -> Option<Vec<Expr>> {
+    group_by
+        .iter()
+        .map(|term| {
+            let resolved = if let Some(ordinal) = order_by_integer_ordinal(term) {
+                let slot = usize::try_from(ordinal).ok()?.checked_sub(1)?;
+                under_collations_of(term, result_slot_expr(columns, table, slot)?)
+            } else {
+                rewrite_having_select_aliases(term, columns, table)
+            };
+            (!is_aggregate_expr(&resolved)).then_some(resolved)
+        })
+        .collect()
+}
+
+/// How a grouped SELECT meets its ORDER BY; `None` when compiled code cannot.
+/// `group_by` holds the resolved terms ([`resolve_group_by_terms`]).
+///
+/// SQLite looks a term up among the result aliases first, then as an ordinal,
+/// and otherwise reads it as an expression in which a column of the table
+/// hides an alias of its name.
+fn plan_grouped_order(
+    order_by: &[OrderingTerm],
+    group_by: &[Expr],
+    columns: &[ResultColumn],
+    table: &TableSchema,
+    table_alias: Option<&str>,
+    schema: &[TableSchema],
+) -> Option<GroupedOrder> {
+    let resolved: Vec<(Option<usize>, Expr)> = order_by
+        .iter()
+        .map(|term| {
+            let slot = resolve_order_by_output_slot(&term.expr, columns, table, table_alias);
+            let expr = match slot {
+                Some(slot) => match result_slot_expr(columns, table, slot)? {
+                    output if output == term.expr => output,
+                    output => under_collations_of(&term.expr, output),
+                },
+                // Out of range: SQLite rejects the statement.
+                None if order_by_integer_ordinal(&term.expr).is_some() => return None,
+                None => rewrite_having_select_aliases(&term.expr, columns, table),
+            };
+            Some((slot, expr))
+        })
+        .collect::<Option<_>>()?;
+
+    // Terms that name the keys one after the other need no sort, and nothing
+    // after the last key does either: no two groups share every key.
+    let names_key = |position: &usize| {
+        let (term, expr) = (&order_by[*position], &resolved[*position].1);
+        let descending = term.direction == Some(SortDirection::Desc);
+        term.nulls
+            .is_none_or(|nulls| (nulls == NullsOrder::Last) == descending)
+            && (expr == &group_by[*position]
+                || having_exprs_match(expr, &group_by[*position], table, table_alias))
+    };
+    let leading = (0..order_by.len().min(group_by.len()))
+        .take_while(names_key)
+        .count();
+    if leading == order_by.len() || leading == group_by.len() {
+        return Some(GroupedOrder::ByKeys(
+            order_by[..leading]
+                .iter()
+                .map(|term| term.direction == Some(SortDirection::Desc))
+                .collect(),
+        ));
+    }
+
+    order_by
+        .iter()
+        .zip(resolved)
+        .map(|(term, (slot, expr))| {
+            let collation = extract_collation(&expr)
+                .or_else(|| column_collation(&expr, table, table_alias))
+                .filter(|collation| !collation.eq_ignore_ascii_case("BINARY"))
+                .unwrap_or_default()
+                .to_owned();
+            let value = match slot {
+                Some(slot) => FinishedGroupValue::Output(slot),
+                None if having_expr_has_unsupported_vdbe_node(&expr)
+                    || !having_expr_is_supported(&expr, group_by, table, table_alias, schema) =>
+                {
+                    return None;
+                }
+                None => FinishedGroupValue::Computed(Box::new(expr)),
+            };
+            Some(FinishedGroupKey {
+                value,
+                direction: sorter_order_char(term),
+                collation,
+            })
+        })
+        .collect::<Option<_>>()
+        .map(GroupedOrder::Sorted)
+}
+
+/// Whether compiled code can put the groups of a single-table GROUP BY in the
+/// order of `order_by`. `group_by` holds the resolved terms
+/// ([`resolve_group_by_terms`]).
+#[must_use]
+pub fn grouped_order_by_is_supported(
+    order_by: &[OrderingTerm],
+    group_by: &[Expr],
+    columns: &[ResultColumn],
+    table: &TableSchema,
+    table_alias: Option<&str>,
+    schema: &[TableSchema],
+) -> bool {
+    plan_grouped_order(order_by, group_by, columns, table, table_alias, schema).is_some()
 }
 
 /// Parse result columns for a GROUP BY query into output-column descriptors,
@@ -34878,6 +35540,7 @@ fn parse_group_by_output(
     columns: &[ResultColumn],
     table: &TableSchema,
     table_alias: Option<&str>,
+    schema: &[TableSchema],
     group_by: &[Expr],
 ) -> Result<
     (
@@ -34977,6 +35640,29 @@ fn parse_group_by_output(
                         sorter_col: usize::MAX,
                         is_ipk: true,
                     },
+                    (None, _)
+                        if !having_expr_has_unsupported_vdbe_node(expr)
+                            && having_expr_is_supported(
+                                expr,
+                                group_by,
+                                table,
+                                table_alias,
+                                schema,
+                            ) =>
+                    {
+                        let first_new = agg_columns.len();
+                        collect_having_aggregates(
+                            expr,
+                            table,
+                            table_alias,
+                            &mut agg_columns,
+                            &mut agg_exprs,
+                        );
+                        for agg in &mut agg_columns[first_new..] {
+                            agg.hidden = false;
+                        }
+                        GroupByOutputCol::Computed(Box::new(expr.clone()))
+                    }
                     (None, _) => {
                         return Err(CodegenError::Unsupported(
                             "result column not in GROUP BY clause".to_owned(),
@@ -35746,6 +36432,9 @@ fn collect_having_row_subqueries(
 /// 1. Scan table rows (with WHERE), pack group-key + agg-arg columns into sorter.
 /// 2. After sorting, iterate sorted rows detecting group boundaries via key
 ///    comparison. On each boundary, finalize accumulators and emit `ResultRow`.
+///
+/// With an ORDER BY that the keys do not give ([`GroupedOrder::Sorted`]), each
+/// finished group goes into a second sorter, whose rows are the result.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn codegen_select_group_by_aggregate(
     b: &mut ProgramBuilder,
@@ -35763,26 +36452,56 @@ fn codegen_select_group_by_aggregate(
     done_label: crate::Label,
     end_label: crate::Label,
     from_index_hint: Option<&fsqlite_ast::IndexHint>,
-    // The statement's ORDER BY terms (empty, or a prefix of the GROUP BY keys
-    // with default NULLS ordering). Terms past it may come out in any order,
-    // and an index walk or range scan may run in reverse (`Last`/`Prev`) when
-    // every ORDER BY term matches the reversed index key directions (bd-vbqub).
     order_by: &[OrderingTerm],
+    distinct: bool,
 ) -> Result<(), CodegenError> {
     let index_seek_constraint = aggregate_index_seek_constraint(from_index_hint);
     let allow_index_seek = index_seek_constraint.allows_index_seek();
     let required_index = index_seek_constraint.required_index();
     let forced_indexed_by = matches!(from_index_hint, Some(fsqlite_ast::IndexHint::IndexedBy(_)));
-    let order_by_matches_group_prefix = order_by.len() <= group_by.len()
-        && order_by.iter().zip(group_by.iter()).all(|(term, key)| {
-            term.nulls.is_none()
-                && (&term.expr == key || having_exprs_match(&term.expr, key, table, table_alias))
-        });
-    let effective_order_by: &[OrderingTerm] = if order_by_matches_group_prefix {
-        order_by
-    } else {
-        &[]
+    let group_by = &resolve_group_by_terms(group_by, columns, table).ok_or_else(|| {
+        CodegenError::Unsupported("GROUP BY term names no result expression".to_owned())
+    })?[..];
+    let grouped_order =
+        plan_grouped_order(order_by, group_by, columns, table, table_alias, schema)
+            .ok_or_else(|| CodegenError::Unsupported("ORDER BY of a GROUP BY".to_owned()))?;
+    let (named_keys, finished_group_keys): (&[bool], &[FinishedGroupKey]) = match &grouped_order {
+        GroupedOrder::ByKeys(descending) => (descending, &[]),
+        GroupedOrder::Sorted(keys) => (&[], keys),
     };
+    let sorts_groups = !finished_group_keys.is_empty();
+    // The order the groups are formed in: by the keys the ORDER BY names, which
+    // come first, and past them as stock forms its groups, since its sort of
+    // the finished groups leaves ties alone (bd-w4pr1.38.40). An index walk or
+    // range scan may run in reverse (`Last`/`Prev`) when that gives this order
+    // (bd-vbqub).
+    let stock_order = stock_group_order(
+        columns,
+        where_clause,
+        group_by,
+        having,
+        order_by,
+        table,
+        table_alias,
+        from_index_hint,
+    );
+    let (key_order, group_key_desc): (Vec<usize>, Vec<bool>) = named_keys
+        .iter()
+        .copied()
+        .enumerate()
+        .chain(
+            stock_order
+                .into_iter()
+                .filter(|&(key, _)| key >= named_keys.len()),
+        )
+        .unzip();
+    let group_by = &key_order
+        .iter()
+        .map(|&key| group_by[key].clone())
+        .collect::<Vec<_>>()[..];
+    // A LIMIT ends the grouping early only when the grouping's order is the
+    // result's.
+    let grouping_limit = limit_clause.filter(|_| !sorts_groups);
 
     // Resolve SELECT-list aliases referenced from HAVING (e.g.
     // `SELECT product_id, SUM(qty) AS total_qty ... HAVING total_qty >= 10`)
@@ -35799,10 +36518,13 @@ fn codegen_select_group_by_aggregate(
     };
     let having = rewritten_having.as_ref();
 
+    // The buckets come out as the rowid ascends.
     if !forced_indexed_by
         && where_clause.is_none()
         && having.is_none()
         && limit_clause.is_none()
+        && !sorts_groups
+        && !group_key_desc.contains(&true)
         && let Some(plan) =
             simple_group_by_rowid_bucket_sum_plan(columns, table, table_alias, group_by)
     {
@@ -35811,8 +36533,19 @@ fn codegen_select_group_by_aggregate(
         );
     }
 
-    let (mut output_cols, mut group_by_keys, mut agg_columns, mut agg_exprs) =
-        parse_group_by_output(columns, table, table_alias, group_by)?;
+    let (mut output_cols, group_by_keys, mut agg_columns, mut agg_exprs) =
+        parse_group_by_output(columns, table, table_alias, schema, group_by)?;
+
+    // The aggregates only an ORDER BY key reads.
+    let output_aggs = agg_columns.len();
+    for key in finished_group_keys {
+        if let FinishedGroupValue::Computed(expr) = &key.value {
+            collect_having_aggregates(expr, table, table_alias, &mut agg_columns, &mut agg_exprs);
+        }
+    }
+    for agg in &mut agg_columns[output_aggs..] {
+        agg.hidden = false;
+    }
 
     // Collect aggregates from the HAVING clause that are not in the SELECT list.
     // `collect_having_aggregates` deduplicates against existing `agg_exprs` via
@@ -35947,33 +36680,30 @@ fn codegen_select_group_by_aggregate(
     // fsqlite walks that index only when the grouping reads the index alone,
     // or under a LIMIT or INDEXED BY: a walk that looks up the table for every
     // row costs several times the scan and sort. Otherwise the sorter takes the
-    // walk's order. The GROUP BY keys go in the index's key order, each in the
-    // direction the walk reads it, and sort-only keys follow for the index's
-    // remaining key columns (with their collations) and, for a backward walk,
-    // the rowid. The sorter keeps rows that tie on all of its keys in scan
-    // order, which is the rowid order a forward walk reads them in.
+    // walk's order. The GROUP BY keys are in the index's key order, each in the
+    // direction the walk reads it (`stock_group_order`), and sort-only keys
+    // follow for the index's remaining key columns (with their collations) and,
+    // for a backward walk, the rowid. The sorter keeps rows that tie on all of
+    // its keys in scan order, which is the rowid order a forward walk reads
+    // them in.
     let stock_covering = |index: &IndexSchema| {
-        let stores = |expr: &Expr| index_stores_expr_columns(expr, table, table_alias, index);
-        columns.iter().all(|column| match column {
-            ResultColumn::Expr { expr, .. } => stores(expr),
-            ResultColumn::Star | ResultColumn::TableStar(_) => {
-                table.columns.iter().enumerate().all(|(position, info)| {
-                    info.is_ipk
-                        || (info.generated_expr.is_none()
-                            && index_key_position_of(index, table, position).is_some())
-                })
-            }
-        }) && group_by.iter().all(stores)
-            && having.is_none_or(stores)
-            && where_clause.is_none_or(stores)
-            && order_by.iter().all(|term| stores(&term.expr))
+        stock_index_covers_select(
+            index,
+            columns,
+            where_clause,
+            group_by,
+            having,
+            order_by,
+            table,
+            table_alias,
+        )
     };
     let stock_walk = (allow_index_seek && !table.without_rowid)
         .then(|| {
             stock_group_walk_index(
                 table,
                 &group_by_keys,
-                effective_order_by,
+                &group_key_desc,
                 required_index,
                 stock_covering,
             )
@@ -35981,17 +36711,10 @@ fn codegen_select_group_by_aggregate(
         .flatten();
     let emulated_walk = stock_walk.filter(|(index, _)| {
         where_clause.is_none()
-            && limit_clause.is_none()
+            && grouping_limit.is_none()
             && required_index.is_none()
             && !covers_grouping_keys(index, &group_by_keys)
     });
-    let mut group_key_desc: Vec<bool> = (0..num_group_keys)
-        .map(|key| {
-            effective_order_by
-                .get(key)
-                .is_some_and(|term| matches!(term.direction, Some(SortDirection::Desc)))
-        })
-        .collect();
     let mut walk_sort_keys: Vec<(GroupWalkSortKey, bool, Option<&str>)> = Vec::new();
     let index_position = |index: &IndexSchema, key: &GroupByKey| match key {
         GroupByKey::Column(column) => index_key_position_of(index, table, *column)
@@ -35999,28 +36722,15 @@ fn codegen_select_group_by_aggregate(
         GroupByKey::Expression(_) => None,
     };
     if let Some((index, reverse)) = emulated_walk {
-        let key_position = |key: &GroupByKey| index_position(index, key);
-        // A stable sort: keys at one index position keep their clause order,
-        // and so the ORDER BY prefix the walk satisfies stays the prefix.
-        let mut order: Vec<usize> = (0..num_group_keys).collect();
-        order.sort_by_key(|&key| key_position(&group_by_keys[key]));
-        if order.iter().enumerate().any(|(slot, &key)| slot != key) {
-            let permuted: Vec<Expr> = order.iter().map(|&key| group_by[key].clone()).collect();
-            let (permuted_output_cols, permuted_keys, _, _) =
-                parse_group_by_output(columns, table, table_alias, &permuted)?;
-            output_cols = permuted_output_cols;
-            group_by_keys = permuted_keys;
-        }
-        let positions: Vec<usize> = group_by_keys.iter().filter_map(key_position).collect();
+        let positions: Vec<usize> = group_by_keys
+            .iter()
+            .filter_map(|key| index_position(index, key))
+            .collect();
         debug_assert_eq!(
             positions.len(),
             num_group_keys,
             "a walkable key is an index column"
         );
-        group_key_desc = positions
-            .iter()
-            .map(|&position| index.key_term_descending(position) ^ reverse)
-            .collect();
         walk_sort_keys = group_walk_sort_keys(table, index, reverse, &positions);
     } else if stock_walk.is_none()
         && allow_index_seek
@@ -36051,13 +36761,13 @@ fn codegen_select_group_by_aggregate(
             index,
             table,
             &group_by_keys,
-            effective_order_by,
+            &group_key_desc,
             prefix_len,
             reverse,
         )
     };
     let groups_in_index_order = |index: &IndexSchema, prefix_len: usize| {
-        index_groups_keys_in_order(index, table, &group_by_keys, effective_order_by, prefix_len)
+        index_groups_keys_in_order(index, table, &group_by_keys, &group_key_desc, prefix_len)
     };
 
     // Row layout: keys, a walk's sort-only keys, shared columns, optional
@@ -36217,7 +36927,7 @@ fn codegen_select_group_by_aggregate(
     {
         stock_walk.filter(|(index, _)| {
             (where_clause.is_none() && covers_grouping(index))
-                || limit_clause.is_some()
+                || grouping_limit.is_some()
                 || required_index.is_some()
         })
     } else {
@@ -36248,10 +36958,7 @@ fn codegen_select_group_by_aggregate(
     // or `rowid` itself, which `resolve_column_ref` resolves to the rowid) gets
     // one row per group in key order and exits early on LIMIT. A grouping that
     // tracks its keys' spellings for a min() or max() keeps the sorter.
-    let rowid_reverse = matches!(
-        effective_order_by.first().and_then(|term| term.direction),
-        Some(SortDirection::Desc)
-    );
+    let rowid_reverse = group_key_desc.first() == Some(&true);
     let groups_in_rowid_order = !forced_indexed_by
         && index_eq_seek.is_none()
         && index_in_seek.is_none()
@@ -36281,7 +36988,7 @@ fn codegen_select_group_by_aggregate(
         let mut sort_order: String = group_key_desc
             .iter()
             .chain(walk_sort_keys.iter().map(|(_, desc, _)| desc))
-            .map(|&desc| if desc { '-' } else { '+' })
+            .map(|&desc| direction_char(desc))
             .collect();
         if walk_sort_keys.iter().any(|(_, _, collation)| {
             collation.is_some_and(|name| !name.eq_ignore_ascii_case("BINARY"))
@@ -36307,6 +37014,64 @@ fn codegen_select_group_by_aggregate(
         );
     }
     let idx_cursor = sorter_cursor + 1;
+    // `idx_cursor + 1` holds the probes of an IN list (`index_in_seek`).
+    //
+    // The sorter of the finished groups, whose records are the ORDER BY keys
+    // followed by the output row. It keeps no more rows than the LIMIT can
+    // take.
+    let finished_sorter = idx_cursor + 2;
+    // The output rows a DISTINCT has let through. "BINARY" is spelled out, as
+    // OpenAutoindex ignores an empty entry of the list.
+    let distinct_cursor = idx_cursor + 3;
+    if distinct {
+        #[allow(clippy::cast_sign_loss)]
+        let collations = (0..out_col_count as usize)
+            .map(|slot| {
+                result_output_slot_collation(slot, columns, table, table_alias)
+                    .unwrap_or_else(|| "BINARY".to_owned())
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        b.emit_op(
+            Opcode::OpenAutoindex,
+            distinct_cursor,
+            out_col_count,
+            0,
+            P4::Str(collations),
+            OPFLAG_MEMBERSHIP_SET,
+        );
+    }
+    if sorts_groups {
+        let top_n_bound_reg = if limit_clause_can_enable_top_n(limit_clause) {
+            emit_top_n_bound_register(b, limit_reg, offset_reg)
+        } else {
+            None
+        };
+        let mut order: String = finished_group_keys
+            .iter()
+            .map(|key| key.direction)
+            .collect();
+        if finished_group_keys
+            .iter()
+            .any(|key| !key.collation.is_empty())
+        {
+            let collations: Vec<&str> = finished_group_keys
+                .iter()
+                .map(|key| key.collation.as_str())
+                .collect();
+            order.push('|');
+            order.push_str(&collations.join(","));
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        b.emit_op(
+            Opcode::SorterOpen,
+            finished_sorter,
+            finished_group_keys.len() as i32,
+            top_n_bound_reg.unwrap_or(0),
+            P4::Str(order),
+            top_n_bound_reg.map_or(0, |_| SORTER_OPEN_TOP_N_REGISTER),
+        );
+    }
     if covering_index.is_none() {
         b.emit_op(
             Opcode::OpenRead,
@@ -36393,7 +37158,7 @@ fn codegen_select_group_by_aggregate(
     // Aggregates step during the scan instead of after the sort, so only those
     // whose step cannot fail or reach outside its state qualify, which
     // `HashAggOpen` checks again on the functions the program runs. No HAVING,
-    // bare column, FILTER, DESC order or collated key; no min()/max() beside
+    // bare column, FILTER or collated key; no min()/max() beside
     // a key whose spellings can differ (bd-36aed's tracking is the sorted
     // plan's). The hash scan steps each group's rows in rowid order, so where
     // sort-only keys give them a walk's order (bd-af27p), no result may show
@@ -36407,7 +37172,6 @@ fn codegen_select_group_by_aggregate(
         && num_nongrouped == 0
         && agg_columns.iter().all(admits_hash_grouping)
         && !key_spelling_tracked
-        && !group_key_desc.contains(&true)
         && (!steps_out_of_order
             || (!key_spellings_may_differ
                 && agg_columns
@@ -36683,6 +37447,148 @@ fn codegen_select_group_by_aggregate(
     };
     emit_row_values(b, sorter_base, true);
 
+    // A finished group's output row, in two steps: its keys, aggregates and
+    // bare columns are copied before HAVING; its computed columns follow once
+    // HAVING and OFFSET let the group through, as in SQLite's selectInnerLoop,
+    // so an expression that raises does so only for a group that is output.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let copy_group_columns =
+        |b: &mut ProgramBuilder, key_base: i32, accum_base: i32, bare_base: i32| {
+            let mut next_bare = bare_base;
+            for (out_reg, out_col) in (out_regs..out_regs + out_col_count).zip(&output_cols) {
+                let source = match out_col {
+                    GroupByOutputCol::GroupKey { sorter_col, .. } => key_base + *sorter_col as i32,
+                    GroupByOutputCol::Aggregate { agg_index } => accum_base + *agg_index as i32,
+                    GroupByOutputCol::NonGroupedColumn { .. } => {
+                        next_bare += 1;
+                        next_bare - 1
+                    }
+                    GroupByOutputCol::Computed(_) => continue,
+                };
+                b.emit_op(Opcode::Copy, source, out_reg, 0, P4::None, 0);
+            }
+        };
+    let emit_computed_columns = |b: &mut ProgramBuilder, group: &HavingValueEnv<'_>| {
+        for (out_reg, out_col) in (out_regs..out_regs + out_col_count).zip(&output_cols) {
+            if let GroupByOutputCol::Computed(expr) = out_col {
+                emit_over_finished_group(b, expr, group, |b, lowered, ctx| {
+                    emit_expr(b, lowered, out_reg, Some(ctx));
+                });
+            }
+        }
+    };
+    // What becomes of a group that HAVING lets through: it is a result row
+    // past the OFFSET, up to the LIMIT, or a record of the finished groups'
+    // sorter, which applies both when it is read. A DISTINCT first drops a
+    // group whose output row an earlier group gave, so the first of them gives
+    // the sort keys that are not output, and OFFSET counts what is left.
+    // `skip_label` is past the group's output, and `limit_done` where a spent
+    // LIMIT goes, if the group is not the last anyway.
+    let groups_done = if sorts_groups {
+        b.emit_label()
+    } else {
+        done_label
+    };
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+    let sort_key_count = finished_group_keys.len() as i32;
+    let finished_record = if sorts_groups {
+        b.alloc_regs(sort_key_count + out_col_count)
+    } else {
+        0
+    };
+    let output_group = |b: &mut ProgramBuilder,
+                        group: &HavingValueEnv<'_>,
+                        skip_label: crate::Label,
+                        limit_done: Option<crate::Label>| {
+        if distinct || sorts_groups {
+            emit_computed_columns(b, group);
+        }
+        if distinct {
+            let record = b.alloc_temp();
+            b.emit_op(
+                Opcode::MakeRecord,
+                out_regs,
+                out_col_count,
+                record,
+                P4::None,
+                0,
+            );
+            b.emit_jump_to_label(
+                Opcode::Found,
+                distinct_cursor,
+                record,
+                skip_label,
+                P4::None,
+                OPFLAG_PROBE_MEMBERSHIP_ONLY,
+            );
+            b.emit_op(
+                Opcode::IdxInsert,
+                distinct_cursor,
+                record,
+                0,
+                P4::None,
+                0,
+            );
+            b.free_temp(record);
+        }
+        if sorts_groups {
+            for (key_reg, key) in (finished_record..).zip(finished_group_keys) {
+                match &key.value {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                    FinishedGroupValue::Output(slot) => {
+                        let output = out_regs + *slot as i32;
+                        b.emit_op(Opcode::Copy, output, key_reg, 0, P4::None, 0);
+                    }
+                    FinishedGroupValue::Computed(expr) => {
+                        emit_over_finished_group(b, expr, group, |b, lowered, ctx| {
+                            emit_expr(b, lowered, key_reg, Some(ctx));
+                        });
+                    }
+                }
+            }
+            let row = finished_record + sort_key_count;
+            for column in 0..out_col_count {
+                b.emit_op(
+                    Opcode::Copy,
+                    out_regs + column,
+                    row + column,
+                    0,
+                    P4::None,
+                    0,
+                );
+            }
+            let record = b.alloc_temp();
+            b.emit_op(
+                Opcode::MakeRecord,
+                finished_record,
+                sort_key_count + out_col_count,
+                record,
+                P4::None,
+                0,
+            );
+            b.emit_op(
+                Opcode::SorterInsert,
+                finished_sorter,
+                record,
+                0,
+                P4::None,
+                0,
+            );
+            b.free_temp(record);
+            return;
+        }
+        if let Some(off_r) = offset_reg {
+            b.emit_jump_to_label(Opcode::IfPos, off_r, 1, skip_label, P4::None, 0);
+        }
+        if !distinct {
+            emit_computed_columns(b, group);
+        }
+        b.emit_op(Opcode::ResultRow, out_regs, out_col_count, 0, P4::None, 0);
+        if let (Some(lim_r), Some(limit_done)) = (limit_reg, limit_done) {
+            b.emit_jump_to_label(Opcode::DecrJumpZero, lim_r, 0, limit_done, P4::None, 0);
+        }
+    };
+
     if streams_groups {
         // The row's values in `sorter_base` go straight to its group.
         b.emit_jump_to_label(Opcode::Goto, 0, 0, group_row, P4::None, 0);
@@ -36943,7 +37849,11 @@ fn codegen_select_group_by_aggregate(
             sorter_cursor,
             hash_key_base,
             done_label,
-            P4::None,
+            if group_key_desc.contains(&true) {
+                P4::Str(group_key_desc.iter().map(|&desc| direction_char(desc)).collect())
+            } else {
+                P4::None
+            },
             key_count,
         );
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -36959,27 +37869,22 @@ fn codegen_select_group_by_aggregate(
                 0,
             );
         }
-        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        for (i, out_col) in output_cols.iter().take(out_col_count as usize).enumerate() {
-            let source = match out_col {
-                GroupByOutputCol::GroupKey { sorter_col, .. } => hash_key_base + *sorter_col as i32,
-                GroupByOutputCol::Aggregate { agg_index } => hash_accum_base + *agg_index as i32,
-                GroupByOutputCol::NonGroupedColumn { .. } => {
-                    return Err(CodegenError::Unsupported(
-                        "internal: a hash-grouped output has no bare column".to_owned(),
-                    ));
-                }
-            };
-            b.emit_op(Opcode::Copy, source, out_regs + i as i32, 0, P4::None, 0);
-        }
+        // `hash_groups` admits no bare column.
+        copy_group_columns(b, hash_key_base, hash_accum_base, 0);
         let hash_skip_group = b.emit_label();
-        if let Some(off_r) = offset_reg {
-            b.emit_jump_to_label(Opcode::IfPos, off_r, 1, hash_skip_group, P4::None, 0);
-        }
-        b.emit_op(Opcode::ResultRow, out_regs, out_col_count, 0, P4::None, 0);
-        if let Some(lim_r) = limit_reg {
-            b.emit_jump_to_label(Opcode::DecrJumpZero, lim_r, 0, done_label, P4::None, 0);
-        }
+        output_group(
+            b,
+            &HavingValueEnv {
+                prev_key_base: Some(hash_key_base),
+                group_by_keys: &group_by_keys,
+                accum_base: hash_accum_base,
+                agg_columns: &agg_columns,
+                agg_exprs: &agg_exprs,
+                scan: &scan_ctx,
+            },
+            hash_skip_group,
+            Some(done_label),
+        );
         b.resolve_label(hash_skip_group);
         b.emit_op(
             Opcode::HashAggNext,
@@ -36989,7 +37894,7 @@ fn codegen_select_group_by_aggregate(
             P4::None,
             key_count,
         );
-        b.emit_jump_to_label(Opcode::Goto, 0, 0, done_label, P4::None, 0);
+        b.emit_jump_to_label(Opcode::Goto, 0, 0, groups_done, P4::None, 0);
         b.resolve_label(after_hash_scan);
     }
 
@@ -37102,45 +38007,7 @@ fn codegen_select_group_by_aggregate(
     // HAVING-only aggregates appended by collect_having_aggregates are
     // accumulated and used by emit_having_filter, but NOT included in the
     // output row.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    {
-        let mut ng_idx = 0i32;
-        for (i, out_col) in output_cols.iter().take(out_col_count as usize).enumerate() {
-            match out_col {
-                GroupByOutputCol::GroupKey { sorter_col, .. } => {
-                    b.emit_op(
-                        Opcode::Copy,
-                        prev_key_base + *sorter_col as i32,
-                        out_regs + i as i32,
-                        0,
-                        P4::None,
-                        0,
-                    );
-                }
-                GroupByOutputCol::Aggregate { agg_index } => {
-                    b.emit_op(
-                        Opcode::Copy,
-                        accum_base + *agg_index as i32,
-                        out_regs + i as i32,
-                        0,
-                        P4::None,
-                        0,
-                    );
-                }
-                GroupByOutputCol::NonGroupedColumn { .. } => {
-                    b.emit_op(
-                        Opcode::Copy,
-                        prev_nongrouped_base + ng_idx,
-                        out_regs + i as i32,
-                        0,
-                        P4::None,
-                        0,
-                    );
-                    ng_idx += 1;
-                }
-            }
-        }
-    }
+    copy_group_columns(b, prev_key_base, accum_base, prev_nongrouped_base);
     // HAVING filter: skip this group's output if HAVING predicate is false.
     let having_placeholder_base = b.current_anon_placeholder();
     let having_env = HavingValueEnv {
@@ -37173,15 +38040,7 @@ fn codegen_select_group_by_aggregate(
     } else if let Some(having_expr) = having {
         emit_having_filter(b, having_expr, &having_env, having_skip_label);
     }
-    // OFFSET: if offset counter > 0, skip this group's output.
-    if let Some(off_r) = offset_reg {
-        b.emit_jump_to_label(Opcode::IfPos, off_r, 1, having_skip_label, P4::None, 0);
-    }
-    b.emit_op(Opcode::ResultRow, out_regs, out_col_count, 0, P4::None, 0);
-    // LIMIT: decrement limit counter; jump to done when exhausted.
-    if let Some(lim_r) = limit_reg {
-        b.emit_jump_to_label(Opcode::DecrJumpZero, lim_r, 0, done_label, P4::None, 0);
-    }
+    output_group(b, &having_env, having_skip_label, Some(done_label));
     b.resolve_label(having_skip_label);
     // Reset accumulators for next group.
     #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
@@ -37370,45 +38229,7 @@ fn codegen_select_group_by_aggregate(
     }
     // Build output row from prev_key (last group's keys) + accum + prev_nongrouped.
     // Same as above: skip HAVING-only aggregate entries beyond out_col_count.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    {
-        let mut ng_idx = 0i32;
-        for (i, out_col) in output_cols.iter().take(out_col_count as usize).enumerate() {
-            match out_col {
-                GroupByOutputCol::GroupKey { sorter_col, .. } => {
-                    b.emit_op(
-                        Opcode::Copy,
-                        prev_key_base + *sorter_col as i32,
-                        out_regs + i as i32,
-                        0,
-                        P4::None,
-                        0,
-                    );
-                }
-                GroupByOutputCol::Aggregate { agg_index } => {
-                    b.emit_op(
-                        Opcode::Copy,
-                        accum_base + *agg_index as i32,
-                        out_regs + i as i32,
-                        0,
-                        P4::None,
-                        0,
-                    );
-                }
-                GroupByOutputCol::NonGroupedColumn { .. } => {
-                    b.emit_op(
-                        Opcode::Copy,
-                        prev_nongrouped_base + ng_idx,
-                        out_regs + i as i32,
-                        0,
-                        P4::None,
-                        0,
-                    );
-                    ng_idx += 1;
-                }
-            }
-        }
-    }
+    copy_group_columns(b, prev_key_base, accum_base, prev_nongrouped_base);
     // HAVING filter for the final group.
     let final_skip = b.emit_label();
     if let Some((having_ret_reg, having_pass_reg, having_sub_label)) = having_subroutine {
@@ -37418,18 +38239,14 @@ fn codegen_select_group_by_aggregate(
         b.set_next_anon_placeholder(having_placeholder_base);
         emit_having_filter(b, having_expr, &having_env, final_skip);
     }
-    // OFFSET: if offset counter > 0, skip this group's output.
-    if let Some(off_r) = offset_reg {
-        b.emit_jump_to_label(Opcode::IfPos, off_r, 1, final_skip, P4::None, 0);
-    }
-    b.emit_op(Opcode::ResultRow, out_regs, out_col_count, 0, P4::None, 0);
+    output_group(b, &having_env, final_skip, None);
     b.resolve_label(final_skip);
 
     // Shared HAVING subroutine for subquery-bearing HAVING clauses (bd-93im7).
     // Emitted before `done_label` / `Halt` so the program still ends with
     // `Opcode::Halt` (required by the VDBE dispatch loop invariant).
     if let Some((having_ret_reg, having_pass_reg, having_sub_label)) = having_subroutine {
-        b.emit_jump_to_label(Opcode::Goto, 0, 0, done_label, P4::None, 0);
+        b.emit_jump_to_label(Opcode::Goto, 0, 0, groups_done, P4::None, 0);
         b.resolve_label(having_sub_label);
         let sub_fail = b.emit_label();
         b.emit_op(Opcode::Integer, 0, having_pass_reg, 0, P4::None, 0);
@@ -37440,6 +38257,57 @@ fn codegen_select_group_by_aggregate(
         b.emit_op(Opcode::Integer, 1, having_pass_reg, 0, P4::None, 0);
         b.resolve_label(sub_fail);
         b.emit_op(Opcode::Return, having_ret_reg, 0, 0, P4::None, 0);
+    }
+
+    // The finished groups in the order of the ORDER BY.
+    if sorts_groups {
+        b.resolve_label(groups_done);
+        b.emit_jump_to_label(
+            Opcode::SorterSort,
+            finished_sorter,
+            0,
+            done_label,
+            P4::None,
+            0,
+        );
+        let sorted_group = b.current_addr();
+        let skip_group = b.emit_label();
+        if let Some(off_r) = offset_reg {
+            b.emit_jump_to_label(Opcode::IfPos, off_r, 1, skip_group, P4::None, 0);
+        }
+        let record = b.alloc_reg();
+        b.emit_op(
+            Opcode::SorterData,
+            finished_sorter,
+            record,
+            0,
+            P4::None,
+            0,
+        );
+        for column in 0..out_col_count {
+            b.emit_op(
+                Opcode::Column,
+                finished_sorter,
+                sort_key_count + column,
+                out_regs + column,
+                P4::None,
+                0,
+            );
+        }
+        b.emit_op(Opcode::ResultRow, out_regs, out_col_count, 0, P4::None, 0);
+        if let Some(lim_r) = limit_reg {
+            b.emit_jump_to_label(Opcode::DecrJumpZero, lim_r, 0, done_label, P4::None, 0);
+        }
+        b.resolve_label(skip_group);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        b.emit_op(
+            Opcode::SorterNext,
+            finished_sorter,
+            sorted_group as i32,
+            0,
+            P4::None,
+            0,
+        );
     }
 
     // Done: Close sorter + Halt. A LIMIT that ends a streamed walk leaves its
@@ -48501,25 +49369,10 @@ fn having_expr_is_supported(
                 return false;
             }
             if is_aggregate_function_call(name, args) {
-                if agg_call_has_nested_aggregate(args, filter.as_deref())
-                    || expr_contains_nested_subquery(expr)
-                    || expr_contains_non_numbered_placeholder(expr)
-                    || validate_single_table_expr_columns(expr, table, table_alias).is_err()
-                {
-                    return false;
-                }
-                // Extra aggregate arguments (e.g. group_concat separator) are
-                // emitted with no scan context in Pass 2, so column-dependent
-                // separators must stay on the semantic evaluator.
-                if let FunctionArgs::List(items) = args
-                    && items.len() > 1
-                    && items[1..]
-                        .iter()
-                        .any(|extra| expr_references_scan(extra, table, table_alias))
-                {
-                    return false;
-                }
-                true
+                !agg_call_has_nested_aggregate(args, filter.as_deref())
+                    && !expr_contains_nested_subquery(expr)
+                    && !expr_contains_non_numbered_placeholder(expr)
+                    && validate_single_table_expr_columns(expr, table, table_alias).is_ok()
             } else {
                 filter.is_none()
                     && match args {
@@ -49096,81 +49949,69 @@ fn emit_having_condition_jump(
 /// `emit_having_condition_jump` / `emit_expr`, preserving SQLite comparison
 /// affinity, collation, and `AND`/`OR` short-circuit rules.
 /// Jumps to `skip_label` when the predicate evaluates to false or NULL.
-#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 fn emit_having_filter(
     b: &mut ProgramBuilder,
     having_expr: &Expr,
     env: &HavingValueEnv<'_>,
     skip_label: crate::Label,
 ) {
-    let mut slots = HavingSlotBuilder::new();
-    let lowered = lower_having_expr(having_expr, env, &mut slots);
+    emit_over_finished_group(b, having_expr, env, |b, lowered, ctx| {
+        emit_having_condition_jump(b, lowered, ctx, skip_label);
+    });
+}
 
-    if slots.source_regs.is_empty() {
-        let empty_table = TableSchema {
-            name: String::new(),
-            root_page: 0,
-            columns: Vec::new(),
-            indexes: Vec::new(),
-            strict: false,
-            without_rowid: false,
-            without_rowid_pk_conflict: None,
-            without_rowid_pk_terms: Vec::new(),
-            primary_key_constraints: Vec::new(),
-            foreign_keys: Vec::new(),
-            check_constraints: Vec::new(),
-        };
-        let empty_ctx = ScanCtx {
-            cursor: 0,
-            table: &empty_table,
-            table_alias: None,
-            schema: env.scan.schema,
-            register_base: Some(RegisterRow::columns(0)),
-            secondaries: &[],
-        };
-        emit_having_condition_jump(b, &lowered, &empty_ctx, skip_label);
+/// Rewrite `expr` over a finished group's registers and hand it to `emit`
+/// with the row that holds the values it reads.
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+fn emit_over_finished_group(
+    b: &mut ProgramBuilder,
+    expr: &Expr,
+    env: &HavingValueEnv<'_>,
+    emit: impl FnOnce(&mut ProgramBuilder, &Expr, &ScanCtx<'_>),
+) {
+    let mut slots = HavingSlotBuilder::new();
+    let lowered = lower_having_expr(expr, env, &mut slots);
+
+    // When the referenced aggregate/key registers are already contiguous
+    // (including every single-slot HAVING predicate such as `HAVING sum(x) > 10`
+    // or `HAVING count(*) > 1`), bind `RegisterRow::columns` directly to
+    // `source_regs[0]` without copying into fresh temporary slots (bd-wb3oi).
+    // `emit_expr` treats `ScanCtx::register_base` as read-only.
+    let source_is_contiguous = slots
+        .source_regs
+        .windows(2)
+        .all(|pair| pair[1] == pair[0] + 1);
+    let slot_base = if source_is_contiguous {
+        slots.source_regs.first().copied().unwrap_or(0)
     } else {
-        // When the referenced aggregate/key registers are already contiguous
-        // (including every single-slot HAVING predicate such as `HAVING sum(x) > 10`
-        // or `HAVING count(*) > 1`), bind `RegisterRow::columns` directly to
-        // `source_regs[0]` without copying into fresh temporary slots (bd-wb3oi).
-        // `emit_expr` treats `ScanCtx::register_base` as read-only.
-        let source_is_contiguous = slots
-            .source_regs
-            .windows(2)
-            .all(|pair| pair[1] == pair[0] + 1);
-        let slot_base = if source_is_contiguous {
-            slots.source_regs[0]
-        } else {
-            let base = b.alloc_regs(slots.source_regs.len() as i32);
-            for (idx, &src_reg) in slots.source_regs.iter().enumerate() {
-                b.emit_op(Opcode::Copy, src_reg, base + idx as i32, 0, P4::None, 0);
-            }
-            base
-        };
-        let having_table = TableSchema {
-            name: String::new(),
-            root_page: 0,
-            columns: slots.columns,
-            indexes: Vec::new(),
-            strict: false,
-            without_rowid: false,
-            without_rowid_pk_conflict: None,
-            without_rowid_pk_terms: Vec::new(),
-            primary_key_constraints: Vec::new(),
-            foreign_keys: Vec::new(),
-            check_constraints: Vec::new(),
-        };
-        let having_ctx = ScanCtx {
-            cursor: 0,
-            table: &having_table,
-            table_alias: None,
-            schema: env.scan.schema,
-            register_base: Some(RegisterRow::columns(slot_base)),
-            secondaries: &[],
-        };
-        emit_having_condition_jump(b, &lowered, &having_ctx, skip_label);
-    }
+        let base = b.alloc_regs(slots.source_regs.len() as i32);
+        for (idx, &src_reg) in slots.source_regs.iter().enumerate() {
+            b.emit_op(Opcode::Copy, src_reg, base + idx as i32, 0, P4::None, 0);
+        }
+        base
+    };
+    let finished_group = TableSchema {
+        name: String::new(),
+        root_page: 0,
+        columns: slots.columns,
+        indexes: Vec::new(),
+        strict: false,
+        without_rowid: false,
+        without_rowid_pk_conflict: None,
+        without_rowid_pk_terms: Vec::new(),
+        primary_key_constraints: Vec::new(),
+        foreign_keys: Vec::new(),
+        check_constraints: Vec::new(),
+    };
+    let ctx = ScanCtx {
+        cursor: 0,
+        table: &finished_group,
+        table_alias: None,
+        schema: env.scan.schema,
+        register_base: Some(RegisterRow::columns(slot_base)),
+        secondaries: &[],
+    };
+    emit(b, &lowered, &ctx);
 }
 
 /// Whether a WHERE term has one value for the whole statement: it reads no

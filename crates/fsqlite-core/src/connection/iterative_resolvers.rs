@@ -2703,6 +2703,16 @@ impl<'select> SelectColumnReferenceResolver<'_, 'select> {
                             self.record_deferred_function_error(err);
                         }
                     }
+                    let alias_use = if resolved_aggregate_or_window
+                        && over.is_none()
+                        && matches!(
+                            alias_use,
+                            SelectOutputAliasUse::Having | SelectOutputAliasUse::OrderBy
+                        ) {
+                        SelectOutputAliasUse::InAggregate
+                    } else {
+                        alias_use
+                    };
                     if resolved_aggregate_or_window
                         && let FunctionArgs::List(arguments) = args
                     {

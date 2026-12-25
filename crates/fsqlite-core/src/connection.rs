@@ -35564,16 +35564,19 @@ impl Connection {
             return false;
         };
 
-        // bd-y7vua: codegen reads GROUP BY terms as written, so an ordinal
-        // (`GROUP BY +1`, `1 COLLATE nocase`) would compile as one constant
-        // group. `execute_group_by_select` resolves it to the result column.
+        // SQLite rejects an ordinal below 1 (`GROUP BY -1`, `ORDER BY 0 AND x`),
+        // which `execute_group_by_select` reports.
+        let is_invalid_ordinal = |term: &Expr| {
+            connection_order_by_integer_ordinal(term).is_some_and(|ordinal| ordinal < 1)
+        };
         if group_by.is_empty()
             || !windows.is_empty()
             || !from.joins.is_empty()
-            || group_by
+            || group_by.iter().any(is_invalid_ordinal)
+            || select
+                .order_by
                 .iter()
-                .any(|term| connection_order_by_integer_ordinal(term).is_some())
-            || !Self::select_order_by_matches_group_by_prefix(select, group_by)
+                .any(|term| is_invalid_ordinal(&term.expr))
         {
             return false;
         }
@@ -35595,7 +35598,7 @@ impl Connection {
         // disqualify it here and let the collation-aware connection path
         // (`execute_group_by_select`) handle these queries instead. The common
         // all-BINARY case is unaffected, so this adds no fast-path regression.
-        let bare_columns: Vec<bool> = {
+        let (bare_columns, compiled_columns): (Vec<bool>, Vec<bool>) = {
             let schema = self.schema.borrow();
             let Some(table_schema) = schema
                 .iter()
@@ -35603,20 +35606,36 @@ impl Connection {
             else {
                 return false;
             };
+            // The keys an alias or an ordinal (bd-y7vua) stands for.
+            let Some(group_by) =
+                fsqlite_vdbe::codegen::resolve_group_by_terms(group_by, columns, table_schema)
+            else {
+                return false;
+            };
+            let compiles_over_groups = |expr: &Expr, columns: &[ResultColumn]| {
+                fsqlite_vdbe::codegen::grouped_having_is_supported_with_schema(
+                    expr,
+                    columns,
+                    &group_by,
+                    table_schema,
+                    table_alias.as_deref(),
+                    &schema,
+                )
+            };
             if having.as_deref().is_some_and(|predicate| {
                 !self.having_subqueries_use_storage_tables_only(predicate, &schema)
-                    || !fsqlite_vdbe::codegen::grouped_having_is_supported_with_schema(
-                        predicate,
-                        columns,
-                        group_by,
-                        table_schema,
-                        table_alias.as_deref(),
-                        &schema,
-                    )
+                    || !compiles_over_groups(predicate, columns)
             }) || group_by.iter().any(|expr| {
                 expr_effective_collation_for_table(expr, table_schema)
                     .is_some_and(|coll| !coll.eq_ignore_ascii_case("BINARY"))
-            }) {
+            }) || !fsqlite_vdbe::codegen::grouped_order_by_is_supported(
+                &select.order_by,
+                &group_by,
+                columns,
+                table_schema,
+                table_alias.as_deref(),
+                &schema,
+            ) {
                 return false;
             }
 
@@ -35674,7 +35693,16 @@ impl Connection {
             {
                 return false;
             }
-            bare_columns
+            let compiled_columns = columns
+                .iter()
+                .zip(&bare_columns)
+                .map(|(column, &bare)| match column {
+                    ResultColumn::Star | ResultColumn::TableStar(_) => true,
+                    // No alias is in scope in the result list.
+                    ResultColumn::Expr { expr, .. } => bare || compiles_over_groups(expr, &[]),
+                })
+                .collect();
+            (bare_columns, compiled_columns)
         };
 
         // bd-xplxa: beside a min() or max(), stock reads the bare columns from
@@ -35714,7 +35742,9 @@ impl Connection {
             )
         }) || having
             .as_deref()
-            .is_some_and(|expr| self.expr_has_json_subtyped_aggregate_arg(expr))
+            .into_iter()
+            .chain(select.order_by.iter().map(|term| &term.expr))
+            .any(|expr| self.expr_has_json_subtyped_aggregate_arg(expr))
         {
             return false;
         }
@@ -35725,42 +35755,12 @@ impl Connection {
                 ResultColumn::Expr { expr, .. } if expr_has_aggregate(expr)
             )
         }) || having.as_deref().is_some_and(expr_has_aggregate);
-        if has_outer_aggregate {
-            return true;
-        }
         // bd-93im7: also allow aggregate-free GROUP BY shapes whose projected
-        // columns are direct GROUP BY keys, `*`, or the bare columns admitted
-        // above, so `SELECT x FROM e GROUP BY x HAVING (SELECT ...)` compiles
-        // cleanly on the storage substrate in both `:memory:` and file-backed
-        // strict parity-cert mode.
-        if group_by
-            .iter()
-            .any(|term| matches!(term, Expr::Literal(Literal::Integer(_), _)))
-        {
-            return false;
-        }
-        columns.iter().zip(&bare_columns).all(|(column, &bare)| match column {
-            ResultColumn::Star | ResultColumn::TableStar(_) => true,
-            ResultColumn::Expr { .. } if bare => true,
-            ResultColumn::Expr { expr, .. } => group_by.iter().any(|key| {
-                key == expr
-                    || matches!(
-                        (expr, key),
-                        (Expr::Column(left, _), Expr::Column(right, _))
-                            if left.column.eq_ignore_ascii_case(&right.column)
-                                && match (&left.table, &right.table) {
-                                    (Some(l), Some(r)) => l.eq_ignore_ascii_case(r),
-                                    (Some(q), None) | (None, Some(q)) => {
-                                        q.eq_ignore_ascii_case(&table_name.name)
-                                            || table_alias
-                                                .as_deref()
-                                                .is_some_and(|a| q.eq_ignore_ascii_case(a))
-                                    }
-                                    (None, None) => true,
-                                }
-                    )
-            }),
-        })
+        // columns are GROUP BY keys or expressions over them, `*`, or the bare
+        // columns admitted above, so `SELECT x FROM e GROUP BY x HAVING
+        // (SELECT ...)` compiles cleanly on the storage substrate in both
+        // `:memory:` and file-backed strict parity-cert mode.
+        has_outer_aggregate || !compiled_columns.contains(&false)
     }
 
     /// Verify every subquery inside `having` reads only main storage tables.
@@ -35818,26 +35818,16 @@ impl Connection {
         all_storage_only
     }
 
-    fn select_order_by_matches_group_by_prefix(
-        select: &SelectStatement,
-        group_by: &[Expr],
-    ) -> bool {
-        select.order_by.is_empty()
-            || (select.order_by.len() <= group_by.len()
-                && select
-                    .order_by
-                    .iter()
-                    .zip(group_by.iter())
-                    .all(|(term, key)| term.nulls.is_none() && &term.expr == key))
-    }
-
+    /// The rows of a grouped SELECT whose program reads storage alone, with how
+    /// much of its OFFSET no group used up (`None` without an OFFSET). `None`
+    /// when no such program runs it.
     async fn try_execute_group_by_storage_substrate(
         &self,
         cx: &Cx,
         select: &SelectStatement,
         params: Option<&[SqliteValue]>,
         decision_reason: &'static str,
-    ) -> Result<Option<Vec<Row>>> {
+    ) -> Result<Option<(Vec<Row>, Option<usize>)>> {
         if !(self.can_execute_aggregate_window_storage_substrate()
             || self.group_by_substrate_replaces_unloaded_memory_mirror(select)
             || self.group_by_substrate_follows_memory_index_order(select))
@@ -35879,6 +35869,9 @@ impl Connection {
                 false,
             )
             .await?;
+        let offset_left = self
+            .parked_engine_remaining_result_offset(&program)
+            .and_then(|offset| usize::try_from(offset).ok());
         let elapsed_ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.log_aggregate_window_storage_substrate_complete(
             select,
@@ -35887,7 +35880,7 @@ impl Connection {
             rows.len(),
             elapsed_ns,
         );
-        Ok(Some(rows))
+        Ok(Some((rows, offset_left)))
     }
 
     fn log_aggregate_window_storage_substrate_complete(
@@ -59449,19 +59442,31 @@ impl Connection {
                     if distinct {
                         bound.limit = None;
                     }
+                    // bd-7td98: without DISTINCT the executor applies the
+                    // window, skipping OFFSET groups before their results.
+                    let window = if distinct {
+                        None
+                    } else {
+                        compound_arm_output_window(resolved_limit, arm_offset)
+                    };
+                    // A program skips the OFFSET its own LIMIT clause has.
+                    if arm_offset.is_some()
+                        && let Some(window) = window
+                    {
+                        let count = |rows| Expr::Literal(Literal::Integer(rows), Span::ZERO);
+                        bound.limit = Some(fsqlite_ast::LimitClause {
+                            limit: count(window.limit),
+                            offset: Some(count(window.offset)),
+                        });
+                    }
                     if self.execution_route_policy.get().vectorized_enabled {
                         let mut vec_bound = bound.clone();
                         vec_bound.limit = None;
-                        let vec_window = if distinct {
-                            None
-                        } else {
-                            compound_arm_output_window(resolved_limit, arm_offset)
-                        };
                         if let Some((mut rows, offset_left)) = boxed_future(|| {
                             self.try_execute_vectorized_single_table_group_by(
                                 &vec_bound,
                                 None,
-                                vec_window,
+                                window,
                             )
                         })
                         .await?
@@ -59489,7 +59494,7 @@ impl Connection {
                         )
                     })
                     .await?;
-                    if let Some(mut rows) = substrate_rows {
+                    if let Some((mut rows, offset_left)) = substrate_rows {
                         if distinct {
                             dedup_rows_collated(
                                 &mut rows,
@@ -59498,18 +59503,19 @@ impl Connection {
                             );
                             apply_resolved_expression_limit(&mut rows, resolved_limit);
                         }
+                        if arm_offset.is_some() {
+                            let offset_left = offset_left.ok_or_else(|| {
+                                FrankenError::internal(
+                                    "grouped compound arm did not retain its result OFFSET counter",
+                                )
+                            })?;
+                            self.record_compound_arm_offset_left(arm_offset, offset_left);
+                        }
                         return Ok(rows);
                     }
                     self.admit_select_mem_fallback(cx, "group_by_fallback")
                         .await?;
                     bound.limit = None;
-                    // bd-7td98: without DISTINCT the executor applies the
-                    // window, skipping OFFSET groups before their results.
-                    let window = if distinct {
-                        None
-                    } else {
-                        compound_arm_output_window(resolved_limit, arm_offset)
-                    };
                     let (mut rows, offset_left) = boxed_future(|| {
                         self.execute_group_by_select(&bound, None, window)
                     })
@@ -126529,10 +126535,17 @@ impl Connection {
             .collect();
 
         if !order_by_names_every_group_key(&select.order_by, &group_by_rewritten) {
-            sort_vectorized_groups_by_key(
+            let group_order = GroupOrder::of_table(
+                select,
+                &expanded_columns,
+                &group_by_rewritten,
+                &table_schema,
+                effective_label,
+            );
+            sort_vectorized_groups(
                 agg_cx.as_ref().or(Some(&self.root_cx)),
                 &mut result,
-                group_cols.len(),
+                &group_order,
                 &outputs,
                 policy,
                 self.collation_registry.as_ref(),
@@ -129443,6 +129456,14 @@ impl Connection {
         // Snapshot collation registry once before the O(N log N) sorts.
         let coll_snap = lock_unpoisoned(self.collation_registry.as_ref()).clone();
 
+        let group_order = GroupOrder::of_join(
+            select,
+            &expanded_columns,
+            &group_by_exprs,
+            &join_sources,
+            &self.schema.borrow(),
+        );
+
         // Vectorized GROUP BY + JOIN fast path: run `aggregate_batch_hash` directly
         // over materialized `join_rows` when eligible (zero MemDB reliance).
         if having_expr.is_none()
@@ -129472,10 +129493,10 @@ impl Connection {
                 policy,
             )? {
                 if !order_by_names_every_group_key(&select.order_by, &group_by_exprs) {
-                    sort_vectorized_groups_by_key(
+                    sort_vectorized_groups(
                         Some(cx),
                         &mut vec_result,
-                        group_cols.len(),
+                        &group_order,
                         &outputs,
                         policy,
                         self.collation_registry.as_ref(),
@@ -129673,50 +129694,12 @@ impl Connection {
         // when stock needs no sorter, OFFSET groups skipped before their
         // result columns and nothing computed past the LIMIT.
         let early_window = output_window
-            .filter(|_| !is_distinct_select(select))
-            .and_then(|window| {
-                order_by_follows_group_keys(&select.order_by, &group_by_exprs, &expanded_columns, "")
-                    .map(|descending| (window, descending))
-            });
-        // bd-gbdir: otherwise the directions stock's sorter forms the groups
-        // in, when every source is a table.
-        let tie_directions = if early_window.is_none() {
-            let schema = self.schema.borrow();
-            join_sources
-                .iter()
-                .map(|source| match source {
-                    TableOrSubquery::Table { name, alias, .. } if name.schema.is_none() => schema
-                        .iter()
-                        .find(|table| table.name.eq_ignore_ascii_case(&name.name))
-                        .map(|table| (table, alias.as_deref().unwrap_or(&name.name))),
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()
-                .and_then(|tables| sorted_group_tie_directions(select, &group_by_exprs, &tables))
-        } else {
-            None
-        };
-        if let Some(descending) = early_window
-            .as_ref()
-            .map(|(_, descending)| descending)
-            .or(tie_directions.as_ref())
-            && descending.iter().any(|&desc| desc)
-        {
-            groups.sort_by(|(k1, _), (k2, _)| {
-                for (i, (av, bv)) in k1.iter().zip(k2.iter()).enumerate() {
-                    let coll = group_collations.get(i).and_then(|c| c.as_deref());
-                    let ord = cmp_sqlite_values_collated_snapshot(av, bv, coll, &coll_snap);
-                    if ord != std::cmp::Ordering::Equal {
-                        return if descending[i] { ord.reverse() } else { ord };
-                    }
-                }
-                std::cmp::Ordering::Equal
-            });
-        }
-        let mut offset_groups_left = early_window.as_ref().map_or(0, |(window, _)| {
+            .filter(|_| group_order.is_output_order && !is_distinct_select(select));
+        group_order.apply(&mut groups, &group_collations, &coll_snap);
+        let mut offset_groups_left = early_window.map_or(0, |window| {
             usize::try_from(window.offset.max(0)).unwrap_or(usize::MAX)
         });
-        let group_row_limit = early_window.as_ref().and_then(|(window, _)| {
+        let group_row_limit = early_window.and_then(|window| {
             (window.limit >= 0).then(|| usize::try_from(window.limit).unwrap_or(usize::MAX))
         });
         let having_reads_result_values = having_expr.is_some_and(|having| {
@@ -130189,6 +130172,12 @@ impl Connection {
             {
                 result_extrema.push((bare_index, value));
             }
+        }
+        if is_distinct_select(select) {
+            let first = first_distinct_row_flags(&result, &result_col_collations, &coll_snap);
+            retain_flagged(&mut result, &first);
+            retain_flagged(&mut result_group_indices, &first);
+            retain_flagged(&mut result_extrema, &first);
         }
 
         // Step 7: ORDER BY and LIMIT.
@@ -135827,6 +135816,13 @@ impl Connection {
             }
         }
         let keys_have_subqueries = group_by_exprs.iter().any(expr_has_any_subquery);
+        let group_order = GroupOrder::of_table(
+            select,
+            &expanded_columns,
+            &group_by_exprs,
+            &table_schema,
+            effective_label,
+        );
 
         let has_where = matches!(
             &select.body.select,
@@ -135836,6 +135832,7 @@ impl Connection {
             }
         );
         if !has_where
+            && group_order.reversal() == Some(false)
             && having_expr.is_none()
             && select.order_by.is_empty()
             && select.limit.is_none()
@@ -136009,52 +136006,30 @@ impl Connection {
             .collect();
         let minmax_bare_tracking =
             self.select_uses_builtin_minmax_bare_tracking_with_keys(select, &variant_group_keys);
-        // Subquery keys must bind the current outer row before forming the group.
-        // The context-free streaming accumulator cannot perform a nested SELECT.
-        // bd-7td98: stock emits the groups in GROUP BY order when the ORDER BY
+        // bd-7td98: stock emits the groups as it forms them when the ORDER BY
         // is absent or names the GROUP BY terms (in any directions; the GROUP
         // BY takes them), and skips the OFFSET groups before their result
         // columns. Every lane below walks the groups in that order and does
         // the same. Otherwise a sorter orders the computed rows, and the window
         // applies after it.
         let early_window = output_window
-            .filter(|_| !is_distinct_select(select))
-            .and_then(|window| {
-                order_by_follows_group_keys(
-                    &select.order_by,
-                    &group_by_exprs,
-                    &expanded_columns,
-                    effective_label,
-                )
-                .map(|descending| (window, descending))
-            });
-        // The streaming lanes walk their groups in key order, or reversed when
-        // every term is DESC.
-        let streaming_window = early_window.as_ref().and_then(|(window, descending)| {
-            let reversed = !descending.is_empty() && descending.iter().all(|&desc| desc);
-            (reversed || descending.iter().all(|&desc| !desc)).then(|| {
-                StreamingGroupWindow::new(*window, reversed)
-            })
+            .filter(|_| group_order.is_output_order && !is_distinct_select(select));
+        // The streaming lanes walk their groups in the order of the terms, or
+        // reversed. A sort puts their rows right where the ORDER BY names every
+        // term; in any other order they do not run.
+        let streaming_window = early_window.and_then(|window| {
+            let reversed = group_order.reversal()?;
+            Some(StreamingGroupWindow::new(window, reversed))
         });
-        // bd-gbdir: otherwise the groups take the directions stock's sorter
-        // forms them in, which decide the order of the rows the ORDER BY ties.
-        // The streaming lanes give them by reversing their rows, so only when
-        // every one is DESC.
-        let tie_directions = if early_window.is_none() {
-            sorted_group_tie_directions(
-                select,
-                &group_by_exprs,
-                &[(&table_schema, effective_label)],
-            )
-        } else {
-            None
-        };
-        let ties_reversed = tie_directions
-            .as_ref()
-            .is_some_and(|directions| !directions.contains(&false));
+        let reverses_streamed_rows =
+            streaming_window.is_none() && group_order.reversal() == Some(true);
+        let streams_group_order = group_order.reversal().is_some()
+            || (group_order.is_output_order && !select.order_by.is_empty());
+        // Subquery keys must bind the current outer row before forming the group.
+        // The context-free streaming accumulator cannot perform a nested SELECT.
         let simple_streaming_outputs = if minmax_bare_tracking.is_some()
             || keys_have_subqueries
-            || (tie_directions.is_some() && !ties_reversed)
+            || !streams_group_order
             || self.scalar_function_overridden.get()
             || self.custom_aggregate_registered.get()
             || !lock_unpoisoned(self.collation_registry.as_ref())
@@ -136097,12 +136072,12 @@ impl Connection {
                     streaming_window,
                 )?
             {
+                if reverses_streamed_rows {
+                    result.reverse();
+                }
                 if is_distinct_select(select) {
                     let coll_snap = lock_unpoisoned(self.collation_registry.as_ref()).clone();
                     dedup_rows_collated(&mut result, &result_col_collations, &coll_snap);
-                }
-                if ties_reversed {
-                    result.reverse();
                 }
                 if !select.order_by.is_empty() {
                     sort_rows_by_order_terms_with_table(
@@ -136153,12 +136128,12 @@ impl Connection {
                 &col_map,
                 streaming_window,
             )?;
+            if reverses_streamed_rows {
+                result.reverse();
+            }
             if is_distinct_select(select) {
                 let coll_snap = lock_unpoisoned(self.collation_registry.as_ref()).clone();
                 dedup_rows_collated(&mut result, &result_col_collations, &coll_snap);
-            }
-            if ties_reversed {
-                result.reverse();
             }
             if !select.order_by.is_empty() {
                 sort_rows_by_order_terms_with_table(
@@ -136228,30 +136203,11 @@ impl Connection {
             groups.push((Vec::new(), Vec::new()));
         }
 
-        // bd-7td98: walk the groups in the ORDER BY's directions (see
-        // `early_window`), or bd-gbdir: in those stock's sorter forms them in
-        // (see `tie_directions`).
-        if let Some(descending) = early_window
-            .as_ref()
-            .map(|(_, descending)| descending)
-            .or(tie_directions.as_ref())
-            && descending.iter().any(|&desc| desc)
-        {
-            groups.sort_by(|(k1, _), (k2, _)| {
-                for (i, (av, bv)) in k1.iter().zip(k2.iter()).enumerate() {
-                    let coll = group_collations.get(i).and_then(|c| c.as_deref());
-                    let ord = cmp_sqlite_values_collated_snapshot(av, bv, coll, &coll_snap);
-                    if ord != std::cmp::Ordering::Equal {
-                        return if descending[i] { ord.reverse() } else { ord };
-                    }
-                }
-                std::cmp::Ordering::Equal
-            });
-        }
-        let mut offset_groups_left = early_window.as_ref().map_or(0, |(window, _)| {
+        group_order.apply(&mut groups, &group_collations, &coll_snap);
+        let mut offset_groups_left = early_window.map_or(0, |window| {
             usize::try_from(window.offset.max(0)).unwrap_or(usize::MAX)
         });
-        let group_row_limit = early_window.as_ref().and_then(|(window, _)| {
+        let group_row_limit = early_window.and_then(|window| {
             (window.limit >= 0).then(|| usize::try_from(window.limit).unwrap_or(usize::MAX))
         });
         // HAVING reads a result column through an alias (or a name only the
@@ -136805,8 +136761,14 @@ impl Connection {
             }
         }
 
-        // Post-process: DISTINCT (when ORDER BY relies solely on carried
-        // projected values) and ORDER BY (with support for expressions not in SELECT).
+        if is_distinct_select(select) {
+            let first = first_distinct_row_flags(&result, &result_col_collations, &coll_snap);
+            retain_flagged(&mut result, &first);
+            retain_flagged(&mut result_group_indices, &first);
+            retain_flagged(&mut result_extrema, &first);
+        }
+
+        // ORDER BY (with support for expressions not in SELECT).
         if !select.order_by.is_empty() {
             let extra_order_terms: Vec<(usize, &Expr)> = select
                 .order_by
@@ -136820,9 +136782,6 @@ impl Connection {
                 .collect();
 
             if extra_order_terms.is_empty() {
-                if is_distinct_select(select) {
-                    dedup_rows_collated(&mut result, &result_col_collations, &coll_snap);
-                }
                 sort_rows_by_order_terms_with_table(
                     &mut result,
                     &select.order_by,
@@ -156875,6 +156834,37 @@ fn dedup_rows_collated_prefix(
     dedup_rows_collated_impl(rows, compare_width, collations, registry, false, false);
 }
 
+/// Marks the rows that `SELECT DISTINCT` keeps: the first of each set of equal
+/// ones, under the `collations` of their columns.
+fn first_distinct_row_flags(
+    rows: &[Row],
+    collations: &[Option<String>],
+    registry: &CollationRegistry,
+) -> Vec<bool> {
+    let compare = |left: usize, right: usize| {
+        compare_value_slices_collated_snapshot(
+            rows[left].values(),
+            rows[right].values(),
+            collations,
+            registry,
+        )
+    };
+    let mut positions: Vec<usize> = (0..rows.len()).collect();
+    positions.sort_unstable_by(|&left, &right| compare(left, right).then(left.cmp(&right)));
+    let mut first = vec![true; rows.len()];
+    for pair in positions.windows(2) {
+        first[pair[1]] = compare(pair[0], pair[1]).is_ne();
+    }
+    first
+}
+
+/// Keeps the `items` whose flag is set. A list that is empty for want of
+/// anything to hold beside the flagged rows stays so.
+fn retain_flagged<T>(items: &mut Vec<T>, flags: &[bool]) {
+    let mut flags = flags.iter();
+    items.retain(|_| flags.next() == Some(&true));
+}
+
 fn dedup_rows_collated_impl(
     rows: &mut Vec<Row>,
     compare_width: usize,
@@ -159992,6 +159982,15 @@ fn validate_aggregate_window_misuse(select: &SelectStatement) -> Result<()> {
     check_core_aggregate_window_misuse(&select.body.select)?;
     for (_, core) in &select.body.compounds {
         check_core_aggregate_window_misuse(core)?;
+    }
+    // A compound's ORDER BY names result columns, checked elsewhere.
+    if select.body.compounds.is_empty()
+        && let Some(term) = select
+            .order_by
+            .iter()
+            .find(|term| expr_has_nested_aggregate(&term.expr))
+    {
+        return Err(nested_aggregate_misuse_error(&term.expr));
     }
     Ok(())
 }
@@ -199390,23 +199389,30 @@ fn order_by_names_every_group_key(order_by: &[OrderingTerm], group_by: &[Expr]) 
 }
 
 /// Put the groups of a vectorized GROUP BY, which come in first-seen order, in
-/// ascending key order: the order SQLite returns them in, and the order in
-/// which groups that tie in a later (stable) ORDER BY sort must stay.
-fn sort_vectorized_groups_by_key(
+/// `order`: the order SQLite returns them in, and the order in which groups
+/// that tie in a later (stable) ORDER BY sort must stay.
+fn sort_vectorized_groups(
     cx: Option<&Cx>,
     rows: &mut [Row],
-    group_key_count: usize,
+    order: &GroupOrder,
     outputs: &[VectorizedAggOutput],
     policy: ExecutionRoutePolicy,
     collation_registry: &Mutex<CollationRegistry>,
 ) -> Result<()> {
-    let terms: Vec<(usize, bool, NullsOrder, Option<String>)> = (0..group_key_count)
-        .map(|key| {
+    let terms: Vec<(usize, bool, NullsOrder, Option<String>)> = order
+        .keys
+        .iter()
+        .map(|&(key, descending)| {
             let column = outputs
                 .iter()
                 .position(|output| matches!(output, VectorizedAggOutput::GroupKey(at) if *at == key))
                 .expect("group key present in vectorized output");
-            (column, false, NullsOrder::First, None)
+            let nulls = if descending {
+                NullsOrder::Last
+            } else {
+                NullsOrder::First
+            };
+            (column, descending, nulls, None)
         })
         .collect();
     sort_rows_by_resolved_order_terms(cx, rows, &terms, policy, collation_registry)
@@ -211641,6 +211647,8 @@ enum SelectOutputAliasUse {
     Having,
     JoinOn,
     OrderBy,
+    /// Inside an aggregate call of the HAVING or the ORDER BY.
+    InAggregate,
 }
 
 #[derive(Clone, Default)]
@@ -213049,6 +213057,12 @@ impl<'connection, 'select> SelectColumnReferenceResolver<'connection, 'select> {
                         |name| format!("misuse of aggregate: {name}()"),
                     );
                     return Err(FrankenError::FunctionError(detail));
+                }
+                SelectOutputAliasUse::InAggregate => {
+                    return Err(FrankenError::FunctionError(format!(
+                        "misuse of aliased aggregate {}",
+                        alias.name
+                    )));
                 }
                 SelectOutputAliasUse::None
                 | SelectOutputAliasUse::Having
@@ -228960,11 +228974,9 @@ impl UpdateSetTargetShape {
 
 /// Resolve GROUP BY expressions that reference SELECT-list aliases.
 ///
-/// SQLite resolves a bare identifier in GROUP BY against the table columns
-/// first, and only falls back to SELECT-list aliases when no column matches.
-/// This function implements that fallback: for each GROUP BY expression that
-/// is a bare column reference not found in `col_map`, it checks for a matching
-/// alias in `columns` and replaces the expression with the aliased expression.
+/// SQLite resolves an unqualified name in GROUP BY, also one inside an
+/// expression, against the table columns (`col_map`) first, and only falls
+/// back to the SELECT-list aliases in `columns` when none matches.
 /// An ordinal (`GROUP BY 1`, `+1`, `1 COLLATE nocase`; bd-y7vua) becomes the
 /// result expression it names, under stock's aggregate and window checks
 /// ([`reject_grouping_by_aggregate_or_window`]).
@@ -228983,6 +228995,16 @@ fn resolve_group_by_aliases(
         .filter_map(|(term, target)| Some((term, target.as_ref()?)))
         .collect();
     reject_grouping_by_aggregate_or_window(&ordinals)?;
+    let mut from_columns: HashSet<String> = col_map
+        .iter()
+        .map(|(_, name, _)| name.to_ascii_lowercase())
+        .collect();
+    from_columns.extend(
+        ["rowid", "_rowid_", "oid"]
+            .into_iter()
+            .filter(|name| find_col_in_map(col_map, None, name, None).is_ok())
+            .map(str::to_owned),
+    );
     for (expr, target) in group_by_exprs.iter_mut().zip(targets) {
         // An ordinal names a result column; one naming a `*` column or none
         // stays as written.
@@ -228993,34 +229015,155 @@ fn resolve_group_by_aliases(
         if connection_order_by_integer_ordinal(expr).is_some() {
             continue;
         }
-        if let Expr::Column(col_ref, _) = expr {
-            if col_ref.table.is_some() {
-                continue; // Qualified reference — not an alias.
-            }
-            let name = &col_ref.column;
-            // If the identifier resolves to a table column, leave it as-is.
-            if find_col_in_map(col_map, None, name, None).is_ok() {
-                continue;
-            }
-            // Look for a matching SELECT-list alias.
-            for col in columns {
-                if let ResultColumn::Expr {
-                    alias: Some(alias),
-                    expr: aliased_expr,
-                } = col
-                    && alias.eq_ignore_ascii_case(name)
-                {
-                    *expr = aliased_expr.clone();
-                    break;
-                }
-            }
-        }
+        substitute_result_aliases_in_expr(expr, columns, &from_columns);
     }
     Ok(())
 }
 
-/// bd-gbdir: the directions stock's sorter forms a grouped SELECT's groups in,
-/// when some is DESC. SQLite gives each GROUP BY term the direction of the
+/// The order a grouped SELECT's groups are formed in. It is the order of its
+/// rows without an ORDER BY, and of the rows an ORDER BY ties.
+struct GroupOrder {
+    /// The positions of the GROUP BY terms, the first compared first, each
+    /// with whether its values descend.
+    keys: Vec<(usize, bool)>,
+    /// bd-7td98: the ORDER BY asks for this very order, or there is none, so
+    /// stock sorts no result rows.
+    is_output_order: bool,
+}
+
+impl GroupOrder {
+    /// Terms in the order they are written in, each ascending unless
+    /// `descending` says otherwise.
+    fn as_written(terms: usize, descending: &[bool], is_output_order: bool) -> Self {
+        let keys = (0..terms)
+            .map(|term| (term, descending.get(term) == Some(&true)))
+            .collect();
+        Self {
+            keys,
+            is_output_order,
+        }
+    }
+
+    /// The order for a SELECT from `table` alone: that of the ORDER BY where
+    /// it names the GROUP BY terms, and otherwise the one of stock's plan.
+    /// `columns` and `group_by_exprs` are the resolved ones.
+    fn of_table(
+        select: &SelectStatement,
+        columns: &[ResultColumn],
+        group_by_exprs: &[Expr],
+        table: &TableSchema,
+        table_label: &str,
+    ) -> Self {
+        let followed =
+            order_by_follows_group_keys(&select.order_by, group_by_exprs, columns, table_label);
+        let is_output_order = followed.is_some();
+        if let Some(descending) = followed.filter(|_| !select.order_by.is_empty()) {
+            return Self::as_written(group_by_exprs.len(), &descending, is_output_order);
+        }
+        let SelectCore::Select {
+            from,
+            where_clause,
+            having,
+            ..
+        } = &select.body.select
+        else {
+            return Self::as_written(group_by_exprs.len(), &[], is_output_order);
+        };
+        let index_hint = from.as_ref().and_then(|from| match &from.source {
+            TableOrSubquery::Table { index_hint, .. } => index_hint.as_ref(),
+            _ => None,
+        });
+        Self {
+            keys: fsqlite_vdbe::codegen::stock_group_order(
+                columns,
+                where_clause.as_deref(),
+                group_by_exprs,
+                having.as_deref(),
+                &select.order_by,
+                table,
+                Some(table_label),
+                index_hint,
+            ),
+            is_output_order,
+        }
+    }
+
+    /// The order for a join of `sources`: that of the ORDER BY where it names
+    /// the GROUP BY terms, and otherwise ascending or, when every source is a
+    /// table of `schema`, in the directions of stock's sorter.
+    fn of_join(
+        select: &SelectStatement,
+        columns: &[ResultColumn],
+        group_by_exprs: &[Expr],
+        sources: &[&TableOrSubquery],
+        schema: &[TableSchema],
+    ) -> Self {
+        let followed = order_by_follows_group_keys(&select.order_by, group_by_exprs, columns, "");
+        let is_output_order = followed.is_some();
+        let descending = followed.or_else(|| {
+            let tables = sources
+                .iter()
+                .map(|source| match source {
+                    TableOrSubquery::Table { name, alias, .. } if name.schema.is_none() => schema
+                        .iter()
+                        .find(|table| table.name.eq_ignore_ascii_case(&name.name))
+                        .map(|table| (table, alias.as_deref().unwrap_or(&name.name))),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()?;
+            sorted_group_tie_directions(select, group_by_exprs, &tables)
+        });
+        Self::as_written(
+            group_by_exprs.len(),
+            &descending.unwrap_or_default(),
+            is_output_order,
+        )
+    }
+
+    /// Whether the groups come in the ascending order of the terms as they are
+    /// written (`Some(false)`), or in the reverse of it (`Some(true)`).
+    fn reversal(&self) -> Option<bool> {
+        let reversed = self.keys.first().is_some_and(|&(_, descending)| descending);
+        self.keys
+            .iter()
+            .enumerate()
+            .all(|(place, &key)| key == (place, reversed))
+            .then_some(reversed)
+    }
+
+    /// Puts `groups`, which are in the ascending order of the terms as they
+    /// are written, into this order.
+    fn apply<T>(
+        &self,
+        groups: &mut [(Vec<SqliteValue>, T)],
+        collations: &[Option<String>],
+        registry: &CollationRegistry,
+    ) {
+        match self.reversal() {
+            Some(false) => {}
+            Some(true) => groups.reverse(),
+            None => groups.sort_by(|(left, _), (right, _)| {
+                self.keys
+                    .iter()
+                    .map(|&(term, descending)| {
+                        let collation = collations.get(term).and_then(Option::as_deref);
+                        let order = cmp_sqlite_values_collated_snapshot(
+                            &left[term],
+                            &right[term],
+                            collation,
+                            registry,
+                        );
+                        if descending { order.reverse() } else { order }
+                    })
+                    .find(|order| order.is_ne())
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+        }
+    }
+}
+
+/// bd-gbdir: the directions stock's sorter forms the groups of a grouped join
+/// in, when some is DESC. SQLite gives each GROUP BY term the direction of the
 /// ORDER BY term in its place when the two lists have the same length,
 /// whatever the terms (sqlite3CopySortOrder), and its ORDER BY sort keeps the
 /// groups' order among the rows it ties: `GROUP BY x ORDER BY count(*) DESC`
@@ -229029,17 +229172,14 @@ fn resolve_group_by_aliases(
 /// deliver a GROUP BY term: the rowid, a unique column, a column an index or
 /// primary key of its table leads with (or holds anywhere when a WHERE or a
 /// join may pin the columns before it), a name no table or two tables hold, an
-/// expression where a table has an expression index. DISTINCT keeps them
-/// forward too. `tables` are the FROM's, with their labels.
+/// expression where a table has an expression index. `tables` are the FROM's,
+/// with their labels.
 fn sorted_group_tie_directions(
     select: &SelectStatement,
     group_by_exprs: &[Expr],
     tables: &[(&TableSchema, &str)],
 ) -> Option<Vec<bool>> {
-    if tables.is_empty()
-        || select.order_by.len() != group_by_exprs.len()
-        || is_distinct_select(select)
-    {
+    if tables.is_empty() || select.order_by.len() != group_by_exprs.len() {
         return None;
     }
     let directions: Vec<bool> = select
@@ -266084,6 +266224,20 @@ mod tests {
         });
     }
 
+    /// Loads the row mirror of `table`'s `:memory:` database. The streaming and
+    /// mirror-scan paths read it; with its rows not loaded after a write, a
+    /// GROUP BY runs the storage substrate instead (bd-w4pr1.13.23). The read
+    /// comes first because it flushes a parked autocommit batch, and a reload
+    /// does not load rows while one is parked.
+    async fn load_row_mirror(conn: &Connection, table: &str) {
+        conn.query(&format!("SELECT count(*) FROM {table}"))
+            .await
+            .unwrap();
+        let reload_cx = conn.op_cx().unwrap();
+        conn.reload_memdb_from_pager(&reload_cx).await.unwrap();
+        assert!(conn.memdb_rows_loaded.get());
+    }
+
     #[test]
     fn test_group_by_simple_streaming_fast_path_for_sum_alias_order_by_limit() {
         asupersync::test_utils::run_test(|| async {
@@ -266110,6 +266264,7 @@ mod tests {
             conn.execute("INSERT INTO products VALUES (3, 50.0);")
                 .await
                 .unwrap();
+            load_row_mirror(&conn, "products").await;
 
             let rows = conn
             .query(
@@ -266152,16 +266307,7 @@ mod tests {
             conn.execute("INSERT INTO scores VALUES ('b', NULL);")
                 .await
                 .unwrap();
-            // The streaming path reads the row mirror; with its rows not
-            // loaded after the writes, the GROUP BY would run the storage
-            // substrate instead (bd-w4pr1.13.23). This test is about the
-            // streaming path, so load the mirror, after a read has flushed
-            // the parked autocommit batch (a reload does not load rows while
-            // one is parked).
-            conn.query("SELECT count(*) FROM scores;").await.unwrap();
-            let reload_cx = conn.op_cx().unwrap();
-            conn.reload_memdb_from_pager(&reload_cx).await.unwrap();
-            assert!(conn.memdb_rows_loaded.get());
+            load_row_mirror(&conn, "scores").await;
 
             let rows = conn
                 .query(
@@ -266222,6 +266368,7 @@ mod tests {
             conn.execute("INSERT INTO products VALUES (5, 3, 50.0, 'eee', 'n5');")
                 .await
                 .unwrap();
+            load_row_mirror(&conn, "products").await;
 
             let rows = conn
                 .query(
@@ -266310,26 +266457,35 @@ mod tests {
             .await
             .unwrap();
 
-            let rows = conn
-                .query(
-                    "SELECT category, SUM(price) AS total \
-                 FROM products \
-                 GROUP BY category \
-                 ORDER BY total DESC \
-                 LIMIT 2;",
-                )
-                .await
-                .unwrap();
+            // The write left the row mirror behind: the first query runs the
+            // compiled program over the pager rather than rebuild it. With the
+            // mirror loaded the cheaper scan of it is back.
+            for mirror_loaded in [false, true] {
+                if mirror_loaded {
+                    load_row_mirror(&conn, "products").await;
+                }
+                let rows = conn
+                    .query(
+                        "SELECT category, SUM(price) AS total \
+                         FROM products \
+                         GROUP BY category \
+                         ORDER BY total DESC \
+                         LIMIT 2;",
+                    )
+                    .await
+                    .unwrap();
 
-            assert_eq!(rows.len(), 2);
-            assert_eq!(rows[0].values()[0], SqliteValue::Integer(3));
-            assert_eq!(rows[0].values()[1], SqliteValue::Float(50.0));
-            assert_eq!(rows[1].values()[0], SqliteValue::Integer(2));
-            assert_eq!(rows[1].values()[1], SqliteValue::Float(27.0));
-            assert!(
-                FSQLITE_GROUP_BY_MEM_SCAN_FAST_PATH_HITS.load(AtomicOrdering::Relaxed) > 0,
-                "grouped read-after-write query should use the MemDatabase scan fast path"
-            );
+                assert_eq!(rows.len(), 2);
+                assert_eq!(rows[0].values()[0], SqliteValue::Integer(3));
+                assert_eq!(rows[0].values()[1], SqliteValue::Float(50.0));
+                assert_eq!(rows[1].values()[0], SqliteValue::Integer(2));
+                assert_eq!(rows[1].values()[1], SqliteValue::Float(27.0));
+                assert_eq!(
+                    FSQLITE_GROUP_BY_MEM_SCAN_FAST_PATH_HITS.load(AtomicOrdering::Relaxed) > 0,
+                    mirror_loaded,
+                    "the grouped query scans the MemDatabase once its rows are loaded"
+                );
+            }
             assert!(
                 conn.memdb_storage_count_shortcuts_safe.get(),
                 "grouped read boundary should restore row-mirror exactness after direct inserts"
@@ -266374,34 +266530,49 @@ mod tests {
             // bd-jdjee: this used to assert that the row mirror was exact right
             // after CREATE INDEX. That held only because the old time-travel
             // capture reloaded the mirror at every DDL commit (with capture
-            // disabled it failed). The capture now arms a one-time rebuild for
-            // the next read, so the grouped query below still reaches the
-            // MemDatabase scan fast path.
+            // disabled it failed). The first grouped query now runs the
+            // compiled program over the pager instead of rebuilding the
+            // mirror; with the mirror loaded it scans that, as before. With a
+            // LIMIT it runs the program either way, as every LIMIT over an
+            // indexed group key does (bd-vbqub) now that the program can order
+            // its groups (bd-w4pr1.38.40): over 20,000 and 200,000 rows that
+            // took 0.8 and 0.6 times the instructions of the scan.
+            for (mirror_loaded, limit) in [
+                (false, ""),
+                (false, "LIMIT 2"),
+                (true, "LIMIT 2"),
+                (true, ""),
+            ] {
+                if mirror_loaded {
+                    load_row_mirror(&conn, "products").await;
+                }
+                let rows = conn
+                    .query(&format!(
+                        "SELECT category_id, SUM(price) AS total \
+                         FROM products \
+                         GROUP BY category_id \
+                         ORDER BY total DESC \
+                         {limit};"
+                    ))
+                    .await
+                    .unwrap();
 
-            let rows = conn
-                .query(
-                    "SELECT category_id, SUM(price) AS total \
-                 FROM products \
-                 GROUP BY category_id \
-                 ORDER BY total DESC \
-                 LIMIT 2;",
-                )
-                .await
-                .unwrap();
-
-            assert_eq!(rows.len(), 2);
-            assert_eq!(
-                row_values(&rows[0]),
-                vec![SqliteValue::Integer(3), SqliteValue::Float(52.0)]
-            );
-            assert_eq!(
-                row_values(&rows[1]),
-                vec![SqliteValue::Integer(1), SqliteValue::Float(22.5)]
-            );
-            assert!(
-                FSQLITE_GROUP_BY_MEM_SCAN_FAST_PATH_HITS.load(AtomicOrdering::Relaxed) > 0,
-                "benchmark-style grouped query should keep using the MemDatabase scan fast path after CREATE INDEX"
-            );
+                assert_eq!(rows.len(), if limit.is_empty() { 3 } else { 2 });
+                assert_eq!(
+                    row_values(&rows[0]),
+                    vec![SqliteValue::Integer(3), SqliteValue::Float(52.0)]
+                );
+                assert_eq!(
+                    row_values(&rows[1]),
+                    vec![SqliteValue::Integer(1), SqliteValue::Float(22.5)]
+                );
+                assert_eq!(
+                    FSQLITE_GROUP_BY_MEM_SCAN_FAST_PATH_HITS.load(AtomicOrdering::Relaxed) > 0,
+                    mirror_loaded && limit.is_empty(),
+                    "the grouped query scans the MemDatabase once its rows are loaded, \
+                     unless it has a LIMIT (loaded={mirror_loaded} `{limit}`)"
+                );
+            }
         });
     }
 
@@ -266488,49 +266659,49 @@ mod tests {
             conn.execute("CREATE INDEX idx_products_category ON products(category_id);")
                 .await
                 .unwrap();
+            load_row_mirror(&conn, "products").await;
 
-            let rows = conn
-                .query(
-                    "WITH top_cats AS (
+            // With a LIMIT the grouped source runs the storage program, as in
+            // `test_group_by_mem_scan_fast_path_survives_index_build_on_memory_database`.
+            for limit in ["LIMIT 2", ""] {
+                FSQLITE_JOIN_MEM_SCAN_FAST_PATH_HITS.store(0, AtomicOrdering::Relaxed);
+                let rows = conn
+                    .query(&format!(
+                        "WITH top_cats AS (
                     SELECT category_id, SUM(price) AS total
                     FROM products
                     GROUP BY category_id
                     ORDER BY total DESC
-                    LIMIT 2
+                    {limit}
                 )
                 SELECT p.name, p.price
                 FROM products p
                 JOIN top_cats tc ON p.category_id = tc.category_id
-                ORDER BY p.id;",
-                )
-                .await
-                .unwrap();
+                ORDER BY p.id;"
+                    ))
+                    .await
+                    .unwrap();
 
-            assert_eq!(rows.len(), 4);
-            assert_eq!(
-                row_values(&rows[0]),
-                vec![SqliteValue::Text("a".into()), SqliteValue::Float(10.0)]
-            );
-            assert_eq!(
-                row_values(&rows[1]),
-                vec![SqliteValue::Text("b".into()), SqliteValue::Float(11.0)]
-            );
-            assert_eq!(
-                row_values(&rows[2]),
-                vec![SqliteValue::Text("e".into()), SqliteValue::Float(30.0)]
-            );
-            assert_eq!(
-                row_values(&rows[3]),
-                vec![SqliteValue::Text("f".into()), SqliteValue::Float(25.0)]
-            );
-            assert!(
-                FSQLITE_GROUP_BY_MEM_SCAN_FAST_PATH_HITS.load(AtomicOrdering::Relaxed) > 0,
-                "CTE source aggregation should stay on the MemDatabase grouped scan fast path"
-            );
-            assert!(
-                FSQLITE_JOIN_MEM_SCAN_FAST_PATH_HITS.load(AtomicOrdering::Relaxed) > 0,
-                "benchmark-style stripped WITH inner joins on :memory: should use the MemDatabase hash join fallback"
-            );
+                let product = |name: &str, price: f64| {
+                    vec![SqliteValue::Text(name.into()), SqliteValue::Float(price)]
+                };
+                let mut expected = vec![product("a", 10.0), product("b", 11.0)];
+                if limit.is_empty() {
+                    expected.extend([product("c", 4.0), product("d", 5.0)]);
+                }
+                expected.extend([product("e", 30.0), product("f", 25.0)]);
+                assert_eq!(rows.iter().map(row_values).collect::<Vec<_>>(), expected);
+                assert_eq!(
+                    FSQLITE_GROUP_BY_MEM_SCAN_FAST_PATH_HITS.load(AtomicOrdering::Relaxed) > 0,
+                    limit.is_empty(),
+                    "CTE source aggregation should stay on the MemDatabase grouped scan fast path \
+                     unless it has a LIMIT (`{limit}`)"
+                );
+                assert!(
+                    FSQLITE_JOIN_MEM_SCAN_FAST_PATH_HITS.load(AtomicOrdering::Relaxed) > 0,
+                    "benchmark-style stripped WITH inner joins on :memory: should use the MemDatabase hash join fallback"
+                );
+            }
         });
     }
 
