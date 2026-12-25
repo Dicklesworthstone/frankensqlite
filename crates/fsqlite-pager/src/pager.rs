@@ -5,7 +5,7 @@
 //! Full concurrent MVCC behavior is layered on top in Phase 6.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
@@ -10822,11 +10822,133 @@ enum RollbackJournalPrefixState {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RollbackJournalReplayOutcome {
+    /// Nothing was played back, and the journal is not hot, or no longer.
     NonHot,
     Replayed(PageSize),
 }
 
+/// The super-journal that the journal in `journal_file` names at its end
+/// (bd-hjrnl).
+async fn super_journal_of<F: VfsFile>(cx: &Cx, journal_file: &F) -> Result<Option<PathBuf>> {
+    let journal_size = journal_file.file_size(cx)?;
+    let tail_size = usize::try_from(journal_size)
+        .unwrap_or(usize::MAX)
+        .min(crate::journal::SUPER_JOURNAL_TAIL_SIZE);
+    let mut tail = vec![0_u8; tail_size];
+    let bytes_read = journal_file
+        .read_fully(cx, &mut tail, journal_size - tail_size as u64)
+        .await?;
+    if bytes_read != tail_size {
+        return Err(FrankenError::DatabaseCorrupt {
+            detail: format!(
+                "short read of a rollback journal's end: got {bytes_read} of {tail_size} bytes"
+            ),
+        });
+    }
+    crate::journal::super_journal_name(&tail)
+        .map(path_named_in_journal)
+        .transpose()
+}
+
+/// The path that SQLite has written into a journal as `name`.
+fn path_named_in_journal(name: &[u8]) -> Result<PathBuf> {
+    #[cfg(unix)]
+    let path = {
+        use std::os::unix::ffi::OsStrExt as _;
+        Some(std::ffi::OsStr::from_bytes(name))
+    };
+    #[cfg(not(unix))]
+    let path = std::str::from_utf8(name).ok();
+    path.map(PathBuf::from)
+        .ok_or_else(|| FrankenError::DatabaseCorrupt {
+            detail: "rollback journal names a file by something other than UTF-8".to_owned(),
+        })
+}
+
+/// Whether there is a file at `path` with something in it, which is how SQLite
+/// asks for a super-journal and for the journals that one lists.
+///
+/// Unlike there, one in a folder that may not be searched is an error, not a
+/// file that is gone: without its super-journal a transaction is committed.
+fn journal_file_exists<V: Vfs>(cx: &Cx, vfs: &V, path: &Path) -> Result<bool> {
+    match vfs.path_entry_exists(cx, path) {
+        Ok(true) => {}
+        Ok(false) => return Ok(false),
+        // What was a folder on the way there is a file by now.
+        Err(FrankenError::Io(error)) if error.kind() == std::io::ErrorKind::NotADirectory => {
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    }
+    match vfs.path_file_identity_and_size(cx, path)? {
+        Some((_, size)) => Ok(size != Some(0)),
+        // A link that leads nowhere, or a file system that does not say.
+        None => vfs.access(cx, path, AccessFlags::EXISTS),
+    }
+}
+
+/// Delete the super-journal that a journal named which has been played back, as
+/// soon as no other journal names it: to the databases of those it still says
+/// that their transaction was not committed (bd-hjrnl).
+///
+/// Like SQLite's `pager_delsuper`, only if it lists that journal, so that a
+/// made-up one cannot have a file deleted which has nothing to do with it.
+async fn delete_finished_super_journal<V: Vfs>(
+    cx: &Cx,
+    vfs: &V,
+    journal_path: &Path,
+    super_journal: &Path,
+) -> Result<()> {
+    /// Far more than the names of all databases one connection can attach.
+    const LARGEST_SUPER_JOURNAL: u64 = 1 << 20;
+
+    let flags = VfsOpenFlags::READONLY | VfsOpenFlags::SUPER_JOURNAL;
+    let (mut super_file, _) = vfs.open(cx, Some(super_journal), flags)?;
+    let size = super_file.file_size(cx)?;
+    if size > LARGEST_SUPER_JOURNAL {
+        return Err(FrankenError::OutOfRange {
+            what: "super-journal size".to_owned(),
+            value: size.to_string(),
+        });
+    }
+    let mut names = vec![0_u8; usize::try_from(size).expect("at most a megabyte")];
+    let bytes_read = super_file.read_fully(cx, &mut names, 0).await?;
+    names.truncate(bytes_read);
+    super_file.close(cx)?;
+
+    let own_journal = vfs.full_pathname(cx, journal_path)?;
+    let mut lists_own_journal = false;
+    for name in names.split(|&byte| byte == 0) {
+        if name.is_empty() {
+            continue;
+        }
+        let listed_journal = path_named_in_journal(name)?;
+        if listed_journal == own_journal {
+            lists_own_journal = true;
+            continue;
+        }
+        if !journal_file_exists(cx, vfs, &listed_journal)? {
+            continue;
+        }
+        let flags = VfsOpenFlags::READONLY | VfsOpenFlags::MAIN_JOURNAL;
+        let (mut listed_file, _) = vfs.open(cx, Some(&listed_journal), flags)?;
+        let named_there = super_journal_of(cx, &listed_file).await?;
+        listed_file.close(cx)?;
+        if named_there.as_deref() == Some(super_journal) {
+            return Ok(());
+        }
+    }
+    if lists_own_journal {
+        vfs.delete(cx, super_journal, false)?;
+    }
+    Ok(())
+}
+
 const LOCAL_JOURNAL_MARKER: [u8; 16] = *b"FSQLITE-JRNL-v1\0";
+
+/// What SQLite asks of a journal's length before it reads the first header,
+/// from which it learns the sector size to go on with.
+const SMALLEST_SECTOR: u64 = 512;
 
 fn mark_local_journal_header(header: &mut [u8]) {
     let marker_start = crate::journal::JOURNAL_HEADER_SIZE;
@@ -10835,29 +10957,73 @@ fn mark_local_journal_header(header: &mut [u8]) {
     header[marker_start..marker_end].copy_from_slice(&LOCAL_JOURNAL_MARKER);
 }
 
+/// Fill `bytes` from `offset` of a rollback journal, whose size says that there
+/// are as many.
+async fn read_journal_bytes<F: VfsFile>(
+    cx: &Cx,
+    journal_file: &F,
+    bytes: &mut [u8],
+    offset: u64,
+) -> Result<()> {
+    let bytes_read = journal_file.read_fully(cx, bytes, offset).await?;
+    if bytes_read == bytes.len() {
+        return Ok(());
+    }
+    Err(FrankenError::DatabaseCorrupt {
+        detail: format!(
+            "short rollback-journal read at offset {offset}: got {bytes_read} of {} bytes",
+            bytes.len()
+        ),
+    })
+}
+
+/// Whether this engine has written the journal, which says so behind the header.
 async fn local_journal_marker_present<F: VfsFile>(
     cx: &Cx,
     journal_file: &F,
-    padded_header_size: u64,
+    journal_size: u64,
 ) -> Result<bool> {
-    let marker_start =
-        u64::try_from(crate::journal::JOURNAL_HEADER_SIZE).expect("journal header size fits u64");
-    let marker_span =
-        u64::try_from(LOCAL_JOURNAL_MARKER.len()).expect("journal marker size fits u64");
-    if padded_header_size < marker_start + marker_span {
+    let marker_start = crate::journal::JOURNAL_HEADER_SIZE as u64;
+    let mut marker = [0_u8; LOCAL_JOURNAL_MARKER.len()];
+    if journal_size < marker_start + marker.len() as u64 {
         return Ok(false);
     }
-    let mut marker = [0_u8; LOCAL_JOURNAL_MARKER.len()];
-    let bytes_read = journal_file.read_fully(cx, &mut marker, marker_start).await?;
-    if bytes_read != marker.len() {
-        return Err(FrankenError::DatabaseCorrupt {
-            detail: format!(
-                "short rollback-journal local marker read: got {bytes_read} of {} bytes",
-                marker.len()
-            ),
-        });
-    }
+    read_journal_bytes(cx, journal_file, &mut marker, marker_start).await?;
     Ok(marker == LOCAL_JOURNAL_MARKER)
+}
+
+/// The record at `offset` of a rollback journal, whatever its checksum says.
+async fn read_journal_record<F: VfsFile>(
+    cx: &Cx,
+    journal_file: &F,
+    offset: u64,
+    page_size: PageSize,
+) -> Result<JournalPageRecord> {
+    let mut bytes = vec![0_u8; 4 + page_size.as_usize() + 4];
+    read_journal_bytes(cx, journal_file, &mut bytes, offset).await?;
+    JournalPageRecord::decode(&bytes, page_size.get()).map_err(|error| {
+        FrankenError::DatabaseCorrupt {
+            detail: format!("invalid rollback-journal record: {error}"),
+        }
+    })
+}
+
+/// The content of the record at `offset` of a rollback journal, whose checksum
+/// was right when it was read before.
+async fn read_journaled_page<F: VfsFile>(
+    cx: &Cx,
+    journal_file: &F,
+    offset: u64,
+    page_size: PageSize,
+    nonce: u32,
+) -> Result<Vec<u8>> {
+    let record = read_journal_record(cx, journal_file, offset, page_size).await?;
+    record
+        .verify_checksum(nonce)
+        .map_err(|error| FrankenError::DatabaseCorrupt {
+            detail: format!("rollback-journal record changed during recovery: {error}"),
+        })?;
+    Ok(record.content)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -10943,45 +11109,27 @@ async fn durable_write_and_verify_journal_header<F: VfsFile>(
     Ok(())
 }
 
+/// Whether a rollback journal is hot, and its size.
+///
+/// The first byte says so, as to SQLite: `journal_mode = persist` commits by
+/// clearing it, whatever a torn sector then leaves of the rest of the magic.
+/// What a journal with any other first byte is worth is for the recovery to
+/// say, which alone may drop it.
 async fn classify_rollback_journal_prefix<F: VfsFile>(
     cx: &Cx,
     journal_file: &F,
 ) -> Result<(RollbackJournalPrefixState, u64)> {
     let journal_size = journal_file.file_size(cx)?;
-    if journal_size == 0 {
-        return Ok((RollbackJournalPrefixState::NonHot, 0));
+    let mut first_byte = [0_u8];
+    if journal_size != 0 {
+        read_journal_bytes(cx, journal_file, &mut first_byte, 0).await?;
     }
-
-    let prefix_len = usize::try_from(journal_size.min(JOURNAL_MAGIC.len() as u64))
-        .expect("rollback-journal magic length fits usize");
-    let mut prefix = [0_u8; JOURNAL_MAGIC.len()];
-    let bytes_read = journal_file.read_fully(cx, &mut prefix[..prefix_len], 0).await?;
-    if bytes_read != prefix_len {
-        return Err(FrankenError::DatabaseCorrupt {
-            detail: format!(
-                "short rollback-journal magic read: got {bytes_read} of {prefix_len} bytes"
-            ),
-        });
-    }
-    // SQLite's PERSIST commit marker is the first journal-header byte. Once
-    // that byte is zero the journal is non-hot, even if a torn sector write
-    // left later bytes from the old magic in place. A nonzero malformed
-    // prefix remains fail-closed.
-    if prefix[0] == 0 {
-        return Ok((RollbackJournalPrefixState::NonHot, journal_size));
-    }
-    if prefix_len < JOURNAL_MAGIC.len() {
-        return Err(FrankenError::DatabaseCorrupt {
-            detail: format!("rollback journal has a nonzero truncated magic: {journal_size} bytes"),
-        });
-    }
-    if prefix == JOURNAL_MAGIC {
-        Ok((RollbackJournalPrefixState::Hot, journal_size))
+    let state = if first_byte == [0] {
+        RollbackJournalPrefixState::NonHot
     } else {
-        Err(FrankenError::DatabaseCorrupt {
-            detail: format!("rollback journal has invalid magic: {prefix:02x?}"),
-        })
-    }
+        RollbackJournalPrefixState::Hot
+    };
+    Ok((state, journal_size))
 }
 
 /// Open the rollback journal for a fresh transaction, reclaiming a retained
@@ -32109,6 +32257,55 @@ where
         .map(|_| ())
     }
 
+    /// Make a journal non-hot that is not to be played back.
+    ///
+    /// The database is synced first, as in SQLite: what its writer has put
+    /// there need not have reached the disk.
+    async fn discard_rollback_journal(
+        cx: &Cx,
+        db_file: &mut V::File,
+        mut journal_file: V::File,
+    ) -> Result<RollbackJournalReplayOutcome> {
+        let discarded = async {
+            db_file.durable_sync(cx, SyncKind::FullDurable)?;
+            durable_invalidate_journal(cx, &mut journal_file, JournalInvalidation::Truncate).await
+        }
+        .await;
+        let closed = journal_file.close(cx);
+        discarded.and(closed)?;
+        Ok(RollbackJournalReplayOutcome::NonHot)
+    }
+
+    /// Delete the super-journal of a journal that is done with, if it named one
+    /// that is there. The database is as it should be either way.
+    async fn retire_super_journal(
+        cx: &Cx,
+        vfs: &V,
+        journal_path: &Path,
+        super_journal: Option<&Path>,
+    ) {
+        let Some(super_journal) = super_journal else {
+            return;
+        };
+        let retired = async {
+            if journal_file_exists(cx, vfs, super_journal)? {
+                delete_finished_super_journal(cx, vfs, journal_path, super_journal).await?;
+            }
+            Ok::<_, FrankenError>(())
+        }
+        .await;
+        if let Err(error) = retired {
+            tracing::warn!(
+                %error,
+                super_journal = %super_journal.display(),
+                "rollback recovery left a super-journal behind"
+            );
+        }
+    }
+
+    /// A journal of ours, which its marker tells from others, has to be whole:
+    /// it is not hot before it is. One that SQLite has left is played back as
+    /// far as SQLite would, since a crash can end it anywhere (bd-hjrnl).
     async fn replay_journal_with_optional_page_size_validator<Validate>(
         cx: &Cx,
         vfs: &V,
@@ -32128,380 +32325,206 @@ where
             jrnl_file.close(cx)?;
             return Ok(RollbackJournalReplayOutcome::NonHot);
         }
-        if jrnl_size < crate::journal::JOURNAL_HEADER_SIZE as u64 {
-            return Err(FrankenError::DatabaseCorrupt {
-                detail: format!(
-                    "rollback journal is truncated: {jrnl_size} bytes is shorter than its header"
-                ),
-            });
+        if db_file.file_size(cx)? == 0 {
+            // The journal of another database that had this name, or of the
+            // first transaction of this one: SQLite deletes it. A few pages of
+            // what has been there would make no database.
+            return Self::discard_rollback_journal(cx, db_file, jrnl_file).await;
         }
 
-        // Read and parse the journal header.
-        let mut hdr_buf = vec![0u8; crate::journal::JOURNAL_HEADER_SIZE];
-        let header_read = jrnl_file.read_fully(cx, &mut hdr_buf, 0).await?;
-        if header_read != hdr_buf.len() {
-            return Err(FrankenError::DatabaseCorrupt {
-                detail: format!(
-                    "short rollback-journal header read: got {header_read} of {} bytes",
-                    hdr_buf.len()
-                ),
-            });
+        let is_local_journal = local_journal_marker_present(cx, &jrnl_file, jrnl_size).await?;
+        let super_journal = if is_local_journal {
+            None
+        } else {
+            super_journal_of(cx, &jrnl_file).await?
+        };
+        let mut header_bytes = [0_u8; crate::journal::JOURNAL_HEADER_SIZE];
+        if jrnl_size >= header_bytes.len() as u64 {
+            read_journal_bytes(cx, &jrnl_file, &mut header_bytes, 0).await?;
         }
-        let header =
-            JournalHeader::decode(&hdr_buf).map_err(|error| FrankenError::DatabaseCorrupt {
-                detail: format!("invalid rollback-journal header: {error}"),
+        let header = if is_local_journal {
+            let header = JournalHeader::decode(&header_bytes).map_err(|error| {
+                FrankenError::DatabaseCorrupt {
+                    detail: format!("invalid rollback-journal header: {error}"),
+                }
             })?;
-        if !(512..=65_536).contains(&header.sector_size) || !header.sector_size.is_power_of_two() {
-            return Err(FrankenError::DatabaseCorrupt {
-                detail: format!("hot journal has invalid sector size {}", header.sector_size),
-            });
-        }
-        let page_size =
-            PageSize::new(header.page_size).ok_or_else(|| FrankenError::DatabaseCorrupt {
-                detail: format!("hot journal has invalid page size {}", header.page_size),
-            })?;
-        if expected_page_size.is_some_and(|expected| expected != page_size) {
-            let expected_page_size = expected_page_size.expect("checked as present");
+            let sector_size = header.sector_size;
+            if !(512..=65_536).contains(&sector_size)
+                || !sector_size.is_power_of_two()
+                || jrnl_size < u64::from(sector_size)
+            {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: format!(
+                        "local hot journal of {jrnl_size} bytes has an invalid sector size {sector_size}"
+                    ),
+                });
+            }
+            header
+        } else if let Some(header) = JournalHeader::of_sqlite(&header_bytes)
+            && jrnl_size >= SMALLEST_SECTOR
+        {
+            header
+        } else {
+            // Its writer died before the header was on the disk, and with it
+            // everything that has to be there before the database changes.
+            let discarded = Self::discard_rollback_journal(cx, db_file, jrnl_file).await?;
+            Self::retire_super_journal(cx, vfs, journal_path, super_journal.as_deref()).await;
+            return Ok(discarded);
+        };
+        let page_size = if let Some(page_size) = PageSize::new(header.page_size) {
+            page_size
+        } else {
+            let mut database_header = [0_u8; DATABASE_HEADER_SIZE];
+            db_file.read_fully(cx, &mut database_header, 0).await?;
+            page_size_from_header_bytes(&database_header)
+                .or(expected_page_size)
+                .unwrap_or(PageSize::DEFAULT)
+        };
+        if let Some(expected_page_size) = expected_page_size
+            && expected_page_size != page_size
+        {
             return Err(FrankenError::DatabaseCorrupt {
                 detail: format!(
                     "hot journal page size mismatch: header={} expected={}",
-                    header.page_size,
+                    page_size.get(),
                     expected_page_size.get()
                 ),
             });
         }
+        let header_size = u64::from(header.sector_size);
+        let record_size = 4 + u64::from(page_size.get()) + 4;
 
-        let header_size = u64::try_from(crate::journal::JOURNAL_HEADER_SIZE)
-            .expect("journal header size should fit in u64");
-        let hdr_padded = u64::from(header.sector_size).max(header_size);
-        let ps = page_size.as_usize();
-        let record_size = 4 + ps + 4;
-        let record_size_u64 = u64::try_from(record_size).expect("journal record size fits u64");
-
-        if jrnl_size < hdr_padded {
-            return Err(FrankenError::DatabaseCorrupt {
-                detail: format!(
-                    "hot journal is shorter than its {}-byte padded header: {jrnl_size} bytes",
-                    hdr_padded
-                ),
-            });
+        if let Some(super_journal) = &super_journal
+            && !journal_file_exists(cx, vfs, super_journal)?
+        {
+            // The transaction has changed several databases. It was committed
+            // in all of them at once, by deleting this file.
+            return Self::discard_rollback_journal(cx, db_file, jrnl_file).await;
         }
-        let is_local_journal = local_journal_marker_present(cx, &jrnl_file, hdr_padded).await?;
+        if !is_local_journal {
+            // Its writer need not have synced it, and what is played back
+            // must not reach the disk before it.
+            jrnl_file.durable_sync(cx, SyncKind::FullDurable)?;
+        }
 
-        #[derive(Clone, Copy)]
         struct JournalSection {
             records_offset: u64,
-            page_count: u32,
+            records: u64,
             nonce: u32,
         }
 
-        // Discover every sector-aligned section before validating or applying
-        // a single pre-image. Stock SQLite may append a new header after a
-        // cache-spill sync; each section has its own checksum nonce and nRec.
-        // FrankenSQLite's own journals remain deliberately single-section, so
-        // any local-marker tail is corruption rather than an extension point.
+        // SQLite starts a section, with a header of its own, whenever it has
+        // synced the journal to write to the database. The sizes in the first
+        // header are those of all sections. A journal of ours has one, which
+        // fills it.
         let mut sections = Vec::new();
         let mut section_header = header;
-        let mut section_header_offset = 0_u64;
+        let mut section_offset = 0_u64;
         loop {
-            if section_header.page_size != header.page_size
-                || section_header.sector_size != header.sector_size
-                || section_header.initial_db_size != header.initial_db_size
-            {
-                return Err(FrankenError::DatabaseCorrupt {
-                    detail: format!(
-                        "rollback-journal section at offset {section_header_offset} does not match the initial page size, sector size, and database size"
-                    ),
-                });
-            }
-
-            let records_offset =
-                section_header_offset
-                    .checked_add(hdr_padded)
-                    .ok_or_else(|| FrankenError::OutOfRange {
-                        what: "rollback-journal section records offset".to_owned(),
-                        value: section_header_offset.to_string(),
-                    })?;
-            if records_offset > jrnl_size {
-                return Err(FrankenError::DatabaseCorrupt {
-                    detail: format!(
-                        "hot journal section at offset {section_header_offset} extends beyond {jrnl_size} bytes"
-                    ),
-                });
-            }
-
-            let page_count = if section_header.page_count < 0 {
-                if section_header_offset != 0 {
-                    return Err(FrankenError::DatabaseCorrupt {
-                        detail: "only the initial rollback-journal header may use the -1 record-count sentinel"
-                            .to_owned(),
-                    });
-                }
-                let record_bytes = jrnl_size - records_offset;
-                if record_bytes % record_size_u64 != 0 {
-                    if is_local_journal {
-                        return Err(FrankenError::DatabaseCorrupt {
-                            detail: "local hot journal has a partial trailing page record"
-                                .to_owned(),
-                        });
-                    }
-                    tracing::warn!(
-                        journal = %journal_path.display(),
-                        "refusing unsupported external rollback journal with a trailer after a -1 record-count section"
-                    );
-                    return Err(FrankenError::Unsupported);
-                }
-                u32::try_from(record_bytes / record_size_u64).map_err(|_| {
-                    FrankenError::OutOfRange {
-                        what: "rollback-journal derived record count".to_owned(),
-                        value: (record_bytes / record_size_u64).to_string(),
-                    }
-                })?
-            } else {
-                #[allow(clippy::cast_sign_loss)]
-                let count = section_header.page_count as u32;
-                count
-            };
-            let records_end = records_offset
-                .checked_add(
-                    u64::from(page_count)
-                        .checked_mul(record_size_u64)
-                        .ok_or_else(|| FrankenError::OutOfRange {
-                            what: "rollback-journal section record span".to_owned(),
-                            value: page_count.to_string(),
-                        })?,
-                )
-                .ok_or_else(|| FrankenError::OutOfRange {
-                    what: "rollback-journal section end".to_owned(),
-                    value: page_count.to_string(),
-                })?;
-            if records_end > jrnl_size {
-                return Err(FrankenError::DatabaseCorrupt {
-                    detail: format!(
-                        "hot journal is truncated at {jrnl_size} bytes, section at {section_header_offset} requires {records_end} bytes"
-                    ),
-                });
-            }
+            let records_offset = section_offset + header_size;
+            // A crash can also have ended the journal within the first header's
+            // sector. SQLite goes by such a header if it can be read.
+            let whole_records = jrnl_size.saturating_sub(records_offset) / record_size;
+            // -1 says as many as there are, which is what its bits do here.
+            let counted = u64::from(section_header.page_count.cast_unsigned());
+            let records = counted.min(whole_records);
+            let records_end = records_offset + records * record_size;
             sections.push(JournalSection {
                 records_offset,
-                page_count,
+                records,
                 nonce: section_header.nonce,
             });
-
-            if records_end == jrnl_size || section_header.page_count < 0 {
-                break;
-            }
             if is_local_journal {
-                return Err(FrankenError::DatabaseCorrupt {
-                    detail: format!(
-                        "local hot journal length is {jrnl_size} bytes, expected exactly {records_end}"
-                    ),
-                });
-            }
-
-            let next_header_offset = records_end.checked_add(hdr_padded - 1).ok_or_else(|| {
-                FrankenError::OutOfRange {
-                    what: "rollback-journal next section alignment".to_owned(),
-                    value: records_end.to_string(),
+                let expected_size = if section_header.page_count == -1 {
+                    records_end
+                } else {
+                    records_offset + counted * record_size
+                };
+                if expected_size != jrnl_size {
+                    return Err(FrankenError::DatabaseCorrupt {
+                        detail: format!(
+                            "local hot journal length is {jrnl_size} bytes, expected exactly {expected_size}"
+                        ),
+                    });
                 }
-            })? / hdr_padded
-                * hdr_padded;
-            if next_header_offset > jrnl_size {
-                tracing::warn!(
-                    journal = %journal_path.display(),
-                    trailing_bytes = jrnl_size - records_end,
-                    "refusing unsupported external rollback journal with a partial aligned trailer"
-                );
-                return Err(FrankenError::Unsupported);
-            }
-            // Stock playback advances directly to the next sector boundary.
-            // In persistent-journal mode the skipped gap may retain bytes from
-            // an older transaction, so its contents are not part of the hot
-            // journal's authenticated recovery surface.
-            if next_header_offset == jrnl_size {
                 break;
             }
-
-            if jrnl_size - next_header_offset < header_size {
-                tracing::warn!(
-                    journal = %journal_path.display(),
-                    trailing_bytes = jrnl_size - next_header_offset,
-                    "refusing unsupported external rollback journal with a partial trailing section header"
-                );
-                return Err(FrankenError::Unsupported);
+            section_offset = records_end.div_ceil(header_size) * header_size;
+            if counted > whole_records || section_offset + header_size > jrnl_size {
+                break;
             }
-            let mut next_header_bytes = vec![0_u8; crate::journal::JOURNAL_HEADER_SIZE];
-            let next_header_read = jrnl_file
-                .read_fully(cx, &mut next_header_bytes, next_header_offset)
-                .await?;
-            if next_header_read != next_header_bytes.len() {
-                return Err(FrankenError::DatabaseCorrupt {
-                    detail: format!(
-                        "short rollback-journal section header read: got {next_header_read} of {} bytes",
-                        next_header_bytes.len()
-                    ),
-                });
-            }
-            section_header = match JournalHeader::decode(&next_header_bytes) {
-                Ok(next_header) => next_header,
-                Err(error) => {
-                    // Before syncing a new section, SQLite deliberately leaves
-                    // both its eight-byte magic and four-byte nRec field zero.
-                    // The nonce, size fields, and even following unsynced page
-                    // records may already be nonzero. Hot-journal playback stops
-                    // at that exact marker and ignores the unfinished suffix.
-                    let unsynced_header_prefix_len = JOURNAL_MAGIC.len() + 4;
-                    if next_header_bytes[..unsynced_header_prefix_len]
-                        .iter()
-                        .all(|&byte| byte == 0)
-                    {
-                        break;
-                    }
-                    tracing::warn!(
-                        journal = %journal_path.display(),
-                        offset = next_header_offset,
-                        %error,
-                        "refusing unsupported external rollback-journal trailer or super-journal payload"
-                    );
-                    return Err(FrankenError::Unsupported);
-                }
+            let mut header_bytes = [0_u8; crate::journal::JOURNAL_HEADER_SIZE];
+            read_journal_bytes(cx, &jrnl_file, &mut header_bytes, section_offset).await?;
+            // Playback ends where there is no magic. SQLite writes a section's
+            // only after its records are synced, so the unfinished one behind
+            // it does not count. Behind the last one there may also be the name
+            // of a super-journal, or, in persistent-journal mode, what is left
+            // of a longer journal: SQLite takes the magic out of that one.
+            let Ok(next_header) = JournalHeader::read(&header_bytes) else {
+                break;
             };
-            section_header_offset = next_header_offset;
+            section_header = next_header;
         }
 
-        // Validate the complete recovery surface before changing the first
-        // database byte. A checksum or page-number failure in a later record
-        // must not leave a prefix of pre-images applied to the live file.
-        // The caller holds the database EXCLUSIVE lock throughout recovery,
-        // so no legitimate SQLite writer can replace this journal between the
-        // validation and application passes.
-        // Do not reserve from attacker-controlled nRec. Capacity grows only
-        // after each record has been read, decoded, and checksum-validated.
-        let mut validated_pages = HashSet::new();
-        for section in &sections {
-            let mut validation_offset = section.records_offset;
-            for _ in 0..section.page_count {
-                let mut rec_buf = vec![0u8; record_size];
-                let bytes_read = jrnl_file.read_fully(cx, &mut rec_buf, validation_offset).await?;
-                if bytes_read != record_size {
-                    return Err(FrankenError::DatabaseCorrupt {
-                        detail: format!(
-                            "short rollback-journal record during validation: got {bytes_read} of {record_size} bytes"
-                        ),
-                    });
-                }
-                #[allow(clippy::cast_possible_truncation)]
-                let record = JournalPageRecord::decode(&rec_buf, ps as u32).map_err(|err| {
-                    FrankenError::DatabaseCorrupt {
-                        detail: format!("invalid rollback-journal record: {err}"),
+        // Find every record that is to be played back before the first byte of
+        // the database changes: a journal of ours that is damaged is refused as
+        // a whole. The caller holds EXCLUSIVE, so nobody else writes to either
+        // file meanwhile. Of a page that SQLite has journaled twice, which it
+        // may do, the last record counts.
+        let mut playback = BTreeMap::new();
+        'sections: for section in &sections {
+            for index in 0..section.records {
+                let offset = section.records_offset + index * record_size;
+                let record = read_journal_record(cx, &jrnl_file, offset, page_size).await?;
+                let checksum = record.verify_checksum(section.nonce);
+                let page_no = PageNumber::new(record.page_number)
+                    .filter(|page| page.get() != crate::journal::lock_byte_page(page_size));
+                let is_beyond = record.page_number > header.initial_db_size;
+                if is_local_journal {
+                    if let Err(error) = &checksum {
+                        return Err(FrankenError::DatabaseCorrupt {
+                            detail: format!("rollback-journal checksum mismatch: {error}"),
+                        });
                     }
-                })?;
-                record.verify_checksum(section.nonce).map_err(|err| {
-                    FrankenError::DatabaseCorrupt {
-                        detail: format!("rollback-journal checksum mismatch: {err}"),
+                    if is_beyond || page_no.is_none_or(|page| playback.contains_key(&page)) {
+                        return Err(FrankenError::DatabaseCorrupt {
+                            detail: format!(
+                                "local hot journal of a database of {} pages has an invalid or repeated record of page {}",
+                                header.initial_db_size, record.page_number
+                            ),
+                        });
                     }
-                })?;
-                let page_no = PageNumber::new(record.page_number).ok_or_else(|| {
-                    FrankenError::DatabaseCorrupt {
-                        detail: format!(
-                            "hot journal contains invalid page number {}",
-                            record.page_number
-                        ),
-                    }
-                })?;
-                if page_no.get() == crate::journal::lock_byte_page(page_size) {
-                    return Err(FrankenError::DatabaseCorrupt {
-                        detail: "rollback journal contains the reserved lock-byte page".to_owned(),
-                    });
                 }
-                if page_no.get() > header.initial_db_size {
-                    return Err(FrankenError::DatabaseCorrupt {
-                        detail: format!(
-                            "rollback journal page {} exceeds its initial database size {}",
-                            page_no.get(),
-                            header.initial_db_size
-                        ),
-                    });
-                }
-                if !validated_pages.insert(page_no) {
-                    return Err(FrankenError::DatabaseCorrupt {
-                        detail: format!(
-                            "rollback journal contains duplicate page record {}",
-                            page_no.get()
-                        ),
-                    });
-                }
-                validation_offset =
-                    validation_offset
-                        .checked_add(record_size_u64)
-                        .ok_or_else(|| FrankenError::OutOfRange {
-                            what: "rollback-journal validation offset".to_owned(),
-                            value: validation_offset.to_string(),
-                        })?;
-            }
-        }
-
-        for section in &sections {
-            let mut offset = section.records_offset;
-            for _ in 0..section.page_count {
-                let mut rec_buf = vec![0u8; record_size];
-                let bytes_read = jrnl_file.read_fully(cx, &mut rec_buf, offset).await?;
-                if bytes_read != record_size {
-                    return Err(FrankenError::DatabaseCorrupt {
-                        detail: format!(
-                            "short rollback-journal record: got {bytes_read} of {record_size} bytes"
-                        ),
-                    });
-                }
-
-                #[allow(clippy::cast_possible_truncation)]
-                let record = JournalPageRecord::decode(&rec_buf, ps as u32).map_err(|err| {
-                    FrankenError::DatabaseCorrupt {
-                        detail: format!("invalid rollback-journal record: {err}"),
-                    }
-                })?;
-
-                // Verify checksum before applying.
-                record.verify_checksum(section.nonce).map_err(|err| {
-                    FrankenError::DatabaseCorrupt {
-                        detail: format!("rollback-journal checksum mismatch: {err}"),
-                    }
-                })?;
-
-                // Write the pre-image back to the database file.
-                let Some(page_no) = PageNumber::new(record.page_number) else {
-                    return Err(FrankenError::DatabaseCorrupt {
-                        detail: format!(
-                            "hot journal contains invalid page number {}",
-                            record.page_number
-                        ),
-                    });
+                // In SQLite's order. Playback ends at a record without a page,
+                // which is how the name of a super-journal begins, and at one
+                // that was not written to its end, over an older one perhaps.
+                // One of a page that the database did not have is passed over,
+                // whatever its checksum says.
+                let Some(page_no) = page_no else {
+                    break 'sections;
                 };
-                if page_no.get() == crate::journal::lock_byte_page(page_size) {
-                    // SQLite reserves this page number as the super-journal
-                    // sentinel. It is never database content and must never be
-                    // replayed over the process-lock byte range.
-                    return Err(FrankenError::DatabaseCorrupt {
-                        detail: "rollback journal contains the reserved lock-byte page".to_owned(),
-                    });
+                if is_beyond {
+                    continue;
                 }
-                let page_offset = u64::from(page_no.get() - 1) * ps as u64;
-                db_file.write(cx, &record.content, page_offset).await?;
-
-                offset = offset.checked_add(record_size_u64).ok_or_else(|| {
-                    FrankenError::OutOfRange {
-                        what: "rollback-journal replay offset".to_owned(),
-                        value: offset.to_string(),
-                    }
-                })?;
+                if checksum.is_err() {
+                    break 'sections;
+                }
+                playback.insert(page_no, (offset, section.nonce));
             }
+        }
+
+        let page_size_u64 = u64::from(page_size.get());
+        for (page_no, &(offset, nonce)) in &playback {
+            let content = read_journaled_page(cx, &jrnl_file, offset, page_size, nonce).await?;
+            let page_offset = u64::from(page_no.get() - 1) * page_size_u64;
+            db_file.write(cx, &content, page_offset).await?;
         }
 
         // Sync the database after replaying.
         db_file.durable_sync(cx, SyncKind::FullDurable)?;
 
         // Truncate the database to the original size from the journal header.
-        let target_size = u64::from(header.initial_db_size) * ps as u64;
+        let target_size = u64::from(header.initial_db_size) * page_size_u64;
         let current_size = db_file.file_size(cx)?;
         if current_size != target_size {
             db_file.truncate(cx, target_size)?;
@@ -32525,77 +32548,20 @@ where
                 });
             }
 
-            let mut restored_page = vec![0_u8; ps];
-            for section in &sections {
-                let mut verification_offset = section.records_offset;
-                for _ in 0..section.page_count {
-                    let mut rec_buf = vec![0_u8; record_size];
-                    let bytes_read = jrnl_file
-                        .read_fully(cx, &mut rec_buf, verification_offset)
-                        .await?;
-                    if bytes_read != record_size {
-                        return Err(FrankenError::DatabaseCorrupt {
-                            detail: format!(
-                                "short rollback-journal record during restored-image verification: got {bytes_read} of {record_size} bytes"
-                            ),
-                        });
-                    }
-                    #[allow(clippy::cast_possible_truncation)]
-                    let record =
-                        JournalPageRecord::decode(&rec_buf, ps as u32).map_err(|error| {
-                            FrankenError::DatabaseCorrupt {
-                                detail: format!(
-                                    "invalid rollback-journal record during restored-image verification: {error}"
-                                ),
-                            }
-                        })?;
-                    record.verify_checksum(section.nonce).map_err(|error| {
-                        FrankenError::DatabaseCorrupt {
-                            detail: format!(
-                                "rollback-journal checksum mismatch during restored-image verification: {error}"
-                            ),
-                        }
-                    })?;
-                    let page_no = PageNumber::new(record.page_number).ok_or_else(|| {
-                        FrankenError::DatabaseCorrupt {
-                            detail: format!(
-                                "rollback journal contains invalid page number {} during restored-image verification",
-                                record.page_number
-                            ),
-                        }
-                    })?;
-                    if page_no.get() == crate::journal::lock_byte_page(page_size) {
-                        return Err(FrankenError::DatabaseCorrupt {
-                            detail: "rollback journal contains the reserved lock-byte page"
-                                .to_owned(),
-                        });
-                    }
-                    let page_offset = u64::from(page_no.get() - 1)
-                        .checked_mul(u64::try_from(ps).map_err(|_| FrankenError::OutOfRange {
-                            what: "rollback recovery page size".to_owned(),
-                            value: ps.to_string(),
-                        })?)
-                        .ok_or_else(|| FrankenError::OutOfRange {
-                            what: "rollback recovery verification page offset".to_owned(),
-                            value: page_no.get().to_string(),
-                        })?;
-                    let restored_read = db_file
-                        .read_fully(cx, &mut restored_page, page_offset)
-                        .await?;
-                    if restored_read != ps || restored_page != record.content {
-                        return Err(FrankenError::DatabaseCorrupt {
-                            detail: format!(
-                                "rollback recovery verification mismatch on page {}",
-                                page_no.get()
-                            ),
-                        });
-                    }
-                    verification_offset = verification_offset
-                        .checked_add(record_size_u64)
-                        .ok_or_else(|| FrankenError::OutOfRange {
-                            what: "rollback recovery verification record offset".to_owned(),
-                            value: verification_offset.to_string(),
-                        })?;
+            let mut restored_page = vec![0_u8; page_size.as_usize()];
+            for (page_no, &(offset, nonce)) in &playback {
+                let content = read_journaled_page(cx, &jrnl_file, offset, page_size, nonce).await?;
+                let page_offset = u64::from(page_no.get() - 1) * page_size_u64;
+                let restored_read = db_file
+                    .read_fully(cx, &mut restored_page, page_offset)
+                    .await?;
+                if restored_read != restored_page.len() || restored_page != content {
+                    return Err(FrankenError::DatabaseCorrupt {
+                        detail: format!(
+                            "rollback recovery verification mismatch on page {}",
+                            page_no.get()
+                        ),
+                    });
                 }
             }
 
@@ -32620,7 +32586,10 @@ where
             durable_invalidate_journal(cx, &mut jrnl_file, JournalInvalidation::Truncate).await;
         let close_result = jrnl_file.close(cx);
         match (invalidate_result, close_result) {
-            (Ok(()), Ok(())) => Ok(RollbackJournalReplayOutcome::Replayed(page_size)),
+            (Ok(()), Ok(())) => {
+                Self::retire_super_journal(cx, vfs, journal_path, super_journal.as_deref()).await;
+                Ok(RollbackJournalReplayOutcome::Replayed(page_size))
+            }
             (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
             (Err(invalidate_error), Err(close_error)) => Err(FrankenError::internal(format!(
                 "rollback recovery was verified but journal invalidation and close failed: invalidate={invalidate_error}; close={close_error}"
@@ -58624,7 +58593,8 @@ mod tests {
                     sector_size: 512,
                     page_size: 4096,
                 };
-                let hdr_bytes = header.encode_padded();
+                let mut hdr_bytes = header.encode_padded();
+                mark_local_journal_header(&mut hdr_bytes);
                 jrnl.write(&cx, &hdr_bytes, 0).await.unwrap();
 
                 // First record: valid pre-image for page 3.
@@ -58645,8 +58615,9 @@ mod tests {
             }
 
             // Recovery validates the complete record surface before the first
-            // source write. A truncated hot journal therefore fails closed and
-            // does not partially replay its valid prefix.
+            // source write. A journal of ours is whole before it is hot, so a
+            // truncated one fails closed and does not partially replay its
+            // valid prefix.
             assert!(
                 SimplePager::open(vfs.clone(), &path, PageSize::DEFAULT)
                     .await
@@ -58710,7 +58681,8 @@ mod tests {
                     sector_size: 512,
                     page_size: 4096,
                 };
-                let hdr_bytes = header.encode_padded();
+                let mut hdr_bytes = header.encode_padded();
+                mark_local_journal_header(&mut hdr_bytes);
                 jrnl.write(&cx, &hdr_bytes, 0).await.unwrap();
 
                 // Wrong nonce in record.
@@ -58721,8 +58693,9 @@ mod tests {
                     .unwrap();
             }
 
-            // A checksum mismatch is corruption, not an ignorable suffix. The
-            // opener must fail closed and leave the target image untouched.
+            // In a journal of ours a checksum mismatch is corruption, not an
+            // ignorable suffix. The opener must fail closed and leave the
+            // target image untouched.
             assert!(
                 SimplePager::open(vfs.clone(), &path, PageSize::DEFAULT)
                     .await
@@ -58744,7 +58717,7 @@ mod tests {
     }
 
     #[test]
-    fn test_truncated_zero_magic_is_non_hot_but_nonzero_prefix_fails_closed() {
+    fn test_truncated_zero_magic_is_non_hot_and_nonzero_prefix_plays_nothing_back() {
         asupersync::test_utils::run_test(|| async {
             for journal_size in 1_usize..JOURNAL_MAGIC.len() {
                 let cx = Cx::new();
@@ -58813,18 +58786,8 @@ mod tests {
                     .await
                     .unwrap();
                 nonzero_journal.close(&cx).unwrap();
-                assert!(
-                    SimplePager::<MemoryVfs>::replay_journal(
-                        &cx,
-                        &vfs,
-                        &mut db_file,
-                        &journal_path,
-                        PageSize::DEFAULT,
-                    )
-                    .await
-                    .is_err(),
-                    "bead_id={BEAD_ID} case=nonzero_short_magic_rejected size={journal_size}"
-                );
+                // This one is hot, to SQLite too. Who cannot recover leaves it
+                // alone.
                 let Err(readonly_error) =
                     SimplePager::open_readonly_with_cx(&cx, vfs.clone(), &path, PageSize::DEFAULT)
                         .await
@@ -58833,18 +58796,16 @@ mod tests {
                         "read-only open accepted nonzero short journal magic size={journal_size}"
                     );
                 };
-                assert!(matches!(
-                    readonly_error,
-                    FrankenError::DatabaseCorrupt { .. }
-                ));
-                let nonzero_before = nonzero_prefix.clone();
+                assert!(matches!(readonly_error, FrankenError::BusyRecovery));
                 assert!(
-                    pager
-                        .with_exclusive_maintenance(&cx, &mut (), |_, _, _, ()| {
-                            Box::pin(async { Ok(()) })
-                        })
-                        .await
-                        .is_err(),
+                    matches!(
+                        pager
+                            .with_exclusive_maintenance(&cx, &mut (), |_, _, _, ()| {
+                                Box::pin(async { Ok(()) })
+                            })
+                            .await,
+                        Err(FrankenError::BusyRecovery)
+                    ),
                     "bead_id={BEAD_ID} case=maintenance_rejects_nonzero_short_magic size={journal_size}"
                 );
                 let (mut preserved_journal, _) =
@@ -58858,7 +58819,33 @@ mod tests {
                     journal_size
                 );
                 preserved_journal.close(&cx).unwrap();
-                assert_eq!(nonzero_after, nonzero_before);
+                assert_eq!(nonzero_after, nonzero_prefix);
+
+                // The recovery finds no header to play back by, and is done
+                // with it (bd-hjrnl).
+                SimplePager::<MemoryVfs>::replay_journal(
+                    &cx,
+                    &vfs,
+                    &mut db_file,
+                    &journal_path,
+                    PageSize::DEFAULT,
+                )
+                .await
+                .unwrap();
+                let (mut finished_journal, _) =
+                    vfs.open(&cx, Some(&journal_path), journal_flags).unwrap();
+                assert_eq!(
+                    finished_journal.file_size(&cx).unwrap(),
+                    0,
+                    "bead_id={BEAD_ID} case=nonzero_short_magic_plays_nothing_back size={journal_size}"
+                );
+                finished_journal.close(&cx).unwrap();
+                pager
+                    .with_exclusive_maintenance(&cx, &mut (), |_, _, _, ()| {
+                        Box::pin(async { Ok(()) })
+                    })
+                    .await
+                    .unwrap();
 
                 let mut final_page_one = vec![0_u8; PageSize::DEFAULT.as_usize()];
                 db_file.read(&cx, &mut final_page_one, 0).await.unwrap();
@@ -59051,7 +59038,7 @@ mod tests {
             db_file.read(&cx, &mut main_before, 0).await.unwrap();
             db_file.close(&cx).unwrap();
 
-            let malformed_header = JournalHeader {
+            let mut malformed_header = JournalHeader {
                 page_count: 1,
                 nonce: 0x1380_0003,
                 initial_db_size: 2,
@@ -59059,6 +59046,7 @@ mod tests {
                 page_size: 123,
             }
             .encode_padded();
+            mark_local_journal_header(&mut malformed_header);
             let journal_flags =
                 VfsOpenFlags::CREATE | VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_JOURNAL;
             let (mut journal_file, _) = vfs.open(&cx, Some(&journal_path), journal_flags).unwrap();
@@ -59338,7 +59326,8 @@ mod tests {
                     sector_size: 512,
                     page_size: 4096,
                 };
-                let hdr_bytes = header.encode_padded();
+                let mut hdr_bytes = header.encode_padded();
+                mark_local_journal_header(&mut hdr_bytes);
                 jrnl.write(&cx, &hdr_bytes, 0).await.unwrap();
 
                 let record = JournalPageRecord::new(0, vec![0xAA; ps], nonce);
@@ -59455,9 +59444,7 @@ mod tests {
                     page_size: PageSize::DEFAULT.get(),
                 };
                 let mut header_bytes = header.encode_padded();
-                if name == "trailing_bytes" {
-                    mark_local_journal_header(&mut header_bytes);
-                }
+                mark_local_journal_header(&mut header_bytes);
                 let journal_flags =
                     VfsOpenFlags::CREATE | VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_JOURNAL;
                 let (mut journal, _) = vfs.open(&cx, Some(&journal_path), journal_flags).unwrap();
@@ -59642,12 +59629,14 @@ mod tests {
         });
     }
 
+    /// SQLite may journal a page twice (`sqlite3PagerMovepage`), and plays back
+    /// both records in their order: the later one counts (bd-hjrnl).
     #[test]
-    fn malformed_later_stock_journal_section_is_failure_atomic() {
+    fn a_later_section_of_a_stock_journal_may_repeat_a_page() {
         asupersync::test_utils::run_test(|| async {
             let cx = Cx::new();
             let vfs = MemoryVfs::new();
-            let path = PathBuf::from("/malformed_later_stock_journal_section.db");
+            let path = PathBuf::from("/later_section_repeats_a_page.db");
             let journal_path = SimplePager::<MemoryVfs>::journal_path(&path);
             let page_size = PageSize::DEFAULT;
             let ps = page_size.as_usize();
@@ -59685,14 +59674,16 @@ mod tests {
                 ..first_header
             };
             let first_header_bytes = first_header.encode_padded();
-            let first_record =
-                JournalPageRecord::new(1, original_page.clone(), first_nonce).encode();
+            let mut other_page = original_page.clone();
+            other_page[100] ^= 0x5A;
+            let first_record = JournalPageRecord::new(1, other_page, first_nonce).encode();
             let first_section_end = first_header_bytes.len() as u64 + first_record.len() as u64;
             let sector_size_u64 = u64::from(sector_size);
             let second_header_offset =
                 first_section_end.div_ceil(sector_size_u64) * sector_size_u64;
             let second_header_bytes = second_header.encode_padded();
-            let duplicate_record = JournalPageRecord::new(1, original_page, second_nonce).encode();
+            let duplicate_record =
+                JournalPageRecord::new(1, original_page.clone(), second_nonce).encode();
 
             let journal_flags =
                 VfsOpenFlags::CREATE | VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_JOURNAL;
@@ -59724,36 +59715,25 @@ mod tests {
                 .unwrap();
             journal.close(&cx).unwrap();
 
-            let Err(error) = SimplePager::open_existing_with_cx_and_page_buffer_max(
-                &cx,
-                vfs.clone(),
-                &path,
-                page_size,
-                None,
-                None,
-            )
-            .await
-            else {
-                panic!("duplicate rollback-journal record in a later section must fail recovery");
-            };
-            assert!(
-                matches!(
-                    error,
-                    FrankenError::DatabaseCorrupt { ref detail }
-                        if detail.contains("duplicate page record 1")
-                ),
-                "unexpected malformed-section error: {error}"
+            drop(
+                SimplePager::open_existing_with_cx_and_page_buffer_max(
+                    &cx,
+                    vfs.clone(),
+                    &path,
+                    page_size,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap(),
             );
 
             let (mut after_file, _) = vfs.open(&cx, Some(&path), db_flags).unwrap();
             let mut after = vec![0_u8; ps];
             assert_eq!(after_file.read(&cx, &mut after, 0).await.unwrap(), ps);
             after_file.close(&cx).unwrap();
-            assert_eq!(
-                after, changed_page,
-                "a malformed later section must not replay an earlier valid prefix"
-            );
-            assert!(vfs.access(&cx, &journal_path, AccessFlags::EXISTS).unwrap());
+            assert!(after == original_page, "the later record counts");
+            assert!(!vfs.access(&cx, &journal_path, AccessFlags::EXISTS).unwrap());
         });
     }
 
@@ -59873,11 +59853,11 @@ mod tests {
     }
 
     #[test]
-    fn external_journal_with_additional_structure_is_refused_without_replay() {
+    fn local_journal_with_additional_structure_is_refused_without_replay() {
         asupersync::test_utils::run_test(|| async {
             let cx = Cx::new();
             let vfs = MemoryVfs::new();
-            let path = PathBuf::from("/external_multisection_journal.db");
+            let path = PathBuf::from("/local_multisection_journal.db");
             let journal_path = SimplePager::<MemoryVfs>::journal_path(&path);
             drop(
                 SimplePager::open(vfs.clone(), &path, PageSize::DEFAULT)
@@ -59899,7 +59879,8 @@ mod tests {
                 sector_size: 4096,
                 page_size: PageSize::DEFAULT.get(),
             };
-            let header_bytes = header.encode_padded();
+            let mut header_bytes = header.encode_padded();
+            mark_local_journal_header(&mut header_bytes);
             let journal_flags =
                 VfsOpenFlags::CREATE | VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_JOURNAL;
             let (mut journal, _) = vfs.open(&cx, Some(&journal_path), journal_flags).unwrap();
@@ -59919,8 +59900,15 @@ mod tests {
                 None,
             )
             .await
-            .expect_err("external multi-section journal must be refused");
-            assert!(matches!(error, FrankenError::Unsupported));
+            .expect_err("a journal of ours has one section");
+            assert!(
+                matches!(
+                    error,
+                    FrankenError::DatabaseCorrupt { ref detail }
+                        if detail.contains("local hot journal length")
+                ),
+                "{error}"
+            );
 
             let (mut after_file, _) = vfs.open(&cx, Some(&path), db_flags).unwrap();
             let mut after = vec![0_u8; main_len];
@@ -59928,6 +59916,557 @@ mod tests {
             after_file.close(&cx).unwrap();
             assert_eq!(after, before);
             assert!(vfs.access(&cx, &journal_path, AccessFlags::EXISTS).unwrap());
+        });
+    }
+
+    /// A database of SQLite's before a transaction and as the crashed writer of
+    /// that transaction has left it, for the tests of its journal (bd-hjrnl).
+    #[cfg(all(feature = "native", unix))]
+    struct CrashedTransaction {
+        before: Vec<u8>,
+        after: Vec<u8>,
+    }
+
+    #[cfg(all(feature = "native", unix))]
+    impl CrashedTransaction {
+        const PAGE: usize = 1024;
+        const RECORD: usize = Self::PAGE + 8;
+        const NONCE: u32 = 0x5EED_0001;
+        const OLDER_NONCE: u32 = 0x01DE_4000;
+
+        fn new() -> Self {
+            let folder = tempfile::tempdir().unwrap();
+            let path = folder.path().join("model.db");
+            let connection = rusqlite::Connection::open(&path).unwrap();
+            connection
+                .execute_batch(
+                    "PRAGMA page_size = 1024;
+                     PRAGMA journal_mode = DELETE;
+                     CREATE TABLE t(a INTEGER PRIMARY KEY, b BLOB);
+                     INSERT INTO t WITH RECURSIVE n(i) AS
+                       (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 40)
+                       SELECT i, zeroblob(300) FROM n;",
+                )
+                .unwrap();
+            let before = std::fs::read(&path).unwrap();
+            connection
+                .execute_batch("UPDATE t SET b = randomblob(700);")
+                .unwrap();
+            let after = std::fs::read(&path).unwrap();
+            assert!(before.len() > 8 * Self::PAGE && after.len() > before.len());
+            Self { before, after }
+        }
+
+        fn pages(&self) -> usize {
+            self.before.len() / Self::PAGE
+        }
+
+        /// The header of a section. `-1` records: as many as there are.
+        fn header(&self, records: i32, nonce: u32) -> Vec<u8> {
+            JournalHeader {
+                page_count: records,
+                nonce,
+                initial_db_size: u32::try_from(self.pages()).unwrap(),
+                sector_size: 512,
+                page_size: u32::try_from(Self::PAGE).unwrap(),
+            }
+            .encode_padded()
+        }
+
+        /// What was in `page`, counted from 1, before the transaction.
+        fn record(&self, page: usize, nonce: u32) -> Vec<u8> {
+            let content = &self.before[(page - 1) * Self::PAGE..page * Self::PAGE];
+            let number = u32::try_from(page).unwrap();
+            JournalPageRecord::new(number, content.to_vec(), nonce).encode()
+        }
+
+        /// A record of what was never in the database.
+        fn made_up_record(number: u32) -> Vec<u8> {
+            JournalPageRecord::new(number, vec![0x5A; Self::PAGE], Self::NONCE).encode()
+        }
+
+        /// The whole journal of the transaction, its records counted or not.
+        fn journal(&self, counted: bool) -> Vec<u8> {
+            let records = if counted {
+                i32::try_from(self.pages()).unwrap()
+            } else {
+                -1
+            };
+            let mut journal = self.header(records, Self::NONCE);
+            for page in 1..=self.pages() {
+                journal.extend(self.record(page, Self::NONCE));
+            }
+            journal
+        }
+
+        /// The same journal in two sections, and where the second one starts.
+        fn journal_in_sections(&self) -> (Vec<u8>, usize) {
+            let second_nonce = Self::NONCE + 1;
+            let mut journal = self.header(5, Self::NONCE);
+            for page in 1..=5 {
+                journal.extend(self.record(page, Self::NONCE));
+            }
+            journal.resize(journal.len().div_ceil(512) * 512, 0);
+            let second = journal.len();
+            let left = i32::try_from(self.pages() - 5).unwrap();
+            journal.extend(self.header(left, second_nonce));
+            for page in 6..=self.pages() {
+                journal.extend(self.record(page, second_nonce));
+            }
+            (journal, second)
+        }
+
+        /// How a journal names the super-journal of its transaction.
+        fn naming(super_journal: &Path) -> Vec<u8> {
+            use std::os::unix::ffi::OsStrExt as _;
+
+            let name = super_journal.as_os_str().as_bytes();
+            let page_size = PageSize::new(u32::try_from(Self::PAGE).unwrap()).unwrap();
+            // SQLite adds up C's `char`, signed or not as on this machine.
+            let checksum = name.iter().fold(0_u32, |sum, &byte| {
+                sum.wrapping_add_signed(i32::from(byte as std::ffi::c_char))
+            });
+            let mut tail = crate::journal::lock_byte_page(page_size)
+                .to_be_bytes()
+                .to_vec();
+            tail.extend(name);
+            tail.extend(u32::try_from(name.len()).unwrap().to_be_bytes());
+            tail.extend(checksum.to_be_bytes());
+            tail.extend(JOURNAL_MAGIC);
+            tail
+        }
+    }
+
+    /// bd-hjrnl: a crash can end a journal of SQLite's anywhere. SQLite and this
+    /// pager each recover the same bytes, and what they leave is compared: a
+    /// journal that is refused keeps everybody from the database, and one played
+    /// back too far, or not far enough, damages it.
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn a_journal_of_sqlite_is_played_back_as_far_as_sqlite_would() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        const SUPER_JOURNAL: &str = "first.db-mj0123AB9CD";
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Case {
+            Whole,
+            WholeUncounted,
+            LastRecordCutOff,
+            LastRecordCutOffUncounted,
+            MoreCountedThanThere,
+            LastRecordHalfWritten,
+            LockBytePage,
+            RestOfALongerJournal,
+            OlderHeaderWithoutItsFirstByte,
+            HeaderNotFinished,
+            SuperJournalGone,
+            SuperJournalGoneAligned,
+            SuperJournalThere,
+            SuperJournalThereAligned,
+            SuperJournalNamedByAnother,
+            SuperJournalOfOthers,
+            SuperJournalGoneAccented,
+            SuperJournalGoneAfterSections,
+            LongestSuperJournalNameGone,
+            TooLongSuperJournalNameGone,
+            SuperJournalEmpty,
+            SuperJournalLinkToNowhere,
+            SuperJournalBelowAFile,
+            SuperJournalThereOtherMagic,
+            Sections,
+            SectionsOfALargeSector,
+            LargeSectorCutOff,
+            LaterHeaderWithOtherSizes,
+            PageRecordedTwice,
+            PageZero,
+            PageBeyondTheEnd,
+            PageBeyondTheEndHalfWritten,
+            HeaderCutOff,
+            OtherMagic,
+            NoPageSize,
+            ImpossiblePageSize,
+            NoSectorSize,
+            SmallestSector,
+            CountedToTheTopBit,
+        }
+
+        /// Who recovers the database.
+        #[derive(Clone, Copy, Debug)]
+        enum By {
+            Sqlite,
+            OurOpen,
+            OurNextBegin,
+        }
+
+        const CASES: [Case; 39] = [
+            Case::Whole,
+            Case::WholeUncounted,
+            Case::LastRecordCutOff,
+            Case::LastRecordCutOffUncounted,
+            Case::MoreCountedThanThere,
+            Case::LastRecordHalfWritten,
+            Case::LockBytePage,
+            Case::RestOfALongerJournal,
+            Case::OlderHeaderWithoutItsFirstByte,
+            Case::HeaderNotFinished,
+            Case::SuperJournalGone,
+            Case::SuperJournalGoneAligned,
+            Case::SuperJournalThere,
+            Case::SuperJournalThereAligned,
+            Case::SuperJournalNamedByAnother,
+            Case::SuperJournalOfOthers,
+            Case::SuperJournalGoneAccented,
+            Case::SuperJournalGoneAfterSections,
+            Case::LongestSuperJournalNameGone,
+            Case::TooLongSuperJournalNameGone,
+            Case::SuperJournalEmpty,
+            Case::SuperJournalLinkToNowhere,
+            Case::SuperJournalBelowAFile,
+            Case::SuperJournalThereOtherMagic,
+            Case::Sections,
+            Case::SectionsOfALargeSector,
+            Case::LargeSectorCutOff,
+            Case::LaterHeaderWithOtherSizes,
+            Case::PageRecordedTwice,
+            Case::PageZero,
+            Case::PageBeyondTheEnd,
+            Case::PageBeyondTheEndHalfWritten,
+            Case::HeaderCutOff,
+            Case::OtherMagic,
+            Case::NoPageSize,
+            Case::ImpossiblePageSize,
+            Case::NoSectorSize,
+            Case::SmallestSector,
+            Case::CountedToTheTopBit,
+        ];
+
+        /// The path of a super-journal below `folder` that is `length` bytes long.
+        fn super_journal_of_length(folder: &Path, length: usize) -> PathBuf {
+            let mut path = folder.to_str().unwrap().to_owned();
+            path.push('/');
+            while path.len() + SUPER_JOURNAL.len() < length {
+                let ends_folder = path.len() + SUPER_JOURNAL.len() + 1 == length;
+                let is_full = path.len().is_multiple_of(50) && !path.ends_with('/');
+                path.push(if ends_folder || is_full { '/' } else { 'a' });
+            }
+            path.push_str(SUPER_JOURNAL);
+            assert_eq!(path.len(), length);
+            PathBuf::from(path)
+        }
+
+        /// Leave what the crash left in `folder`.
+        fn crash(crashed: &CrashedTransaction, case: Case, folder: &Path) {
+            type Model = CrashedTransaction;
+
+            let super_journal = folder.join(SUPER_JOURNAL);
+            let own_journal = folder.join("first.db-journal");
+            let other_journal = folder.join("second.db-journal");
+            let align = |journal: &mut Vec<u8>, with: u8| {
+                journal.resize(journal.len().div_ceil(512) * 512, with);
+            };
+            let count = |journal: &mut [u8], records: usize| {
+                let records = u32::try_from(records).unwrap();
+                journal[8..12].copy_from_slice(&records.to_be_bytes());
+            };
+            let of_a_large_sector = |header: &[u8]| {
+                let mut header = header.to_vec();
+                header[20..24].copy_from_slice(&4096_u32.to_be_bytes());
+                header.resize(4096, 0);
+                header
+            };
+            let mut journal = crashed.journal(!matches!(
+                case,
+                Case::WholeUncounted | Case::LastRecordCutOffUncounted | Case::SuperJournalThere
+            ));
+            let whole = journal.len();
+            match case {
+                Case::Whole | Case::WholeUncounted => {}
+                Case::LastRecordCutOff | Case::LastRecordCutOffUncounted => {
+                    journal.truncate(whole - Model::PAGE / 2);
+                }
+                Case::MoreCountedThanThere => count(&mut journal, crashed.pages() + 5),
+                Case::LastRecordHalfWritten => {
+                    journal[whole - Model::PAGE / 2..].fill(0x5A);
+                }
+                Case::LockBytePage => {
+                    // In place of the one before the last, which is whole.
+                    let page_size = PageSize::new(1024).unwrap();
+                    let record = Model::made_up_record(crate::journal::lock_byte_page(page_size));
+                    let start = whole - 2 * Model::RECORD;
+                    journal[start..start + Model::RECORD].copy_from_slice(&record);
+                }
+                Case::PageZero => {
+                    let start = whole - 2 * Model::RECORD;
+                    journal[start..start + Model::RECORD]
+                        .copy_from_slice(&Model::made_up_record(0));
+                }
+                Case::PageRecordedTwice => {
+                    count(&mut journal, crashed.pages() + 1);
+                    journal.extend(Model::made_up_record(2));
+                }
+                Case::PageBeyondTheEnd | Case::PageBeyondTheEndHalfWritten => {
+                    count(&mut journal, crashed.pages() + 1);
+                    let number = u32::try_from(crashed.pages() + 3).unwrap();
+                    let mut record = Model::made_up_record(number);
+                    if case == Case::PageBeyondTheEndHalfWritten {
+                        record[Model::PAGE / 2..].fill(0xA5);
+                    }
+                    let start = whole - 2 * Model::RECORD;
+                    drop(journal.splice(start..start, record));
+                }
+                Case::Sections => journal = crashed.journal_in_sections().0,
+                Case::SectionsOfALargeSector => {
+                    let (sections, second) = crashed.journal_in_sections();
+                    journal = of_a_large_sector(&sections[..512]);
+                    journal.extend(&sections[512..second]);
+                    journal.resize(journal.len().div_ceil(4096) * 4096, 0);
+                    journal.extend(of_a_large_sector(&sections[second..second + 512]));
+                    journal.extend(&sections[second + 512..]);
+                }
+                Case::LargeSectorCutOff => {
+                    journal = of_a_large_sector(&journal[..512]);
+                    journal.truncate(1024);
+                }
+                Case::LaterHeaderWithOtherSizes => {
+                    let (mut sections, second) = crashed.journal_in_sections();
+                    sections[second + 16..second + 28].fill(0x5A);
+                    journal = sections;
+                }
+                Case::HeaderCutOff => journal.truncate(5),
+                Case::OtherMagic => journal[1] ^= 0x5A,
+                Case::NoPageSize => journal[24..28].fill(0),
+                Case::ImpossiblePageSize => {
+                    journal[24..28].copy_from_slice(&123_u32.to_be_bytes());
+                }
+                Case::NoSectorSize => journal[20..24].fill(0),
+                Case::SmallestSector => {
+                    journal[20..24].copy_from_slice(&32_u32.to_be_bytes());
+                    journal.drain(32..512);
+                }
+                Case::CountedToTheTopBit => {
+                    journal[8..12].copy_from_slice(&0x8000_0000_u32.to_be_bytes());
+                }
+                Case::RestOfALongerJournal => {
+                    align(&mut journal, 0xA5);
+                    journal.extend(vec![0xA5; 3 * Model::RECORD]);
+                }
+                Case::OlderHeaderWithoutItsFirstByte => {
+                    align(&mut journal, 0);
+                    let mut older = crashed.header(1, Model::OLDER_NONCE);
+                    older[0] = 0;
+                    journal.extend(older);
+                    let content = vec![0x5A; Model::PAGE];
+                    journal.extend(JournalPageRecord::new(2, content, Model::OLDER_NONCE).encode());
+                }
+                Case::HeaderNotFinished => {
+                    journal = crashed.header(-1, Model::NONCE);
+                    journal.truncate(300);
+                }
+                Case::SuperJournalGone
+                | Case::SuperJournalThere
+                | Case::SuperJournalNamedByAnother
+                | Case::SuperJournalOfOthers => {
+                    journal.extend(Model::naming(&super_journal));
+                }
+                Case::SuperJournalThereOtherMagic => {
+                    journal[1] ^= 0x5A;
+                    journal.extend(Model::naming(&super_journal));
+                }
+                Case::SuperJournalEmpty => {
+                    std::fs::write(&super_journal, b"").unwrap();
+                    journal.extend(Model::naming(&super_journal));
+                }
+                Case::SuperJournalLinkToNowhere => {
+                    std::os::unix::fs::symlink(folder.join("nowhere"), &super_journal).unwrap();
+                    journal.extend(Model::naming(&super_journal));
+                }
+                Case::SuperJournalBelowAFile => {
+                    let below = folder.join("first.db").join(SUPER_JOURNAL);
+                    journal.extend(Model::naming(&below));
+                }
+                Case::SuperJournalGoneAligned | Case::SuperJournalThereAligned => {
+                    align(&mut journal, 0);
+                    journal.extend(Model::naming(&super_journal));
+                }
+                Case::SuperJournalGoneAccented => {
+                    let accented = folder.join("f\u{fc}nf.db-mj0123AB9CD");
+                    journal.extend(Model::naming(&accented));
+                }
+                Case::SuperJournalGoneAfterSections => {
+                    journal = crashed.journal_in_sections().0;
+                    align(&mut journal, 0);
+                    journal.extend(Model::naming(&super_journal));
+                }
+                // As long as a path may be to SQLite on Unix, and longer.
+                Case::LongestSuperJournalNameGone => {
+                    journal.extend(Model::naming(&super_journal_of_length(folder, 512)));
+                }
+                Case::TooLongSuperJournalNameGone => {
+                    journal.extend(Model::naming(&super_journal_of_length(folder, 513)));
+                }
+            }
+            if matches!(
+                case,
+                Case::SuperJournalThere
+                    | Case::SuperJournalThereAligned
+                    | Case::SuperJournalThereOtherMagic
+                    | Case::SuperJournalNamedByAnother
+                    | Case::SuperJournalOfOthers
+            ) {
+                let mut listed = vec![&other_journal];
+                if case != Case::SuperJournalOfOthers {
+                    listed.insert(0, &own_journal);
+                }
+                let mut names = Vec::new();
+                for journal in listed {
+                    names.extend(journal.as_os_str().as_bytes());
+                    names.push(0);
+                }
+                std::fs::write(&super_journal, names).unwrap();
+            }
+            if case == Case::SuperJournalNamedByAnother {
+                let mut other = crashed.journal(true);
+                other.extend(Model::naming(&super_journal));
+                std::fs::write(&other_journal, other).unwrap();
+            }
+            std::fs::write(folder.join("first.db"), &crashed.after).unwrap();
+            std::fs::write(&own_journal, journal).unwrap();
+        }
+
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            let crashed = CrashedTransaction::new();
+            let page_size = PageSize::new(1024).unwrap();
+            let open = async |path: &Path, case: Case| {
+                SimplePager::open_existing_with_cx_and_page_buffer_max(
+                    &cx,
+                    UnixVfs::new(),
+                    path,
+                    page_size,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{case:?}: {error}"))
+            };
+            let recover = async |case: Case, by: By| {
+                let directory = tempfile::tempdir().unwrap();
+                let folder = std::fs::canonicalize(directory.path()).unwrap();
+                let path = folder.join("first.db");
+                match by {
+                    By::Sqlite => {
+                        crash(&crashed, case, &folder);
+                        // Reads page 1 and nothing else: where the playback
+                        // has ended early, the rest is no whole database.
+                        let read = rusqlite::Connection::open(&path).unwrap().query_row(
+                            "PRAGMA schema_version",
+                            [],
+                            |row| row.get::<_, i64>(0),
+                        );
+                        if case == Case::LargeSectorCutOff {
+                            // Page 1 is not restored: it still counts the
+                            // pages that have been cut off by then.
+                            let error = read.unwrap_err().to_string();
+                            assert!(error.contains("malformed"), "{case:?}: SQLite: {error}");
+                        } else {
+                            read.unwrap_or_else(|error| panic!("{case:?}: SQLite: {error}"));
+                        }
+                    }
+                    By::OurOpen => {
+                        crash(&crashed, case, &folder);
+                        drop(open(&path, case).await);
+                    }
+                    By::OurNextBegin => {
+                        std::fs::write(&path, &crashed.before).unwrap();
+                        let pager = open(&path, case).await;
+                        crash(&crashed, case, &folder);
+                        let mut txn = pager
+                            .begin(&cx, TransactionMode::ReadOnly)
+                            .await
+                            .unwrap_or_else(|error| panic!("{case:?}: at a begin: {error}"));
+                        txn.rollback(&cx).await.unwrap();
+                    }
+                }
+                let journals = ["first.db-journal", SUPER_JOURNAL, "second.db-journal"]
+                    .map(|name| folder.join(name).exists());
+                (std::fs::read(&path).unwrap(), journals)
+            };
+            for case in CASES {
+                let (stock, stock_journals) = recover(case, By::Sqlite).await;
+                for by in [By::OurOpen, By::OurNextBegin] {
+                    let (ours, our_journals) = recover(case, by).await;
+                    assert_eq!(our_journals, stock_journals, "{case:?}, {by:?}: journals");
+                    assert_eq!(ours.len(), stock.len(), "{case:?}, {by:?}: size");
+                    for (index, (ours, stock)) in ours
+                        .chunks(CrashedTransaction::PAGE)
+                        .zip(stock.chunks(CrashedTransaction::PAGE))
+                        .enumerate()
+                    {
+                        assert!(ours == stock, "{case:?}, {by:?}: page {}", index + 1);
+                    }
+                }
+                // The comparison says nothing if SQLite has done nothing.
+                let rolled_back = stock == crashed.before;
+                let committed = stock == crashed.after;
+                let expected = match case {
+                    Case::HeaderNotFinished
+                    | Case::HeaderCutOff
+                    | Case::OtherMagic
+                    | Case::ImpossiblePageSize
+                    | Case::NoSectorSize
+                    | Case::SuperJournalGone
+                    | Case::SuperJournalGoneAligned
+                    | Case::SuperJournalGoneAccented
+                    | Case::SuperJournalGoneAfterSections
+                    | Case::LongestSuperJournalNameGone
+                    | Case::SuperJournalEmpty
+                    | Case::SuperJournalLinkToNowhere
+                    | Case::SuperJournalBelowAFile
+                    | Case::SuperJournalThereOtherMagic => (false, true),
+                    // Only cut to its size before the transaction.
+                    Case::LargeSectorCutOff
+                    | Case::LastRecordCutOff
+                    | Case::LastRecordCutOffUncounted
+                    | Case::LastRecordHalfWritten
+                    | Case::PageRecordedTwice
+                    | Case::PageZero
+                    | Case::LockBytePage => (false, false),
+                    _ => (true, false),
+                };
+                assert_eq!((rolled_back, committed), expected, "{case:?}: SQLite");
+            }
+        });
+    }
+
+    /// bd-hjrnl: the journal beside an empty file belongs to a database that is
+    /// gone, or to the first transaction of a new one. SQLite deletes it. Played
+    /// back, it left the pages of the old one in a file that is no database.
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn a_journal_beside_an_empty_database_is_not_played_back() {
+        asupersync::test_utils::run_test(|| async {
+            let crashed = CrashedTransaction::new();
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("replaced.db");
+            let journal_path = SimplePager::<UnixVfs>::journal_path(&path);
+            std::fs::write(&path, b"").unwrap();
+            std::fs::write(&journal_path, crashed.journal(true)).unwrap();
+
+            drop(
+                SimplePager::open(UnixVfs::new(), &path, PageSize::DEFAULT)
+                    .await
+                    .unwrap(),
+            );
+            assert!(!journal_path.exists());
+            let stock = rusqlite::Connection::open(&path).unwrap();
+            let tables: i64 = stock
+                .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+                .unwrap();
+            let integrity: String = stock
+                .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!((tables, integrity.as_str()), (0, "ok"));
         });
     }
 

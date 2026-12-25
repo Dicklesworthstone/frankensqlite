@@ -158,6 +158,40 @@ impl JournalHeader {
     ///
     /// Returns `JournalError` if the buffer is too short or magic is wrong.
     pub fn decode(buf: &[u8]) -> Result<Self, JournalError> {
+        let header = Self::read(buf)?;
+        if header.page_count < -1 {
+            return Err(JournalError::InvalidPageCount {
+                raw: header.page_count,
+            });
+        }
+
+        // Validate page size
+        if PageSize::new(header.page_size).is_none() {
+            return Err(JournalError::InvalidPageSize {
+                raw: header.page_size,
+            });
+        }
+        Ok(header)
+    }
+
+    /// The first header of a journal that SQLite has left, if that journal
+    /// counts.
+    ///
+    /// Its writer syncs the journal before it changes the database, so sizes
+    /// that cannot be say that it did not come to either (bd-hjrnl). Versions
+    /// before 3.5.8 wrote no page size: it is 0, and that of the database.
+    pub(crate) fn of_sqlite(buf: &[u8]) -> Option<Self> {
+        let is_size = |size: u32, smallest: u32| {
+            size.is_power_of_two() && (smallest..=65_536).contains(&size)
+        };
+        Self::read(buf).ok().filter(|header| {
+            is_size(header.sector_size, 32)
+                && (header.page_size == 0 || is_size(header.page_size, 512))
+        })
+    }
+
+    /// What a header with the magic says, whether or not it can be.
+    pub(crate) fn read(buf: &[u8]) -> Result<Self, JournalError> {
         if buf.len() < JOURNAL_HEADER_SIZE {
             return Err(JournalError::HeaderTooShort {
                 needed: JOURNAL_HEADER_SIZE,
@@ -176,15 +210,6 @@ impl JournalHeader {
         let initial_db_size = u32::from_be_bytes([buf[16], buf[17], buf[18], buf[19]]);
         let sector_size = u32::from_be_bytes([buf[20], buf[21], buf[22], buf[23]]);
         let page_size = u32::from_be_bytes([buf[24], buf[25], buf[26], buf[27]]);
-
-        if page_count < -1 {
-            return Err(JournalError::InvalidPageCount { raw: page_count });
-        }
-
-        // Validate page size
-        if PageSize::new(page_size).is_none() {
-            return Err(JournalError::InvalidPageSize { raw: page_size });
-        }
 
         Ok(Self {
             page_count,
@@ -349,6 +374,53 @@ impl JournalPageRecord {
             })
         }
     }
+}
+
+// ── Super-journal ───────────────────────────────────────────────────────
+
+/// The longest name of a super-journal, which is SQLite's `mxPathname`. A longer
+/// one is none to SQLite, and if only one of two programs honoured it, they
+/// would recover the databases of one transaction differently.
+const LONGEST_SUPER_JOURNAL_NAME: usize = if cfg!(windows) { 260 * 4 } else { 512 };
+
+/// How much of a journal's end is read to find the name of its super-journal.
+pub(crate) const SUPER_JOURNAL_TAIL_SIZE: usize = LONGEST_SUPER_JOURNAL_NAME + 16;
+
+/// The name of the super-journal at the end of a journal whose last bytes are
+/// `tail`.
+///
+/// SQLite puts one there when a transaction changes several databases: the
+/// name, its length, its checksum, and the magic. The transaction is committed
+/// in all of them once the file of that name is gone. What does not check out
+/// is no name, as in SQLite's `readSuperJournal`.
+pub(crate) fn super_journal_name(tail: &[u8]) -> Option<&[u8]> {
+    let (rest, magic) = tail.split_last_chunk::<8>()?;
+    let (rest, checksum) = rest.split_last_chunk::<4>()?;
+    let (rest, length) = rest.split_last_chunk::<4>()?;
+    let length = usize::try_from(u32::from_be_bytes(*length)).ok()?;
+    let name = &rest[rest.len().checked_sub(length)?..];
+    if *magic != JOURNAL_MAGIC || !is_super_journal_name(name) {
+        return None;
+    }
+    // A sum of C's `char`, which is signed on some machines and not on others.
+    let checksum = u32::from_be_bytes(*checksum);
+    let unsigned = name
+        .iter()
+        .fold(0_u32, |sum, &byte| sum.wrapping_add(u32::from(byte)));
+    let signed = name.iter().fold(0_u32, |sum, &byte| {
+        sum.wrapping_add_signed(i32::from(byte.cast_signed()))
+    });
+    (checksum == unsigned || checksum == signed).then_some(name)
+}
+
+/// Whether `name` ends in `-mjXXXXXX9XX`, as SQLite's `pagerIsSuperJrnlName`
+/// asks, so that a made-up journal cannot have any other file deleted.
+fn is_super_journal_name(name: &[u8]) -> bool {
+    name.last_chunk::<12>().is_some_and(|ending| {
+        ending.starts_with(b"-mj")
+            && ending[3..].iter().all(u8::is_ascii_hexdigit)
+            && ending[9] == b'9'
+    }) && !name.contains(&0)
 }
 
 // ── Tests ───────────────────────────────────────────────────────────────
@@ -839,6 +911,49 @@ mod tests {
             let expected = (PENDING_BYTE_OFFSET / u64::from(raw)) as u32 + 1;
             assert_eq!(lock_byte_page(ps), expected);
         }
+    }
+
+    #[test]
+    fn a_super_journal_is_named_as_sqlite_names_it() {
+        let tail = |name: &[u8], checksum: u32| {
+            let mut tail = b"what comes before".to_vec();
+            tail.extend_from_slice(name);
+            tail.extend_from_slice(&u32::try_from(name.len()).unwrap().to_be_bytes());
+            tail.extend_from_slice(&checksum.to_be_bytes());
+            tail.extend_from_slice(&JOURNAL_MAGIC);
+            tail
+        };
+        let name = b"/tmp/a.db-mj0A1B2C9FF";
+        let sum = name.iter().map(|&byte| u32::from(byte)).sum::<u32>();
+        assert_eq!(super_journal_name(&tail(name, sum)), Some(&name[..]));
+        assert_eq!(super_journal_name(&tail(name, sum + 1)), None);
+
+        // "é", whose two bytes are negative where C's `char` is signed.
+        let accented = "/tmp/\u{e9}.db-mj0A1B2C9FF".as_bytes();
+        let sum = accented.iter().map(|&byte| u32::from(byte)).sum::<u32>();
+        for sum in [sum, sum - 2 * 256] {
+            let tail = tail(accented, sum);
+            assert_eq!(super_journal_name(&tail), Some(accented));
+        }
+
+        for other in [
+            &b"/tmp/a.db"[..],
+            b"",
+            b"/tmp/a.db-mj0A1B2C8FF",
+            b"/tmp/a.db-mj0A1B2C9FG",
+            b"/tmp/a.db-mk0A1B2C9FF",
+            b"mj0A1B2C9FF",
+            b"/tmp/\0a.db-mj0A1B2C9FF",
+        ] {
+            let sum = other.iter().map(|&byte| u32::from(byte)).sum::<u32>();
+            assert_eq!(super_journal_name(&tail(other, sum)), None, "{other:?}");
+        }
+
+        let mut whole = tail(name, name.iter().map(|&byte| u32::from(byte)).sum());
+        assert_eq!(super_journal_name(&whole[17 + 1..]), None, "cut off");
+        *whole.last_mut().unwrap() ^= 1;
+        assert_eq!(super_journal_name(&whole), None, "another magic");
+        assert_eq!(super_journal_name(&JOURNAL_MAGIC), None);
     }
 
     #[test]
