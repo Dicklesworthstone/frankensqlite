@@ -24594,6 +24594,23 @@ where
         }))
     }
 
+    /// Let this writable pager only read from here on. A private memory
+    /// database opened read-only stays the empty database it starts as, but
+    /// opening one writes its first page, so the restriction comes after.
+    pub fn restrict_to_reading(&self) -> Result<()> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
+        if inner.active_transactions > 0 || inner.writer_active || inner.checkpoint_active {
+            return Err(FrankenError::Busy);
+        }
+        if inner.access_mode == PagerAccessMode::Writable {
+            inner.access_mode = PagerAccessMode::ReadOnly;
+        }
+        Ok(())
+    }
+
     /// bd-tv006: a plain read-only pager opened as stock's first attacher (no
     /// connection in any process holds the `-shm` dead-man-switch byte, and the
     /// `-shm` is writable or creatable) rebuilds a stale, invalid or missing

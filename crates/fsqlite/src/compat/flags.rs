@@ -375,12 +375,24 @@ mod tests {
     }
 
     #[test]
-    fn open_with_flags_read_only_in_memory_is_rejected() {
+    fn open_with_flags_read_only_in_memory_is_not_writable() {
         asupersync::test_utils::run_test(|| async {
-            let error = open_with_flags(":memory:", OpenFlags::SQLITE_OPEN_READ_ONLY)
+            let conn = open_with_flags(":memory:", OpenFlags::SQLITE_OPEN_READ_ONLY)
                 .await
-                .expect_err("compat open must not return a writable connection for READ_ONLY");
-            assert!(matches!(error, FrankenError::NotImplemented(_)));
+                .expect("an empty database that stays so");
+            let error = conn
+                .execute("CREATE TABLE t(x INTEGER)")
+                .await
+                .expect_err("READ_ONLY must refuse writes");
+            assert!(matches!(error, FrankenError::ReadOnly), "{error}");
+            let rows = conn
+                .query("SELECT count(*) FROM sqlite_schema")
+                .await
+                .unwrap();
+            assert_eq!(
+                rows[0].get(0),
+                Some(&fsqlite_types::SqliteValue::Integer(0))
+            );
         });
     }
 

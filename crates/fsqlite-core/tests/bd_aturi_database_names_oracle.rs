@@ -102,7 +102,33 @@ fn stock_answer(conn: &rusqlite::Connection, sql: &str) -> String {
 }
 
 async fn our_answer(conn: &Connection, sql: &str) -> String {
-    match conn.query(sql).await {
+    our_answer_by(Route::Text, conn, sql).await
+}
+
+/// How a statement reaches fsqlite.
+#[derive(Clone, Copy, Debug)]
+enum Route {
+    /// By its text.
+    Text,
+    /// Prepared, as every client of the C API does it. A write has its own way
+    /// from there, with its own check of the access.
+    Prepared,
+    /// Prepared, on a connection whose writers take the write lock.
+    PreparedSerialized,
+}
+
+async fn our_answer_by(route: Route, conn: &Connection, sql: &str) -> String {
+    let rows = match route {
+        Route::Text => conn.query(sql).await,
+        Route::Prepared | Route::PreparedSerialized => match conn.prepare(sql).await {
+            Ok(statement) if statement.is_dml() && statement.column_count() == 0 => {
+                statement.execute().await.map(|_| Vec::new())
+            }
+            Ok(statement) => statement.query().await,
+            Err(error) => Err(error),
+        },
+    };
+    match rows {
         Ok(rows) => {
             let rows: Vec<String> = rows
                 .iter()
@@ -161,9 +187,15 @@ impl Folder {
             .map(|entry| entry.expect("an entry").file_name().into_string().unwrap())
             .filter(|name| {
                 !name.contains("-fsqlite-")
-                    && !["-wal", "-shm", "-journal"]
-                        .iter()
-                        .any(|suffix| name.ends_with(suffix))
+                    && ![
+                        "-wal",
+                        "-wal-cert",
+                        "-shm",
+                        "-journal",
+                        ".fsqlite-migration-state",
+                    ]
+                    .iter()
+                    .any(|suffix| name.ends_with(suffix))
             })
             .collect();
         names.sort();
@@ -225,6 +257,22 @@ const SCENARIOS: &[Scenario] = &[
                 "ATTACH 'file://host{dir}/none.db' AS n",
                 "error 1: invalid uri authority: host",
             ),
+            // A table in a database that isn't there is a missing table.
+            ("INSERT INTO n.t VALUES (1)", "error 1: no such table: n.t"),
+            (
+                "INSERT INTO n.t SELECT a FROM t",
+                "error 1: no such table: n.t",
+            ),
+            (
+                "UPDATE n.t SET a = 1 WHERE a = 2",
+                "error 1: no such table: n.t",
+            ),
+            ("DELETE FROM n.t WHERE a = 1", "error 1: no such table: n.t"),
+            (
+                "INSERT INTO t SELECT a FROM n.t",
+                "error 1: no such table: n.t",
+            ),
+            ("CREATE TABLE n.x(a)", "error 1: unknown database n"),
             ("ATTACH 'file:m1?mode=memory' AS m", "ok"),
             ("CREATE TABLE m.x(a)", "ok"),
             ("ATTACH 'file:' AS e", "ok"),
@@ -283,8 +331,112 @@ const SCENARIOS: &[Scenario] = &[
             ("DELETE FROM b.t", "ok"),
             ("ROLLBACK", "ok"),
             ("SELECT count(*) FROM b.t", "2"),
+            ("BEGIN IMMEDIATE", "ok"),
+            ("INSERT INTO b.t VALUES (30)", "ok"),
+            ("SAVEPOINT s", "ok"),
+            ("DELETE FROM b.t", "ok"),
+            ("ROLLBACK TO s", "ok"),
+            (
+                "DELETE FROM main.t",
+                "error 8: attempt to write a readonly database",
+            ),
+            ("COMMIT", "ok"),
+            ("SELECT count(*) FROM b.t", "3"),
+            ("BEGIN EXCLUSIVE", "ok"),
+            ("ROLLBACK", "ok"),
+            ("PRAGMA b.user_version = 5", "ok"),
+            ("PRAGMA b.user_version", "5"),
+            (
+                "PRAGMA user_version = 6",
+                "error 8: attempt to write a readonly database",
+            ),
+            ("PRAGMA user_version", "0"),
+            (
+                "PRAGMA application_id = 6",
+                "error 8: attempt to write a readonly database",
+            ),
+            ("PRAGMA application_id", "0"),
+            ("CREATE INDEX b.i ON t(a)", "ok"),
+            ("ANALYZE b", "ok"),
+            ("SELECT tbl, idx, stat FROM b.sqlite_stat1", "t|i|3 1"),
+            ("REINDEX b.t", "ok"),
+            ("ANALYZE", "error 8: attempt to write a readonly database"),
+            (
+                "ANALYZE main.t",
+                "error 8: attempt to write a readonly database",
+            ),
+            ("ANALYZE nosuch", "error 1: no such table: nosuch"),
+            (
+                "REINDEX nosuch",
+                "error 1: unable to identify the object to be reindexed",
+            ),
+            // Main has no index, so nothing is written there.
+            ("REINDEX", "ok"),
+            ("CREATE VIEW b.v AS SELECT a FROM t", "ok"),
+            ("ALTER TABLE b.t ADD COLUMN c", "ok"),
+            ("VACUUM b", "ok"),
+            ("DROP VIEW b.v", "ok"),
+            ("VACUUM", "error 8: attempt to write a readonly database"),
         ],
         databases: &["a.db", "b.db", "new.db"],
+    },
+    // TEMP is the connection's own, whatever the access to main.
+    Scenario {
+        main: "file:{dir}/a.db?mode=ro",
+        options: URI,
+        statements: &[
+            ("CREATE TEMP TABLE x(a PRIMARY KEY, b)", "ok"),
+            ("INSERT INTO x SELECT a, a FROM main.t", "ok"),
+            ("INSERT INTO temp.x VALUES (2, 2), (3, 3)", "ok"),
+            ("UPDATE x SET b = a * 10 WHERE a > 1", "ok"),
+            ("DELETE FROM x WHERE a = 3", "ok"),
+            (
+                "INSERT INTO x VALUES (2, 9) ON CONFLICT(a) DO UPDATE SET b = 9",
+                "ok",
+            ),
+            ("SELECT * FROM x ORDER BY a", "1|1; 2|9"),
+            ("REINDEX x", "ok"),
+            ("CREATE TEMP TABLE y AS SELECT a + 1 AS a FROM main.t", "ok"),
+            ("SELECT x.b FROM x JOIN y USING (a)", "9"),
+            ("CREATE INDEX temp.i ON y(a)", "ok"),
+            ("CREATE TEMP VIEW v AS SELECT a FROM main.t", "ok"),
+            ("SELECT * FROM v", "1"),
+            ("BEGIN IMMEDIATE", "ok"),
+            ("INSERT INTO y VALUES (8)", "ok"),
+            ("ROLLBACK", "ok"),
+            ("SELECT * FROM y", "2"),
+            ("ALTER TABLE y ADD COLUMN z", "ok"),
+            ("DROP TABLE y", "ok"),
+            // A TEMP table of the same name hides main's from the bare name.
+            ("CREATE TEMP TABLE t(a)", "ok"),
+            ("INSERT INTO t VALUES (7)", "ok"),
+            ("SELECT * FROM t", "7"),
+            (
+                "INSERT INTO main.t VALUES (7)",
+                "error 8: attempt to write a readonly database",
+            ),
+            ("DROP TABLE t", "ok"),
+            (
+                "DROP TABLE t",
+                "error 8: attempt to write a readonly database",
+            ),
+            (
+                "CREATE TABLE z(a)",
+                "error 8: attempt to write a readonly database",
+            ),
+            // A trigger on a TEMP table is refused where it writes main.
+            (
+                "CREATE TEMP TRIGGER r AFTER INSERT ON x BEGIN INSERT INTO t VALUES (new.a); END",
+                "ok",
+            ),
+            (
+                "INSERT INTO x VALUES (5, 5)",
+                "error 8: attempt to write a readonly database",
+            ),
+            ("SELECT count(*) FROM x", "2"),
+            ("SELECT * FROM main.t", "1"),
+        ],
+        databases: &["a.db", "b.db"],
     },
     Scenario {
         main: "file:{dir}/a.db?immutable=1",
@@ -331,6 +483,43 @@ const SCENARIOS: &[Scenario] = &[
             ),
             ("ATTACH 'file:w?mode=memory' AS w", "ok"),
             ("CREATE TABLE w.x(a)", "ok"),
+        ],
+        databases: &["a.db", "b.db"],
+    },
+    Scenario {
+        main: ":memory:",
+        options: OpenOptions {
+            access: OpenAccess::ReadOnly,
+            ..URI
+        },
+        statements: &[
+            (
+                "CREATE TABLE x(a)",
+                "error 8: attempt to write a readonly database",
+            ),
+            ("BEGIN IMMEDIATE", "ok"),
+            ("COMMIT", "ok"),
+            ("SELECT count(*) FROM sqlite_schema", "0"),
+            ("CREATE TEMP TABLE y(a)", "ok"),
+            ("INSERT INTO y VALUES (1)", "ok"),
+            ("INSERT INTO y SELECT a + 1 FROM y", "ok"),
+            ("UPDATE y SET a = 7 WHERE a = 1", "ok"),
+            ("BEGIN", "ok"),
+            ("INSERT INTO temp.y VALUES (3)", "ok"),
+            ("DELETE FROM y WHERE a = 7", "ok"),
+            ("ROLLBACK", "ok"),
+            ("DELETE FROM y WHERE a = 2", "ok"),
+            ("SELECT * FROM y", "7"),
+            (
+                "CREATE TABLE x AS SELECT a FROM y",
+                "error 8: attempt to write a readonly database",
+            ),
+            ("ATTACH '{dir}/b.db' AS b", "ok"),
+            (
+                "INSERT INTO b.t VALUES (4)",
+                "error 8: attempt to write a readonly database",
+            ),
+            ("SELECT count(*) FROM b.t", "1"),
         ],
         databases: &["a.db", "b.db"],
     },
@@ -384,39 +573,45 @@ fn attach_reads_a_name_as_the_connections_flags_say() {
     asupersync::test_utils::run_test(|| async {
         let mut wrong = Vec::new();
         for scenario in SCENARIOS {
-            let (stock_folder, our_folder) = (Folder::new(), Folder::new());
             // rusqlite builds its SQLite with SQLITE_USE_URI, which reads every
             // name as a URI whatever the flags say. The answers without the
             // flag were taken from SQLite 3.54.1 built without that option.
-            let stock = scenario
-                .options
-                .uri
-                .then(|| stock_open(&stock_folder.fill(scenario.main), scenario.options));
-            let ours = our_open(&our_folder.fill(scenario.main), scenario.options).await;
-            for (sql, expected) in scenario.statements {
-                if let Some(stock) = &stock {
-                    let answer = stock_folder.hide(&stock_answer(stock, &stock_folder.fill(sql)));
+            if scenario.options.uri {
+                let folder = Folder::new();
+                let stock = stock_open(&folder.fill(scenario.main), scenario.options);
+                for (sql, expected) in scenario.statements {
+                    let answer = folder.hide(&stock_answer(&stock, &folder.fill(sql)));
                     assert_eq!(&answer, expected, "SQLite, {}: {sql}", scenario.main);
                 }
-                let answer = our_folder.hide(&our_answer(&ours, &our_folder.fill(sql)).await);
-                if &answer != expected {
+                drop(stock);
+                assert_eq!(folder.databases(), scenario.databases);
+            }
+            for route in [Route::Text, Route::Prepared, Route::PreparedSerialized] {
+                let folder = Folder::new();
+                let ours = our_open(&folder.fill(scenario.main), scenario.options).await;
+                if matches!(route, Route::PreparedSerialized) {
+                    ours.execute("PRAGMA fsqlite.concurrent_mode = OFF")
+                        .await
+                        .expect("serialized writes");
+                }
+                for (sql, expected) in scenario.statements {
+                    let answer = our_answer_by(route, &ours, &folder.fill(sql)).await;
+                    let answer = folder.hide(&answer);
+                    if &answer != expected {
+                        wrong.push(format!(
+                            "{route:?}, {}: {sql}\n    expected {expected}\n    fsqlite  {answer}",
+                            scenario.main
+                        ));
+                    }
+                }
+                ours.close().await.expect("close");
+                if folder.databases() != scenario.databases {
                     wrong.push(format!(
-                        "{}: {sql}\n    expected {expected}\n    fsqlite  {answer}",
-                        scenario.main
+                        "{route:?}, {}: databases {:?}",
+                        scenario.main,
+                        folder.databases()
                     ));
                 }
-            }
-            if stock.is_some() {
-                drop(stock);
-                assert_eq!(stock_folder.databases(), scenario.databases);
-            }
-            ours.close().await.expect("close");
-            if our_folder.databases() != scenario.databases {
-                wrong.push(format!(
-                    "{}: databases {:?}",
-                    scenario.main,
-                    our_folder.databases()
-                ));
             }
         }
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));

@@ -1935,7 +1935,9 @@ impl Connection {
         let _depth = self.enter_statement_exec();
         let _conflict =
             DmlConflictClauseGuard::new(&self.dml_conflict_clause, insert.or_conflict);
-        if self.pragma_state.borrow().query_only || self.pager.is_readonly() {
+        if self.pragma_state.borrow().query_only
+            || (self.pager.is_readonly() && !self.statement_writes_only_temp(&plan.statement))
+        {
             return Err(FrankenError::ReadOnly);
         }
         self.guard_mutation_encoding_supported(&plan.statement)?;
@@ -2510,7 +2512,7 @@ impl Connection {
     ) -> Result<()> {
         self.guard_mutation_encoding_supported(statement)?;
         self.note_live_vtab_shadow_write(statement);
-        if self.pager.is_readonly() {
+        if self.pager.is_readonly() && !self.statement_writes_only_temp(statement) {
             return Err(FrankenError::ReadOnly);
         }
         self.clear_prepared_direct_insert_append_hint();

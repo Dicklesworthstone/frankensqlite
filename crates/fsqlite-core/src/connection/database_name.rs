@@ -517,18 +517,13 @@ impl Connection {
     /// Besides the errors of opening a file: SQLite's messages for a malformed
     /// URI or an access mode wider than `options` allows, and
     /// [`FrankenError::NotImplemented`] for options with no counterpart here,
-    /// such as `nolock=1`, `modeof` or a read-only private memory database.
+    /// such as `nolock=1` or `modeof`.
     pub async fn open_with_options_and_env(
         name: &str,
         options: OpenOptions,
         env: ConnectionEnv,
     ) -> Result<Self> {
         let resolved = resolve_name(name, options, HOST_VFS)?;
-        if resolved.location == Location::PrivateMemory && resolved.access == OpenAccess::ReadOnly {
-            return Err(FrankenError::NotImplemented(
-                "read-only :memory: connections are not supported".to_owned(),
-            ));
-        }
         Self::open_resolved(resolved, options, None, env).await
     }
 

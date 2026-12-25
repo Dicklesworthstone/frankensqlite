@@ -432,6 +432,19 @@ impl TemporaryFolder {
         let path = path.to_str().ok_or_else(|| coded_error(SQLITE_CANTOPEN))?;
         block_on(Connection::open(path))
     }
+
+    /// Create the database and open it with `options`, whose access is also
+    /// that of every database attached to it. It exists whatever they allow.
+    fn open_new(&self, options: OpenOptions) -> Result<Connection, FrankenError> {
+        let path = self.database();
+        std::fs::File::create_new(&path).map_err(|_| coded_error(SQLITE_CANTOPEN))?;
+        let path = path.to_str().ok_or_else(|| coded_error(SQLITE_CANTOPEN))?;
+        block_on(Connection::open_with_options_and_env(
+            path,
+            options,
+            ConnectionEnv::default(),
+        ))
+    }
 }
 
 impl Drop for TemporaryFolder {
@@ -1384,7 +1397,7 @@ unsafe fn open_handle(
             .map_err(|_| coded_error(SQLITE_CANTOPEN))?
     };
     if path.is_empty() {
-        return open_temporary_handle();
+        return open_temporary_handle(options);
     }
     if flags & SQLITE_OPEN_NOFOLLOW != 0 && path != ":memory:" && has_symlink(Path::new(path)) {
         return Err(coded_error(SQLITE_CANTOPEN_SYMLINK));
@@ -1401,7 +1414,7 @@ unsafe fn open_handle(
 
 /// Open the private file database that an empty filename asks for. Its files
 /// are removed when the handle is closed.
-fn open_temporary_handle() -> Result<Sqlite3, FrankenError> {
+fn open_temporary_handle(options: OpenOptions) -> Result<Sqlite3, FrankenError> {
     let folder = TemporaryFolder::create().map_err(|error| {
         tracing::warn!(
             target: "fsqlite.compat",
@@ -1410,7 +1423,7 @@ fn open_temporary_handle() -> Result<Sqlite3, FrankenError> {
         );
         coded_error(SQLITE_CANTOPEN)
     })?;
-    Ok(Sqlite3::new(folder.open()?, Some(folder)))
+    Ok(Sqlite3::new(folder.open_new(options)?, Some(folder)))
 }
 
 /// Whether `path` or a folder it goes through is a symbolic link.
@@ -5401,6 +5414,57 @@ mod tests {
             assert_eq!(run(db, c"SELECT * FROM t"), SQLITE_OK);
             assert_eq!(run(db, c"INSERT INTO t VALUES (2)"), SQLITE_READONLY);
             assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    /// The flags mean the same for the private databases `""` and `:memory:`,
+    /// which are always there, and for what gets attached to them.
+    #[test]
+    fn test_open_flags_of_private_databases() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let other = folder.path().join("other.db");
+        let attach_uri = CString::new(format!("ATTACH 'file:{}' AS u", other.display())).unwrap();
+        let attach_path = CString::new(format!("ATTACH '{}' AS p", other.display())).unwrap();
+        let create = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
+        unsafe {
+            let open = |name: &CStr, flags| {
+                let mut db = ptr::null_mut();
+                let rc = sqlite3_open_v2(name.as_ptr(), &raw mut db, flags, ptr::null());
+                assert_eq!(rc, SQLITE_OK, "{name:?} {flags:#x}");
+                db
+            };
+            let db = open(&CString::new(other.to_str().unwrap()).unwrap(), create);
+            assert_eq!(run(db, c"CREATE TABLE t(a)"), SQLITE_OK);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+
+            for name in [c"", c":memory:"] {
+                for access in [SQLITE_OPEN_READONLY, SQLITE_OPEN_READWRITE, create] {
+                    let writes = if access == SQLITE_OPEN_READONLY {
+                        SQLITE_READONLY
+                    } else {
+                        SQLITE_OK
+                    };
+                    let db = open(name, access);
+                    assert_eq!(run(db, c"CREATE TABLE x(a)"), writes);
+                    assert_eq!(run(db, c"PRAGMA user_version = 3"), writes);
+                    assert_eq!(run(db, c"CREATE TEMP TABLE y(a)"), SQLITE_OK);
+                    assert_eq!(run(db, c"INSERT INTO y VALUES (1), (2)"), SQLITE_OK);
+                    assert_eq!(run(db, c"DELETE FROM y WHERE a = 1"), SQLITE_OK);
+                    assert_eq!(run(db, c"BEGIN IMMEDIATE; COMMIT"), SQLITE_OK);
+                    assert_eq!(run(db, &attach_uri), SQLITE_CANTOPEN, "not a URI");
+                    assert_eq!(run(db, &attach_path), SQLITE_OK);
+                    assert_eq!(run(db, c"INSERT INTO p.t VALUES (1)"), writes);
+                    assert_eq!(run(db, c"INSERT INTO nosuch.t VALUES (1)"), SQLITE_ERROR);
+                    let missing = "no such table: nosuch.t".to_owned();
+                    assert_eq!(last_error(db), (SQLITE_ERROR, missing));
+                    assert_eq!(sqlite3_close(db), SQLITE_OK);
+
+                    let db = open(name, access | SQLITE_OPEN_URI);
+                    assert_eq!(run(db, &attach_uri), SQLITE_OK);
+                    assert_eq!(run(db, c"INSERT INTO u.t VALUES (1)"), writes);
+                    assert_eq!(sqlite3_close(db), SQLITE_OK);
+                }
+            }
         }
     }
 

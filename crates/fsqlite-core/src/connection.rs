@@ -6239,8 +6239,13 @@ impl PagerBackend {
                     path: PathBuf::from(path),
                 });
             }
-            return Self::open_with_page_buffer_max(path, cx, page_buffer_max, memory_vfs_config)
-                .await;
+            let backend =
+                Self::open_with_page_buffer_max(path, cx, page_buffer_max, memory_vfs_config)
+                    .await?;
+            if let Self::Memory(pager) = &backend {
+                pager.restrict_to_reading()?;
+            }
+            return Ok(backend);
         }
         #[cfg(all(feature = "native", target_os = "linux"))]
         {
@@ -28938,8 +28943,16 @@ impl Connection {
             })
     }
 
+    /// Whether the attached database `schema` was opened for reading alone.
+    fn attached_database_is_readonly(&self, schema: &str) -> Result<bool> {
+        self.with_attached_connection(schema, |child| Ok(child.pager.is_readonly()))
+    }
+
     /// GH#244 (bd-bsc69): gate + lazy-enroll a write against an attached `schema`.
     ///
+    /// - A database opened for reading alone refuses. Its own access decides,
+    ///   not main's: the URI of a `mode=ro` main says nothing about the others,
+    ///   and `open_attached` has already applied what limits them all (bd-aturi).
     /// - Autocommit (no outer txn): no-op — the delegated write autocommits on the
     ///   child connection exactly as before.
     /// - Explicit txn, no active savepoint: enroll the attached child as a
@@ -28954,7 +28967,7 @@ impl Connection {
         _action: &'static str,
         schema: &str,
     ) -> Result<()> {
-        if self.pager.is_readonly() {
+        if self.attached_database_is_readonly(schema)? {
             return Err(FrankenError::ReadOnly);
         }
         if self.in_transaction.get() {
@@ -41732,7 +41745,11 @@ impl Connection {
                     // bd-u608s: a failed prepare names a missing target as it
                     // appeared in the original statement.
                     return Err(match parse_single_statement(sql) {
-                        Ok(statement) => Self::qualify_missing_target_table(error, &statement),
+                        Ok(statement) => {
+                            let error =
+                                self.remap_unknown_attached_schema_for_statement(error, &statement);
+                            Self::qualify_missing_target_table(error, &statement)
+                        }
                         Err(_) => error,
                     });
                 }
@@ -46409,16 +46426,17 @@ impl Connection {
             // read-only check never fired and the statement wrongly returned
             // `Ok(0)`.
             //
-            // Gate only the MAIN-targeted fast lanes: a precompiled INSERT
+            // Gate only the fast lanes: a precompiled INSERT
             // (`precompiled_dml`) and a direct/simple UPDATE|DELETE
-            // (`prepared_update_delete_fast_path`) both target the MAIN schema by
+            // (`prepared_update_delete_fast_path`) target MAIN or TEMP by
             // construction — an attached-target, shadowed-main, virtual-table, or
             // FTS5 write is classified onto the deferred dispatch path with no
             // fast-path metadata and still funnels through the dispatcher's
             // read-only guard. That preserves a write to a writable ATTACHed
             // database from a read-only main and the read-only FTS5
             // `integrity-check` (a syntactically-INSERT read) exception, both of
-            // which stock permits on a `mode=ro` main.
+            // which stock permits on a `mode=ro` main. A TEMP table is the
+            // connection's own and stays writable (bd-aturi).
             if self.readonly_shm
                 && !self.pager.is_readonly()
                 && (stmt.precompiled_dml().is_some()
@@ -46428,8 +46446,17 @@ impl Connection {
                 boxed_future(|| self.sync_external_wal_switch_if_needed(&op_cx)).await?;
             }
             if self.pager.is_readonly()
-                && (stmt.precompiled_dml().is_some()
-                    || stmt.prepared_update_delete_fast_path().is_some())
+                && let Some(table_name) = stmt
+                    .precompiled_dml()
+                    .map(|dml| dml.table_name.as_str())
+                    .or_else(|| {
+                        stmt.prepared_update_delete_fast_path()
+                            .map(|fast_path| fast_path.table_name.as_str())
+                    })
+                && !self
+                    .temp_table_names
+                    .borrow()
+                    .contains(&table_name.to_ascii_lowercase())
             {
                 return Err(FrankenError::ReadOnly);
             }
@@ -58359,6 +58386,18 @@ impl Connection {
         }
     }
 
+    /// Whether `statement` itself changes nothing outside TEMP: TEMP DDL, or
+    /// DML on a TEMP table. What a trigger does is not looked at; a write to
+    /// main from there is refused where it happens.
+    fn statement_writes_only_temp(&self, statement: &Statement) -> bool {
+        match statement {
+            Statement::Insert(insert) => self.targets_temp_table(&insert.table),
+            Statement::Update(update) => self.targets_temp_table(&update.table.name),
+            Statement::Delete(delete) => self.targets_temp_table(&delete.table.name),
+            _ => self.statement_is_temp_only_ddl(statement),
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn plan_statement_execution_inner(
         &self,
@@ -59413,7 +59452,15 @@ impl Connection {
         if statement_writes_main && self.readonly_shm && !self.pager.is_readonly() {
             boxed_future(|| self.sync_external_wal_switch_if_needed(cx)).await?;
         }
-        if self.pager.is_readonly() && statement_writes_main {
+        // TEMP is this connection's own, whatever the access to main: stock
+        // creates and writes TEMP tables on a read-only database. ANALYZE and
+        // REINDEX may name another database; they are refused where they get to
+        // main.
+        if self.pager.is_readonly()
+            && statement_writes_main
+            && !matches!(statement, Statement::Analyze(_) | Statement::Reindex(_))
+            && !self.statement_writes_only_temp(statement)
+        {
             return Err(FrankenError::ReadOnly);
         }
         if !matches!(statement, Statement::Select(_) | Statement::Pragma(_)) {
@@ -89228,6 +89275,16 @@ impl Connection {
         if self.autocommit_begin_is_noop() {
             return Ok(false);
         }
+        // A read-only database has no write lock to take. What gets here writes
+        // TEMP or an attached database, and reads main at most. On `:memory:`
+        // a concurrent begin takes the write lock too, further down.
+        let takes_write_lock = mode == TransactionMode::Immediate
+            || (mode == TransactionMode::Concurrent && self.pager.is_memory());
+        let mode = if takes_write_lock && self.pager.is_readonly() {
+            TransactionMode::ReadOnly
+        } else {
+            mode
+        };
         // Sample before any snapshot binds, and before the reuse fast paths
         // below return, so every write commit this transaction's views could
         // miss is counted after the sample. A serialized transaction's schema
@@ -101851,8 +101908,8 @@ impl Connection {
         if self.in_transaction.get() || !self.savepoints.borrow().is_empty() {
             return Err(FrankenError::VacuumWithinTransaction);
         }
-        // A read-only main attaches databases read-only too, so a plain
-        // VACUUM of one gets here (bd-mxssn).
+        // A plain VACUUM of an attached database runs on its own connection,
+        // which may be read-only while main is not (bd-mxssn).
         if vacuum_stmt.into.is_none() && self.pager.is_readonly() {
             return Err(FrankenError::ReadOnly);
         }
@@ -102403,13 +102460,17 @@ impl Connection {
         // change counters, so nothing is ever "beneficial". Short-circuit here,
         // before `optimize_beneficial_tables` inspects the pager, so a
         // `mode=ro` connection returns an empty (exit-0) result rather than a
-        // ReadOnly/Busy error.
-        // A read-only main also opened every attached database read-only.
-        if self.pager.is_readonly() {
+        // ReadOnly/Busy error. An attached database may still be writable.
+        let main_is_readonly = self.pager.is_readonly();
+        if main_is_readonly && schema.is_some() {
             return Ok(Vec::new());
         }
 
-        let beneficial = self.optimize_beneficial_tables(mask).await?;
+        let beneficial = if main_is_readonly {
+            Vec::new()
+        } else {
+            self.optimize_beneficial_tables(mask).await?
+        };
         let debug = (mask & OPTIMIZE_DEBUG_BIT) != 0;
 
         // Debug mode: report the ANALYZE statements that WOULD run, one row per
@@ -102447,7 +102508,7 @@ impl Connection {
                 value.cloned()
             };
             for attached in self.attached_database_names() {
-                if !debug && !refuses_writes {
+                if !debug && !refuses_writes && !self.attached_database_is_readonly(&attached)? {
                     self.prepare_attached_target_write_in_explicit_transaction(
                         "PRAGMA optimize",
                         &attached,
@@ -103010,6 +103071,9 @@ impl Connection {
     }
 
     async fn execute_analyze_plan(&self, plan: AnalyzePlan) -> Result<()> {
+        if self.pager.is_readonly() {
+            return Err(FrankenError::ReadOnly);
+        }
         if plan.ensure_stat_table {
             self.ensure_sqlite_stat1_table_exists().await?;
         }
@@ -103130,6 +103194,10 @@ impl Connection {
         target: Option<&QualifiedName>,
     ) -> Result<()> {
         let targets = self.resolve_reindex_targets(temp, target)?;
+        // As in stock, a read-only main without an index to rebuild is no error.
+        if !temp && !targets.is_empty() && self.pager.is_readonly() {
+            return Err(FrankenError::ReadOnly);
+        }
         let temp_roots = self.temp_storage_roots();
         let prepared_targets = targets
             .into_iter()
@@ -114758,6 +114826,22 @@ impl Connection {
                 "cannot start a transaction within a transaction".to_owned(),
             ));
         }
+        // A read-only database has no write lock to take, so stock starts a
+        // read transaction for these. Attached and TEMP tables stay writable.
+        let begin = if self.pager.is_readonly()
+            && matches!(
+                begin.mode,
+                Some(
+                    fsqlite_ast::TransactionMode::Immediate
+                        | fsqlite_ast::TransactionMode::Exclusive
+                )
+            ) {
+            fsqlite_ast::BeginStatement {
+                mode: Some(fsqlite_ast::TransactionMode::Deferred),
+            }
+        } else {
+            begin
+        };
         // bd-do0d6: a new transaction starts with no pending deferred FK checks.
         self.deferred_fk_checks.borrow_mut().clear();
         // AAC-P6: txn boundary — renew any prepared-DML micro-batch.
@@ -122747,6 +122831,12 @@ impl Connection {
         }
 
         let threads_set_count_before = self.pragma_state.borrow().threads_set_count;
+        // Put back below if the header write is refused: the next read must not
+        // answer a value the database never took.
+        let (prior_user_version, prior_application_id) = {
+            let state = self.pragma_state.borrow();
+            (state.user_version, state.application_id)
+        };
         let mut pragma_out = {
             let mut state = self.pragma_state.borrow_mut();
             fsqlite_vdbe::pragma::apply_connection_pragma(&mut state, pragma)?
@@ -122869,7 +122959,10 @@ impl Connection {
                             None,
                             None,
                         )
-                        .await?;
+                        .await
+                        .inspect_err(|_| {
+                            self.pragma_state.borrow_mut().user_version = prior_user_version;
+                        })?;
                     }
                 }
                 "application_id" => {
@@ -122884,7 +122977,10 @@ impl Connection {
                             None,
                             None,
                         )
-                        .await?;
+                        .await
+                        .inspect_err(|_| {
+                            self.pragma_state.borrow_mut().application_id = prior_application_id;
+                        })?;
                     }
                 }
                 "schema_version" => {
