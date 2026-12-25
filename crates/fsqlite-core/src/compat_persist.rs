@@ -35,7 +35,9 @@ use fsqlite_error::{FrankenError, Result};
 use fsqlite_func::collation::{CollationFunction, CollationRegistry};
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 use fsqlite_pager::{MvccPager, SimplePager, TransactionHandle, TransactionMode};
-use fsqlite_parser::Parser;
+use fsqlite_parser::{
+    DoubleQuotedNames, Parser, double_quoted_strings, with_single_quoted_strings,
+};
 use fsqlite_types::StrictColumnType;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 use fsqlite_types::cx::Cx;
@@ -62,7 +64,7 @@ use fsqlite_types::{
 };
 use fsqlite_vdbe::codegen::{
     CheckConstraint, ColumnInfo, FkActionType, FkDef, IndexSchema, TableSchema,
-    bind_explicit_index,
+    bind_explicit_index, bind_index_names,
 };
 use fsqlite_vdbe::engine::MemDatabase;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native", unix))]
@@ -2568,7 +2570,8 @@ pub async fn load_from_sqlite(cx: &Cx, path: &Path) -> Result<LoadedState> {
             )));
         };
 
-        let Some(Statement::CreateIndex(create_stmt)) = parse_single_statement(&create_sql) else {
+        let Some(Statement::CreateIndex(mut create_stmt)) = parse_single_statement(&create_sql)
+        else {
             return Err(sqlite_master_corrupt(format!(
                 "validated CREATE INDEX SQL for `{index_name}` could not be parsed during load"
             )));
@@ -2588,7 +2591,9 @@ pub async fn load_from_sqlite(cx: &Cx, path: &Path) -> Result<LoadedState> {
                 "validated explicit index `{index_name}` duplicates an existing index on table `{tbl_name}` during load"
             )));
         }
-        let bound_index = bind_explicit_index(&create_stmt, &index_name, &tbl_name, table)
+        let quoted = DoubleQuotedNames::of_text(&create_sql);
+        let bound_index = bind_index_names(&mut create_stmt, quoted, table)
+            .and_then(|()| bind_explicit_index(&create_stmt, &index_name, &tbl_name, table))
             .map_err(|error| {
                 sqlite_master_corrupt(format!(
                     "invalid explicit index `{index_name}` on table `{tbl_name}` during load: {error}"
@@ -3837,6 +3842,7 @@ fn extract_check_constraints_with_owners_sql_fallback(sql: &str) -> Vec<CheckCon
             };
             checks.push(CheckConstraint {
                 expr: definition[open_paren + 1..close_paren].trim().to_owned(),
+                source: None,
                 owner_column: owner_column.clone(),
                 name: None,
             });
@@ -3870,30 +3876,69 @@ pub(crate) fn check_constraints_from_create_table_statement(
     for column in columns {
         for constraint in &column.constraints {
             if let ColumnConstraintKind::Check(expr) = &constraint.kind {
-                checks.push(CheckConstraint {
-                    expr: stored_check_expr_source(expr, create_sql),
-                    owner_column: Some(column.name.clone()),
-                    name: constraint.name.clone(),
-                });
+                checks.push(check_constraint_of_source(
+                    expr,
+                    create_sql,
+                    Some(&column.name),
+                    constraint.name.as_deref(),
+                ));
             }
         }
     }
     for constraint in constraints {
         if let TableConstraintKind::Check(expr) = &constraint.kind {
-            checks.push(CheckConstraint {
-                expr: stored_check_expr_source(expr, create_sql),
-                owner_column: None,
-                name: constraint.name.clone(),
-            });
+            checks.push(check_constraint_of_source(
+                expr,
+                create_sql,
+                None,
+                constraint.name.as_deref(),
+            ));
         }
     }
     checks
 }
 
-/// `expr`'s verbatim source in `create_sql`, trimmed, when that slice (or its
-/// balanced grouping-parenthesis expansion inside `CHECK(...)`) parses back to
-/// the same expression; otherwise the AST rendering.
-pub(crate) fn stored_check_expr_source(expr: &Expr, create_sql: &str) -> String {
+/// The CHECK `expr` of a CREATE TABLE (or added column) whose text is
+/// `create_sql`: its text is the source slice, trimmed, when that slice (or
+/// its balanced grouping-parenthesis expansion inside `CHECK(...)`) parses
+/// back to the same expression; otherwise the AST rendering.
+///
+/// Strings the source writes in double quotes parse back as column references,
+/// so the text to compile has them in single quotes and the source is kept
+/// beside it for the user.
+pub(crate) fn check_constraint_of_source(
+    expr: &Expr,
+    create_sql: &str,
+    owner_column: Option<&str>,
+    name: Option<&str>,
+) -> CheckConstraint {
+    let (start, end) = check_source_range(expr, create_sql);
+    let is_expr = |text: &&str| {
+        !text.is_empty()
+            && fsqlite_parser::expr::parse_expr(text).is_ok_and(|parsed| parsed.eq(expr))
+    };
+    let written = create_sql.get(start..end).map(str::trim);
+    let (text, source) = if let Some(text) = written.filter(is_expr) {
+        (text.to_owned(), None)
+    } else {
+        let strings = double_quoted_strings(create_sql, [expr]);
+        let compiled = with_single_quoted_strings(create_sql, start, end, &strings);
+        match compiled.as_deref().map(str::trim).filter(is_expr) {
+            Some(text) => (text.to_owned(), written.map(str::to_owned)),
+            None => (expr.to_string(), None),
+        }
+    };
+    CheckConstraint {
+        expr: text,
+        source,
+        owner_column: owner_column.map(str::to_owned),
+        name: name.map(str::to_owned),
+    }
+}
+
+/// The byte range of `expr`'s source in `create_sql`: its span, grown by the
+/// grouping parentheses that belong to it inside `CHECK(...)`.
+fn check_source_range(expr: &Expr, create_sql: &str) -> (usize, usize) {
     let span = expr.span();
     let (mut start, mut end) = (span.start as usize, span.end as usize);
     if let Some(raw) = create_sql.get(start..end) {
@@ -3950,14 +3995,7 @@ pub(crate) fn stored_check_expr_source(expr: &Expr, create_sql: &str) -> String 
             }
         }
     }
-    create_sql
-        .get(start..end)
-        .map(str::trim)
-        .filter(|source| {
-            !source.is_empty()
-                && fsqlite_parser::expr::parse_expr(source).is_ok_and(|parsed| parsed.eq(expr))
-        })
-        .map_or_else(|| expr.to_string(), str::to_owned)
+    (start, end)
 }
 
 fn prev_non_ws_char_index(sql: &str, before: usize) -> Option<(usize, char)> {
@@ -6523,6 +6561,7 @@ PRAGMA integrity_check;
             }],
             check_constraints: vec![CheckConstraint {
                 expr: "length(slug) > 0".to_owned(),
+                source: None,
                 owner_column: None,
                 name: None,
             }],
@@ -6714,11 +6753,13 @@ PRAGMA integrity_check;
         )"#;
         let owned = CheckConstraint {
             expr: r#"length("owned col") > 0"#.to_owned(),
+            source: None,
             owner_column: Some("owned col".to_owned()),
             name: None,
         };
         let table_check = CheckConstraint {
             expr: "b > 0".to_owned(),
+            source: None,
             owner_column: None,
             name: None,
         };
@@ -6752,21 +6793,50 @@ PRAGMA integrity_check;
             vec![
                 CheckConstraint {
                     expr: "a  <>  0".to_owned(),
+                    source: None,
                     owner_column: Some("a".to_owned()),
                     name: Some("pos".to_owned()),
                 },
                 CheckConstraint {
                     expr: "b <> a".to_owned(),
+                    source: None,
                     owner_column: None,
                     name: Some("ordered".to_owned()),
                 },
                 CheckConstraint {
                     expr: "rowid <> 2".to_owned(),
+                    source: None,
                     owner_column: None,
                     name: None,
                 },
                 CheckConstraint {
                     expr: "(a) AND (b)".to_owned(),
+                    source: None,
+                    owner_column: None,
+                    name: None,
+                },
+            ]
+        );
+    }
+
+    /// A string the CHECK writes in double quotes is compiled as a string,
+    /// while the user is shown the text as written.
+    #[test]
+    fn test_reloaded_check_constraints_compile_double_quoted_strings() {
+        let sql = "CREATE TABLE t(\"a\" CHECK ( \"a\" <>  \"it's\" ), \
+                   CHECK((a <> \"b\"\"c\") /* \"x\" */ AND (\"rowid\" > 0)))";
+        assert_eq!(
+            extract_check_constraints_with_owners_from_sql(sql),
+            vec![
+                CheckConstraint {
+                    expr: "\"a\" <>  'it''s'".to_owned(),
+                    source: Some("\"a\" <>  \"it's\"".to_owned()),
+                    owner_column: Some("a".to_owned()),
+                    name: None,
+                },
+                CheckConstraint {
+                    expr: "(a <> 'b\"c') /* \"x\" */ AND (\"rowid\" > 0)".to_owned(),
+                    source: Some("(a <> \"b\"\"c\") /* \"x\" */ AND (\"rowid\" > 0)".to_owned()),
                     owner_column: None,
                     name: None,
                 },

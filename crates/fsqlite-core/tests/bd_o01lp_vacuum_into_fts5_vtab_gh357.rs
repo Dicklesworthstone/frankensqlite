@@ -153,9 +153,11 @@ fn bd_o01lp_vacuum_into_preserves_contentless_fts5_vtab_entry_gh357() {
         // NB: a contentless FTS5 table (content='') does not store the indexed
         // column text, so reading `body` returns NULL — the retrievable proof of
         // a working index is the matched rowid, exactly as stock SQLite reports.
+        // The text is one quoted FTS5 string: without the inner quotes stock
+        // reads `indexed-row` as a column filter ("no such column: row").
         let reopened = Connection::open(&target).await.expect("reopen output");
         let match_rows = reopened
-            .query("SELECT rowid FROM search WHERE search MATCH 'indexed-row';")
+            .query("SELECT rowid FROM search WHERE search MATCH '\"indexed-row\"';")
             .await
             .expect("MATCH query against vacuumed fts5 table");
         assert_eq!(

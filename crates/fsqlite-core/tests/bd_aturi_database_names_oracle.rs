@@ -385,11 +385,19 @@ fn attach_reads_a_name_as_the_connections_flags_say() {
         let mut wrong = Vec::new();
         for scenario in SCENARIOS {
             let (stock_folder, our_folder) = (Folder::new(), Folder::new());
-            let stock = stock_open(&stock_folder.fill(scenario.main), scenario.options);
+            // rusqlite builds its SQLite with SQLITE_USE_URI, which reads every
+            // name as a URI whatever the flags say. The answers without the
+            // flag were taken from SQLite 3.54.1 built without that option.
+            let stock = scenario
+                .options
+                .uri
+                .then(|| stock_open(&stock_folder.fill(scenario.main), scenario.options));
             let ours = our_open(&our_folder.fill(scenario.main), scenario.options).await;
             for (sql, expected) in scenario.statements {
-                let answer = stock_folder.hide(&stock_answer(&stock, &stock_folder.fill(sql)));
-                assert_eq!(&answer, expected, "SQLite, {}: {sql}", scenario.main);
+                if let Some(stock) = &stock {
+                    let answer = stock_folder.hide(&stock_answer(stock, &stock_folder.fill(sql)));
+                    assert_eq!(&answer, expected, "SQLite, {}: {sql}", scenario.main);
+                }
                 let answer = our_folder.hide(&our_answer(&ours, &our_folder.fill(sql)).await);
                 if &answer != expected {
                     wrong.push(format!(
@@ -398,9 +406,11 @@ fn attach_reads_a_name_as_the_connections_flags_say() {
                     ));
                 }
             }
-            drop(stock);
+            if stock.is_some() {
+                drop(stock);
+                assert_eq!(stock_folder.databases(), scenario.databases);
+            }
             ours.close().await.expect("close");
-            assert_eq!(stock_folder.databases(), scenario.databases);
             if our_folder.databases() != scenario.databases {
                 wrong.push(format!(
                     "{}: databases {:?}",

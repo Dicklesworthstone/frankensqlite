@@ -31,6 +31,7 @@ use fsqlite_ast::{
 #[cfg(test)]
 use crate::expr::{ParsedFrameBound, validate_frame_end, validate_frame_start};
 use crate::lexer::Lexer;
+use crate::semantic::is_hidden_rowid_alias_name;
 use crate::token::{Token, TokenKind};
 
 // ---------------------------------------------------------------------------
@@ -419,6 +420,10 @@ impl Parser {
 
     /// Parse one existing sqlite_schema entry, including CREATE TABLE bodies
     /// stored by older versions with columns and table constraints interleaved.
+    ///
+    /// The strings a CREATE TABLE's text writes in double quotes are read as
+    /// strings ([`DoubleQuotedNames`]). A CREATE INDEX's are its reader's to
+    /// bind: only the indexed table tells which of them name a column.
     pub fn parse_stored_schema_statement(sql: &str) -> Result<Statement, ParseError> {
         let mut parser = Self::from_sql(sql);
         parser.reading_stored_schema = true;
@@ -426,7 +431,11 @@ impl Parser {
         if let Some(error) = errors.into_iter().next() {
             return Err(error);
         }
-        exactly_one_statement(statements)
+        let mut statement = exactly_one_statement(statements)?;
+        if let Statement::CreateTable(create) = &mut statement {
+            DoubleQuotedNames::of_text(sql).bind_table_strings(create);
+        }
+        Ok(statement)
     }
 
     fn preserve_source_where_needed(&mut self, sql: &str) {
@@ -3457,6 +3466,175 @@ pub fn parse_single_statement_with_scratch(
 ) -> Result<Statement, ParseError> {
     let statements = parse_statements_with_scratch(sql, scratch)?;
     exactly_one_statement(statements)
+}
+
+/// The names one schema statement's text writes in double quotes.
+///
+/// SQLite reads a bare `"name"` that names nothing in its scope as the string
+/// `'name'`. It always does so while it loads a schema, whatever the
+/// connection allows for new statements (`areDoubleQuotedStringsEnabled`), so
+/// a file may hold `WHERE state = "open"` in an index or `CHECK (x <> "bad")`
+/// in a table. The syntax tree has a column reference there; the methods below
+/// turn the ones that name nothing into strings in place. Each keeps its span,
+/// so it still points at the token in the statement's text.
+///
+/// The default, for a statement without its text, turns none.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DoubleQuotedNames<'a>(&'a str);
+
+impl<'a> DoubleQuotedNames<'a> {
+    /// The names `sql`, the text the statement to bind was parsed from, writes
+    /// in double quotes.
+    #[must_use]
+    pub const fn of_text(sql: &'a str) -> Self {
+        Self(sql)
+    }
+
+    /// Whether the token at `span` is in double quotes.
+    fn quotes(self, span: Span) -> bool {
+        self.0.as_bytes().get(span.start as usize) == Some(&b'"')
+    }
+
+    /// Turns each bare double-quoted name in `expr` that `is_name` does not
+    /// know into a string. Subqueries, which no schema expression may hold,
+    /// are left alone.
+    pub fn bind_strings(self, expr: &mut Expr, is_name: impl Fn(&str) -> bool) {
+        let mut pending = vec![expr];
+        while let Some(node) = pending.pop() {
+            if let Expr::Column(column, span) = node {
+                if column.table.is_none() && self.quotes(*span) && !is_name(&column.column) {
+                    let string = Literal::String(column.column.to_string());
+                    let span = *span;
+                    *node = Expr::Literal(string, span);
+                }
+            } else {
+                node.for_each_operand_mut(|operand| pending.push(operand));
+            }
+        }
+    }
+
+    /// Binds the strings in one column definition's CHECK constraints and
+    /// generated-column expression. The rowid's names stand for a column in a
+    /// CHECK of a rowid table (`has_rowid`), never in a generated column.
+    pub fn bind_column_strings(
+        self,
+        column: &mut ColumnDef,
+        is_column: impl Fn(&str) -> bool,
+        has_rowid: bool,
+    ) {
+        for constraint in &mut column.constraints {
+            match &mut constraint.kind {
+                ColumnConstraintKind::Check(expr) => self.bind_strings(expr, |name| {
+                    is_column(name) || (has_rowid && is_hidden_rowid_alias_name(name))
+                }),
+                ColumnConstraintKind::Generated { expr, .. } => self.bind_strings(expr, &is_column),
+                _ => {}
+            }
+        }
+    }
+
+    /// Binds the strings in a CREATE TABLE's CHECK constraints and
+    /// generated-column expressions.
+    pub fn bind_table_strings(self, create: &mut CreateTableStatement) {
+        if !self.0.as_bytes().contains(&b'"') {
+            return;
+        }
+        let has_rowid = !create.without_rowid;
+        let CreateTableBody::Columns {
+            columns,
+            constraints,
+        } = &mut create.body
+        else {
+            return;
+        };
+        let names: Vec<String> = columns.iter().map(|column| column.name.clone()).collect();
+        let is_column = |name: &str| names.iter().any(|column| column.eq_ignore_ascii_case(name));
+        for column in columns {
+            self.bind_column_strings(column, is_column, has_rowid);
+        }
+        for constraint in constraints {
+            if let TableConstraintKind::Check(expr) = &mut constraint.kind {
+                self.bind_strings(expr, |name| {
+                    is_column(name) || (has_rowid && is_hidden_rowid_alias_name(name))
+                });
+            }
+        }
+    }
+
+    /// Binds the strings in a CREATE INDEX's key terms and WHERE clause, for
+    /// an index on a table whose columns `is_column` knows. Only the WHERE
+    /// clause sees the rowid (`has_rowid`), as in stock.
+    pub fn bind_index_strings(
+        self,
+        create: &mut CreateIndexStatement,
+        is_column: impl Fn(&str) -> bool,
+        has_rowid: bool,
+    ) {
+        for indexed in &mut create.columns {
+            self.bind_strings(&mut indexed.expr, &is_column);
+        }
+        if let Some(predicate) = &mut create.where_clause {
+            self.bind_strings(predicate, |name| {
+                is_column(name) || (has_rowid && is_hidden_rowid_alias_name(name))
+            });
+        }
+    }
+}
+
+/// The strings of `exprs` that `sql`, the text they were parsed from, writes
+/// in double quotes ([`DoubleQuotedNames`] has bound them), in text order.
+#[must_use]
+pub fn double_quoted_strings<'a>(
+    sql: &str,
+    exprs: impl IntoIterator<Item = &'a Expr>,
+) -> Vec<(Span, String)> {
+    let mut strings = Vec::new();
+    let mut pending: Vec<&Expr> = exprs.into_iter().collect();
+    while let Some(node) = pending.pop() {
+        if let Expr::Literal(Literal::String(value), span) = node {
+            if sql.as_bytes().get(span.start as usize) == Some(&b'"') {
+                strings.push((*span, value.clone()));
+            }
+        } else {
+            node.any_operand(|operand| {
+                pending.push(operand);
+                false
+            });
+        }
+    }
+    strings.sort_unstable_by_key(|(span, _)| span.start);
+    strings
+}
+
+/// `sql[start..end]` with each of `strings` ([`double_quoted_strings`]) in it
+/// written in single quotes, as stock's `sqlite_rename_quotefix` writes them.
+/// `None` when a place is not one of `sql`.
+#[must_use]
+pub fn with_single_quoted_strings(
+    sql: &str,
+    start: usize,
+    end: usize,
+    strings: &[(Span, String)],
+) -> Option<String> {
+    let mut text = String::with_capacity(end.saturating_sub(start));
+    let mut copied = start;
+    for (span, value) in strings {
+        let (from, to) = (span.start as usize, span.end as usize);
+        if from < copied || to > end {
+            continue;
+        }
+        text.push_str(sql.get(copied..from)?);
+        text.push('\'');
+        text.push_str(&value.replace('\'', "''"));
+        text.push('\'');
+        // As stock, keep a following quote from continuing the string.
+        if sql.as_bytes().get(to) == Some(&b'\'') {
+            text.push(' ');
+        }
+        copied = to;
+    }
+    text.push_str(sql.get(copied..end)?);
+    Some(text)
 }
 
 fn exactly_one_statement(statements: Vec<Statement>) -> Result<Statement, ParseError> {
@@ -9941,6 +10119,133 @@ mod tests {
         assert_eq!(errors.len(), 1);
         assert_eq!(statements.len(), 1);
         assert!(matches!(statements[0], Statement::Select(_)));
+    }
+
+    /// A stored CREATE TABLE's double-quoted names that name no column are the
+    /// strings SQLite reads them as. Every other spelling of a name stays one,
+    /// and the rowid's names are columns only in a rowid table's CHECK.
+    #[test]
+    fn stored_tables_read_double_quoted_strings() {
+        let expressions = |sql: &str| -> Vec<String> {
+            let Ok(Statement::CreateTable(create)) = Parser::parse_stored_schema_statement(sql)
+            else {
+                unreachable!("`{sql}` is a CREATE TABLE");
+            };
+            let CreateTableBody::Columns {
+                columns,
+                constraints,
+            } = create.body
+            else {
+                unreachable!("`{sql}` has a column list");
+            };
+            let of_columns = columns
+                .into_iter()
+                .flat_map(|column| column.constraints)
+                .filter_map(|constraint| match constraint.kind {
+                    ColumnConstraintKind::Check(expr)
+                    | ColumnConstraintKind::Generated { expr, .. } => Some(expr),
+                    _ => None,
+                });
+            let of_table = constraints
+                .into_iter()
+                .filter_map(|constraint| match constraint.kind {
+                    TableConstraintKind::Check(expr) => Some(expr),
+                    _ => None,
+                });
+            of_columns
+                .chain(of_table)
+                .map(|expr| expr.to_string())
+                .collect()
+        };
+        assert_eq!(
+            expressions(
+                "CREATE TABLE t(x, y AS (x || \"gen\" || \"X\" || \"rowid\") CHECK (y <> \"y\"), \
+                 CHECK (\"rowid\" > 0 AND x IN (\"it's\", 'q', \"a\"\"b\") AND coalesce(\"bad\", x) \
+                 LIKE \"no%\"))"
+            ),
+            [
+                "x || 'gen' || X || 'rowid'",
+                "y != y",
+                "rowid > 0 AND x IN ('it''s', 'q', 'a\"b') AND coalesce('bad', x) LIKE 'no%'",
+            ]
+        );
+        assert_eq!(
+            expressions(
+                "CREATE TABLE w(x PRIMARY KEY, CHECK (\"rowid\" <> x AND [nm] < `nm` AND nm > \
+                 w.\"nm\")) WITHOUT ROWID"
+            ),
+            ["'rowid' != x AND nm < nm AND nm > w.nm"]
+        );
+    }
+
+    /// The same for an index, whose key terms never see the rowid.
+    #[test]
+    fn indexes_bind_double_quoted_strings_against_their_table() {
+        let sql = "CREATE INDEX i ON t(\"a\", \"nocol\" COLLATE NOCASE, a || \"z\", \"rowid\") \
+                   WHERE \"rowid\" > 1 AND a = \"part\"";
+        let bound = |has_rowid| {
+            let Ok(Statement::CreateIndex(mut create)) = Parser::parse_stored_schema_statement(sql)
+            else {
+                unreachable!("a CREATE INDEX");
+            };
+            DoubleQuotedNames::of_text(sql).bind_index_strings(
+                &mut create,
+                |name| name.eq_ignore_ascii_case("A"),
+                has_rowid,
+            );
+            let keys: Vec<String> = create
+                .columns
+                .iter()
+                .map(|indexed| indexed.expr.to_string())
+                .collect();
+            (
+                keys.join(", "),
+                create.where_clause.map(|expr| expr.to_string()),
+            )
+        };
+        let keys = "a, 'nocol' COLLATE NOCASE, a || 'z', 'rowid'".to_owned();
+        assert_eq!(
+            bound(true),
+            (keys.clone(), Some("rowid > 1 AND a = 'part'".to_owned()))
+        );
+        assert_eq!(
+            bound(false),
+            (keys, Some("'rowid' > 1 AND a = 'part'".to_owned()))
+        );
+    }
+
+    #[test]
+    fn double_quoted_strings_are_rewritten_in_single_quotes() {
+        let sql =
+            "CREATE INDEX i ON t(x || \"it's\", 'kept' || a) WHERE \"a\" <> \"q\"\"r\" -- \"c\"";
+        let Ok(Statement::CreateIndex(mut create)) = Parser::parse_stored_schema_statement(sql)
+        else {
+            unreachable!("a CREATE INDEX");
+        };
+        DoubleQuotedNames::of_text(sql).bind_index_strings(&mut create, |name| name == "a", true);
+        let keys = create.columns.iter().map(|indexed| &indexed.expr);
+        let strings = double_quoted_strings(sql, keys.chain(&create.where_clause));
+        let texts: Vec<&str> = strings.iter().map(|(_, text)| text.as_str()).collect();
+        assert_eq!(texts, ["it's", "q\"r"]);
+        assert_eq!(
+            with_single_quoted_strings(sql, 0, sql.len(), &strings).as_deref(),
+            Some("CREATE INDEX i ON t(x || 'it''s', 'kept' || a) WHERE \"a\" <> 'q\"r' -- \"c\"")
+        );
+        // A part of the text takes only its own strings.
+        let from = sql.find("WHERE").unwrap();
+        let to = sql.find(" --").unwrap();
+        assert_eq!(
+            with_single_quoted_strings(sql, from, to, &strings).as_deref(),
+            Some("WHERE \"a\" <> 'q\"r'")
+        );
+        // An alias in single quotes would continue the string.
+        let aliased = "SELECT \"a\"'b'";
+        assert_eq!(
+            with_single_quoted_strings(aliased, 0, 13, &[(Span::new(7, 10), "a".to_owned())])
+                .as_deref(),
+            Some("SELECT 'a' 'b'")
+        );
+        assert_eq!(with_single_quoted_strings("abc", 1, 9, &[]), None);
     }
 
     #[test]

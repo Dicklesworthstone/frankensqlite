@@ -3824,12 +3824,17 @@ fn made_up_queries_match_rusqlite_reference() {
         .map(|((title, body), rowid)| Doc { rowid, title, body })
         .collect();
 
-    for options in [&[], DETAIL_COLUMN_OPTIONS, DETAIL_NONE_OPTIONS] {
+    // An index without positions refuses most of the queries, so it gets more.
+    for (options, queries) in [
+        (&[][..], 4000),
+        (DETAIL_COLUMN_OPTIONS, 9000),
+        (DETAIL_NONE_OPTIONS, 9000),
+    ] {
         let harness = Fts5ConformanceHarness::with_docs(options, &docs);
         let mut maker = QueryMaker(0x2545_F491_4F6C_DD1D);
         let mut differences = Vec::new();
         let (mut answered, mut scored, mut refused) = (0, 0, 0);
-        for _ in 0..4000 {
+        for _ in 0..queries {
             let query = maker.query();
             let franken = harness.franken_projected_answer(&query, &docs);
             let sqlite = harness.sqlite_answer(&query);

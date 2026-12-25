@@ -15,10 +15,11 @@ pub use lexer::{
     set_tokenize_metrics_enabled, tokenize_metrics_enabled, tokenize_metrics_snapshot,
 };
 pub use parser::{
-    ParseError, ParseErrorKind, ParseMetricsSnapshot, Parser, StatementParseScratch,
-    default_id_spelling, parse_first_statement_with_tail, parse_metrics_enabled,
-    parse_metrics_snapshot, parse_single_statement_with_scratch, parse_statements_with_scratch,
-    reset_parse_metrics, set_parse_metrics_enabled,
+    DoubleQuotedNames, ParseError, ParseErrorKind, ParseMetricsSnapshot, Parser,
+    StatementParseScratch, default_id_spelling, double_quoted_strings,
+    parse_first_statement_with_tail, parse_metrics_enabled, parse_metrics_snapshot,
+    parse_single_statement_with_scratch, parse_statements_with_scratch, reset_parse_metrics,
+    set_parse_metrics_enabled, with_single_quoted_strings,
 };
 pub use semantic::{
     ColumnDef as SemanticColumnDef, FunctionArity, ResolveResult, Resolver, Schema, Scope,

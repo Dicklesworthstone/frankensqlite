@@ -43,6 +43,15 @@ fn tag_r(v: &rusqlite::types::Value) -> String {
     }
 }
 
+/// The text of SQLite's own refusal of `sql`.
+fn stock_message(sql: &str, error: rusqlite::Error) -> String {
+    match error {
+        rusqlite::Error::SqlInputError { msg, .. }
+        | rusqlite::Error::SqliteFailure(_, Some(msg)) => msg,
+        other => panic!("unexpected stock error for {sql}: {other}"),
+    }
+}
+
 async fn fq(conn: &Connection, sql: &str) -> Vec<Vec<String>> {
     match conn.query(sql).await {
         Ok(rows) => rows
@@ -110,11 +119,7 @@ fn group_by_rejects_unknown_columns_before_reading_rows() {
                     let Err(stock_error) = r.prepare(sql) else {
                         panic!("stock must reject the name in {sql}");
                     };
-                    let stock_message = match stock_error {
-                        rusqlite::Error::SqlInputError { msg, .. }
-                        | rusqlite::Error::SqliteFailure(_, Some(msg)) => msg,
-                        other => panic!("unexpected stock error for {sql}: {other}"),
-                    };
+                    let stock_message = stock_message(sql, stock_error);
                     assert!(stock_message.starts_with("no such column: "));
                     let actual = f.query(sql).await.err().map(|error| error.to_string());
                     if actual.as_deref() != Some(stock_message.as_str()) {
@@ -190,11 +195,17 @@ fn prepared_group_by_retries_quoted_literals_and_rebinds_after_ddl() {
         let Err(error) = f.prepare(sql).await else {
             panic!("prepare succeeded while DQS was disabled");
         };
-        assert_eq!(error.to_string(), "no such column: label");
-        assert!(r.prepare(sql).is_err());
+        let Err(stock_error) = r.prepare(sql) else {
+            panic!("stock prepared {sql} while DQS was disabled");
+        };
+        let refusal = stock_message(sql, stock_error);
+        assert!(refusal.starts_with("no such column: \"label\""), "{refusal}");
+        assert_eq!(error.to_string(), refusal);
         let held_error = held.query().await.unwrap_err();
-        assert_eq!(held_error.to_string(), "no such column: label");
-        assert!(stock_held.query_row([], |row| row.get::<_, i64>(0)).is_err());
+        let stock_held_error = stock_held
+            .query_row([], |row| row.get::<_, i64>(0))
+            .unwrap_err();
+        assert_eq!(held_error.to_string(), stock_message(sql, stock_held_error));
         f.execute("PRAGMA fsqlite.dqs = ON").await.unwrap();
         r.set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, true).unwrap();
 

@@ -129,7 +129,7 @@ impl TableDef {
     }
 }
 
-fn is_hidden_rowid_alias_name(name: &str) -> bool {
+pub(crate) fn is_hidden_rowid_alias_name(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "rowid" | "_rowid_" | "oid"

@@ -19,6 +19,7 @@ use fsqlite_ast::{
 };
 use fsqlite_error::ErrorCode;
 use fsqlite_func::{FunctionArity, FunctionRegistry, ScalarQueryConstancy};
+use fsqlite_parser::DoubleQuotedNames;
 use fsqlite_parser::expr::parse_expr as parse_sql_expr;
 use fsqlite_types::opcode::{
     COLUMN_SUBSTR_PREFIX_LEN_FROM_REGISTER, IndexCursorMeta, Opcode, P4,
@@ -889,6 +890,10 @@ pub struct FkDef {
 pub struct CheckConstraint {
     /// Constraint expression as SQL text.
     pub expr: String,
+    /// The text as written, where it differs from [`Self::expr`]: a string in
+    /// double quotes (`x <> "bad"`) has single quotes there, so that compiling
+    /// it cannot take the string for a column. The user sees this text.
+    pub source: Option<String>,
     /// Owning column for a column-level CHECK; `None` for table-level CHECKs.
     pub owner_column: Option<String>,
     /// The CHECK constraint's name (`CONSTRAINT <name> CHECK(...)`), if any.
@@ -909,7 +914,9 @@ impl CheckConstraint {
     pub fn failure_label(&self) -> std::borrow::Cow<'_, str> {
         match &self.name {
             Some(name) => std::borrow::Cow::Borrowed(name.as_str()),
-            None => fsqlite_ast::sqlite_dequote(&self.expr),
+            None => {
+                fsqlite_ast::sqlite_dequote(self.source.as_deref().unwrap_or(&self.expr))
+            }
         }
     }
 }
@@ -1289,6 +1296,43 @@ impl TableSchema {
     }
 }
 
+/// Settle which of a `CREATE INDEX`'s quoted names are columns of `table` and
+/// which are strings, before [`bind_explicit_index`].
+///
+/// As in stock's `sqlite3CreateIndex`, a key term that is one single-quoted
+/// string (`ON t('a')`, also under a COLLATE) names a column and must exist. A
+/// bare double-quoted name (`quoted`, from the statement's text) that names no
+/// column is a string: a key `"nocol"` is then a constant, and a partial index
+/// may say `WHERE state = "open"`. Binding a bound statement again would take
+/// such a constant key for a column's name.
+pub fn bind_index_names(
+    stmt: &mut CreateIndexStatement,
+    quoted: DoubleQuotedNames<'_>,
+    table: &TableSchema,
+) -> Result<(), CodegenError> {
+    for indexed in &mut stmt.columns {
+        let mut term = &mut indexed.expr;
+        while let Expr::Collate { expr, .. } = term {
+            term = expr.as_mut();
+        }
+        if let Expr::Literal(Literal::String(name), span) = term {
+            if table.column_index(name).is_none() {
+                return Err(CodegenError::ColumnNotFound {
+                    table: table.name.clone(),
+                    column: name.clone(),
+                });
+            }
+            *term = Expr::Column(ColumnRef::bare(name.as_str()), *span);
+        }
+    }
+    quoted.bind_index_strings(
+        stmt,
+        |name| table.column_index(name).is_some(),
+        !table.without_rowid,
+    );
+    Ok(())
+}
+
 /// Validate and bind an explicit `CREATE INDEX` without allocating storage.
 ///
 /// `expected_index_name` and `expected_table_name` let catalog reload callers
@@ -1427,10 +1471,9 @@ pub fn bind_explicit_index(
 
 fn explicit_index_simple_column_name(expr: &Expr) -> Option<&str> {
     match expr {
+        // A string is a constant key: `bind_index_names` has turned the legacy
+        // spelling `ON t('a')` into the column it names.
         Expr::Column(col_ref, _) if col_ref.table.is_none() => Some(col_ref.column.as_ref()),
-        // SQLite's indexed-column grammar resolves this legacy spelling as a
-        // column identifier rather than a constant string expression.
-        Expr::Literal(Literal::String(name), _) => Some(name),
         Expr::Collate { expr, .. } => explicit_index_simple_column_name(expr),
         _ => None,
     }
@@ -65685,6 +65728,59 @@ mod tests {
         assert_eq!(bound.where_clause.as_deref(), Some("t.b > 0 AND rowid > 0"));
     }
 
+    /// A double-quoted name that is no column is a string: a constant key, or
+    /// a value in the expression around it. A single-quoted key term is a
+    /// column, also where the index has expression keys beside it.
+    #[test]
+    fn bind_index_names_tells_columns_from_strings() {
+        let schema = test_schema();
+        let bind = |sql: &str| {
+            let mut stmt = create_index_sql(sql);
+            bind_index_names(&mut stmt, DoubleQuotedNames::of_text(sql), &schema[0])
+                .and_then(|()| bind_explicit_index(&stmt, "i", "t", &schema[0]))
+        };
+
+        let bound = bind(
+            "CREATE INDEX i ON t('a', \"B\", \"nocol\" COLLATE nocase, b || \"z\") \
+             WHERE \"rowid\" > 1 AND b = \"it's\"",
+        )
+        .expect("double-quoted strings should bind");
+        assert!(bound.columns.is_empty());
+        assert_eq!(
+            bound.key_expressions,
+            ["a", "B", "'nocol' COLLATE nocase", "b || 'z'"]
+        );
+        assert_eq!(
+            bound.where_clause.as_deref(),
+            Some("rowid > 1 AND b = 'it''s'")
+        );
+        let index = bound.into_index_schema(7);
+        assert_eq!(
+            [0, 1, 2, 3].map(|slot| index.key_term_column(&schema[0], slot)),
+            [Some(0), Some(1), None, None]
+        );
+
+        let bound = bind("CREATE INDEX i ON t('a' COLLATE nocase)").expect("a column key");
+        assert_eq!(bound.columns, ["a"]);
+        assert!(bound.key_expressions.is_empty());
+
+        for (sql, column) in [
+            ("CREATE INDEX i ON t('nocol')", "nocol"),
+            ("CREATE INDEX i ON t(nocol)", "nocol"),
+            ("CREATE INDEX i ON t([nocol])", "nocol"),
+            ("CREATE INDEX i ON t(a) WHERE a = nocol OR b = \"nocol\"", "nocol"),
+        ] {
+            assert_eq!(
+                bind(sql).expect_err(sql),
+                CodegenError::ColumnNotFound {
+                    table: "t".to_owned(),
+                    column: column.to_owned(),
+                },
+                "{sql}"
+            );
+        }
+    }
+
     #[test]
     fn bind_explicit_index_rejects_catalog_identity_and_unknown_table() {
         let schema = test_schema();
@@ -87980,6 +88076,7 @@ mod tests {
         let mut check_table = test_schema().remove(0);
         check_table.check_constraints = vec![CheckConstraint {
             expr: "random() != 0".to_owned(),
+            source: None,
             owner_column: None,
             name: None,
         }];
@@ -88005,6 +88102,7 @@ mod tests {
         let mut table = test_schema().remove(0);
         table.check_constraints = vec![CheckConstraint {
             expr: "a) AND (b".to_owned(),
+            source: None,
             owner_column: None,
             name: None,
         }];
@@ -88040,6 +88138,7 @@ mod tests {
             let mut table = table.clone();
             table.check_constraints = vec![CheckConstraint {
                 expr: check.to_owned(),
+                source: None,
                 owner_column: None,
                 name: None,
             }];
@@ -88109,6 +88208,7 @@ mod tests {
     fn test_check_constraint_failure_label_dequotes_unnamed_text() {
         let check = |expr: &str, name: Option<&str>| CheckConstraint {
             expr: expr.to_owned(),
+            source: None,
             owner_column: None,
             name: name.map(str::to_owned),
         };
@@ -88122,6 +88222,12 @@ mod tests {
             "x > 0 AND 'q' <> x"
         );
         assert_eq!(check("\"x\" > 0", Some("my c")).failure_label(), "my c");
+        // The text as written is what the user sees, not the compiled one.
+        let mut written = check("'bad' <> x", None);
+        written.source = Some("\"b\"\"d\" <> x".to_owned());
+        assert_eq!(written.failure_label(), "b\"d");
+        written.source = Some("x <> \"bad\"".to_owned());
+        assert_eq!(written.failure_label(), "x <> \"bad\"");
 
         let mut table = test_schema().remove(0);
         table.check_constraints = vec![check("\"a\" > 1", None)];
@@ -88160,6 +88266,7 @@ mod tests {
         let mut table = test_schema().remove(0);
         table.check_constraints = vec![CheckConstraint {
             expr: "rowid > 1".to_owned(),
+            source: None,
             owner_column: None,
             name: None,
         }];

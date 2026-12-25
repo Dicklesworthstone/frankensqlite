@@ -68,6 +68,7 @@ mod iterative_expr_eval;
 mod iterative_resolvers;
 mod pragma_maintenance;
 mod qualified_column_binding;
+mod schema_quotes;
 #[cfg(test)]
 mod select_nesting_stack;
 mod txn_replay;
@@ -254,7 +255,9 @@ use fsqlite_pager::{
     pager_commit_profile_snapshot, reset_page_buffer_pool_metrics, reset_pager_commit_profile,
 };
 use fsqlite_parser::lexer::Lexer;
-use fsqlite_parser::{Parser, StatementParseScratch, parse_statements_with_scratch};
+use fsqlite_parser::{
+    DoubleQuotedNames, Parser, StatementParseScratch, parse_statements_with_scratch,
+};
 use fsqlite_planner::{
     AccessPathKind as PlannerAccessPathKind, IndexInfo as PlannerIndexInfo, PlannerFeatureFlags,
     StatsSource as PlannerStatsSource, TableStats as PlannerTableStats, WhereTermKind,
@@ -299,7 +302,7 @@ use fsqlite_vdbe::codegen::{
     CheckConstraint, CodegenContext, CodegenError, ColumnInfo, FkActionType, FkDef, IndexSchema,
     PlannerIndexRangeBound, PlannerIndexRangeTarget, PlannerSelectAccessKind,
     SelectPlannerDirective, Stat1RowEstimates, TableSchema, UpsertConflict, bind_explicit_index,
-    codegen_delete, codegen_insert,
+    bind_index_names, codegen_delete, codegen_insert,
     codegen_select, codegen_update, emit_backfill_column_read, emit_backfill_key_expr,
     emit_scan_filter, grouped_join_count_sum_is_compiled, join_select_builds_its_index,
     join_select_is_lookup_chain, join_select_seeks_outer_table,
@@ -28497,13 +28500,15 @@ impl Connection {
     /// ALTER, handing the statement's verbatim source to the attached
     /// connection for exactly that call (bd-i95tk, bd-az48n). The delegated
     /// statement's expression spans are offsets into that text, and the
-    /// child's handlers drop the schema qualifier when they store it.
+    /// child's handlers drop the schema qualifier when they store it. Whether
+    /// a double-quoted name in it may be a string is this connection's choice.
     async fn with_attached_connection_and_source<T, F>(&self, schema: &str, f: F) -> Result<T>
     where
         F: std::ops::AsyncFnOnce(&Self) -> Result<T>,
     {
         let ddl_source = self.pending_ddl_source.borrow().clone();
         let alter_source = self.pending_alter_source.borrow().clone();
+        let dqs_enabled = self.dqs_enabled.get();
         // bd-crtfn: the DDL resolves the functions this connection knows (its
         // application functions included) and refuses only a name it does
         // not; the attached connection takes this connection's registry for
@@ -28511,7 +28516,9 @@ impl Connection {
         self.with_attached_connection_async(schema, async move |conn| {
             *conn.pending_ddl_source.borrow_mut() = ddl_source;
             *conn.pending_alter_source.borrow_mut() = alter_source;
+            let own_dqs_enabled = conn.dqs_enabled.replace(dqs_enabled);
             let result = f(conn).await;
+            conn.dqs_enabled.set(own_dqs_enabled);
             conn.pending_ddl_source.borrow_mut().take();
             conn.pending_alter_source.borrow_mut().take();
             result
@@ -41552,14 +41559,20 @@ impl Connection {
         }
     }
 
-    /// Return CHECK SQL that is guaranteed to round-trip to the parsed AST,
-    /// preserving grouping parentheses inside `CHECK(...)` when `pending_ddl_source`
-    /// is available.
-    fn format_check_expr_source(&self, expr: &Expr) -> String {
-        match self.pending_ddl_source.borrow().as_deref() {
-            Some(sql) => crate::compat_persist::stored_check_expr_source(expr, sql),
-            None => expr.to_string(),
-        }
+    /// The CHECK `expr` of the CREATE TABLE being executed, with its text as
+    /// written where `pending_ddl_source` is available.
+    fn check_constraint_of_pending_ddl(
+        &self,
+        expr: &Expr,
+        owner_column: Option<&str>,
+        name: Option<&str>,
+    ) -> CheckConstraint {
+        crate::compat_persist::check_constraint_of_source(
+            expr,
+            self.pending_ddl_source.borrow().as_deref().unwrap_or_default(),
+            owner_column,
+            name,
+        )
     }
 
     /// Consume the raw CREATE source after expression-span users have finished
@@ -41698,6 +41711,7 @@ impl Connection {
                         effective_sql = Cow::Owned(rewritten);
                         continue;
                     }
+                    let error = self.suggest_single_quotes(sql, error);
                     // bd-u608s: a failed prepare names a missing target as it
                     // appeared in the original statement.
                     return Err(match parse_single_statement(sql) {
@@ -41776,7 +41790,8 @@ impl Connection {
             // bd-nnnd8: a schema or control statement runs from its text at
             // each step, so none of the query preparation below applies.
             if is_prepared_schema_statement(parsed.as_ref()) {
-                return Box::pin(self.prepare_schema_statement(original_sql, parsed.as_ref())).await;
+                return Box::pin(self.prepare_schema_statement(original_sql, sql, parsed.as_ref()))
+                    .await;
             }
             if let Statement::Pragma(pragma) = parsed.as_ref()
                 && (pragma.name.name.eq_ignore_ascii_case("table_info")
@@ -41961,10 +41976,11 @@ impl Connection {
 
     /// Extract the unresolved column name from a DQS-eligible resolution error.
     ///
-    /// Handles codegen `no such column: X in table T` (and the bare
-    /// `no such column: X` form), plus the FROM-less `expression form is not
-    /// supported ... Column(ColumnRef { .. column: "X" .. })` form which embeds
-    /// the name in the `{expr:?}` debug. Returns None otherwise (fails safe).
+    /// Handles `no such column: X`, whose name is all the rest of the message: a
+    /// string may be empty or begin or end with spaces. Handles too the FROM-less
+    /// `expression form is not supported ... Column(ColumnRef { .. column: "X"
+    /// .. })` form which embeds the name in the `{expr:?}` debug. Returns None
+    /// otherwise (fails safe).
     fn dqs_missing_column_name(err: &FrankenError) -> Option<String> {
         // The VDBE/codegen column-resolution failure now reports "no such column"
         // as a `FunctionError` (verbatim under SQLITE_ERROR, bd-6mj9n); the older
@@ -41977,21 +41993,13 @@ impl Connection {
             | FrankenError::FunctionError(m) => m.as_str(),
             _ => return None,
         };
-        if let Some(i) = msg.find("no such column: ") {
-            let rest = &msg[i + "no such column: ".len()..];
-            let name = rest.split(" in table ").next().unwrap_or(rest).trim();
-            if !name.is_empty() {
-                return Some(name.to_string());
-            }
+        if let Some((_, name)) = msg.split_once("no such column: ") {
+            return Some(name.to_string());
         }
         // bd-clpji: the join / table-valued-source evaluator (`eval_join_expr`)
         // reports an unresolved name as `column not found: X`
         // (`printf("%0200d", value) FROM generate_series(1, 3)`).
-        if let Some(name) = msg
-            .strip_prefix("column not found: ")
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-        {
+        if let Some(name) = msg.strip_prefix("column not found: ") {
             return Some(name.to_string());
         }
         if let Some(i) = msg.find("column: \"") {
@@ -42256,6 +42264,7 @@ impl Connection {
             }
         };
         attach_error_byte_offset_suffix(outcome, sql)
+            .map_err(|error| self.suggest_single_quotes(sql, error))
     }
 
     async fn query_impl(&self, sql: &str) -> Result<Vec<Row>> {
@@ -42365,6 +42374,8 @@ impl Connection {
                 .execute_statement_after_background_status(statement, params)
                 .await;
         }
+        let bound = self.bind_create_table_strings(statement, source.unwrap_or_default());
+        let statement = bound.as_deref().unwrap_or(statement);
         let is_alter = matches!(statement, Statement::AlterTable(_));
         *self.pending_ddl_source.borrow_mut() = source.filter(|_| !is_alter).map(str::to_owned);
         *self.pending_alter_source.borrow_mut() = source.filter(|_| is_alter).map(str::to_owned);
@@ -44926,6 +44937,7 @@ impl Connection {
             }
         };
         attach_error_byte_offset_suffix(outcome, sql)
+            .map_err(|error| self.suggest_single_quotes(sql, error))
     }
 
     /// Prepare and execute SQL as a query with bound SQL parameters.
@@ -45235,6 +45247,7 @@ impl Connection {
             }
         };
         attach_error_byte_offset_suffix(outcome, sql)
+            .map_err(|error| self.suggest_single_quotes(sql, error))
     }
 
     /// Validate an INSERT's `ON CONFLICT (<target>)` arbiter at prepare time:
@@ -45794,6 +45807,7 @@ impl Connection {
             }
         };
         attach_error_byte_offset_suffix(outcome, sql)
+            .map_err(|error| self.suggest_single_quotes(sql, error))
     }
 
     async fn execute_with_params_impl(&self, sql: &str, params: &[SqliteValue]) -> Result<usize> {
@@ -69756,13 +69770,19 @@ impl Connection {
     /// stock's parser raises (see [`Self::validate_prepared_schema_statement`])
     /// and runs nothing: a statement dropped without a step changes nothing.
     /// Each step runs the statement from this text, as `Connection::query`
-    /// runs it ([`Self::run_prepared_schema_statement`]).
+    /// runs it ([`Self::run_prepared_schema_statement`]). `parsed_sql` is the
+    /// text `statement` was parsed from, `sql` with its DQS rewrites.
     async fn prepare_schema_statement(
         &self,
         sql: &str,
+        parsed_sql: &str,
         statement: &Statement,
     ) -> Result<PreparedStatement<'_>> {
-        if let Err(error) = Box::pin(self.validate_prepared_schema_statement(statement)).await {
+        let bound = self.bind_create_table_strings(statement, parsed_sql);
+        let checked = bound.as_deref().unwrap_or(statement);
+        if let Err(error) =
+            Box::pin(self.validate_prepared_schema_statement(checked, parsed_sql)).await
+        {
             // A missing column named by a double-quoted token is retried as a
             // string literal by the DQS fallback when the statement runs, so
             // only the run can tell whether the error stands.
@@ -69814,7 +69834,11 @@ impl Connection {
     /// resolve the names in their expressions; everything else about them,
     /// transaction control, savepoints and VACUUM fail only when they run, in
     /// stock as here.
-    async fn validate_prepared_schema_statement(&self, statement: &Statement) -> Result<()> {
+    async fn validate_prepared_schema_statement(
+        &self,
+        statement: &Statement,
+        sql: &str,
+    ) -> Result<()> {
         match statement {
             Statement::CreateTable(create) => {
                 if self.prepared_target_is_local(&create.name, statement)? {
@@ -69865,7 +69889,7 @@ impl Connection {
             }
             Statement::CreateIndex(create) => {
                 if self.prepared_target_is_local(&create.name, statement)? {
-                    self.bind_create_index(create)?;
+                    self.bind_create_index(create, sql)?;
                 }
             }
             Statement::CreateTrigger(create) => {
@@ -97189,21 +97213,21 @@ impl Connection {
                 for col in columns {
                     for c in &col.constraints {
                         if let ColumnConstraintKind::Check(ref expr) = c.kind {
-                            check_defs.push(CheckConstraint {
-                                expr: self.format_check_expr_source(expr),
-                                owner_column: Some(col.name.clone()),
-                                name: c.name.clone(),
-                            });
+                            check_defs.push(self.check_constraint_of_pending_ddl(
+                                expr,
+                                Some(&col.name),
+                                c.name.as_deref(),
+                            ));
                         }
                     }
                 }
                 for tc in constraints {
                     if let TableConstraintKind::Check(ref expr) = tc.kind {
-                        check_defs.push(CheckConstraint {
-                            expr: self.format_check_expr_source(expr),
-                            owner_column: None,
-                            name: tc.name.clone(),
-                        });
+                        check_defs.push(self.check_constraint_of_pending_ddl(
+                            expr,
+                            None,
+                            tc.name.as_deref(),
+                        ));
                     }
                 }
 
@@ -98361,7 +98385,10 @@ impl Connection {
             return self.execute_alter_on_shadowed_main(alter).await;
         }
 
-        if !matches!(alter.action, AlterTableAction::DropColumn(_)) {
+        if !matches!(
+            alter.action,
+            AlterTableAction::DropColumn(_) | AlterTableAction::RenameColumn { .. }
+        ) {
             let Some((main_root, new_key)) = self.main_rename_behind_temp(alter) else {
                 return self.execute_alter_table_impl(alter).await;
             };
@@ -98369,7 +98396,7 @@ impl Connection {
             return self.park_renamed_main_behind_temp(main_root, new_key);
         }
 
-        self.execute_visible_alter_drop_column(alter).await
+        self.execute_visible_alter_undoably(alter).await
     }
 
     /// `(root page, lowercase new name)` when `alter` renames a visible MAIN
@@ -98442,7 +98469,10 @@ impl Connection {
         Ok(())
     }
 
-    async fn execute_visible_alter_drop_column(
+    /// Runs an ALTER whose catalog changes a later failure has to take back:
+    /// DROP COLUMN, and RENAME COLUMN, which first rewrites the quotes of the
+    /// whole schema ([`Self::apply_schema_quote_fix`]).
+    async fn execute_visible_alter_undoably(
         &self,
         alter: &fsqlite_ast::AlterTableStatement,
     ) -> Result<()> {
@@ -98459,7 +98489,8 @@ impl Connection {
         // implementation, and TEMP rows live only in MemDatabase (not in the
         // pager transaction that an autocommit failure rolls back).
         let snapshot = self.snapshot();
-        let temp_table_snapshot = (!targets_main_explicit
+        let temp_table_snapshot = (matches!(alter.action, AlterTableAction::DropColumn(_))
+            && !targets_main_explicit
             && self.temp_table_names.borrow().contains(&table_name_lc))
         .then(|| {
             let root_page = self
@@ -98576,7 +98607,7 @@ impl Connection {
             visible_slot,
             temp_table: Some(temp_table),
         };
-        self.execute_visible_alter_drop_column(alter).await
+        self.execute_visible_alter_undoably(alter).await
     }
 
     /// Stock's `sqlite3LocateTableItem` for an ALTER TABLE target qualified
@@ -98953,7 +98984,29 @@ impl Connection {
                 return Err(error);
             }
             self.alter_table_column_check(table, &alter.action)?;
+            if let AlterTableAction::DropColumn(column) = &alter.action {
+                Self::drop_column_check(table, column)?;
+            }
         }
+
+        // bd-w4pr1.29, bd-sm90t: once those checks have passed and before they
+        // edit anything, stock's RENAME COLUMN and DROP COLUMN resolve every
+        // view and trigger in the altered database (and in TEMP when the table
+        // is not TEMP), related to the table or not, and refuse the ALTER if
+        // one fails. Then they store every double-quoted string in that
+        // schema in single quotes, which the edits below build on. A later
+        // failure takes both back (`execute_visible_alter_undoably`).
+        let quote_fix = if matches!(
+            alter.action,
+            AlterTableAction::RenameColumn { .. } | AlterTableAction::DropColumn(_)
+        ) {
+            self.validate_schema_objects_for_alter_rename(alters_temp_table, owner_schema, "")?;
+            let fix = self.schema_quote_fix(&old_name, alters_temp_table, &alter.action)?;
+            self.apply_schema_quote_fix(&fix);
+            fix
+        } else {
+            schema_quotes::SchemaQuoteFix::default()
+        };
 
         // Preserve the parsed CREATE TABLE constraint vectors instead of
         // reconstructing them from lossy TableSchema metadata. Autoindex names
@@ -99234,10 +99287,6 @@ impl Connection {
                     }
                     (table_idx, col_idx)
                 };
-                // bd-w4pr1.29: SQLite validates every view and trigger in the
-                // altered database (and TEMP for non-TEMP renames) before
-                // committing RENAME COLUMN.
-                self.validate_schema_objects_for_alter_rename(alters_temp_table, owner_schema, "")?;
                 let mut schema = self.schema.borrow_mut();
                 let table = &schema[table_idx];
                 let mut renamed_table = table.clone();
@@ -99333,6 +99382,11 @@ impl Connection {
                 // Stock parses the column before it checks what ADD COLUMN
                 // allows (bd-muxzh).
                 self.validate_column_def_while_parsing(col_def)?;
+                let col_def = &self.bind_added_column_strings(
+                    col_def,
+                    alter_source.as_deref().unwrap_or_default(),
+                    table_name,
+                );
                 if col_def.constraints.iter().any(|constraint| {
                     matches!(constraint.kind, ColumnConstraintKind::PrimaryKey { .. })
                 }) {
@@ -99585,11 +99639,14 @@ impl Connection {
                     .constraints
                     .iter()
                     .filter_map(|constraint| match &constraint.kind {
-                        ColumnConstraintKind::Check(expr) => Some(CheckConstraint {
-                            expr: self.format_check_expr_source(expr),
-                            owner_column: Some(col_def.name.clone()),
-                            name: constraint.name.clone(),
-                        }),
+                        ColumnConstraintKind::Check(expr) => {
+                            Some(crate::compat_persist::check_constraint_of_source(
+                                expr,
+                                alter_source.as_deref().unwrap_or_default(),
+                                Some(&col_def.name),
+                                constraint.name.as_deref(),
+                            ))
+                        }
                         _ => None,
                     })
                     .collect::<Vec<_>>();
@@ -99933,15 +99990,6 @@ impl Connection {
                         })?;
                     Self::drop_column_check(table, col_name)?
                 };
-                // bd-sm90t: after its missing / PRIMARY KEY / UNIQUE /
-                // last-column checks and before it edits anything, SQLite's
-                // sqlite3AlterDropColumn runs renameTestSchema(.., "", 0), the
-                // check RENAME runs: every view and trigger in the altered
-                // database (and in TEMP when the table is not TEMP) must
-                // resolve, or the drop is refused and the schema left as it
-                // was, even for an object that has nothing to do with this
-                // table.
-                self.validate_schema_objects_for_alter_rename(alters_temp_table, owner_schema, "")?;
                 let mut schema = self.schema.borrow_mut();
                 let table = schema
                     .iter_mut()
@@ -100220,6 +100268,14 @@ impl Connection {
                 table.check_constraints = checks;
             }
         }
+        if let AlterTableAction::AddColumn(column) = &alter.action {
+            self.reread_names_of_added_column(
+                new_schema.root_page,
+                alters_temp_table,
+                &create_sql,
+                &column.name,
+            )?;
+        }
         // bd-bjtl4: the table's indexes keep their stored text, with the
         // rename edited in as stock does.
         let index_text_rename = match &alter.action {
@@ -100329,6 +100385,7 @@ impl Connection {
             // expects table entries to appear before their index entries.
             // A delete+reinsert would assign a new (higher) rowid,
             // corrupting the schema for tables that already have indexes.
+            self.store_schema_quote_fix(&quote_fix).await?;
             self.update_sqlite_master_typed_sql("table", &old_name, &create_sql)
                 .await?;
             if matches!(alter.action, AlterTableAction::RenameColumn { .. }) {
@@ -103187,10 +103244,11 @@ impl Connection {
     /// `None` when IF NOT EXISTS met an index of the name, so the statement
     /// does nothing; otherwise the indexed table's schema and the bound index.
     /// Preparing the statement runs it too, where stock raises these errors
-    /// (bd-nnnd8).
+    /// (bd-nnnd8). `sql` is the text `stmt` was parsed from, or empty.
     fn bind_create_index(
         &self,
         stmt: &fsqlite_ast::CreateIndexStatement,
+        sql: &str,
     ) -> Result<Option<(TableSchema, fsqlite_vdbe::codegen::BoundExplicitIndex)>> {
         let _main_table = self.unhide_index_target(stmt);
         let table_name = &stmt.table;
@@ -103332,7 +103390,10 @@ impl Connection {
                 })?
                 .clone()
         };
-        let bound_index = bind_explicit_index(stmt, &index_name, table_name, &table_schema)
+        let mut stmt = stmt.clone();
+        bind_index_names(&mut stmt, self.double_quoted_names(sql), &table_schema)
+            .map_err(create_index_bind_error_to_franken)?;
+        let bound_index = bind_explicit_index(&stmt, &index_name, &stmt.table, &table_schema)
             .map_err(create_index_bind_error_to_franken)?;
         let collation_registry = lock_unpoisoned(self.collation_registry.as_ref()).clone();
         for collation in bound_index.key_collations.iter().flatten() {
@@ -103366,7 +103427,10 @@ impl Connection {
     /// Execute a CREATE INDEX statement, allocating a B-tree root page.
     async fn execute_create_index(&self, stmt: &fsqlite_ast::CreateIndexStatement) -> Result<()> {
         let _main_table = self.unhide_index_target(stmt);
-        let Some((table_schema, bound_index)) = self.bind_create_index(stmt)? else {
+        let source = self.pending_ddl_source.borrow().clone();
+        let Some((table_schema, bound_index)) =
+            self.bind_create_index(stmt, source.as_deref().unwrap_or_default())?
+        else {
             return Ok(());
         };
         let table_name = &stmt.table;
@@ -156392,8 +156456,15 @@ impl Connection {
             let mut new_db = MemDatabase::new_without_undo();
             let mut new_triggers = Vec::new();
             let mut new_views: Vec<ViewDef> = Vec::new();
-            let mut pending_indexes: Vec<(String, String, i32, fsqlite_ast::CreateIndexStatement)> =
-                Vec::new();
+            // The index and table names, the root page, and the CREATE INDEX
+            // with its text.
+            let mut pending_indexes: Vec<(
+                String,
+                String,
+                i32,
+                fsqlite_ast::CreateIndexStatement,
+                &str,
+            )> = Vec::new();
             let mut virtual_tables = CatalogVirtualTables::default();
             let mut new_without_rowid_pk_desc: HashMap<String, Vec<bool>> = HashMap::new();
             let mut new_autoincrement_tables = HashSet::new();
@@ -156502,6 +156573,7 @@ impl Connection {
                         table_name.to_string(),
                         root_page,
                         create_stmt,
+                        create_sql.as_str(),
                     ));
                     continue;
                 }
@@ -156967,7 +157039,7 @@ impl Connection {
             }
 
             // Attach indexes after all table schemas are available.
-            for (index_name, table_name, root_page, create_stmt) in pending_indexes {
+            for (index_name, table_name, root_page, mut create_stmt, create_sql) in pending_indexes {
                 if let Some(schema_name) = create_stmt.name.schema.as_deref() {
                     return Err(FrankenError::DatabaseCorrupt {
                         detail: format!(
@@ -156997,12 +157069,11 @@ impl Connection {
                         ),
                     });
                 }
-                let bound_index = bind_explicit_index(
-                    &create_stmt,
-                    &index_name,
-                    &table_name,
-                    table,
-                )
+                let quoted = DoubleQuotedNames::of_text(create_sql);
+                let bound_index = bind_index_names(&mut create_stmt, quoted, table)
+                .and_then(|()| {
+                    bind_explicit_index(&create_stmt, &index_name, &table_name, table)
+                })
                 .map_err(|error| FrankenError::DatabaseCorrupt {
                     detail: format!(
                         "invalid explicit index `{index_name}` on table `{table_name}` during schema reload: {error}"
@@ -169181,11 +169252,33 @@ fn create_index_sql_with_rename(
     Some(create.to_string())
 }
 
+/// The tokens of the schema statement `sql`. A word behind DEFAULT
+/// (`b DEFAULT "dd"`, `b DEFAULT dd`) is a string and no name: as such it
+/// pairs up with the `'dd'` of the re-rendered statement (bd-dqstr).
+fn schema_text_tokens(sql: &str) -> Vec<fsqlite_parser::Token> {
+    use fsqlite_parser::TokenKind;
+
+    let mut behind_default = false;
+    Lexer::tokenize(sql)
+        .into_iter()
+        .filter(|token| !matches!(token.kind, TokenKind::Eof | TokenKind::Semicolon))
+        .map(|mut token| {
+            if behind_default
+                && let TokenKind::Id(name) | TokenKind::QuotedId(name, _) = &token.kind
+            {
+                token.kind = TokenKind::String(name.to_string());
+            }
+            behind_default = token.kind == TokenKind::KwDefault;
+            token
+        })
+        .collect()
+}
+
 /// The identifier tokens of `sql`, each as its byte range and its name.
 fn schema_text_identifier_tokens(sql: &str) -> Vec<(usize, usize, Arc<str>)> {
     use fsqlite_parser::TokenKind;
 
-    Lexer::tokenize(sql)
+    schema_text_tokens(sql)
         .into_iter()
         .filter_map(|token| match token.kind {
             TokenKind::Id(name) | TokenKind::QuotedId(name, _) => {
@@ -169255,16 +169348,8 @@ fn align_schema_text_tokens_for_rename(
     rendered: &str,
     rename: SchemaTextRename<'_>,
 ) -> Option<Vec<(usize, usize)>> {
-    use fsqlite_parser::TokenKind;
-
-    let orig: Vec<_> = Lexer::tokenize(original)
-        .into_iter()
-        .filter(|token| !matches!(token.kind, TokenKind::Eof | TokenKind::Semicolon))
-        .collect();
-    let rend: Vec<_> = Lexer::tokenize(rendered)
-        .into_iter()
-        .filter(|token| !matches!(token.kind, TokenKind::Eof | TokenKind::Semicolon))
-        .collect();
+    let orig = schema_text_tokens(original);
+    let rend = schema_text_tokens(rendered);
     let n = orig.len();
     let m = rend.len();
     if n.saturating_mul(m) > 250_000 {
@@ -169620,6 +169705,22 @@ mod schema_text_edit_tests {
             .as_deref(),
             Some("CREATE VIEW v AS SELECT x FROM \"q\"\"r\"")
         );
+        // A word behind DEFAULT is a string, even one of the renamed name;
+        // `key` takes the token alignment, the others do without it.
+        for (columns, rendered) in [
+            ("a, b DEFAULT \"a\" /* k */", "z, b DEFAULT 'a'"),
+            ("a, b DEFAULT a /* k */", "z, b DEFAULT 'a'"),
+            ("a, key DEFAULT \"dd\" /* k */", "z, \"key\" DEFAULT 'dd'"),
+        ] {
+            assert_eq!(
+                edit_schema_text_for_rename(
+                    &format!("CREATE TABLE t({columns})"),
+                    &format!("CREATE TABLE t({rendered})"),
+                    rename("a", "z", false),
+                ),
+                Some(format!("CREATE TABLE t({})", columns.replacen('a', "z", 1)))
+            );
+        }
     }
 
     #[test]
@@ -223364,9 +223465,10 @@ fn join_scan_cache_key(name: &QualifiedName) -> String {
 
 /// The lowercased SQL a join statement's column references can be matched
 /// against (GH#527), or `None` when any column may be read implicitly: a
-/// `*` / `tbl.*` result column or a NATURAL join. Matching on the SQL text is
-/// deliberately coarse: a name that appears anywhere (an alias, a string
-/// literal, another table's column, a subquery) counts as named.
+/// `*` / `tbl.*` result column, a NATURAL join, or an FTS5 function, which
+/// takes the table and reads its columns by number (bd-m7jnv). Matching on the
+/// SQL text is deliberately coarse: a name that appears anywhere (an alias, a
+/// string literal, another table's column, a subquery) counts as named.
 fn join_statement_column_text(select: &SelectStatement) -> Option<String> {
     let SelectCore::Select {
         columns,
@@ -223383,7 +223485,11 @@ fn join_statement_column_text(select: &SelectStatement) -> Option<String> {
     {
         return None;
     }
-    Some(select.to_string().to_ascii_lowercase())
+    let sql = select.to_string().to_ascii_lowercase();
+    let reads_by_number = ["bm25(", "highlight(", "snippet("]
+        .iter()
+        .any(|call| sql.contains(call));
+    (!reads_by_number).then_some(sql)
 }
 
 /// Whether `sql` (from [`join_statement_column_text`]) can name `column`.

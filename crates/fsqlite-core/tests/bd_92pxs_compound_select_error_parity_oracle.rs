@@ -705,18 +705,18 @@ fn compound_select_negative_controls_and_dqs_match_stock() {
         ),
     ];
 
-    let dqs_off_cases: &[(&str, &str, &str, &str)] = &[
+    let dqs_off_cases: &[(&str, &str, &[i64], &str)] = &[
         (
             "dqs_off_union_lit_errors",
             r#"SELECT 1 UNION SELECT "dqs_lit""#,
+            &[],
             "prepare error: no such column: \"dqs_lit\" - should this be a string literal in single-quotes?",
-            "prepare error: no such column: dqs_lit",
         ),
         (
             "dqs_off_union_all_limit_1_errors",
             r#"SELECT 1 UNION ALL SELECT "dqs_lit" LIMIT 1"#,
+            &[],
             "prepare error: no such column: \"dqs_lit\" - should this be a string literal in single-quotes?",
-            "prepare error: no such column: dqs_lit",
         ),
     ];
 
@@ -725,36 +725,7 @@ fn compound_select_negative_controls_and_dqs_match_stock() {
         .unwrap();
     let mut mismatches = rt.block_on(check_cases(syntax_and_valid_cases, None));
     mismatches.extend(rt.block_on(check_cases(dqs_on_cases, Some(true))));
-    rt.block_on(async {
-        for file_backed in [false, true] {
-            let mode = if file_backed { "file" } else { "mem" };
-            let (_dir, stock, fsqlite) = open_pair(file_backed).await;
-            stock
-                .set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, false)
-                .unwrap();
-            fsqlite.execute("PRAGMA fsqlite.dqs = OFF").await.unwrap();
-            for &(label, sql, expected_stock, expected_fsqlite) in dqs_off_cases {
-                let stock_res = stock_outcome(&stock, sql, &[]);
-                assert_eq!(
-                    stock_res, expected_stock,
-                    "[{mode}/{label}] bundled sqlite3 oracle drift for `{sql}`"
-                );
-                let prep_res = fsqlite_outcome(&fsqlite, sql, &[], true).await;
-                if prep_res != expected_fsqlite {
-                    mismatches.push(format!(
-                        "[{mode}/{label}/prepared] `{sql}`\n  expected: {expected_fsqlite}\n  fsqlite:  {prep_res}"
-                    ));
-                }
-                let direct_res = fsqlite_outcome(&fsqlite, sql, &[], false).await;
-                let expected_direct = strip_phase(expected_fsqlite);
-                if direct_res != expected_direct {
-                    mismatches.push(format!(
-                        "[{mode}/{label}/direct] `{sql}`\n  expected: {expected_direct}\n  fsqlite:  {direct_res}"
-                    ));
-                }
-            }
-        }
-    });
+    mismatches.extend(rt.block_on(check_cases(dqs_off_cases, Some(false))));
 
     // View deferral control: CREATE VIEW accepts a compound with an unknown
     // column, and selecting from the view reports `no such column` at prepare.
