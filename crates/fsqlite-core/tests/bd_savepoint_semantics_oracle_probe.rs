@@ -180,3 +180,219 @@ fn savepoint_semantics_match_rusqlite_oracle() {
         );
     });
 }
+
+/// The catalog the schema changes below start from.
+const SETUP: &[&str] = &[
+    "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT, n INTEGER)",
+    "CREATE INDEX t_n ON t(n)",
+    "CREATE TABLE log(what TEXT, id INTEGER)",
+    "CREATE TABLE spare(x)",
+    "CREATE VIEW v AS SELECT id, v FROM t WHERE id > 1",
+    "CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES('ins', new.id); END",
+    "INSERT INTO t VALUES (1, 'a', 10), (2, 'b', 20)",
+    "INSERT INTO spare VALUES (1)",
+];
+
+const SCHEMA_CHANGES: &[&str] = &[
+    "CREATE TABLE late(a, b)",
+    "DROP TABLE spare",
+    "ALTER TABLE t ADD COLUMN extra DEFAULT 7",
+    "ALTER TABLE t RENAME TO renamed",
+    "ALTER TABLE t RENAME COLUMN v TO w",
+    "ALTER TABLE t DROP COLUMN v",
+    "CREATE INDEX late_ix ON t(v)",
+    "DROP INDEX t_n",
+    "CREATE VIEW late_v AS SELECT id FROM t",
+    "DROP VIEW v",
+    "CREATE TRIGGER late_tr AFTER INSERT ON t BEGIN INSERT INTO log VALUES('late', new.id); END",
+    "DROP TRIGGER tr",
+    "CREATE TEMP TABLE tmp(x)",
+    "CREATE TEMP TABLE spare(y DEFAULT 9, z)",
+    "CREATE TEMP VIEW tv AS SELECT count(*) AS c FROM t",
+    "CREATE TABLE auto(id INTEGER PRIMARY KEY AUTOINCREMENT, x)",
+    "ANALYZE",
+    "CREATE VIRTUAL TABLE ft USING fts5(body)",
+];
+
+/// Writes through the objects the changes make, rename or drop.
+const WRITES: &[&str] = &[
+    "INSERT INTO t(n) VALUES (30)",
+    "INSERT INTO renamed(n) VALUES (40)",
+    "INSERT INTO late VALUES (1, 2)",
+    "INSERT INTO spare DEFAULT VALUES",
+    "INSERT INTO tmp VALUES (1)",
+    "INSERT INTO auto(x) VALUES (5)",
+    "INSERT INTO ft VALUES ('found')",
+];
+
+const PROBES: &[&str] = &[
+    "SELECT type, name, tbl_name, sql FROM sqlite_master \
+     WHERE name NOT LIKE 'sqlite_stat%' ORDER BY type, name",
+    "SELECT type, name, tbl_name, sql FROM sqlite_temp_master ORDER BY type, name",
+    "SELECT * FROM t ORDER BY id",
+    "SELECT * FROM renamed ORDER BY id",
+    "SELECT * FROM late",
+    "SELECT * FROM spare",
+    "SELECT * FROM main.spare",
+    "SELECT * FROM v ORDER BY id",
+    "SELECT * FROM late_v ORDER BY id",
+    "SELECT * FROM tv",
+    "SELECT * FROM tmp",
+    "SELECT * FROM log ORDER BY id, what",
+    "SELECT * FROM auto",
+    "SELECT name, seq FROM sqlite_sequence ORDER BY name",
+    "SELECT tbl, idx, stat FROM sqlite_stat1 ORDER BY tbl, idx",
+    "SELECT id FROM t INDEXED BY t_n WHERE n >= 20 ORDER BY id",
+    "SELECT id FROM t INDEXED BY late_ix WHERE v >= 'b' ORDER BY id",
+    "SELECT body FROM ft WHERE ft MATCH 'found'",
+];
+
+/// The same statements on both engines, and where they part.
+struct Both {
+    ours: Connection,
+    stock: rusqlite::Connection,
+    ran: Vec<String>,
+    accepted: usize,
+    diffs: Vec<String>,
+}
+
+impl Both {
+    async fn open(path: &str) -> Self {
+        let mut both = Self {
+            ours: Connection::open(path).await.expect("open"),
+            stock: rusqlite::Connection::open_in_memory().expect("stock open"),
+            ran: Vec::new(),
+            accepted: 0,
+            diffs: Vec::new(),
+        };
+        both.ours
+            .execute("PRAGMA synchronous = OFF")
+            .await
+            .expect("synchronous");
+        both.run_all(SETUP).await;
+        both
+    }
+
+    async fn run(&mut self, sql: &str) {
+        let ours = self.ours.execute(sql).await.err().map(|e| e.to_string());
+        let stock = self.stock.execute_batch(sql).err().map(|e| e.to_string());
+        self.ran.push(sql.to_owned());
+        self.accepted += usize::from(stock.is_none());
+        if ours.is_some() != stock.is_some() {
+            self.diffs.push(format!(
+                "after `{}`\n     ours {ours:?}\n    stock {stock:?}",
+                self.ran.join("; ")
+            ));
+        }
+    }
+
+    async fn run_all(&mut self, statements: &[&str]) {
+        for sql in statements {
+            self.run(sql).await;
+        }
+    }
+
+    async fn probe(&mut self) {
+        for sql in PROBES {
+            let ours = fq(&self.ours, sql).await;
+            let stock = rq(&self.stock, sql);
+            if ours != stock {
+                self.diffs.push(format!(
+                    "`{sql}` after `{}`\n     ours {ours:?}\n    stock {stock:?}",
+                    self.ran.join("; ")
+                ));
+            }
+        }
+    }
+
+    /// `outer` after one savepoint, `inner` after a second; back to each, and each change again.
+    async fn nested(&mut self, begin: bool, outer: &str, inner: &str) {
+        if begin {
+            self.run("BEGIN").await;
+        }
+        self.run_all(&["SAVEPOINT a", outer]).await;
+        self.run_all(WRITES).await;
+        self.run_all(&["SAVEPOINT b", inner]).await;
+        self.run_all(WRITES).await;
+        self.probe().await;
+        self.run("ROLLBACK TO b").await;
+        self.probe().await;
+        self.run(inner).await;
+        self.run_all(WRITES).await;
+        self.probe().await;
+        self.run("ROLLBACK TO a").await;
+        self.probe().await;
+        self.run_all(&[outer, "RELEASE a"]).await;
+        self.run_all(WRITES).await;
+        if begin {
+            self.run("COMMIT").await;
+        }
+        self.probe().await;
+    }
+}
+
+/// bd-w4pr1.38.26: a savepoint shares the catalog with the connection, so what changes after it
+/// must not reach it. Every pair of schema changes, one savepoint inside the other.
+#[test]
+fn schema_changes_roll_back_to_their_savepoint_as_in_stock() {
+    asupersync::test_utils::run_test(|| async {
+        let mut diffs = Vec::new();
+        for (i, outer) in SCHEMA_CHANGES.iter().enumerate() {
+            for (j, inner) in SCHEMA_CHANGES.iter().enumerate() {
+                let mut both = Both::open(":memory:").await;
+                both.nested((i + j) % 2 == 0, outer, inner).await;
+                assert!(both.accepted > 20, "`{outer}`, `{inner}`: too little ran");
+                diffs.append(&mut both.diffs);
+            }
+        }
+        let shown: Vec<_> = diffs.iter().take(12).cloned().collect();
+        assert!(diffs.is_empty(), "{}:\n{}", diffs.len(), shown.join("\n"));
+    });
+}
+
+/// The same on a file, each change paired with one other; a new connection then reads what the
+/// first one left.
+#[test]
+fn schema_changes_on_a_file_roll_back_to_their_savepoint_as_in_stock() {
+    asupersync::test_utils::run_test(|| async {
+        let mut diffs = Vec::new();
+        for (i, change) in SCHEMA_CHANGES.iter().enumerate() {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("savepoint.db");
+            let path = path.to_str().expect("utf-8 path");
+            let other = SCHEMA_CHANGES[(i + 5) % SCHEMA_CHANGES.len()];
+            let mut both = Both::open(path).await;
+            both.nested(i % 2 == 0, change, other).await;
+            let main_rows = "SELECT * FROM log ORDER BY id, what";
+            let expected = rq(&both.stock, main_rows);
+            both.ours.close().await.expect("close");
+            let again = Connection::open(path).await.expect("reopen");
+            let reread = fq(&again, main_rows).await;
+            assert_eq!(reread, expected, "`{change}`, `{other}`: read again");
+            diffs.append(&mut both.diffs);
+        }
+        let shown: Vec<_> = diffs.iter().take(12).cloned().collect();
+        assert!(diffs.is_empty(), "{}:\n{}", diffs.len(), shown.join("\n"));
+    });
+}
+
+/// An edit of the catalog through `writable_schema` goes back with its savepoint as well.
+#[test]
+fn a_catalog_edit_rolls_back_to_its_savepoint_as_in_stock() {
+    asupersync::test_utils::run_test(|| async {
+        let mut both = Both::open(":memory:").await;
+        both.run_all(&[
+            "PRAGMA writable_schema = ON",
+            "SAVEPOINT s",
+            "UPDATE sqlite_master SET sql = 'CREATE TABLE spare(x, y)' WHERE name = 'spare'",
+        ])
+        .await;
+        let edited = "SELECT sql FROM sqlite_master WHERE name = 'spare'";
+        assert_eq!(fq(&both.ours, edited).await, rq(&both.stock, edited));
+        both.run_all(&["ROLLBACK TO s", "RELEASE s", "PRAGMA writable_schema = OFF"])
+            .await;
+        both.run_all(WRITES).await;
+        both.probe().await;
+        assert!(both.diffs.is_empty(), "{}", both.diffs.join("\n"));
+    });
+}

@@ -16590,13 +16590,18 @@ fn select_indexed_numeric_probe_spec_for_column(
 /// through [`Self::borrow_mut`], [`Self::replace`] or
 /// [`Self::restore_before_txn`], so none escapes the copy, and each of them
 /// advances [`Self::version`].
+///
+/// A snapshot (SAVEPOINT, a statement that changes the schema) shares the
+/// value through [`Self::share`] and copies nothing (bd-w4pr1.38.26): the
+/// first mutable access after it copies the value and leaves the shared one as
+/// it was.
 #[derive(Debug)]
 struct TxnRestorableCell<T: Clone> {
-    value: RefCell<T>,
+    value: RefCell<Arc<T>>,
     /// Set by BEGIN; cleared by the first mutable access, which keeps the copy.
     armed: Cell<bool>,
     /// The value as BEGIN saw it, kept at the first change after BEGIN.
-    before_txn: RefCell<Option<T>>,
+    before_txn: RefCell<Option<Arc<T>>>,
     /// Advanced by every mutable access and by every restore; never goes
     /// back. Equal versions mean nothing could have changed the value, which
     /// the schema cookie cannot promise: a rollback of DDL puts the old cookie
@@ -16608,7 +16613,7 @@ struct TxnRestorableCell<T: Clone> {
 impl<T: Clone> TxnRestorableCell<T> {
     fn new(value: T) -> Self {
         Self {
-            value: RefCell::new(value),
+            value: RefCell::new(Arc::new(value)),
             armed: Cell::new(false),
             before_txn: RefCell::new(None),
             version: Cell::new(0),
@@ -16616,23 +16621,37 @@ impl<T: Clone> TxnRestorableCell<T> {
     }
 
     fn borrow(&self) -> std::cell::Ref<'_, T> {
-        self.value.borrow()
+        std::cell::Ref::map(self.value.borrow(), Arc::as_ref)
     }
 
     fn try_borrow(&self) -> std::result::Result<std::cell::Ref<'_, T>, std::cell::BorrowError> {
-        self.value.try_borrow()
+        self.value
+            .try_borrow()
+            .map(|value| std::cell::Ref::map(value, Arc::as_ref))
     }
 
     fn borrow_mut(&self) -> std::cell::RefMut<'_, T> {
         self.keep_value_before_first_change();
         self.note_change();
-        self.value.borrow_mut()
+        std::cell::RefMut::map(self.value.borrow_mut(), Arc::make_mut)
     }
 
     fn replace(&self, value: T) -> T {
         self.keep_value_before_first_change();
         self.note_change();
-        self.value.replace(value)
+        Arc::unwrap_or_clone(self.value.replace(Arc::new(value)))
+    }
+
+    /// The value as it is now, for a snapshot. Later changes do not reach it.
+    fn share(&self) -> Arc<T> {
+        Arc::clone(&self.value.borrow())
+    }
+
+    /// Put back a value [`Self::share`] gave out.
+    fn restore_shared(&self, value: &Arc<T>) {
+        self.keep_value_before_first_change();
+        self.note_change();
+        *self.value.borrow_mut() = Arc::clone(value);
     }
 
     /// How many times the value may have changed (see `version`).
@@ -16646,7 +16665,7 @@ impl<T: Clone> TxnRestorableCell<T> {
 
     fn keep_value_before_first_change(&self) {
         if self.armed.replace(false) {
-            let before = self.value.borrow().clone();
+            let before = self.share();
             *self.before_txn.borrow_mut() = Some(before);
         }
     }
@@ -16658,9 +16677,8 @@ impl<T: Clone> TxnRestorableCell<T> {
     }
 
     /// ROLLBACK: put back the value BEGIN saw, if it changed. The rollback
-    /// then reloads the catalog from the pager, so the cell stops keeping:
-    /// that reload must not cost a copy. The kept copy itself stays until the
-    /// end of the transaction.
+    /// then reloads the catalog from the pager, so the cell stops keeping. The
+    /// kept value itself stays until the end of the transaction.
     fn restore_before_txn(&self) -> bool {
         self.armed.set(false);
         let before = self.before_txn.borrow();
@@ -16668,7 +16686,7 @@ impl<T: Clone> TxnRestorableCell<T> {
             return false;
         };
         self.note_change();
-        self.value.borrow_mut().clone_from(before);
+        *self.value.borrow_mut() = Arc::clone(before);
         true
     }
 
@@ -16710,8 +16728,9 @@ enum SnapshotSchemaState {
     /// trigger per statement made each statement in a transaction O(schema)
     /// (bd-ry6x7). Restoring it keeps the current metadata.
     Unchanged,
-    /// A copy taken with the snapshot (savepoints, schema-changing statements).
-    Copied(Box<SchemaSnapshot>),
+    /// The catalog as it was when the snapshot was taken (savepoints,
+    /// schema-changing statements).
+    Shared(Box<SchemaSnapshot>),
     /// An explicit transaction's snapshot (bd-w4pr1.7 round 5): the
     /// [`TxnRestorableCell`]s keep what changes, and only the two scalars are
     /// stored here.
@@ -16721,21 +16740,22 @@ enum SnapshotSchemaState {
     },
 }
 
-/// The schema-metadata half of a [`DbSnapshot`].
+/// The schema-metadata half of a [`DbSnapshot`]: the values of the
+/// [`TxnRestorableCell`]s, shared with them until something changes.
 #[derive(Debug, Clone)]
 struct SchemaSnapshot {
-    schema: Vec<TableSchema>,
-    temp_table_names: HashSet<String>,
-    temp_table_sql: HashMap<i32, String>,
+    schema: Arc<Vec<TableSchema>>,
+    temp_table_names: Arc<HashSet<String>>,
+    temp_table_sql: Arc<HashMap<i32, String>>,
     // TEMP has no pager header: retain its transactional default here.
     // The independent runtime cache suggestion deliberately survives rollback.
     temp_default_cache_size: i64,
-    shadowed_main_tables: HashMap<String, TableSchema>,
-    views: Vec<ViewDef>,
-    triggers: Vec<Arc<TriggerDef>>,
-    rowid_alias_columns: HashMap<String, usize>,
-    autoincrement_tables: HashSet<String>,
-    original_ddl_sql: HashMap<String, String>,
+    shadowed_main_tables: Arc<HashMap<String, TableSchema>>,
+    views: Arc<Vec<ViewDef>>,
+    triggers: Arc<Vec<Arc<TriggerDef>>>,
+    rowid_alias_columns: Arc<HashMap<String, usize>>,
+    autoincrement_tables: Arc<HashSet<String>>,
+    original_ddl_sql: Arc<HashMap<String, String>>,
     next_master_rowid: i64,
     catalog_version: u64,
 }
@@ -113968,7 +113988,7 @@ impl Connection {
         self.snapshot_with_schema(true)
     }
 
-    /// bd-ry6x7: a statement-level snapshot copies the schema metadata only
+    /// bd-ry6x7: a statement-level snapshot holds the schema metadata only
     /// when the statement can change it. Plain DML cannot (trigger bodies
     /// cannot run DDL); DML on `sqlite_master` under `writable_schema` can.
     fn statement_snapshot(&self, schema_may_change: bool) -> DbSnapshot {
@@ -113980,17 +114000,17 @@ impl Connection {
             FSQLITE_CONNECTION_SNAPSHOTS.fetch_add(1, AtomicOrdering::Relaxed);
         }
         let schema_state = if with_schema {
-            SnapshotSchemaState::Copied(Box::new(SchemaSnapshot {
-                schema: self.schema.borrow().clone(),
-                temp_table_names: self.temp_table_names.borrow().clone(),
-                temp_table_sql: self.temp_table_sql.borrow().clone(),
+            SnapshotSchemaState::Shared(Box::new(SchemaSnapshot {
+                schema: self.schema.share(),
+                temp_table_names: self.temp_table_names.share(),
+                temp_table_sql: self.temp_table_sql.share(),
                 temp_default_cache_size: self.pragma_state.borrow().temp_default_cache_size,
-                shadowed_main_tables: self.shadowed_main_tables.borrow().clone(),
-                views: self.views.borrow().clone(),
-                triggers: self.triggers.borrow().clone(),
-                rowid_alias_columns: self.rowid_alias_columns.borrow().clone(),
-                autoincrement_tables: self.autoincrement_tables.borrow().clone(),
-                original_ddl_sql: self.original_ddl_sql.borrow().clone(),
+                shadowed_main_tables: self.shadowed_main_tables.share(),
+                views: self.views.share(),
+                triggers: self.triggers.share(),
+                rowid_alias_columns: self.rowid_alias_columns.share(),
+                autoincrement_tables: self.autoincrement_tables.share(),
+                original_ddl_sql: self.original_ddl_sql.share(),
                 next_master_rowid: *self.next_master_rowid.borrow(),
                 catalog_version: self.catalog_version(),
             }))
@@ -114116,7 +114136,7 @@ impl Connection {
             // A statement snapshot without schema state belongs to a statement
             // that could not change the schema metadata: keep the current copy.
             SnapshotSchemaState::Unchanged => return,
-            SnapshotSchemaState::Copied(state) => state,
+            SnapshotSchemaState::Shared(state) => state,
             SnapshotSchemaState::InCells {
                 temp_default_cache_size,
                 next_master_rowid,
@@ -114159,38 +114179,48 @@ impl Connection {
                 return;
             }
         };
-        let schema_changed = self.catalog_version() != state.catalog_version
+        // An unchanged version means that every cell still holds the value the
+        // snapshot shares (bd-w4pr1.38.26).
+        let catalog_changed = self.catalog_version() != state.catalog_version;
+        let schema_changed = catalog_changed
             || *self.schema_cookie.borrow() != snap.schema_cookie
             || self.schema_generation.get() != snap.schema_generation;
-        // bd-e6zfc: rebuild the case-insensitive side indices from the snapshot
-        // (positions match the about-to-be-cloned Vecs) and publish each data
-        // Vec paired with its index, so `schema_by_name`/`views_by_name`/
-        // `triggers_by_name` never lag their backing Vecs. The previous
-        // "clone all three Vecs, then `rebuild_schema_indices()`" sequence left
-        // a window where a reentrant schema lookup could observe stale indices.
-        let new_schema_by_name: HbHashMap<String, usize, foldhash::fast::RandomState> = state
-            .schema
-            .iter()
-            .enumerate()
-            .rev()
-            .map(|(i, table)| (table.name.to_ascii_lowercase(), i))
-            .collect();
-        let new_views_by_name = build_scoped_view_index(&state.views);
-        let new_triggers_by_name = build_scoped_trigger_index(&state.triggers);
-        (*self.schema.borrow_mut()).clone_from(&state.schema);
-        *self.schema_by_name.borrow_mut() = new_schema_by_name;
-        (*self.temp_table_names.borrow_mut()).clone_from(&state.temp_table_names);
-        (*self.temp_table_sql.borrow_mut()).clone_from(&state.temp_table_sql);
-        self.pragma_state.borrow_mut().temp_default_cache_size = state.temp_default_cache_size;
-        (*self.shadowed_main_tables.borrow_mut()).clone_from(&state.shadowed_main_tables);
-        (*self.views.borrow_mut()).clone_from(&state.views);
-        *self.views_by_name.borrow_mut() = new_views_by_name;
-        (*self.triggers.borrow_mut()).clone_from(&state.triggers);
-        *self.triggers_by_name.borrow_mut() = new_triggers_by_name;
+        if catalog_changed {
+            // bd-e6zfc: rebuild the case-insensitive side indices from the snapshot
+            // (positions match the about-to-be-restored Vecs) and publish each data
+            // Vec paired with its index, so `schema_by_name`/`views_by_name`/
+            // `triggers_by_name` never lag their backing Vecs. The previous
+            // "clone all three Vecs, then `rebuild_schema_indices()`" sequence left
+            // a window where a reentrant schema lookup could observe stale indices.
+            let new_schema_by_name: HbHashMap<String, usize, foldhash::fast::RandomState> = state
+                .schema
+                .iter()
+                .enumerate()
+                .rev()
+                .map(|(i, table)| (table.name.to_ascii_lowercase(), i))
+                .collect();
+            let new_views_by_name = build_scoped_view_index(&state.views);
+            let new_triggers_by_name = build_scoped_trigger_index(&state.triggers);
+            self.schema.restore_shared(&state.schema);
+            *self.schema_by_name.borrow_mut() = new_schema_by_name;
+            self.temp_table_names
+                .restore_shared(&state.temp_table_names);
+            self.temp_table_sql.restore_shared(&state.temp_table_sql);
+            self.shadowed_main_tables
+                .restore_shared(&state.shadowed_main_tables);
+            self.views.restore_shared(&state.views);
+            *self.views_by_name.borrow_mut() = new_views_by_name;
+            self.triggers.restore_shared(&state.triggers);
+            *self.triggers_by_name.borrow_mut() = new_triggers_by_name;
+            self.rowid_alias_columns
+                .restore_shared(&state.rowid_alias_columns);
+            self.autoincrement_tables
+                .restore_shared(&state.autoincrement_tables);
+            self.original_ddl_sql
+                .restore_shared(&state.original_ddl_sql);
+        }
         self.validate_schema_index();
-        (*self.rowid_alias_columns.borrow_mut()).clone_from(&state.rowid_alias_columns);
-        (*self.autoincrement_tables.borrow_mut()).clone_from(&state.autoincrement_tables);
-        (*self.original_ddl_sql.borrow_mut()).clone_from(&state.original_ddl_sql);
+        self.pragma_state.borrow_mut().temp_default_cache_size = state.temp_default_cache_size;
         *self.next_master_rowid.borrow_mut() = state.next_master_rowid;
         *self.schema_cookie.borrow_mut() = snap.schema_cookie;
         if schema_changed {
@@ -297307,6 +297337,73 @@ mod autocommit_txn_tests {
             assert!(
                 conn.catalog_version() > before_temp,
                 "TEMP DDL is catalog DDL"
+            );
+            conn.close().await.unwrap();
+        });
+    }
+
+    /// bd-w4pr1.38.26: a savepoint shares the catalog and copies none of it,
+    /// however often one is opened, released or rolled back to, until a
+    /// statement changes the catalog; then the savepoint still holds the
+    /// catalog as it was.
+    #[test]
+    fn test_savepoints_share_the_catalog_until_ddl_changes_it() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("share.db");
+            let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+            for sql in [
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);",
+                "CREATE TABLE seq (id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT);",
+                "CREATE INDEX t_v ON t(v);",
+                "CREATE VIEW w AS SELECT v FROM t;",
+                "CREATE TRIGGER tr AFTER DELETE ON t BEGIN INSERT INTO seq(v) VALUES (old.v); END;",
+                "CREATE TEMP TABLE tmp (x);",
+                "BEGIN;",
+                "INSERT INTO t VALUES (0, 'x');",
+            ] {
+                conn.execute(sql).await.unwrap();
+            }
+            let version = conn.catalog_version();
+            let tables = conn.schema.share();
+            let views = conn.views.share();
+            let triggers = conn.triggers.share();
+            let ddl = conn.original_ddl_sql.share();
+            for i in 1..=100 {
+                conn.execute("SAVEPOINT s;").await.unwrap();
+                conn.execute(&format!("INSERT INTO t VALUES ({i}, 'x{i}');"))
+                    .await
+                    .unwrap();
+                conn.execute("DELETE FROM t WHERE id = 0;").await.unwrap();
+                conn.execute("INSERT INTO tmp VALUES (1);").await.unwrap();
+                if i % 2 == 0 {
+                    conn.execute("ROLLBACK TO s;").await.unwrap();
+                }
+                conn.execute("RELEASE s;").await.unwrap();
+            }
+            assert_eq!(conn.catalog_version(), version, "no DDL, no change");
+            assert!(Arc::ptr_eq(&tables, &conn.schema.share()));
+            assert!(Arc::ptr_eq(&views, &conn.views.share()));
+            assert!(Arc::ptr_eq(&triggers, &conn.triggers.share()));
+            assert!(Arc::ptr_eq(&ddl, &conn.original_ddl_sql.share()));
+
+            conn.execute("SAVEPOINT s;").await.unwrap();
+            conn.execute("CREATE TABLE late (a);").await.unwrap();
+            assert!(!Arc::ptr_eq(&tables, &conn.schema.share()));
+            assert!(!tables.iter().any(|table| table.name == "late"));
+            assert!(conn.schema.borrow().iter().any(|table| table.name == "late"));
+            conn.execute("ROLLBACK TO s;").await.unwrap();
+            assert_eq!(*conn.schema.borrow(), *tables);
+            conn.execute("CREATE TABLE late (a);").await.unwrap();
+            conn.execute("RELEASE s;").await.unwrap();
+            conn.execute("COMMIT;").await.unwrap();
+            assert_eq!(
+                conn.query("SELECT count(*) FROM late;").await.unwrap()[0].values()[0],
+                SqliteValue::Integer(0)
+            );
+            assert_eq!(
+                conn.query("SELECT count(*) FROM t;").await.unwrap()[0].values()[0],
+                SqliteValue::Integer(50)
             );
             conn.close().await.unwrap();
         });
