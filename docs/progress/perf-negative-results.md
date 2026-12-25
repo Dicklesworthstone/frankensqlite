@@ -94,6 +94,83 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-24 - KEPT (bd-w4pr1.38, first series: 57 of 167 statement shapes at least 5% cheaper, median 5.99x to 4.76x stock 3.54.1's instructions; still a loss: 13 of 182 shapes at or under stock, 45 over 10x, 4 time out)
+
+- Target: the breadth probe of bd-w4pr1.38.39 (`shape_breadth.py`, 182 one-statement shapes over a file database, each
+  answer compared with stock's; not in the repository yet). It counts the user instructions of the shell, net of its
+  start. These are single statements, not whole jobs, and an instruction count says nothing about I/O waits.
+- Arms: before = bf86ce81f (ELF SHA-256 e1e7ae93..), after = the code of this series before its last two corrections
+  (5c17a60f..), stock = the 3.54.1 shell (d4b2b954..). Each of ours ran beside stock in the same invocation, before and
+  after in separate ones, so the table gives ratios to stock. thinkstation1 (Threadripper PRO 5975WX), governor
+  `performance`, shared host. 0 wrong answers. The series as landed (9b8c95bdc; ELF SHA-256 cacece4e.., built from
+  ca200162d, the same code), in a run of its own: 0 wrong answers, the same median, no shape 5% dearer but one: the 500
+  autocommit inserts read 1.97x and then 2.23x, as that run's database was on ZFS (bd-w4pr1.46). On ext4 one of them
+  takes 38.6k instructions before and 38.7k after (35cb4d8e.., the series before its last rebase), stock 21.2k.
+- The same landed shell on a database in DELETE journal mode, stock beside it: median 6.72x, 11 shapes at or under
+  stock, 71 over 10x, 6 time out, 0 wrong answers. There every page is read through the slow path (bd-w4pr1.38.62).
+- What moved, times stock:
+
+  | Lever | Shape | before | after |
+  |---|---|---|---|
+  | .38.3 schema re-read beside a virtual table | insert one row into FTS5 | 3,154 | 2.6 |
+  | | 500 autocommit inserts beside FTS5 | 59.5 | 2.0 |
+  | .38.16, .38.38 index ranges in UPDATE and DELETE | delete, `IS NULL` | 1,687 | 3.1 |
+  | | delete, OR of two indexes | 1,619 | 6.6 |
+  | | update, IN list | 1,333 | 7.3 |
+  | | delete, small index range | 542 | 9.3 |
+  | | update, key range and a term | 499 | 4.8 |
+  | | update, index range | 246 | 6.5 |
+  | .38.1 seek in an index with a collation | INSERT OR REPLACE | 730 | 7.7 |
+  | .38.9 ordered joins | join, ORDER BY, LIMIT | 590 | 4.1 |
+  | .38.5 CROSS JOIN ... ON | count | 262 | 3.8 |
+  | .38.4 chain in the written order | join of three tables | 40.1 | 2.2 |
+  | .38.25 truncate a parent table | delete all rows | 36.7 | 2.2 |
+  | .38.26 shared schema | 1,000 savepoints | 7.5 | 2.9 |
+  | .38.23 hashed groups | count(DISTINCT) per group | 3.6 | 0.5 |
+  | .38.45 helper cursors | 2,000 selects by rowid | 8.6 | 4.7 |
+
+- GROUP BY on 1,000,000 rows and 1,000 groups, wall ms, stock in the same run: count and an integer sum, stock 2,205,
+  before 1,112, after 143; min and max 2,040, 1,240, 178; a REAL sum 2,100, 1,101, 1,073. The REAL sum could hash too
+  (154 ms), but its last digits would then depend on the order of addition; that is an open owner question.
+- Losses this series makes and keeps:
+  - A wide index range in UPDATE or DELETE whose other terms keep few rows reads the index and then each row: 17.6M to
+    65.5M and 15.0M to 37.6M instructions. The scan was better there. bd-w4pr1.38.16 stays open for a cost rule.
+  - An ordered join over a wide range with padded rows: 66.4M to 71.0M (+7%).
+  - `trigger insert` 36.8M to 37.9M and `in group subquery` 32.7G to 33.7G (+3% each), not profiled.
+  - `vacuum` 29.6G to 32.3G (+9%) is not from this series: the main it is based on (eff23c21b) has it already.
+- Rejected on the way: taking an ordered join on an unindexed key away from the in-memory hash join (124M to 305M in
+  `:memory:`). A plan that has to build its index now leaves the join there.
+- Wrong on the way, found before landing: an ordered join that reads the second table's index run backwards went on into
+  the NULL keys when the run was that of the smallest key, and returned those rows. The probe has no such shape. A
+  comparison of 21,168 joins with stock has it now, and `a_join_read_backwards_ends_at_the_smallest_key` holds it.
+- Keepers, all against stock 3.54.1: grouped_output_order_oracle, bd_9gl3w_join_limit,
+  join_composite_index_lookup_oracle, bd_gr02y_sync_index_delete_oracle and the DML index suites. Local-only: no CI list
+  runs crates/fsqlite-core/tests.
+- Retry condition: a shape in the probe's list of failures at gate 1 (51 in WAL mode now). The largest are correlated
+  subqueries, joins on OR or a range, UPDATE ... FROM, WITHOUT ROWID key prefixes and `OR` over two indexes in a SELECT;
+  each has its bead under bd-w4pr1.38.
+
+## 2026-12-23 - KEPT (bd-commit-witness-n2-3t936: a COMMIT of n rows changed by rowid costs n, not n squared; 64,000-row table, half of it updated: 16,455M to 360M instructions, stock 3.54.1 100M)
+
+- Target: `UPDATE t SET v = v + 1 WHERE k = 1` with `k` indexed and half the rows matching, WAL file database.
+- Change (f2e2b9ee3): `refine_leaf_table_write_witnesses` in `crates/fsqlite-mvcc` and its caller in `fsqlite-core`
+  take all leaves of a commit at once: one pass over the read witnesses, one set of named rows per table. It ran once
+  per leaf before, each time comparing every changed row with all those already named, under the registry lock that
+  every other commit waits for.
+- User instructions in millions, the three arms in one run:
+
+  | rows in the table | stock | before | after |
+  |---|---|---|---|
+  | 4,000 | 5.8 | 97.1 | 22.5 |
+  | 16,000 | 23.7 | 1,284.1 | 89.3 |
+  | 64,000 | 100.2 | 16,454.6 | 360.4 |
+
+- One-row updates in one transaction 40.8 to 32.0; autocommit updates and inserts within 0.2%.
+- Keepers: `a_commit_of_many_rows_costs_less_than_their_update` (fsqlite-e2e, audit548_safe_merge_ladder), and a
+  comparison with the old algorithm over 600 random transactions in the crate's unit tests.
+- Retry condition for the remaining 3.6x: a profile of this statement in which the commit, not the row loop, holds more
+  than 30% of the instructions.
+
 ## 2026-12-22 - KEPT (bd-f333j: builtin window functions keep one running state per partition instead of recomputing each row's frame; seven bounded-frame shapes go from quadratic to linear, 0.2-1.9 s to under 10 ms at 5,000 rows; still 1.2x to 1.7x stock 3.54.1's instructions at 200,000 rows)
 
 - Target: `SELECT max(s), min(s), total(s), count(*) FROM (SELECT <call> OVER (<frame>) AS s FROM t)` over
