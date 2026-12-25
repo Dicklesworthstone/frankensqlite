@@ -105239,7 +105239,7 @@ impl Connection {
         fk_indexes: Option<&[usize]>,
     ) -> Result<()> {
         let child_is_temp = self.fk_table_is_temp(child_table);
-        let keys: Vec<UnmatchedFkKey> = self.with_fk_table(child_table, |table| {
+        let mut keys: Vec<(bool, UnmatchedFkKey)> = self.with_fk_table(child_table, |table| {
             let Some(table) = table else {
                 return Vec::new();
             };
@@ -105256,16 +105256,20 @@ impl Connection {
                 .enumerate()
                 .filter(|(index, _)| fk_indexes.is_none_or(|wanted| wanted.contains(index)))
                 .filter_map(|(fk_index, fk)| {
-                    Some(UnmatchedFkKey {
+                    let key = UnmatchedFkKey {
                         child_table: child_table.to_owned(),
                         child_is_temp,
                         fk_index,
                         values: fk.child_columns.iter().map(stored).collect::<Option<_>>()?,
-                    })
+                    };
+                    Some((fk.deferred, key))
                 })
                 .collect()
         });
-        for key in keys {
+        // GH #542: an immediate key fails the statement before a deferred one
+        // does, whichever the table declares first.
+        keys.sort_by_key(|(deferred, _)| *deferred);
+        for (_, key) in keys {
             match self
                 .check_fk_parent_exists_for_keys(child_table, row, Some(&[key.fk_index]))
                 .await
