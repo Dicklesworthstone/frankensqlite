@@ -34,9 +34,15 @@ use std::rc::Rc;
 /// Cursor IDs are small non-negative integers (0-15 typical). Direct array
 /// indexing is ~10-20x faster than HashMap probing for every cursor access.
 /// API matches SwissIndex<i32, V> so call sites need minimal changes.
+///
+/// Helper cursors break the "small" rule: `IN (SELECT ...)` numbers its source
+/// from 8,192 and its set from 12,288, scalar subqueries start at 16,384. A
+/// cursor takes about 3 KiB, so an empty slot must not reserve room for one:
+/// the values are boxed and a slot is one pointer (bd-w4pr1.38.45).
 #[derive(Debug)]
 struct CursorSlots<V> {
-    slots: Vec<Option<V>>,
+    #[allow(clippy::vec_box)]
+    slots: Vec<Option<Box<V>>>,
 }
 
 impl<V> Default for CursorSlots<V> {
@@ -69,7 +75,7 @@ impl<V> CursorSlots<V> {
         if *id < 0 {
             return None;
         }
-        self.slots.get(*id as usize).and_then(Option::as_ref)
+        self.slots.get(*id as usize).and_then(Option::as_deref)
     }
 
     #[inline]
@@ -77,7 +83,9 @@ impl<V> CursorSlots<V> {
         if *id < 0 {
             return None;
         }
-        self.slots.get_mut(*id as usize).and_then(Option::as_mut)
+        self.slots
+            .get_mut(*id as usize)
+            .and_then(Option::as_deref_mut)
     }
 
     #[inline]
@@ -86,7 +94,9 @@ impl<V> CursorSlots<V> {
             return None;
         }
         self.ensure_slot(id);
-        self.slots[id as usize].replace(value)
+        self.slots[id as usize]
+            .replace(Box::new(value))
+            .map(|old| *old)
     }
 
     #[inline]
@@ -96,7 +106,7 @@ impl<V> CursorSlots<V> {
         }
         let idx = *id as usize;
         if idx < self.slots.len() {
-            self.slots[idx].take()
+            self.slots[idx].take().map(|old| *old)
         } else {
             None
         }
@@ -123,11 +133,11 @@ impl<V> CursorSlots<V> {
     }
 
     pub fn values(&self) -> impl Iterator<Item = &V> {
-        self.slots.iter().filter_map(Option::as_ref)
+        self.slots.iter().filter_map(Option::as_deref)
     }
 
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
-        self.slots.iter_mut().filter_map(Option::as_mut)
+        self.slots.iter_mut().filter_map(Option::as_deref_mut)
     }
 
     /// Iterate over occupied (key, &value) pairs. Keys are derived from slot indices.
@@ -137,7 +147,7 @@ impl<V> CursorSlots<V> {
         self.slots
             .iter()
             .enumerate()
-            .filter_map(|(i, slot)| slot.as_ref().map(|v| (i as i32, v)))
+            .filter_map(|(i, slot)| slot.as_deref().map(|v| (i as i32, v)))
     }
 }
 use fsqlite_types::sync_primitives::{Duration, Instant};
@@ -21381,6 +21391,35 @@ mod tests {
     use proptest::test_runner::{Config as ProptestConfig, TestCaseError, TestRunner};
     use rusqlite::params_from_iter;
     use rusqlite::types::Value as RusqliteValue;
+
+    /// bd-w4pr1.38.45: helper cursors are numbered from 8,192, 12,288 and
+    /// 16,384. The empty slots below them must not take the room of a cursor.
+    #[test]
+    fn cursor_slots_below_a_helper_cursor_cost_one_pointer_each() {
+        let mut slots = CursorSlots::<[u8; 3_072]>::new();
+        assert!(slots.insert(16_384, [7; 3_072]).is_none());
+        assert!(slots.insert(2, [5; 3_072]).is_none());
+        assert_eq!(slots.slots.len(), 16_385);
+        assert_eq!(
+            std::mem::size_of_val(slots.slots.as_slice()),
+            16_385 * std::mem::size_of::<usize>()
+        );
+
+        assert_eq!(slots.get(&2).map(|value| value[0]), Some(5));
+        assert!(slots.get(&3).is_none() && slots.get(&-1).is_none());
+        assert!(slots.get(&16_385).is_none() && !slots.contains_key(&16_383));
+        slots.get_mut(&16_384).expect("helper cursor")[0] = 9;
+        let found: Vec<(i32, u8)> = slots.iter().map(|(id, value)| (id, value[0])).collect();
+        assert_eq!(found, [(2, 5), (16_384, 9)]);
+        assert_eq!(slots.values().count(), 2);
+        assert_eq!(slots.values_mut().count(), 2);
+
+        assert_eq!(slots.insert(2, [6; 3_072]).map(|old| old[0]), Some(5));
+        assert_eq!(slots.remove(&2).map(|old| old[0]), Some(6));
+        assert!(slots.remove(&2).is_none() && !slots.is_empty());
+        slots.clear();
+        assert!(slots.is_empty() && slots.get(&16_384).is_none());
+    }
 
     #[test]
     fn test_table_seek_target_follows_stock_intkey_seek_rules() {
