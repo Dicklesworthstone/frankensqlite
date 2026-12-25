@@ -94,6 +94,129 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-25 - KEPT IN ITS THIRD FORM, MAINTENANCE (bd-w4pr1.38.66: a commit no longer parses every row of the leaf it changed; an ad hoc UPDATE by rowid costs 5.71x stock before and 3.79x after, a DELETE 4.87x and 3.92x, stock live; still a loss)
+
+- Target: small transactions that change rows which exist, or add one inside `BEGIN ... COMMIT`.
+- Cause: before a commit, `diff_leaf_table_changed_rowids_no_overflow` compares each changed leaf with its base image, to
+  narrow the page's conflict witness to the rows that differ. It parsed every cell of both images: 29.5k instructions
+  for one UPDATE by rowid (callgrind).
+- Change: it takes the cells both images point to at the same offset (from the front) or at offsets one distance apart
+  (from the back), compares the bytes under them in blocks, and parses only cells that lie in a block that differs, that
+  start last, or that no such pair covers. Which rows it names is unchanged.
+- Arms: main = 9b8c95bdc (built from ca200162d, the same code; ELF SHA-256 cacece4e..), before = 4138a4344 (5db53581..),
+  after = 5fcd30fdd (2e59dc04..), stock = the 3.54.1 shell (d4b2b954..), all in one invocation. thinkstation1
+  (Threadripper PRO 5975WX), governor `performance`, shared host. WAL, user instructions per statement, median of three
+  pairs of runs; every arm's rows equal stock's:
+
+  | Statement | tables | stock | main | before | after | after / stock |
+  |---|---|---|---|---|---|---|
+  | UPDATE by rowid | 18 | 25,868 | 156,651 | 147,711 | 98,097 | 3.79x |
+  | UPDATE by text key | 18 | 31,932 | 428,156 | 245,102 | 195,033 | 6.11x |
+  | UPDATE by text key | 218 | 31,943 | 2,416,463 | 246,729 | 196,973 | 6.17x |
+  | DELETE by rowid | 18 | 31,504 | 162,516 | 153,475 | 123,389 | 3.92x |
+  | SELECT by text key | 18 | 25,773 | 203,022 | 191,268 | 190,550 | 7.39x |
+  | INSERT inside its own transaction | 18 | 28,795 | not run | 97,035 | 81,524 | 2.83x |
+
+  Breadth probe, 43 shapes that write, one run each, stock live in each: 100 small transactions 5.16x to 3.71x, no other
+  shape 5% apart, none with other rows than stock. The nine shapes that read 0.5% to 1.6% dearer were run again: they
+  differ by 1% at most, in both directions.
+- Prediction: 29.5k down to 5k or less for an UPDATE that keeps the record's size. MISSED: callgrind, 200 UPDATEs by rowid
+  of this database (265 to 291 rows per leaf), gives the comparison 63.1k before and 15.5k after. The 29.5k are
+  from an earlier profile whose rows per leaf were not kept. What is left grows with the rows of the leaf: 10.2k of it
+  goes over their pointers.
+- REJECTED on the way, both by the kill criterion "a DELETE 1% dearer": form one counted equal pointers from the front
+  only (UPDATE 95.9k, DELETE +10.5%), form two sorted the kept cells to find the ends of the changed bytes (UPDATE 99.9k,
+  DELETE +18%). Our DELETE closes the gap it leaves. In a leaf whose rows have one size all pointers then stay equal
+  although each names the next row, so the front count kept every cell and every one had to be parsed after all. Form
+  three ends the front run at the last byte that differs. Look at real page images before designing a comparison of pages.
+- Keeper: `a_leaf_comparison_names_the_changed_rows` (fsqlite-mvcc): 3,000 random pairs of leaves against the rows they
+  were built from, every row of two full leaves with rows of one size, and a bound on the cells it parses.
+- Next: with no other transaction open the narrowed witness is thrown away, so the comparison could wait until a peer
+  exists. The rest of an ad hoc UPDATE is parsing, compiling and dispatching its text (bd-w4pr1.38.64).
+- Landed: 86f504c65.
+
+## 2026-12-25 - KEPT, MAINTENANCE (bd-w4pr1.38.65: UPDATE and DELETE no longer copy the schema for `PRAGMA optimize`; an ad hoc UPDATE through an index beside 218 tables costs 75.7x stock before and 7.7x after, stock live; still a loss)
+
+- Target: many UPDATE and DELETE statements written out in full, autocommit.
+- Cause: every new text of an UPDATE or DELETE whose WHERE constrains an index copied the schema of all MAIN tables to
+  look up its own table (since f385f8bbf, 2026-12-07). bd-optcp had cured the same copy for SELECT only.
+- Change: one lookup for the three statement kinds that borrows the named tables and their indexes.
+- Arms: main = 9b8c95bdc (built from ca200162d, the same code; ELF SHA-256 cacece4e..), before = 0e9df629a (704337fc..),
+  after = 4138a4344 (5db53581..), stock = the 3.54.1 shell (d4b2b954..), all in one invocation. thinkstation1
+  (Threadripper PRO 5975WX), governor `performance`, shared host. WAL, 3,000 rows, user instructions per statement,
+  median of three pairs of runs; every arm's rows equal stock's:
+
+  | Statement | tables | stock | main | before | after | after / stock |
+  |---|---|---|---|---|---|---|
+  | UPDATE by text key | 18 | 31,933 | 428,807 | 410,640 | 244,550 | 7.66x |
+  | UPDATE by text key | 218 | 31,943 | 2,416,543 | 2,416,110 | 246,283 | 7.71x |
+  | UPDATE by rowid | 218 | 25,875 | 157,211 | 147,841 | 147,774 | 5.71x |
+  | DELETE by rowid | 218 | 31,493 | 162,434 | 153,648 | 153,605 | 4.88x |
+  | SELECT by text key | 218 | 25,781 | 202,618 | 193,188 | 191,890 | 7.44x |
+
+  Breadth probe (another database, 18 tables), stock | main | before | after, M instructions: 2,000 updates by key
+  38.8 | 305.7 | 333.0 | 131.4 (7.87x, 8.57x, 3.38x); 100 small transactions 5.1 | 35.4 | 36.1 | 26.2 (6.99x, 7.13x,
+  5.17x). Six SELECT, INSERT, DELETE and SAVEPOINT shapes: none dearer.
+- Prediction: the 2,000 updates at 5.5x stock or less, 18 and 218 tables within 2% of each other. Met (3.38x; 0.7%).
+- bd-w4pr1.45 alone had made those 2,000 updates 9% dearer: with the heap laid out differently, the copy's 260 allocations
+  took glibc's slow way more often. That is gone with the copy.
+- Keeper: `optimize_marks_the_main_table_a_temp_table_hides` with UPDATE and DELETE (fsqlite-core, local-only).
+- Next: the comparison of the changed leaf in every UPDATE's commit (bd-w4pr1.38.66), then parsing and compiling a
+  statement whose literals change (bd-w4pr1.38.64).
+- Landed: fc2723827.
+
+## 2026-12-25 - KEPT, MAINTENANCE (bd-w4pr1.45: the history of execution routes is a ring; past the first 1,024 statements of a connection a SELECT by rowid costs 8.13 us before and 5.65 us after, stock 3.54.1 2.73 us; still a loss)
+
+- Target: many small statements on one connection.
+- Cause: 1667e7be1 (#551) keeps the routes of the last 1,024 statements in a `Vec` and removed the oldest from its
+  front, so every later statement moved 163,680 bytes. v0.6.0 does not have it. Instruction counts hid it: the move is
+  one `rep movsb`. It showed in the time per statement, before and after statement 1,000.
+- Change: a `VecDeque`, static strings for the labels, and no separate copy of the last route.
+- Arms: before = 83b678bf6 (ELF 35cb4d8e..), after = 09fb2d17d (853e823f..), stock = the 3.54.1 shell (d4b2b954..), all
+  in one invocation. thinkstation1 (Threadripper PRO 5975WX), kernel 7.0.0-30, governor `performance`, shared host.
+  `:memory:`, one transaction, fastest of 15 runs, microseconds per statement: first 1,000 | the 20,000 after them.
+
+  | Statement | stock | before | after |
+  |---|---|---|---|
+  | SELECT by id | 2.92, 2.73 | 6.35, 8.13 | 6.52, 5.65 |
+  | UPDATE by id | 1.68, 1.66 | 5.98, 7.59 | 6.21, 5.07 |
+  | INSERT of literals | 1.57, 1.49 | 1.42, 1.20 | 1.32, 1.24 |
+
+- Prediction: a later SELECT at most 6.4 us, a later UPDATE at most 5.7 us, the first 1,000 no dearer. Met; the arm run
+  again at the end of the invocation agrees within 2%, and a second invocation of 7 runs gives the same picture.
+- Keeper: `route_history_holds_the_newest_statements_in_order` (fsqlite-e2e).
+- Next: 2.1x stock for a SELECT by id, 3.1x for an UPDATE. The rest is parsing, preparing and dispatching a statement
+  that is written out in full each time.
+- Landed: a97331ca0.
+
+## 2026-12-25 - KEPT, MAINTENANCE (bd-w4pr1.38.45: the set of an IN takes helper cursors; the first `NOT IN (SELECT ...)` of a connection faults 7,661 pages before and 876 after, stock 3.54.1 215; still a loss)
+
+- Target: a connection that runs few statements, as every start of the shell does.
+- Cause: `emit_once_materialized_in_list` and `emit_once_materialized_in_probe_source` numbered their cursors 4096,
+  8192 and 12288 plus the program address. The engine keeps cursor slots in a dense row up to 16,384 and numbers the
+  helper cursors above it apart, so such a statement made up to 12,300 empty slots of about 3 KiB.
+- Change: both take their cursors from `alloc_aux_cursor_range`.
+- Arms: before = 9b8c95bdc (built from ca200162d, the same code; ELF SHA-256 cacece4e..), after = 0e9df629a
+  (704337fc..; it also holds bd-55oor and bd-w4pr1.45), stock = the 3.54.1 shell (d4b2b954..), all in one invocation.
+  thinkstation1 (Threadripper PRO 5975WX), governor `performance`, shared host. `:memory:`, four rows,
+  `SELECT count(*) FROM o WHERE c NOT IN (SELECT id FROM c WHERE name > 'a')`, the whole process:
+
+  | | stock | before | after |
+  |---|---|---|---|
+  | page faults | 215 | 7,661 | 876 |
+  | kernel instructions, M | 2.49 | 51.2 | 7.08 |
+  | user instructions, M | 1.63 | 8.12 | 3.56 |
+  | peak memory, KiB | 4,264 | 53,620 | 12,588 |
+
+- Prediction: at most 1,000 faults, 10M kernel instructions, 27 MiB. Met.
+- Per ad hoc statement (23 forms, 400 of each with other literals or another comment, `:memory:`, user instructions,
+  stock beside it), after against before: 22 forms 0.3% to 10% cheaper, one dearer in five of five runs:
+  `... WHERE id > N ORDER BY id LIMIT 3`, 189.3k to 192.7k (+1.8%; stock 31.9k). By callgrind the new shell allocates less and runs 161k instructions fewer
+  outside glibc's `_int_malloc`, which searches its free lists for 791k more over the 400 statements.
+- Keeper: `subquery_in_predicate` (golden program).
+- Next: the cursors of EXISTS are still numbered from the outer cursor + 128 (bd-w4pr1.38.11).
+- Landed: b3bff48b1.
+
 ## 2026-12-24 - KEPT (bd-w4pr1.38, first series: 57 of 167 statement shapes at least 5% cheaper, median 5.99x to 4.76x stock 3.54.1's instructions; still a loss: 13 of 182 shapes at or under stock, 45 over 10x, 4 time out)
 
 - Target: the breadth probe of bd-w4pr1.38.39 (`shape_breadth.py`, 182 one-statement shapes over a file database, each
