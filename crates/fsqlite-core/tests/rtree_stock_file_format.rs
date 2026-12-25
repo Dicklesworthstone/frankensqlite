@@ -305,6 +305,55 @@ fn fsqlite_writes_the_bytes_stock_writes() {
     });
 }
 
+/// bd-rtree-delete-order-lcd50: the order in which rows leave decides which nodes are left, and
+/// stock deletes in rowid order, not in the order its scan found the rows.
+#[test]
+fn a_delete_takes_its_rows_in_the_order_of_stock() {
+    const FILTERS: [&str; 9] = [
+        "id > 20",
+        "id % 3 = 0",
+        "c0 > 8",
+        "c0 > 8 AND id % 2",
+        "c1 < 60",
+        "id IN (5, 3, 90, 41, 7, 150)",
+        "id < 100 OR c0 < 5",
+        "id BETWEEN 30 AND 180 AND c0 <= 120",
+        "1",
+    ];
+    asupersync::test_utils::run_test(|| async {
+        let mut out_of_order = 0;
+        for filter in FILTERS {
+            let directory = tempfile::tempdir().unwrap();
+            let ours = directory.path().join("frank.db");
+            let theirs = directory.path().join("stock.db");
+            let mut statements = vec![
+                "CREATE VIRTUAL TABLE rt USING rtree(id, c0, c1)".to_owned(),
+                "INSERT INTO rt WITH RECURSIVE n(i) AS \
+                 (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600) \
+                 SELECT i, i * 7919 % 211, i * 7919 % 211 + 3 FROM n"
+                    .to_owned(),
+            ];
+            run_stock(&theirs, &statements);
+            let found = stock_rows(
+                &rusqlite::Connection::open(&theirs).unwrap(),
+                &format!("SELECT id FROM rt WHERE {filter}"),
+            );
+            let id = |row: &Vec<Value>| match row[0] {
+                Value::Integer(id) => id,
+                ref other => panic!("{filter}: id {other:?}"),
+            };
+            assert!(!found.is_empty(), "{filter}");
+            out_of_order += usize::from(!found.is_sorted_by_key(id));
+
+            statements.push(format!("DELETE FROM rt WHERE {filter}"));
+            run_stock(&theirs, &statements[2..]);
+            run_frank(&ours, &statements).await;
+            assert_eq!(stock_image(&ours), stock_image(&theirs), "{filter}");
+        }
+        assert!(out_of_order >= 5, "{out_of_order} scans out of rowid order");
+    });
+}
+
 #[test]
 fn fsqlite_reads_and_extends_stock_files() {
     asupersync::test_utils::run_test(|| async {

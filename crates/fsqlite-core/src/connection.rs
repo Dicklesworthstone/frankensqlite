@@ -82669,6 +82669,9 @@ impl Connection {
             )));
         }
 
+        // Stock deletes in rowid order, whatever order the scan found the rows
+        // in, and the order decides how an R-tree's nodes end up.
+        rowids.sort_unstable();
         self.execute_live_vtab_delete_rowids(&table_name, &rowids)
             .await
     }
