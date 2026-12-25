@@ -147,6 +147,115 @@ fn drop_column_used_by_trigger_or_view_is_refused_like_stock() {
     });
 }
 
+/// bd-dropx: `DROP INDEX` took the index of a UNIQUE or PRIMARY KEY constraint
+/// away. The table then accepted duplicates, and its schema, which still
+/// declared the constraint, was reported as malformed. Stock refuses.
+#[test]
+fn index_of_a_constraint_is_not_dropped() {
+    const NAMES: [&str; 3] = [
+        "SELECT type, name, tbl_name FROM main.sqlite_schema",
+        "SELECT type, name, tbl_name FROM temp.sqlite_schema",
+        "SELECT type, name, tbl_name FROM other.sqlite_schema",
+    ];
+    let refused = "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped";
+    asupersync::test_utils::run_test(|| async {
+        let (frank, stock) = open_pair(
+            "CREATE TABLE p(k PRIMARY KEY, w UNIQUE, x, UNIQUE(x, w)); INSERT INTO p VALUES(1, 1, 1);\
+             CREATE TABLE r(k TEXT PRIMARY KEY, v UNIQUE) WITHOUT ROWID; INSERT INTO r VALUES('a', 1);\
+             CREATE TABLE i(id INTEGER PRIMARY KEY, a); CREATE UNIQUE INDEX ia ON i(a);\
+             CREATE TEMP TABLE t(a UNIQUE); INSERT INTO t VALUES(1);\
+             ATTACH ':memory:' AS other; CREATE TABLE other.o(a UNIQUE); INSERT INTO o VALUES(1);",
+        )
+        .await;
+        for (sql, expected) in [
+            ("DROP INDEX sqlite_autoindex_p_1", Some(refused)),
+            ("DROP INDEX SQLite_autoindex_P_2", Some(refused)),
+            ("DROP INDEX main.sqlite_autoindex_p_3", Some(refused)),
+            ("DROP INDEX IF EXISTS sqlite_autoindex_p_1", Some(refused)),
+            // The table itself is the index of this one's key.
+            ("DROP INDEX sqlite_autoindex_r_1", Some(refused)),
+            ("DROP INDEX sqlite_autoindex_r_2", Some(refused)),
+            ("DROP INDEX sqlite_autoindex_t_1", Some(refused)),
+            ("DROP INDEX temp.sqlite_autoindex_t_1", Some(refused)),
+            ("DROP INDEX other.sqlite_autoindex_o_1", Some(refused)),
+            ("DROP INDEX sqlite_autoindex_o_1", Some(refused)),
+            (
+                "DROP INDEX main.sqlite_autoindex_t_1",
+                Some("no such index: main.sqlite_autoindex_t_1"),
+            ),
+            (
+                "DROP INDEX sqlite_autoindex_p_4",
+                Some("no such index: sqlite_autoindex_p_4"),
+            ),
+            (
+                "DROP INDEX sqlite_autoindex_i_1",
+                Some("no such index: sqlite_autoindex_i_1"),
+            ),
+            ("DROP INDEX IF EXISTS sqlite_autoindex_i_1", None),
+            // The constraints still hold ...
+            ("INSERT INTO p VALUES(1, 2, 2)", Some("UNIQUE constraint failed: p.k")),
+            ("INSERT INTO p VALUES(2, 1, 2)", Some("UNIQUE constraint failed: p.w")),
+            ("INSERT INTO r VALUES('a', 2)", Some("UNIQUE constraint failed: r.k")),
+            ("INSERT INTO r VALUES('b', 1)", Some("UNIQUE constraint failed: r.v")),
+            ("INSERT INTO t VALUES(1)", Some("UNIQUE constraint failed: t.a")),
+            ("INSERT INTO o VALUES(1)", Some("UNIQUE constraint failed: o.a")),
+            // ... and an index of its own goes.
+            ("DROP INDEX ia", None),
+            ("INSERT INTO i(a) VALUES(1), (1)", None),
+        ] {
+            let ours = frank.execute(sql).await.err().map(|e| e.to_string());
+            let theirs = stock.execute_batch(sql).err().map(stock_error_message);
+            assert_eq!(theirs.as_deref(), expected, "stock {sql}");
+            assert_eq!(ours, theirs, "{sql}");
+            for names in NAMES {
+                assert_same_row_set(&frank, &stock, names).await;
+            }
+        }
+        for table in ["p", "r", "i", "t", "o"] {
+            assert_same_rows(&frank, &stock, &format!("SELECT * FROM {table}")).await;
+        }
+    });
+}
+
+/// bd-dropx: an index with such a name that `CREATE INDEX` made, as files of
+/// earlier versions can have, enforces nothing the table declares and goes.
+#[test]
+fn explicit_index_with_a_reserved_name_is_dropped() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = ["frank.db", "stock.db"].map(|name| dir.path().join(name));
+        for path in &paths {
+            let writer = rusqlite::Connection::open(path).unwrap();
+            writer
+                .execute_batch(
+                    "CREATE TABLE link(a, b); CREATE UNIQUE INDEX plain ON link(a);\
+                     INSERT INTO link VALUES(1, 2);\
+                     PRAGMA writable_schema = ON;\
+                     UPDATE sqlite_schema SET name = 'sqlite_autoindex_link_1',\
+                       sql = 'CREATE UNIQUE INDEX \"sqlite_autoindex_link_1\" ON link(a)'\
+                       WHERE name = 'plain';\
+                     PRAGMA schema_version = 9;",
+                )
+                .unwrap();
+        }
+        let frank = Connection::open(paths[0].to_str().unwrap()).await.unwrap();
+        let stock = rusqlite::Connection::open(&paths[1]).unwrap();
+        for (sql, expected) in [
+            ("INSERT INTO link VALUES(1, 3)", Some("UNIQUE constraint failed: link.a")),
+            ("DROP INDEX sqlite_autoindex_link_1", None),
+            ("INSERT INTO link VALUES(1, 3)", None),
+        ] {
+            let ours = frank.execute(sql).await.err().map(|e| e.to_string());
+            let theirs = stock.execute_batch(sql).err().map(stock_error_message);
+            assert_eq!(theirs.as_deref(), expected, "stock {sql}");
+            assert_eq!(ours, theirs, "{sql}");
+        }
+        for sql in ["SELECT type, name FROM sqlite_schema", "SELECT * FROM link"] {
+            assert_same_rows(&frank, &stock, sql).await;
+        }
+    });
+}
+
 /// bd-sm90t: before it edits anything, stock's `DROP COLUMN` runs the schema
 /// test `RENAME` runs (`renameTestSchema(.., "", 0)`): a view or trigger that
 /// already fails to resolve, in the altered database or in TEMP, refuses the

@@ -98349,12 +98349,27 @@ impl Connection {
                 let mut dropped_index_name = String::new();
                 let mut dropped_temp = false;
                 let mut dropped_temp_unique = None;
+                // bd-dropx: the index of a UNIQUE or PRIMARY KEY constraint
+                // stays as long as its table, as in stock, even where that
+                // table is the index (WITHOUT ROWID). An explicit index that
+                // an older file gave such a name may go.
+                let mut enforces_constraint = false;
                 let mut try_remove_from_table = |table: &mut TableSchema, is_temp: bool| -> bool {
-                    if let Some(pos) = table
+                    let position = table
                         .indexes
                         .iter()
-                        .position(|idx| idx.name.eq_ignore_ascii_case(obj_name))
-                    {
+                        .position(|idx| idx.name.eq_ignore_ascii_case(obj_name));
+                    enforces_constraint = match position {
+                        Some(pos) => {
+                            self.index_is_implicit_autoindex(&table.indexes[pos].name, &table.name)
+                        }
+                        None => without_rowid_pk_ordinal(table).is_some_and(|ordinal| {
+                            parse_autoindex_ordinal(obj_name, &table.name) == Some(ordinal)
+                        }),
+                    };
+                    if enforces_constraint {
+                        true
+                    } else if let Some(pos) = position {
                         let removed = table.indexes.remove(pos);
                         dropped_root_page = Some(removed.root_page);
                         dropped_index_name.clone_from(&removed.name);
@@ -98421,6 +98436,12 @@ impl Connection {
                 }
                 drop(schema);
                 drop(temp_names);
+                if enforces_constraint {
+                    return Err(FrankenError::FunctionError(
+                        "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped"
+                            .to_owned(),
+                    ));
+                }
                 if !found {
                     if drop_stmt.if_exists {
                         return Ok(Vec::new());
