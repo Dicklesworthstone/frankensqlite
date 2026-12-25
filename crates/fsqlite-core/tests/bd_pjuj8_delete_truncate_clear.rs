@@ -9,6 +9,7 @@
 //! agree with.
 
 use fsqlite_core::connection::Connection;
+use fsqlite_error::FrankenError;
 use fsqlite_types::value::SqliteValue;
 
 const ROWS: i64 = 4000;
@@ -445,7 +446,8 @@ fn foreign_keys_keep_the_row_path_only_while_they_are_enforced() {
 }
 
 /// A statement prepared under one setting obeys the other after the switch: it
-/// must not empty a parent whose rows are still referred to.
+/// must not empty a parent whose rows are still referred to. The refusal is
+/// the foreign key's own, not a statement that expired and never ran.
 #[test]
 fn a_prepared_delete_follows_the_foreign_key_setting() {
     asupersync::test_utils::run_test(|| async {
@@ -466,13 +468,94 @@ fn a_prepared_delete_follows_the_foreign_key_setting() {
             run_both(&p, "PRAGMA foreign_keys = ON").await;
             let ours_ran = p.f.execute_prepared(&ours).await;
             let stock_ran = stock.execute([]);
-            assert_eq!(ours_ran.is_err(), refused, "{sql}: {ours_ran:?}");
-            assert_eq!(stock_ran.is_err(), refused, "{sql}: {stock_ran:?}");
+            if refused {
+                assert!(
+                    matches!(ours_ran, Err(FrankenError::ForeignKeyViolation)),
+                    "{sql}: {ours_ran:?}"
+                );
+                assert!(stock_ran.is_err(), "{sql}: {stock_ran:?}");
+            } else {
+                assert_eq!(ours_ran.unwrap(), stock_ran.unwrap(), "{sql}");
+            }
             assert_foreign_key_state_agrees(&p, &format!("{sql} once enforced")).await;
             // And back: the parent goes, its children stay.
             run_both(&p, "PRAGMA foreign_keys = OFF").await;
-            run_both(&p, &sql).await;
+            assert_eq!(
+                p.f.execute_prepared(&ours).await.unwrap(),
+                stock.execute([]).unwrap(),
+                "{sql} no longer enforced"
+            );
             assert_foreign_key_state_agrees(&p, &format!("{sql} no longer enforced")).await;
+        }
+    });
+}
+
+/// `Connection::execute_prepared` and `execute_prepared_with_params` carry on
+/// after a schema change, as stock's statements and
+/// `PreparedStatement::execute` do: a statement follows its table through new
+/// columns, indexes and triggers, and reports the table's own absence once it
+/// is gone.
+#[test]
+fn a_prepared_statement_run_by_the_connection_follows_the_schema() {
+    asupersync::test_utils::run_test(|| async {
+        let p = pair(&["CREATE TABLE t(a, b)", "CREATE TABLE log(what)"]).await;
+        let insert = "INSERT INTO t(a, b) VALUES (?1, ?2)";
+        let delete = "DELETE FROM t WHERE b = ?1";
+        let ours = [
+            p.f.prepare(insert).await.unwrap(),
+            p.f.prepare(delete).await.unwrap(),
+        ];
+        let mut stock = [p.r.prepare(insert).unwrap(), p.r.prepare(delete).unwrap()];
+        for (step, ddl) in [
+            "CREATE INDEX t_b ON t(b)",
+            "ALTER TABLE t ADD COLUMN c DEFAULT 'new'",
+            "CREATE TRIGGER t_gone AFTER DELETE ON t BEGIN INSERT INTO log VALUES (old.a); END",
+            "CREATE UNIQUE INDEX t_a ON t(a)",
+            "DROP INDEX t_b",
+            "PRAGMA foreign_keys = ON",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            run_both(&p, ddl).await;
+            let step = i64::try_from(step).unwrap();
+            for (which, values) in [(0, vec![step, step % 2]), (1, vec![1 - step % 2])] {
+                let our_values: Vec<_> = values.iter().copied().map(SqliteValue::Integer).collect();
+                assert_eq!(
+                    p.f.execute_prepared_with_params(&ours[which], &our_values)
+                        .await
+                        .unwrap(),
+                    stock[which]
+                        .execute(rusqlite::params_from_iter(&values))
+                        .unwrap(),
+                    "statement {which} after `{ddl}`"
+                );
+                let probes = [
+                    "SELECT * FROM t ORDER BY a",
+                    "SELECT * FROM log",
+                    "SELECT changes(), total_changes()",
+                ];
+                assert_probes_agree(&p, &probes, &format!("statement {which} after `{ddl}`")).await;
+            }
+        }
+        run_both(&p, "DROP TABLE t").await;
+        for (which, count) in [(0, 2), (1, 1)] {
+            let our_values = vec![SqliteValue::Integer(9); count];
+            let ours =
+                p.f.execute_prepared_with_params(&ours[which], &our_values)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+            let stock = stock[which]
+                .execute(rusqlite::params_from_iter(vec![9; count]))
+                .unwrap_err()
+                .to_string();
+            for error in [ours, stock] {
+                assert!(
+                    error.contains("no such table: t"),
+                    "statement {which} without its table: {error}"
+                );
+            }
         }
     });
 }

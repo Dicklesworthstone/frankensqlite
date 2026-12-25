@@ -12438,6 +12438,7 @@ impl<'conn> PreparedStatement<'conn> {
             *self.reprepared.borrow_mut() = Some(Rc::clone(&reprepared));
             self.reprepare_generation
                 .set(self.reprepare_generation.get().wrapping_add(1));
+            reprepared.sync_statement_context();
             match op(&reprepared).await {
                 Err(FrankenError::SchemaChanged)
                     if reprepared.schema_change_is_reprepareable() && can_retry() => {}
@@ -12446,6 +12447,23 @@ impl<'conn> PreparedStatement<'conn> {
             reprepared = Rc::new(reprepared.reprepared_for_current_schema().await?);
         }
         Err(FrankenError::SchemaChanged)
+    }
+
+    /// Copy the statement state of the connection that a run of this statement
+    /// may read to the thread. An INSERT whose row is computed without a
+    /// program has only parameters, literals and operators on them for values:
+    /// of that state they can read the text encoding alone.
+    fn sync_statement_context(&self) {
+        let computes_its_row_directly = !self.may_observe_change_tracking
+            && self
+                .precompiled_dml()
+                .and_then(|dispatch| dispatch.direct_simple_insert.as_ref())
+                .is_some_and(|direct| !direct.prefers_reusable_table_program());
+        if computes_its_row_directly {
+            self.conn.sync_statement_text_encoding();
+        } else {
+            self.conn.sync_change_tracking_context();
+        }
     }
 
     /// The statement a schema change re-prepared this handle into, if any
@@ -28082,9 +28100,9 @@ impl Connection {
     /// Project this connection's per-statement state into the `fsqlite-func`
     /// thread-locals that scalar functions and LIKE evaluation read: the
     /// statement's `'now'`, the change counters, `PRAGMA case_sensitive_like`
-    /// and the database text encoding. Every statement runs this, prepared
-    /// ones included (once per call in
-    /// `with_same_connection_schema_reprepare_if`): the thread-locals belong
+    /// and the database text encoding. Every statement that may read any of it
+    /// runs this, prepared ones included (once per call, see
+    /// `PreparedStatement::sync_statement_context`): the thread-locals belong
     /// to the thread, so a statement that skipped it read whatever the last
     /// connection to run on this thread left there, whether another connection
     /// used in turn or this one before it moved threads, and a prepared
@@ -28115,8 +28133,12 @@ impl Connection {
         if case_sensitive_like_active() != case_sensitive_like {
             set_case_sensitive_like(case_sensitive_like);
         }
-        // Interpreted comparisons, BLOB predicates and scalar functions need
-        // the same database text encoding as the statement's VDBE.
+        self.sync_statement_text_encoding();
+    }
+
+    /// Interpreted comparisons, BLOB predicates and scalar functions need the
+    /// same database text encoding as the statement's VDBE.
+    fn sync_statement_text_encoding(&self) {
         let db_text_encoding = self.db_text_encoding.get();
         if statement_text_encoding() != db_text_encoding {
             set_statement_text_encoding(db_text_encoding);
@@ -45465,14 +45487,20 @@ impl Connection {
     }
 
     /// Execute a prepared DML statement (INSERT/UPDATE/DELETE) with bound parameters.
+    ///
+    /// Like [`PreparedStatement::execute_with_params`], this re-prepares the
+    /// statement after a schema change or a pragma that expires it.
     pub async fn execute_prepared_with_params(
         &self,
         stmt: &PreparedStatement<'_>,
         params: &[SqliteValue],
     ) -> Result<usize> {
         let replay = self.txn_replay_enter(ReplayCallKind::ExecutePrepared, &stmt.original_sql);
-        let result = self
-            .execute_prepared_with_params_unrecorded(stmt, params)
+        let result = stmt
+            .with_same_connection_schema_reprepare(async |stmt| {
+                self.execute_prepared_with_params_unrecorded(stmt, params)
+                    .await
+            })
             .await;
         match self.txn_replay_leave(replay, &stmt.original_sql, params, result) {
             ReplayLeave::Done(result) => result,
@@ -281719,8 +281747,10 @@ mod tests {
         });
     }
 
-    /// A failed renewal cannot certify a stale direct plan for its next call.
-    /// The connection API reports `SchemaChanged`. The handle then reparses.
+    /// A stale direct plan never writes a row, which would be missing from the
+    /// index made since it was prepared. The first call prepares the statement
+    /// again, through the connection as through the handle, and every later
+    /// call runs the new plan.
     #[cfg(feature = "native")]
     #[test]
     fn stale_prepared_insert_never_carries_a_failed_schema_check() {
@@ -281748,7 +281778,7 @@ mod tests {
             let params = [SqliteValue::Integer(13), SqliteValue::Text("value".into())];
             let first = conn.execute_prepared_with_params(&stmt, &params).await;
             let second = conn.execute_prepared_with_params(&stmt, &params).await;
-            let retried = stmt.execute_with_params(&params).await;
+            let third = stmt.execute_with_params(&params).await;
             conn.execute("COMMIT").await.unwrap();
             let reparses = stmt.reprepare_count();
             drop(stmt);
@@ -281767,13 +281797,13 @@ mod tests {
             let counts = (count("NOT INDEXED"), count("INDEXED BY ix"));
             assert_eq!(
                 counts,
-                (1, 1),
-                "indexed={indexed} carry={carry} stale calls {first:?}, {second:?}, handle {retried:?}, integrity {integrity}"
+                (3, 3),
+                "indexed={indexed} carry={carry} stale calls {first:?}, {second:?}, handle {third:?}, integrity {integrity}"
             );
             assert_eq!(integrity, "ok");
-            assert!(matches!(first, Err(FrankenError::SchemaChanged)));
-            assert!(matches!(second, Err(FrankenError::SchemaChanged)));
-            assert_eq!(retried.unwrap(), 1);
+            for call in [first, second, third] {
+                assert_eq!(call.unwrap(), 1);
+            }
             assert_eq!(reparses, 1);
         }
 
