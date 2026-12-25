@@ -96836,6 +96836,12 @@ impl Connection {
                         // still describe a real uniqueness contract even though
                         // they own no separate index root.
                         for slot in &implicit_autoindex_slots {
+                            // bd-tmpoc: a TEMP slot whose constraint declares
+                            // ON CONFLICT is enforced by its MemDatabase index
+                            // (`temp_index_uses_mem_index`), as on rebuild.
+                            if target_is_temp && slot.declares_conflict_action() {
+                                continue;
+                            }
                             let Some(col_indices) = slot
                                 .definition
                                 .columns
@@ -127627,9 +127633,15 @@ impl Connection {
     /// than a plain `MemTable` column-group constraint.
     ///
     /// Expression UNIQUE indexes and partial UNIQUE indexes need VDBE expression
-    /// and predicate evaluation during backfill and DML maintenance.
+    /// and predicate evaluation during backfill and DML maintenance. bd-tmpoc: a
+    /// UNIQUE or PRIMARY KEY constraint with its own `ON CONFLICT` clause needs
+    /// the codegen's per-index conflict handling, which a column group, checked
+    /// under the statement's one action, does not have.
     fn temp_index_uses_mem_index(index: &IndexSchema) -> bool {
-        index.is_unique && (!index.has_plain_column_key() || index.where_clause.is_some())
+        index.is_unique
+            && (!index.has_plain_column_key()
+                || index.where_clause.is_some()
+                || index.conflict_action.is_some())
     }
 
     /// Remove TEMP indexes from a statement-local SELECT codegen snapshot.
@@ -185586,6 +185598,15 @@ impl ImplicitAutoindexSlot {
     #[must_use]
     pub(crate) fn key_collations(&self) -> &[Option<String>] {
         &self.definition.key_collations
+    }
+
+    /// bd-tmpoc: whether the constraint declares `ON CONFLICT`. In a TEMP
+    /// table, which never clusters, every slot owns an index, the WITHOUT
+    /// ROWID key's included (bd-tmpwr), so this is the autoindex form of
+    /// `Connection::temp_index_uses_mem_index`.
+    #[must_use]
+    pub(crate) const fn declares_conflict_action(&self) -> bool {
+        self.definition.conflict_action.is_some()
     }
 
     #[must_use]
