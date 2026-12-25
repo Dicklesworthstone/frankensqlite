@@ -71,6 +71,9 @@ modules, and the page-encryption keys.
 
 ## Differences from SQLite
 
+- A new database file uses WAL mode and `synchronous = NORMAL`. SQLite's defaults
+  are a rollback journal and `FULL`. With `NORMAL` a power failure can take back
+  the last commits; the two pragmas change both settings.
 - The first `sqlite3_step` of a query computes all of its rows and keeps them in
   memory until the statement is reset or finalized. A query without an end never
   returns its first row.
@@ -94,6 +97,9 @@ modules, and the page-encryption keys.
 - `sqlite3_db_config` cannot switch off what the engine always does (triggers,
   views, double-quoted strings, comments), nor on what it does not have. Asking
   for that fails; asking for the current state succeeds.
+- `sqlite3_limit` lowers three limits: the length of a value, the length of an SQL
+  text and the number of variables. The others are fixed, and a new value for one
+  of them is ignored.
 - `sqlite3_deserialize` only replaces a database that is in memory, copies the
   bytes, and refuses at once those that are not a database.
 - `sqlite3_serialize` returns null while the connection has uncommitted changes.
