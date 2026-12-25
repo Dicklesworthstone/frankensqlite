@@ -259,6 +259,306 @@ fn run_active_reader_peer(db_str: &str) {
     });
 }
 
+/// Insert `count` rows of 900 bytes with the ids behind `first`.
+fn fill(first: i64, count: i64) -> String {
+    format!(
+        "INSERT INTO t \
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count}) \
+         SELECT {first} + i, printf('%0900d', i) FROM n;"
+    )
+}
+
+/// Every table with its root page, then the page count and the free pages.
+fn stock_layout(conn: &rusqlite::Connection) -> (Vec<(String, i64)>, i64, i64) {
+    let mut roots = conn
+        .prepare("SELECT name, rootpage FROM sqlite_schema ORDER BY rowid;")
+        .expect("stock prepare");
+    let roots = roots
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("stock roots")
+        .collect::<Result<Vec<_>, _>>()
+        .expect("stock root rows");
+    let number = |sql: &str| -> i64 {
+        conn.query_row(sql, [], |row| row.get(0))
+            .expect("stock number")
+    };
+    (
+        roots,
+        number("PRAGMA page_count;"),
+        number("PRAGMA freelist_count;"),
+    )
+}
+
+async fn our_layout(conn: &Connection) -> (Vec<(String, i64)>, i64, i64) {
+    let roots = conn
+        .query("SELECT name, rootpage FROM sqlite_schema ORDER BY rowid;")
+        .await
+        .expect("our roots")
+        .iter()
+        .map(|row| match row.values() {
+            [SqliteValue::Text(name), SqliteValue::Integer(root)] => (name.to_string(), *root),
+            other => panic!("unexpected schema row {other:?}"),
+        })
+        .collect();
+    (
+        roots,
+        int_cell(&conn.query("PRAGMA page_count;").await.expect("page_count")),
+        int_cell(
+            &conn
+                .query("PRAGMA freelist_count;")
+                .await
+                .expect("freelist_count"),
+        ),
+    )
+}
+
+/// bd-vacpg: a checkpoint that finds the main file longer than the committed
+/// database took the file's length for the database's. The connection then
+/// grew the database behind the old end, and the pages between belonged to
+/// nobody ("Page 3: never used"); with auto_vacuum its next CREATE TABLE was
+/// refused as malformed.
+#[test]
+fn growth_after_a_shrink_starts_right_behind_the_new_end() {
+    const WAL: &str = "PRAGMA journal_mode = WAL;";
+    const TABLE: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, payload TEXT);";
+    const CHECKPOINT: &str = "PRAGMA wal_checkpoint(PASSIVE);";
+    const THIN: &str = "DELETE FROM t WHERE id > 3;";
+    const COUNT: &str = "SELECT count(*) FROM t;";
+    const NEW: &str = "CREATE TABLE c(k);";
+    const NEWER: &str = "CREATE TABLE d(k);";
+    let rows = fill(0, 60);
+    let more_rows = fill(100, 80);
+    // The number says which of two connections runs the statement.
+    let shapes: [(&str, Vec<(usize, &str)>); 8] = [
+        (
+            "checkpoint, then VACUUM",
+            vec![
+                (0, WAL),
+                (0, TABLE),
+                (0, &rows),
+                (0, CHECKPOINT),
+                (0, THIN),
+                (0, "VACUUM;"),
+                (0, NEW),
+                (0, NEWER),
+            ],
+        ),
+        (
+            "a dropped table",
+            vec![
+                (0, WAL),
+                (0, "CREATE TABLE a(x);"),
+                (0, "VACUUM;"),
+                (0, "DROP TABLE a;"),
+                (0, "VACUUM;"),
+                (0, NEW),
+            ],
+        ),
+        (
+            "automatic checkpoints",
+            vec![
+                (0, WAL),
+                (0, "PRAGMA wal_autocheckpoint = 5;"),
+                (0, TABLE),
+                (0, &rows),
+                (0, THIN),
+                (0, "VACUUM;"),
+                (0, NEW),
+            ],
+        ),
+        (
+            "growth by rows",
+            vec![
+                (0, WAL),
+                (0, TABLE),
+                (0, &rows),
+                (0, CHECKPOINT),
+                (0, THIN),
+                (0, "VACUUM;"),
+                (0, &more_rows),
+            ],
+        ),
+        (
+            "a second connection grows first",
+            vec![
+                (0, WAL),
+                (0, TABLE),
+                (1, COUNT),
+                (0, &rows),
+                (0, CHECKPOINT),
+                (1, COUNT),
+                (0, THIN),
+                (0, "VACUUM;"),
+                (1, NEW),
+                (0, NEWER),
+            ],
+        ),
+        (
+            "a second connection reads through the VACUUM and checkpoints",
+            vec![
+                (0, WAL),
+                (0, TABLE),
+                (0, &rows),
+                (0, CHECKPOINT),
+                (0, THIN),
+                (1, "BEGIN;"),
+                (1, COUNT),
+                (0, "VACUUM;"),
+                (1, "COMMIT;"),
+                (1, CHECKPOINT),
+                (1, NEW),
+                (0, NEWER),
+            ],
+        ),
+        (
+            "incremental_vacuum",
+            vec![
+                (0, "PRAGMA auto_vacuum = INCREMENTAL;"),
+                (0, WAL),
+                (0, TABLE),
+                (0, &rows),
+                (0, CHECKPOINT),
+                (0, THIN),
+                (0, "PRAGMA incremental_vacuum;"),
+                (0, CHECKPOINT),
+                (0, NEW),
+                (0, NEWER),
+            ],
+        ),
+        (
+            "auto_vacuum = FULL",
+            vec![
+                (0, "PRAGMA auto_vacuum = FULL;"),
+                (0, WAL),
+                (0, TABLE),
+                (0, &rows),
+                (0, CHECKPOINT),
+                (0, THIN),
+                (0, CHECKPOINT),
+                (0, NEW),
+                (0, NEWER),
+            ],
+        ),
+    ];
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    asupersync::test_utils::run_test(|| async {
+        for (number, (shape, steps)) in shapes.iter().enumerate() {
+            let stock_db = dir.path().join(format!("stock_{number}.db"));
+            let stock = [&stock_db, &stock_db]
+                .map(|path| rusqlite::Connection::open(path).expect("stock open"));
+            let our_db = dir.path().join(format!("ours_{number}.db"));
+            let our_path = our_db.to_str().expect("utf-8 path");
+            let ours = vec![
+                Connection::open(our_path).await.expect("our open"),
+                Connection::open(our_path).await.expect("our second open"),
+            ];
+            for (connection, sql) in steps {
+                let mut statement = stock[*connection]
+                    .prepare(sql)
+                    .unwrap_or_else(|err| panic!("{shape}: stock {sql}: {err}"));
+                let mut answer = statement.query([]).expect("stock query");
+                while answer
+                    .next()
+                    .unwrap_or_else(|err| panic!("{shape}: stock {sql}: {err}"))
+                    .is_some()
+                {}
+                let outcome = if sql.starts_with("PRAGMA") || sql.starts_with("SELECT") {
+                    ours[*connection].query(sql).await.map(|_| ())
+                } else {
+                    ours[*connection].execute(sql).await.map(|_| ())
+                };
+                outcome.unwrap_or_else(|err| panic!("{shape}: {sql}: {err}"));
+            }
+            assert_eq!(
+                our_layout(&ours[0]).await,
+                stock_layout(&stock[0]),
+                "{shape}: roots, pages and free pages"
+            );
+            let findings = ours[0]
+                .query("PRAGMA integrity_check;")
+                .await
+                .expect("our integrity_check");
+            assert_eq!(
+                findings[0].values(),
+                [SqliteValue::Text("ok".into())],
+                "{shape}: our integrity_check"
+            );
+            for conn in ours {
+                conn.close().await.expect("our close");
+            }
+            let checker = rusqlite::Connection::open(&our_db).expect("stock opens our file");
+            let findings: String = checker
+                .query_row("PRAGMA integrity_check;", [], |row| row.get(0))
+                .expect("stock integrity_check");
+            assert_eq!(findings, "ok", "{shape}: SQLite on our file");
+        }
+    });
+}
+
+/// bd-vacpg: beside a reader in another process the checkpoint after a VACUUM
+/// copies only the frames that reader's snapshot has, pages behind the new end
+/// among them. The connection took those for its own size, and every later
+/// write was refused with a snapshot conflict, also after the reader had gone.
+#[test]
+fn a_vacuum_beside_a_reader_leaves_its_connection_able_to_write() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    asupersync::test_utils::run_test(|| async {
+        for checkpointed in [false, true] {
+            let db = dir
+                .path()
+                .join(format!("reader_checkpointed_{checkpointed}.db"));
+            let db_str = db.to_str().expect("utf-8 path").to_owned();
+            let conn = Connection::open(&db_str).await.expect("open");
+            conn.query("PRAGMA journal_mode = WAL;").await.expect("WAL");
+            conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, payload TEXT);")
+                .await
+                .expect("create");
+            conn.execute(&fill(0, 60)).await.expect("fill");
+            if checkpointed {
+                conn.query("PRAGMA wal_checkpoint(PASSIVE);")
+                    .await
+                    .expect("checkpoint");
+            }
+            conn.execute("DELETE FROM t WHERE id > 3;")
+                .await
+                .expect("thin out");
+
+            let (mut peer, ready) = PeerHandle::spawn(PEER_TEST_READER, "reader", &db_str);
+            assert_eq!(ready, "3 6");
+            conn.execute("VACUUM;").await.expect("VACUUM");
+            for sql in [
+                "INSERT INTO t VALUES (1000, 'beside the reader');",
+                "CREATE TABLE c(k);",
+            ] {
+                conn.execute(sql).await.unwrap_or_else(|err| {
+                    panic!("checkpointed {checkpointed}, reader open: {sql}: {err}")
+                });
+            }
+            assert_eq!(
+                peer.command("REREAD_IN_TXN"),
+                "3 6",
+                "the reader's snapshot"
+            );
+            assert_eq!(peer.command("COMMIT_AND_READ"), "4 1006 3");
+            peer.finish();
+            for sql in [
+                "INSERT INTO t VALUES (1001, 'after the reader');",
+                "CREATE TABLE d(k);",
+            ] {
+                conn.execute(sql).await.unwrap_or_else(|err| {
+                    panic!("checkpointed {checkpointed}, reader gone: {sql}: {err}")
+                });
+            }
+            let expected =
+                [("t", 2), ("c", 3), ("d", 4)].map(|(name, root)| (name.to_owned(), root));
+            assert_eq!(our_layout(&conn).await, (expected.to_vec(), 4, 0));
+            conn.close().await.expect("close");
+            verify_with_stock(&db, 5, None);
+        }
+    });
+}
+
 #[test]
 fn vacuum_in_place_succeeds_beside_idle_fsqlite_peer_process() {
     if std::env::var(PEER_MODE_ENV).ok().as_deref() == Some("idle") {

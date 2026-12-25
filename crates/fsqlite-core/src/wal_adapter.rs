@@ -5027,6 +5027,34 @@ impl<F: VfsFile> WalBackend for WalBackendAdapter<F> {
         })
     }
 
+    fn committed_db_size_in_prefix<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+        frame_prefix: u32,
+    ) -> WalFuture<'a, Option<u32>> {
+        Box::pin(async move {
+            let generation = self.wal.generation_identity();
+            let Some(last_commit_frame) = self
+                .read_snapshot
+                .as_ref()
+                .filter(|snapshot| snapshot.generation == generation)
+                .and_then(|snapshot| snapshot.last_commit_frame)
+            else {
+                return Ok(None);
+            };
+            let prefix = usize::try_from(frame_prefix).unwrap_or(usize::MAX);
+            // Both ends a caller asks about, the snapshot's own and a reader's
+            // mark, are commits, so the first header read is the answer.
+            for frame_index in (0..prefix.min(last_commit_frame.saturating_add(1))).rev() {
+                let header = self.wal.read_frame_header(cx, frame_index).await?;
+                if header.is_commit() {
+                    return Ok(Some(header.db_size));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     fn validate_empty_wal_for_retirement<'a>(&'a mut self, cx: &'a Cx) -> WalFuture<'a, ()> {
         Box::pin(async move {
             if self.has_pending_publication() || self.native_read_binding.is_some() {
@@ -11143,6 +11171,15 @@ where
                 .committed_txn_count_after_frame(cx, frame_prefix)
                 .await
         })
+    }
+
+    fn committed_db_size_in_prefix<'a>(
+        &'a mut self,
+        cx: &'a Cx,
+        frame_prefix: u32,
+    ) -> WalFuture<'a, Option<u32>> {
+        // A question about the pinned snapshot, so the path is not looked at.
+        self.inner.committed_db_size_in_prefix(cx, frame_prefix)
     }
 
     fn checkpoint<'a>(
@@ -22738,6 +22775,8 @@ mod tests {
         assert_eq!(adapter.read_page(&cx, 1).expect("pinned p1"), Some(page1_v1));
         assert_eq!(adapter.read_page(&cx, 2).expect("pinned p2 absent"), None);
         assert_eq!(adapter.committed_txn_count_after_frame(&cx, 0).expect("pinned count"), 1);
+        // The size is the pinned snapshot's too, not that of commit 3.
+        assert_eq!(adapter.committed_db_size_in_prefix(&cx, u32::MAX).expect("pinned size"), Some(1));
 
         // Next begin_transaction drops the old read_snapshot before materializing:
         // Arc::strong_count drops to 1, so deferred updates merge IN PLACE with 0 clone!
@@ -22752,6 +22791,13 @@ mod tests {
         assert_eq!(adapter.read_page(&cx, 2).expect("p2 v1"), Some(page2_v1));
         assert_eq!(adapter.committed_txn_count_after_frame(&cx, 0).expect("count 3"), 3);
         assert_eq!(adapter.committed_txn_count_after_frame(&cx, 1).expect("count after 1"), 2);
+        for (frames, pages) in [(u32::MAX, Some(2)), (3, Some(2)), (2, Some(1)), (1, Some(1)), (0, None)] {
+            assert_eq!(
+                adapter.committed_db_size_in_prefix(&cx, frames).expect("size of a prefix"),
+                pages,
+                "the first {frames} frames"
+            );
+        }
 
         // External reader holding an Arc<WalPageIndex> clone across a commit +
         // next begin MUST trigger true CoW so the external reader keeps its old view.

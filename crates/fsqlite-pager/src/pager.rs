@@ -11966,7 +11966,9 @@ struct VisibleCommitProbe {
     db_change_counter: u64,
     wal_generation: Option<WalGenerationIdentity>,
     wal_visible_commit_count: u64,
-    native_db_size: Option<u32>,
+    /// The size the last visible WAL commit recorded. The main file may still
+    /// be longer (a `VACUUM` not checkpointed yet) or shorter.
+    wal_db_size: Option<u32>,
     disk_header_requests_wal: bool,
     /// When `committed_metadata_may_be_behind` already guarantees a full page-1
     /// read and the WAL has no visible frames, read page 1 once here and reuse
@@ -14034,7 +14036,7 @@ impl<F: VfsFile> PagerInner<F> {
             backfilled_wal_commit_count,
             wal_generation,
             logical_visible_commit_seq,
-            native_db_size,
+            wal_db_size,
         ) = if self.journal_mode == JournalMode::Wal {
             with_wal_backend(wal_backend, cx, |wal, cx| {
                 Box::pin(async move {
@@ -14091,15 +14093,23 @@ impl<F: VfsFile> PagerInner<F> {
                             }
                             (_, None) => None,
                         };
+                    // bd-vacpg: without a binding (a checkpoint's refresh) the
+                    // commit frame itself has the size. Taking the main file's
+                    // length instead made this pager grow the database behind
+                    // the pages a `VACUUM` had just given up.
+                    let wal_db_size = match &native_binding {
+                        Some(binding) => {
+                            let header = binding.header();
+                            (header.mx_frame != 0).then_some(header.n_page)
+                        }
+                        None => wal.committed_db_size_in_prefix(cx, u32::MAX).await?,
+                    };
                     Ok((
                         physical_commit_count,
                         backfilled_commit_count,
                         snapshot.map(|s| s.generation),
                         logical_visible_commit_seq,
-                        native_binding.and_then(|binding| {
-                            let header = binding.header();
-                            (header.mx_frame != 0).then_some(header.n_page)
-                        }),
+                        wal_db_size,
                     ))
                 })
             })
@@ -14267,7 +14277,7 @@ impl<F: VfsFile> PagerInner<F> {
             || effective_db_change_counter != previous_db_change_counter
             || wal_generation != previous_wal_generation
             || wal_visible_commit_count != previous_wal_visible_commit_count
-            || native_db_size.is_some_and(|size| size != self.db_size);
+            || wal_db_size.is_some_and(|size| size != self.db_size);
         Ok(VisibleCommitProbe {
             visible_commit_seq,
             file_size,
@@ -14276,7 +14286,7 @@ impl<F: VfsFile> PagerInner<F> {
             db_change_counter: effective_db_change_counter,
             wal_generation,
             wal_visible_commit_count,
-            native_db_size,
+            wal_db_size,
             disk_header_requests_wal,
             preloaded_page1,
         })
@@ -14556,7 +14566,7 @@ impl<F: VfsFile> PagerInner<F> {
             let file_derived = header
                 .page_count_from_file_size(file_size)
                 .unwrap_or(header.page_count);
-            let db_size = probe.native_db_size
+            let db_size = probe.wal_db_size
                 .unwrap_or_else(|| header.page_count.max(file_derived).max(1));
             // Skip freelist scan for read-only pagers -- the freelist is only
             // needed for page allocation during writes.
@@ -14616,7 +14626,7 @@ impl<F: VfsFile> PagerInner<F> {
 
         // Cross-process monotonicity (#70): never shrink self.db_size from a
         // stale page-1 header we just happened to read from WAL. Authoritative
-        // shrinks come from same-process image replacement, native WAL commit
+        // shrinks come from same-process image replacement, WAL commit
         // frames carrying `db_size`, a main-file truncation observed with an
         // empty WAL (e.g., cross-process VACUUM followed by TRUNCATE
         // checkpoint), or auto_vacuum pointer-map shrinks.
@@ -14626,7 +14636,7 @@ impl<F: VfsFile> PagerInner<F> {
         self.db_size = if image_replaced
             || mode == CommittedStateRefreshMode::PostRecovery
             || self.journal_mode != JournalMode::Wal
-            || probe.native_db_size.is_some()
+            || probe.wal_db_size.is_some()
             || file_truncated_with_empty_wal
             || self.pointer_map.uses_pointer_map()
         {
@@ -46804,6 +46814,13 @@ where
     /// horizon copied to the main database instead of leaping ahead to
     /// unbackfilled commits. `None` uses `inner.commit_seq` (complete backfill).
     target_change_counter: Option<u32>,
+    /// bd-vacpg: the size of the database after the last commit this pass
+    /// copies, for the page-1 header. It also says that the pager already has
+    /// its own size from the WAL, so a copied page does not raise it: the
+    /// pages of older commits can lie behind the end a later `VACUUM` left.
+    /// `None` when the WAL backend cannot tell; the highest page copied then
+    /// stands in for it.
+    backfilled_db_size: Option<u32>,
 }
 
 impl<V: Vfs> traits::sealed::Sealed for SimplePagerCheckpointWriter<V> where V::File: Send + Sync {}
@@ -46815,6 +46832,22 @@ where
 {
     pub(crate) fn set_target_change_counter(&mut self, counter: u32) {
         self.target_change_counter = Some(counter);
+    }
+
+    pub(crate) fn set_backfilled_db_size(&mut self, pages: u32) {
+        self.backfilled_db_size = Some(pages);
+    }
+
+    /// Account for a write up to page `last` (see `backfilled_db_size`).
+    fn note_page_copied(&self, last: u32) -> Result<()> {
+        if self.backfilled_db_size.is_none() {
+            let mut inner = self
+                .inner
+                .lock()
+                .map_err(|_| FrankenError::internal("SimplePagerCheckpointWriter lock poisoned"))?;
+            inner.db_size = inner.db_size.max(last);
+        }
+        Ok(())
     }
 
     /// Patch page 1 header fields that must remain globally consistent.
@@ -46835,7 +46868,7 @@ where
             }
             (
                 Arc::clone(&inner.db_file),
-                inner.db_size,
+                self.backfilled_db_size.unwrap_or(inner.db_size),
                 inner.page_size.as_usize(),
                 self.target_change_counter
                     .unwrap_or_else(|| inner.commit_seq.get() as u32),
@@ -46968,12 +47001,7 @@ where
                 }
             }
 
-            {
-                let mut inner = self.inner.lock().map_err(|_| {
-                    FrankenError::internal("SimplePagerCheckpointWriter lock poisoned")
-                })?;
-                inner.db_size = inner.db_size.max(page_no.get());
-            }
+            self.note_page_copied(page_no.get())?;
             if page_no == PageNumber::ONE && data.len() >= DATABASE_HEADER_SIZE && self.dirty {
                 self.patch_page1_header(cx).await?;
             }
@@ -47059,12 +47087,7 @@ where
                 let offset = u64::from(page.get() - 1) * page_size as u64;
                 db_file.write(cx, rest, offset).await?;
             }
-            {
-                let mut inner = self.inner.lock().map_err(|_| {
-                    FrankenError::internal("SimplePagerCheckpointWriter lock poisoned")
-                })?;
-                inner.db_size = inner.db_size.max(last);
-            }
+            self.note_page_copied(last)?;
             for evicted in page.get()..=last {
                 if let Some(evicted) = PageNumber::new(evicted) {
                     self.cache.evict(evicted);
@@ -47087,25 +47110,28 @@ where
                 )
             };
             let target_size = u64::from(n_pages) * page_size as u64;
-            {
+            let old_file_pages = {
                 let mut db_file = shared_db_file_write(&db_file, cx).await?;
+                let file_size = db_file.file_size(cx)?;
                 // GH #294: skip the physical truncation when the file already
                 // has the target length so a no-op checkpoint pass never
                 // updates the main file's timestamps.
-                if db_file.file_size(cx)? != target_size {
+                if file_size != target_size {
                     db_file.truncate(cx, target_size)?;
                     self.dirty = true;
                 }
-            }
+                u32::try_from(file_size / page_size as u64).unwrap_or(u32::MAX)
+            };
             let mut inner = self
                 .inner
                 .lock()
                 .map_err(|_| FrankenError::internal("SimplePagerCheckpointWriter lock poisoned"))?;
             inner.db_size = n_pages;
 
-            // Invalidate cached pages beyond the new size.
+            // Invalidate cached pages beyond the new size, up to the end the
+            // file had: the pager may have adopted the smaller size already.
             // ShardedPageCache is internally synchronized, so no lock needed.
-            for pgno in (n_pages.saturating_add(1))..=old_db_size {
+            for pgno in (n_pages.saturating_add(1))..=old_db_size.max(old_file_pages) {
                 if let Some(page_no) = PageNumber::new(pgno) {
                     self.cache.evict(page_no);
                 }
@@ -47291,6 +47317,7 @@ where
             dirty: false,
             page1_header_patch: None,
             target_change_counter: None,
+            backfilled_db_size: None,
         }
     }
 
@@ -48260,6 +48287,12 @@ where
             writer.set_target_change_counter(
                 u32::try_from(target_seq & u64::from(u32::MAX)).expect("masked to u32"),
             );
+        }
+        if let Some(pages) = wal
+            .committed_db_size_in_prefix(cx, oldest_reader_frame.unwrap_or(total_frames))
+            .await?
+        {
+            writer.set_backfilled_db_size(pages);
         }
         // Run the checkpoint from the beginning, clamped to the peer reader
         // horizon.
@@ -62821,6 +62854,49 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(pager.inner.lock().unwrap().db_size, 50);
+        });
+    }
+
+    /// bd-vacpg: when the WAL told the size its frames end with, a page of an
+    /// older commit behind that end does not become the pager's size. The
+    /// page-1 header gets the size of the copied frames, and the truncation
+    /// drops the cached pages up to the end the file had.
+    #[test]
+    fn test_checkpoint_writer_with_the_wal_size_leaves_the_pager_size_alone() {
+        asupersync::test_utils::run_test(|| async {
+            use crate::traits::CheckpointPageWriter as _;
+            let cx = Cx::new();
+            let pager = SimplePager::open(
+                CheckpointFaultVfs::new(),
+                Path::new("/ckpt-wal-size.db"),
+                PageSize::DEFAULT,
+            )
+            .await
+            .unwrap();
+            let page_size = PageSize::DEFAULT.as_usize();
+            let page = |n: u32| PageNumber::new(n).unwrap();
+            let fill = |n: u32| vec![u8::try_from(n).unwrap(); page_size];
+            pager.inner.lock().unwrap().db_size = 2;
+
+            let mut writer = pager.checkpoint_writer();
+            writer.set_backfilled_db_size(3);
+            let mut page1 = vec![0_u8; page_size];
+            page1[..16].copy_from_slice(b"SQLite format 3\0");
+            writer.write_page(&cx, PageNumber::ONE, &page1).await.unwrap();
+            writer.write_page(&cx, page(2), &fill(2)).await.unwrap();
+            let run: Vec<u8> = (3..=6).flat_map(fill).collect();
+            writer.write_pages(&cx, page(3), page_size, &run).await.unwrap();
+            assert_eq!(pager.inner.lock().unwrap().db_size, 2, "the pager's own size");
+            assert_eq!(
+                writer.checkpoint_page1_header_patch().unwrap()[4..8],
+                3_u32.to_be_bytes(),
+                "the header's page count"
+            );
+
+            pager.cache.insert_buffer(page(6), pager.pool.acquire().unwrap());
+            writer.truncate(&cx, 2).await.unwrap();
+            assert_eq!(pager.inner.lock().unwrap().db_size, 2);
+            assert!(!pager.cache.contains(page(6)), "page 6 left the file");
         });
     }
 

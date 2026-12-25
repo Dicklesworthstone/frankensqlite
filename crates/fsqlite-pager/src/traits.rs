@@ -1347,6 +1347,21 @@ pub trait WalBackend: Send + Sync {
         Box::pin(async { Ok(0) })
     }
 
+    /// The database size in pages that the last commit within the first
+    /// `frame_prefix` frames of the pinned read snapshot recorded (bd-vacpg).
+    ///
+    /// This is the size of the image those frames describe. The main file says
+    /// nothing about it: until a shrinking `VACUUM` is checkpointed, it still
+    /// has the pages behind the new end. `None` when the prefix holds no
+    /// commit, and for a backend that pins no snapshot or cannot tell.
+    fn committed_db_size_in_prefix<'a>(
+        &'a mut self,
+        _cx: &'a Cx,
+        _frame_prefix: u32,
+    ) -> WalFuture<'a, Option<u32>> {
+        Box::pin(async { Ok(None) })
+    }
+
     /// Refresh and verify that this backend can retire an empty WAL.
     ///
     /// Called under whole-image maintenance before the database header is
