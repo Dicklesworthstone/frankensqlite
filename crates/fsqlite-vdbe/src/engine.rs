@@ -30,13 +30,97 @@ use fsqlite_btree::swiss_index::SwissIndex;
 use fsqlite_types::lean_future;
 use fsqlite_types::{PageSize, TxnId};
 
+/// Slots indexed by number, in two dense runs: the numbers below
+/// [`FIRST_AUX_CURSOR`], and the helper cursors from there on.
+///
+/// In one run the first helper cursor of a connection made the 16,384 slots
+/// before it as well, and every pass over the cursors went through all of them
+/// from then on (bd-w4pr1.38.45).
+#[derive(Debug)]
+struct SlotRuns<S> {
+    low: Vec<S>,
+    aux: Vec<S>,
+}
+
+impl<S> SlotRuns<S> {
+    const FIRST_AUX: usize = FIRST_AUX_CURSOR as usize;
+
+    const fn new() -> Self {
+        Self {
+            low: Vec::new(),
+            aux: Vec::new(),
+        }
+    }
+
+    /// The slot of `id`, if it was made. A negative `id` has none: as an
+    /// unsigned number it lies past the end of either run.
+    #[inline(always)]
+    fn get(&self, id: i32) -> Option<&S> {
+        let number = id as u32 as usize;
+        if number < Self::FIRST_AUX {
+            self.low.get(number)
+        } else {
+            self.aux.get(number - Self::FIRST_AUX)
+        }
+    }
+
+    /// As [`Self::get`], for a change.
+    #[inline(always)]
+    fn get_mut(&mut self, id: i32) -> Option<&mut S> {
+        let number = id as u32 as usize;
+        if number < Self::FIRST_AUX {
+            self.low.get_mut(number)
+        } else {
+            self.aux.get_mut(number - Self::FIRST_AUX)
+        }
+    }
+
+    /// The slot of `id`, made with `empty` if need be, along with those before
+    /// it in its run. `None` for a negative `id`, which has no slot.
+    #[inline]
+    fn get_or_make(&mut self, id: i32, empty: impl FnMut() -> S) -> Option<&mut S> {
+        let number = usize::try_from(id).ok()?;
+        let (run, place) = if number < Self::FIRST_AUX {
+            (&mut self.low, number)
+        } else {
+            (&mut self.aux, number - Self::FIRST_AUX)
+        };
+        if place >= run.len() {
+            run.resize_with(place + 1, empty);
+        }
+        run.get_mut(place)
+    }
+
+    #[inline]
+    fn iter(&self) -> impl Iterator<Item = &S> {
+        self.low.iter().chain(&self.aux)
+    }
+
+    #[inline]
+    fn iter_mut(&mut self) -> impl Iterator<Item = &mut S> {
+        self.low.iter_mut().chain(&mut self.aux)
+    }
+
+    /// Every slot with its number.
+    fn numbered(&self) -> impl Iterator<Item = (i32, &S)> {
+        let low = (0..).zip(&self.low);
+        low.chain((FIRST_AUX_CURSOR..).zip(&self.aux))
+    }
+
+    /// As [`Self::numbered`], for a change.
+    fn numbered_mut(&mut self) -> impl Iterator<Item = (i32, &mut S)> {
+        let low = (0..).zip(&mut self.low);
+        low.chain((FIRST_AUX_CURSOR..).zip(&mut self.aux))
+    }
+}
+
 /// bd-perf (V1.6): Flat array replacing HashMap for cursor storage.
 /// Cursor IDs are small non-negative integers (0-15 typical). Direct array
 /// indexing is ~10-20x faster than HashMap probing for every cursor access.
 /// API matches SwissIndex<i32, V> so call sites need minimal changes.
 #[derive(Debug)]
 struct CursorSlots<V> {
-    slots: Vec<Option<V>>,
+    slots: SlotRuns<Option<V>>,
 }
 
 impl<V> Default for CursorSlots<V> {
@@ -48,82 +132,50 @@ impl<V> Default for CursorSlots<V> {
 #[allow(clippy::trivially_copy_pass_by_ref)]
 impl<V> CursorSlots<V> {
     #[inline]
-    fn new() -> Self {
-        Self { slots: Vec::new() }
-    }
-
-    #[inline]
-    fn ensure_slot(&mut self, id: i32) {
-        // SAFETY FIX: Guard against negative IDs which would wrap to usize::MAX
-        if id < 0 {
-            return;
-        }
-        let idx = id as usize;
-        if idx >= self.slots.len() {
-            self.slots.resize_with(idx + 1, || None);
+    const fn new() -> Self {
+        Self {
+            slots: SlotRuns::new(),
         }
     }
 
     #[inline]
     pub fn get(&self, id: &i32) -> Option<&V> {
-        if *id < 0 {
-            return None;
-        }
-        self.slots.get(*id as usize).and_then(Option::as_ref)
+        self.slots.get(*id).and_then(Option::as_ref)
     }
 
     #[inline]
     pub fn get_mut(&mut self, id: &i32) -> Option<&mut V> {
-        if *id < 0 {
-            return None;
-        }
-        self.slots.get_mut(*id as usize).and_then(Option::as_mut)
+        self.slots.get_mut(*id).and_then(Option::as_mut)
     }
 
+    /// Put `value` at `id` and hand back what it replaces. Nothing is kept
+    /// for a negative `id`, which has no slot.
     #[inline]
     pub fn insert(&mut self, id: i32, value: V) -> Option<V> {
-        if id < 0 {
-            return None;
-        }
-        self.ensure_slot(id);
-        self.slots[id as usize].replace(value)
+        self.slots.get_or_make(id, || None)?.replace(value)
     }
 
     /// The value at `id`, made by `default` when the slot is empty. `None`
     /// for a negative `id`, which has no slot.
     #[inline]
     pub fn get_or_insert_with(&mut self, id: i32, default: impl FnOnce() -> V) -> Option<&mut V> {
-        if id < 0 {
-            return None;
-        }
-        self.ensure_slot(id);
-        Some(self.slots[id as usize].get_or_insert_with(default))
+        let slot = self.slots.get_or_make(id, || None)?;
+        Some(slot.get_or_insert_with(default))
     }
 
     #[inline]
     pub fn remove(&mut self, id: &i32) -> Option<V> {
-        if *id < 0 {
-            return None;
-        }
-        let idx = *id as usize;
-        if idx < self.slots.len() {
-            self.slots[idx].take()
-        } else {
-            None
-        }
+        self.slots.get_mut(*id)?.take()
     }
 
     #[inline]
     pub fn contains_key(&self, id: &i32) -> bool {
-        if *id < 0 {
-            return false;
-        }
-        self.slots.get(*id as usize).is_some_and(Option::is_some)
+        self.slots.get(*id).is_some_and(Option::is_some)
     }
 
     #[inline]
     pub fn clear(&mut self) {
-        for slot in &mut self.slots {
+        for slot in self.slots.iter_mut() {
             *slot = None;
         }
     }
@@ -144,7 +196,7 @@ impl<V> CursorSlots<V> {
 /// per-statement `malloc`/`free`.
 #[derive(Debug)]
 struct BoxedCursorSlots<V> {
-    slots: Vec<Box<Option<V>>>,
+    slots: SlotRuns<Box<Option<V>>>,
 }
 
 impl<V> Default for BoxedCursorSlots<V> {
@@ -156,96 +208,56 @@ impl<V> Default for BoxedCursorSlots<V> {
 #[allow(clippy::trivially_copy_pass_by_ref)]
 impl<V> BoxedCursorSlots<V> {
     #[inline]
-    fn new() -> Self {
-        Self { slots: Vec::new() }
-    }
-
-    #[inline]
-    fn ensure_slot(&mut self, id: i32) {
-        if id < 0 {
-            return;
-        }
-        let idx = id as usize;
-        if idx >= self.slots.len() {
-            self.slots.resize_with(idx + 1, || Box::new(None));
+    const fn new() -> Self {
+        Self {
+            slots: SlotRuns::new(),
         }
     }
 
     #[inline]
     pub fn get(&self, id: &i32) -> Option<&V> {
-        if *id < 0 {
-            return None;
-        }
-        self.slots
-            .get(*id as usize)
-            .and_then(|slot| (**slot).as_ref())
+        self.slots.get(*id).and_then(|slot| (**slot).as_ref())
     }
 
     #[inline]
     pub fn get_mut(&mut self, id: &i32) -> Option<&mut V> {
-        if *id < 0 {
-            return None;
-        }
-        self.slots
-            .get_mut(*id as usize)
-            .and_then(|slot| (**slot).as_mut())
+        self.slots.get_mut(*id).and_then(|slot| (**slot).as_mut())
     }
 
     #[inline]
     pub fn set(&mut self, id: i32, value: V) {
-        if id < 0 {
-            return;
+        if let Some(slot) = self.slots.get_or_make(id, || Box::new(None)) {
+            **slot = Some(value);
         }
-        self.ensure_slot(id);
-        *self.slots[id as usize] = Some(value);
     }
 
     #[inline]
     pub fn remove(&mut self, id: &i32) -> Option<V> {
-        if *id < 0 {
-            return None;
-        }
-        let idx = *id as usize;
-        if idx < self.slots.len() {
-            self.slots[idx].take()
-        } else {
-            None
-        }
+        self.slots.get_mut(*id)?.take()
     }
 
     #[inline]
     pub fn clear_slot(&mut self, id: &i32) {
-        if *id < 0 {
-            return;
-        }
-        let idx = *id as usize;
-        if idx < self.slots.len() {
-            *self.slots[idx] = None;
+        if let Some(slot) = self.slots.get_mut(*id) {
+            **slot = None;
         }
     }
 
     #[inline]
     pub fn swap_box(&mut self, id: i32, boxed: &mut Box<Option<V>>) {
-        if id < 0 {
-            return;
+        if let Some(slot) = self.slots.get_or_make(id, || Box::new(None)) {
+            std::mem::swap(slot, boxed);
         }
-        self.ensure_slot(id);
-        std::mem::swap(&mut self.slots[id as usize], boxed);
     }
 
     #[inline]
     pub fn contains_key(&self, id: &i32) -> bool {
-        if *id < 0 {
-            return false;
-        }
-        self.slots
-            .get(*id as usize)
-            .is_some_and(|slot| slot.is_some())
+        self.slots.get(*id).is_some_and(|slot| slot.is_some())
     }
 
     #[inline]
     pub fn clear(&mut self) {
-        for slot in &mut self.slots {
+        for slot in self.slots.iter_mut() {
             **slot = None;
         }
     }
@@ -263,29 +275,22 @@ impl<V> BoxedCursorSlots<V> {
         self.slots.iter_mut().filter_map(|slot| (**slot).as_mut())
     }
 
-    #[allow(clippy::cast_possible_wrap)]
     pub fn iter(&self) -> impl Iterator<Item = (i32, &V)> {
         self.slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, slot)| (**slot).as_ref().map(|v| (i as i32, v)))
+            .numbered()
+            .filter_map(|(id, slot)| (**slot).as_ref().map(|v| (id, v)))
     }
 
-    #[allow(clippy::cast_possible_wrap)]
     pub fn iter_mut(&mut self) -> impl Iterator<Item = (i32, &mut V)> {
         self.slots
-            .iter_mut()
-            .enumerate()
-            .filter_map(|(i, slot)| (**slot).as_mut().map(|v| (i as i32, v)))
+            .numbered_mut()
+            .filter_map(|(id, slot)| (**slot).as_mut().map(|v| (id, v)))
     }
 
     #[cfg(test)]
     fn slot_box_ptr(&self, id: i32) -> Option<*const Option<V>> {
-        if id < 0 {
-            return None;
-        }
         self.slots
-            .get(id as usize)
+            .get(id)
             .map(|slot| std::ptr::from_ref(slot.as_ref()))
     }
 }
@@ -372,8 +377,8 @@ use crate::temp_store::{
     TempFileBackend, TempStoreMode, TempStoreRuntime, TempStoreStats, TrackedTempFile,
 };
 use crate::{
-    SchemaEvaluationContext, TableIndexMetaMap, VdbeProgram, enter_vdbe_decode_profile_stage,
-    enter_vdbe_execute_profile_stage,
+    FIRST_AUX_CURSOR, SchemaEvaluationContext, TableIndexMetaMap, VdbeProgram,
+    enter_vdbe_decode_profile_stage, enter_vdbe_execute_profile_stage,
     jit::{
         CompiledProgram, CompiledRecordBuilder, ConstantResultRowTemplate, FullScanSelectTemplate,
         InsertValueSource, RowidLookupSelectTemplate, SimpleInsertTemplate, try_compile_program,
@@ -50630,6 +50635,108 @@ mod tests {
             "non-retained reset + reopen must reuse slot 0's Box in place"
         );
         assert!(!engine.has_spare_storage_cursors());
+    }
+
+    /// bd-w4pr1.38.45: a helper cursor takes a slot of its own, not one for
+    /// each of the 16,384 numbers before it as well, whichever kind it is.
+    #[test]
+    fn test_helper_cursors_make_no_slots_for_the_numbers_before_them() {
+        let mut db = MemDatabase::new();
+        let root = db.create_table(1);
+        for rowid in 1..=3 {
+            db.get_table_mut(root)
+                .expect("table should exist")
+                .insert(rowid, vec![SqliteValue::Integer(rowid * 10)]);
+        }
+
+        // Cursor 1 and the first helper read the table side by side; the
+        // helpers after it are a sorter and a pseudo cursor.
+        let mut b = ProgramBuilder::new();
+        let helper = b.alloc_aux_cursor_range(3);
+        assert_eq!(helper, FIRST_AUX_CURSOR);
+        let r_record = b.alloc_reg();
+        let r_out = b.alloc_regs(2);
+        let end = b.emit_label();
+        let done = b.emit_label();
+        let next = b.emit_label();
+        b.emit_jump_to_label(Opcode::Init, 0, 0, end, P4::None, 0);
+        b.emit_op(Opcode::OpenRead, 1, root, 0, P4::Int(1), 0);
+        b.emit_op(Opcode::OpenRead, helper, root, 0, P4::Int(1), 0);
+        b.emit_op(Opcode::SorterOpen, helper + 1, 1, 0, P4::None, 0);
+        b.emit_op(Opcode::OpenPseudo, helper + 2, r_record, 1, P4::None, 0);
+        b.emit_jump_to_label(Opcode::Last, 1, 0, done, P4::None, 0);
+        b.emit_jump_to_label(Opcode::Rewind, helper, 0, done, P4::None, 0);
+        b.resolve_label(next);
+        b.emit_op(Opcode::Rowid, 1, r_out, 0, P4::None, 0);
+        b.emit_op(Opcode::Rowid, helper, r_out + 1, 0, P4::None, 0);
+        b.emit_op(Opcode::ResultRow, r_out, 2, 0, P4::None, 0);
+        b.emit_jump_to_label(Opcode::Next, helper, 0, next, P4::None, 0);
+        b.resolve_label(done);
+        b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        b.resolve_label(end);
+        let program = b.finish().expect("program should build");
+
+        let mut engine = VdbeEngine::new(program.register_count());
+        engine.set_database(db);
+        engine.set_reject_mem_fallback(false);
+        assert_eq!(
+            run_async(engine.execute(&program)).expect("program runs"),
+            ExecOutcome::Done
+        );
+        let rows: Vec<Vec<i64>> = engine
+            .take_results()
+            .into_iter()
+            .map(|row| row.into_vec().iter().map(SqliteValue::to_integer).collect())
+            .collect();
+        assert_eq!(rows, [[3, 1], [3, 2], [3, 3]]);
+
+        let read: Vec<i32> = engine
+            .storage_cursors
+            .slots
+            .numbered()
+            .map(|(id, _)| id)
+            .collect();
+        assert_eq!(read, [0, 1, helper]);
+        let sorters: Vec<i32> = engine.sorters.slots.numbered().map(|(id, _)| id).collect();
+        assert_eq!(sorters, [helper, helper + 1]);
+        let pseudo: Vec<i32> = engine.cursors.slots.numbered().map(|(id, _)| id).collect();
+        assert_eq!(pseudo, [helper, helper + 1, helper + 2]);
+    }
+
+    #[test]
+    fn test_slot_runs_find_iterate_and_refuse_by_number() {
+        let mut slots: SlotRuns<i32> = SlotRuns::new();
+        let ids = [FIRST_AUX_CURSOR + 1, 1, FIRST_AUX_CURSOR - 1];
+        for id in ids {
+            assert!(slots.get(id).is_none(), "{id}");
+            *slots.get_or_make(id, || 0).expect("a slot") = id;
+        }
+        for id in ids {
+            assert_eq!(slots.get(id), Some(&id));
+            assert_eq!(slots.get_mut(id).copied(), Some(id));
+        }
+        // Making a slot makes those before it in the same run, and only them.
+        assert_eq!(slots.get(0), Some(&0));
+        assert_eq!(slots.get(FIRST_AUX_CURSOR), Some(&0));
+        for id in [-1, i32::MIN, FIRST_AUX_CURSOR + 2, i32::MAX] {
+            assert!(slots.get(id).is_none(), "{id}");
+            assert!(slots.get_mut(id).is_none(), "{id}");
+        }
+        assert!(slots.get_or_make(-1, || 0).is_none());
+
+        let filled = |(id, slot): (i32, &i32)| (*slot != 0).then_some((id, *slot));
+        let mut sorted = ids;
+        sorted.sort_unstable();
+        assert_eq!(
+            slots.numbered().filter_map(filled).collect::<Vec<_>>(),
+            sorted.map(|id| (id, id))
+        );
+        assert_eq!(slots.numbered().count(), slots.iter().count());
+        for (id, slot) in slots.numbered_mut() {
+            *slot = -id;
+        }
+        assert!(slots.numbered().all(|(id, slot)| *slot == -id));
+        assert_eq!(slots.iter_mut().count(), 16_386);
     }
 
     #[test]

@@ -647,6 +647,11 @@ struct GeneratedColumnEmission {
     error: Option<String>,
 }
 
+/// The first number [`ProgramBuilder`] gives a helper cursor: above every
+/// number an emitter picks itself for its tables, indexes and sorters. The
+/// engine keeps the slots from here on apart from those before.
+const FIRST_AUX_CURSOR: i32 = 16_384;
+
 /// A VDBE bytecode program under construction.
 ///
 /// Provides methods to emit instructions, create/resolve labels for forward
@@ -733,7 +738,7 @@ impl ProgramBuilder {
             labels: Vec::new(),
             regs: RegisterAllocator::new(),
             next_anon_placeholder: 1,
-            next_aux_cursor: 16_384,
+            next_aux_cursor: FIRST_AUX_CURSOR,
             table_index_meta: HashMap::new(),
             schema_evaluation_context: None,
             generated_column_emission: None,
