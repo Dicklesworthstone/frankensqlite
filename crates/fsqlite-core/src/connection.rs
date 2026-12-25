@@ -11970,6 +11970,16 @@ enum PreparedDmlDispatch {
     Precompiled(Arc<PreparedPrecompiledDml>),
 }
 
+impl PreparedDmlDispatch {
+    /// Keep `statement` for the dispatcher. Its placeholders are numbered here
+    /// because the execution enters below the point where the dispatcher does
+    /// that: a virtual table's VALUES rows were refused with an unnumbered one
+    /// (bd-capiw), and folding a subquery renumbered a later `?` (bd-l6 2qtn7).
+    fn deferred(statement: &Statement) -> Result<Self> {
+        number_statement_placeholders(statement).map(|numbered| Self::Deferred(Arc::new(numbered)))
+    }
+}
+
 #[derive(Clone)]
 struct PreparedStatementTemplate {
     canonical_sql: Arc<str>,
@@ -37231,9 +37241,15 @@ impl Connection {
     /// Whether this connection currently owns any open TEMP schema objects
     /// (TEMP tables, TEMP views, TEMP triggers, or materialized TEMP roots).
     fn has_open_temp_objects(&self) -> bool {
+        self.temp_database_is_open() || !self.materialized_temp_root_pages.borrow().is_empty()
+    }
+
+    /// Whether a statement has used the TEMP database, which stock opens then
+    /// and keeps open: `PRAGMA database_list` lists it and DETACH names it as
+    /// one that cannot be detached.
+    fn temp_database_is_open(&self) -> bool {
         self.temp_db_initialized.get()
             || !self.temp_table_names.borrow().is_empty()
-            || !self.materialized_temp_root_pages.borrow().is_empty()
             || self.views.borrow().iter().any(|view| view.temporary)
             || self.triggers.borrow().iter().any(|trigger| trigger.temporary)
     }
@@ -37286,9 +37302,9 @@ impl Connection {
             .borrow_mut()
             .retain(|trigger| !trigger.temporary);
         self.next_temp_root_page.set(TEMP_MEMDB_ROOT_START);
-        self.temp_db_initialized.set(false);
         self.rebuild_schema_indices();
         self.note_temp_schema_change();
+        self.temp_db_initialized.set(false);
     }
 
     /// Execute `PRAGMA temp_store [= DEFAULT|FILE|MEMORY|0|1|2]` with canonical
@@ -42349,15 +42365,56 @@ impl Connection {
                 from_parse_cache.then(|| self.enter_top_level_statement(statement_arc));
             return outcome_future.await;
         }
+        self.execute_statement_with_source(statement, source, None)
+            .await
+    }
+
+    /// [`Self::execute_top_level_statement`]'s handling of `source`, with bound
+    /// parameters and without its shortcuts for transaction control.
+    async fn execute_statement_with_source(
+        &self,
+        statement: &Statement,
+        source: Option<&str>,
+        params: Option<&[SqliteValue]>,
+    ) -> Result<Vec<Row>> {
+        if !statement_keeps_verbatim_source(statement) {
+            return self
+                .execute_statement_after_background_status(statement, params)
+                .await;
+        }
         let is_alter = matches!(statement, Statement::AlterTable(_));
         *self.pending_ddl_source.borrow_mut() = source.filter(|_| !is_alter).map(str::to_owned);
         *self.pending_alter_source.borrow_mut() = source.filter(|_| is_alter).map(str::to_owned);
         let result = self
-            .execute_statement_after_background_status(statement, None)
+            .execute_statement_after_background_status(statement, params)
             .await;
         self.pending_ddl_source.borrow_mut().take();
         self.pending_alter_source.borrow_mut().take();
         result
+    }
+
+    /// Execute the `statements` parsed from `sql`; the last one's rows are the
+    /// result.
+    async fn query_parsed_statements(
+        &self,
+        sql: &str,
+        statements: smallvec::SmallVec<[Arc<Statement>; 1]>,
+        params: Option<&[SqliteValue]>,
+    ) -> Result<Vec<Row>> {
+        let _source_sql = self.enter_source_sql_for_batch_if_needed(sql, &statements);
+        let mut rows = Vec::new();
+        for (statement, source) in statements_with_verbatim_sources(sql, statements) {
+            rows = self
+                .execute_statement_with_source(&statement, source, params)
+                .await?;
+            if self.pragma_state.borrow().count_changes
+                && statement_emits_count_changes_row(&statement)
+            {
+                rows = vec![self.count_changes_row(self.last_changes.get())];
+            }
+            self.note_connection_statement_execution_count(1);
+        }
+        Ok(rows)
     }
 
     /// Run a literal statement through its parameterized form (bd-5310l).
@@ -44941,20 +44998,8 @@ impl Connection {
                 .await;
         }
 
-        let _source_sql = self.enter_source_sql_for_batch_if_needed(sql, &statements);
-        let mut rows = Vec::new();
-        for statement in statements {
-            rows = self
-                .execute_statement_after_background_status(statement.as_ref(), Some(params))
-                .await?;
-            if self.pragma_state.borrow().count_changes
-                && statement_emits_count_changes_row(statement.as_ref())
-            {
-                rows = vec![self.count_changes_row(self.last_changes.get())];
-            }
-            self.note_connection_statement_execution_count(1);
-        }
-        Ok(rows)
+        self.query_parsed_statements(sql, statements, Some(params))
+            .await
     }
 
     /// Prepare and execute SQL as a query with bound SQL parameters, invoking
@@ -45026,19 +45071,9 @@ impl Connection {
                 )
                 .await;
         }
-        let _source_sql = self.enter_source_sql_for_batch_if_needed(sql, &statements);
-        let mut rows = Vec::new();
-        for statement in statements {
-            rows = self
-                .execute_statement_after_background_status(statement.as_ref(), Some(params))
-                .await?;
-            if self.pragma_state.borrow().count_changes
-                && statement_emits_count_changes_row(statement.as_ref())
-            {
-                rows = vec![self.count_changes_row(self.last_changes.get())];
-            }
-            self.note_connection_statement_execution_count(1);
-        }
+        let rows = self
+            .query_parsed_statements(sql, statements, Some(params))
+            .await?;
         rows.iter().try_for_each(f)
     }
 
@@ -45099,19 +45134,7 @@ impl Connection {
                 .await;
         }
 
-        let _source_sql = self.enter_source_sql_for_batch_if_needed(sql, &statements);
-        let mut rows = Vec::new();
-        for statement in statements {
-            rows = self
-                .execute_statement_after_background_status(statement.as_ref(), None)
-                .await?;
-            if self.pragma_state.borrow().count_changes
-                && statement_emits_count_changes_row(statement.as_ref())
-            {
-                rows = vec![self.count_changes_row(self.last_changes.get())];
-            }
-            self.note_connection_statement_execution_count(1);
-        }
+        let rows = self.query_parsed_statements(sql, statements, None).await?;
         exactly_one_row_or_error(rows)
     }
 
@@ -45178,19 +45201,9 @@ impl Connection {
                 })
                 .await;
         }
-        let _source_sql = self.enter_source_sql_for_batch_if_needed(sql, &statements);
-        let mut rows = Vec::new();
-        for statement in statements {
-            rows = self
-                .execute_statement_after_background_status(statement.as_ref(), Some(params))
-                .await?;
-            if self.pragma_state.borrow().count_changes
-                && statement_emits_count_changes_row(statement.as_ref())
-            {
-                rows = vec![self.count_changes_row(self.last_changes.get())];
-            }
-            self.note_connection_statement_execution_count(1);
-        }
+        let rows = self
+            .query_parsed_statements(sql, statements, Some(params))
+            .await?;
         exactly_one_row_or_error(rows)
     }
 
@@ -45912,13 +45925,13 @@ impl Connection {
         }
         let _source_sql = self.enter_source_sql_for_batch_if_needed(sql, &statements);
         let mut last_count = 0;
-        for statement in statements {
+        for (statement, source) in statements_with_verbatim_sources(sql, statements) {
             let is_dml = matches!(
                 statement.as_ref(),
                 Statement::Insert(_) | Statement::Update(_) | Statement::Delete(_)
             );
             let rows = self
-                .execute_statement_after_background_status(statement.as_ref(), Some(params))
+                .execute_statement_with_source(&statement, source, Some(params))
                 .await?;
             self.note_connection_statement_execution_count(1);
             last_count = if is_dml {
@@ -59459,7 +59472,10 @@ impl Connection {
         self.validate_dml_target_database(statement)?;
         match statement {
             Statement::CreateTable(create) => {
-                boxed_future(|| self.execute_create_table(create, CreateTableRun::Execute)).await?;
+                boxed_future(|| {
+                    self.execute_create_table(create, params, CreateTableRun::Execute)
+                })
+                .await?;
                 // 5D.4: Persistence now handled by pager WAL, not compat_persist.
                 Ok(Vec::new())
             }
@@ -61937,41 +61953,20 @@ impl Connection {
                 // whole program. Trigger bodies already reject ATTACH/DETACH at
                 // the statement boundary; this guards every other entry path.
                 self.reject_registry_mutation_during_recursive_program("ATTACH")?;
-                let path_rows = self
-                    .execute_statement(
-                        &Statement::Select(SelectStatement {
-                            with: None,
-                            body: SelectBody {
-                                select: SelectCore::Select {
-                                    distinct: Distinctness::All,
-                                    columns: vec![ResultColumn::Expr {
-                                        expr: attach.expr.clone(),
-                                        alias: None,
-                                    }],
-                                    from: None,
-                                    where_clause: None,
-                                    group_by: Vec::new(),
-                                    having: None,
-                                    windows: Vec::new(),
-                                },
-                                compounds: Vec::new(),
-                            },
-                            order_by: Vec::new(),
-                            limit: None,
-                        }),
-                        params,
-                    )
+                let [path, schema_name] = self
+                    .database_operands([&attach.expr, &attach.schema], params)
                     .await?;
-                let path = path_rows
-                    .first()
-                    .and_then(|r| r.values().first())
-                    .map(|v| match v {
-                        SqliteValue::Text(s) => s.to_string(),
-                        other => format!("{other}"),
-                    })
-                    .unwrap_or_default();
+                // Before the file is opened, which may create it.
+                self.attached_schemas.borrow().check_attach(&schema_name)?;
+                // An empty name asks for a private database that ends with the
+                // connection.
+                let path = if path.is_empty() {
+                    ":memory:".to_owned()
+                } else {
+                    path
+                };
                 tracing::debug!(
-                    schema = %attach.schema,
+                    schema = %schema_name,
                     path = %path,
                     page_buffer_max = ?self.attach_env.page_buffer_max(),
                     memory_vfs_config = ?self.attach_env.memory_vfs_config(),
@@ -61984,7 +61979,7 @@ impl Connection {
                 // attached database read-write as usual.
                 let cx = self.op_cx()?;
                 let mut attach_env = self.attach_env.clone().with_bootstrap_cx(cx.clone());
-                attach_env.attached_as = Some(Arc::from(attach.schema.as_str()));
+                attach_env.attached_as = Some(Arc::from(schema_name.as_str()));
                 let attached_connection = if let Some(vfs) = self.pager.custom_vfs() {
                     if path == ":memory:" && !self.pager.is_readonly() {
                         Box::new(
@@ -62083,18 +62078,27 @@ impl Connection {
                         .set_vfs_busy_timeout_ms(&cx, timeout.max(0) as u64)
                         .await;
                 }
+                let key = attached_schema_key(&schema_name);
+                // The path the file was found at, which `PRAGMA database_list`
+                // shows as it does main's.
                 self.attached_schemas
                     .borrow_mut()
-                    .attach(attach.schema.clone(), path)?;
+                    .attach(schema_name, attached_connection.path().to_owned())?;
                 self.attached_connections
                     .borrow_mut()
-                    .insert(attached_schema_key(&attach.schema), attached_connection);
+                    .insert(key, attached_connection);
                 Ok(Vec::new())
             }
-            Statement::Detach(schema_name) => {
+            Statement::Detach(schema) => {
                 // bd-wymdl.3: see the ATTACH arm above.
                 self.reject_registry_mutation_during_recursive_program("DETACH")?;
-                let key = attached_schema_key(schema_name);
+                let [schema_name] = self.database_operands([schema], params).await?;
+                if schema_name.eq_ignore_ascii_case("temp") && self.temp_database_is_open() {
+                    return Err(FrankenError::function_error(format!(
+                        "cannot detach database {schema_name}"
+                    )));
+                }
+                let key = attached_schema_key(&schema_name);
                 // Stock refuses to detach a database enrolled in the open
                 // transaction and leaves it attached.
                 if self
@@ -62107,7 +62111,7 @@ impl Connection {
                         "database {schema_name} is locked"
                     )));
                 }
-                self.attached_schemas.borrow_mut().detach(schema_name)?;
+                self.attached_schemas.borrow_mut().detach(&schema_name)?;
                 let detached = self.attached_connections.borrow_mut().remove(&key);
                 // Close the child instead of dropping it: an unawaited drop
                 // skips its checkpoint and leaves its regions undrained.
@@ -62121,6 +62125,21 @@ impl Connection {
                 "unsupported statement type".to_owned(),
             )),
         }
+    }
+
+    /// The text of each operand of an ATTACH or DETACH. NULL reads as an empty
+    /// name, as in stock.
+    async fn database_operands<const N: usize>(
+        &self,
+        operands: [&Expr; N],
+        params: Option<&[SqliteValue]>,
+    ) -> Result<[String; N]> {
+        let select = Statement::Select(select_of_expressions(&operands));
+        let rows = self.execute_statement(&select, params).await?;
+        let values = rows.first().map_or(&[][..], Row::values);
+        Ok(std::array::from_fn(|index| {
+            values.get(index).map_or_else(String::new, SqliteValue::to_text)
+        }))
     }
 
     /// Pre-process statement-level subquery expressions before compilation.
@@ -62481,7 +62500,14 @@ impl Connection {
             }
             Statement::Update(update) if update.with.is_some() => Ok(Cow::Borrowed(statement)),
             Statement::Update(update) => {
-                let mut update = update.clone();
+                // The rewrites below move a FROM source ahead of the SET list
+                // it is written behind, so each `?` takes its number first
+                // (bd-316w9).
+                let mut update = if update.from.is_some() {
+                    canonicalize_update_placeholders(update)?
+                } else {
+                    update.clone()
+                };
                 // bd-kkfok: flatten a simple-projection subquery `UPDATE ... FROM`
                 // source into its base table so the named-table nested-loop codegen
                 // can drive it. Done before the IN/subquery rewrites so they see the
@@ -64093,7 +64119,7 @@ impl Connection {
         column_create.temporary = target_is_temp;
         column_create.name.schema = None;
         *self.pending_ddl_source.borrow_mut() = Some(create_sql);
-        Box::pin(self.execute_create_table(&column_create, CreateTableRun::Execute)).await?;
+        Box::pin(self.execute_create_table(&column_create, None, CreateTableRun::Execute)).await?;
         if !rows.is_empty() {
             if target_is_temp {
                 self.populate_newly_created_temp_table_rows(&table_name, rows)?;
@@ -69845,9 +69871,10 @@ impl Connection {
     /// (one copy of each). DROP, ALTER TABLE, ANALYZE and REINDEX
     /// report a name that resolves to nothing only where nothing else could
     /// resolve it: no attached database and no TEMP object. Anything those
-    /// cases leave out is refused when the statement runs. Transaction
-    /// control, savepoints, ATTACH, DETACH and VACUUM fail only when they
-    /// run, in stock as here.
+    /// cases leave out is refused when the statement runs. ATTACH and DETACH
+    /// resolve the names in their expressions; everything else about them,
+    /// transaction control, savepoints and VACUUM fail only when they run, in
+    /// stock as here.
     async fn validate_prepared_schema_statement(&self, statement: &Statement) -> Result<()> {
         match statement {
             Statement::CreateTable(create) => {
@@ -69856,7 +69883,11 @@ impl Connection {
                         // The name, then the body: the executor's own checks.
                         CreateTableBody::Columns { .. } => {
                             Box::pin(
-                                self.execute_create_table(create, CreateTableRun::PrepareChecks),
+                                self.execute_create_table(
+                                    create,
+                                    None,
+                                    CreateTableRun::PrepareChecks,
+                                ),
                             )
                             .await?;
                         }
@@ -69928,6 +69959,15 @@ impl Connection {
                 } else {
                     self.resolve_reindex_targets(false, Some(target))?;
                 }
+            }
+            Statement::Attach(attach) => {
+                self.validate_select_column_references(&select_of_expressions(&[
+                    &attach.expr,
+                    &attach.schema,
+                ]))?;
+            }
+            Statement::Detach(schema) => {
+                self.validate_select_column_references(&select_of_expressions(&[schema]))?;
             }
             _ => {}
         }
@@ -70151,7 +70191,7 @@ impl Connection {
             local_ddl_epoch: self.local_ddl_epoch(),
             schema_generation: self.schema_generation(),
             function_registry_generation: self.function_registry_generation(),
-            dml_dispatch: Some(PreparedDmlDispatch::Deferred(Arc::new(statement.clone()))),
+            dml_dispatch: Some(PreparedDmlDispatch::deferred(statement)?),
             prepared_update_delete_fast_path: None,
             deferred_query_statement: None,
             deferred_query_column_count: None,
@@ -70292,21 +70332,7 @@ impl Connection {
         // from its original form on every execution instead, which folds the
         // subqueries against that execution's parameters and data.
         if prepared_dml_reads_subquery(original_statement) {
-            // Number the placeholders globally first, as the dispatcher's entry
-            // does: deferred execution enters below that point, and folding a
-            // subquery would otherwise renumber a later `?` (bd-l6 2qtn7).
-            let canonical = match original_statement {
-                Statement::Insert(insert) => {
-                    Statement::Insert(canonicalize_insert_placeholders(insert)?)
-                }
-                Statement::Update(update) => {
-                    Statement::Update(canonicalize_update_placeholders(update)?)
-                }
-                Statement::Delete(delete) => {
-                    Statement::Delete(canonicalize_delete_placeholders(delete)?)
-                }
-                other => other.clone(),
-            };
+            let canonical = number_statement_placeholders(original_statement)?;
             return self.wrap_deferred_prepared_dml(
                 &canonical.to_string(),
                 original_sql,
@@ -70543,7 +70569,7 @@ impl Connection {
                                     .insert_immediate_fk_preserves_last_insert_rowid(insert),
                             }))
                         } else {
-                            PreparedDmlDispatch::Deferred(Arc::new(statement.clone()))
+                            PreparedDmlDispatch::deferred(statement)?
                         }),
                         prepared_update_delete_fast_path: None,
                         deferred_query_statement: None,
@@ -70572,9 +70598,7 @@ impl Connection {
                         local_ddl_epoch: self.local_ddl_epoch(),
                         schema_generation: self.schema_generation(),
                         function_registry_generation,
-                        dml_dispatch: Some(PreparedDmlDispatch::Deferred(Arc::new(
-                            statement.clone(),
-                        ))),
+                        dml_dispatch: Some(PreparedDmlDispatch::deferred(statement)?),
                         prepared_update_delete_fast_path: None,
                         deferred_query_statement: None,
                         deferred_query_column_count: None,
@@ -70629,9 +70653,7 @@ impl Connection {
                         local_ddl_epoch: self.local_ddl_epoch(),
                         schema_generation: self.schema_generation(),
                         function_registry_generation,
-                        dml_dispatch: Some(PreparedDmlDispatch::Deferred(Arc::new(
-                            statement.clone(),
-                        ))),
+                        dml_dispatch: Some(PreparedDmlDispatch::deferred(statement)?),
                         prepared_update_delete_fast_path: Some(fast_path),
                         deferred_query_statement: None,
                         deferred_query_column_count: None,
@@ -70656,9 +70678,7 @@ impl Connection {
                         local_ddl_epoch: self.local_ddl_epoch(),
                         schema_generation: self.schema_generation(),
                         function_registry_generation,
-                        dml_dispatch: Some(PreparedDmlDispatch::Deferred(Arc::new(
-                            statement.clone(),
-                        ))),
+                        dml_dispatch: Some(PreparedDmlDispatch::deferred(statement)?),
                         prepared_update_delete_fast_path: None,
                         deferred_query_statement: None,
                         deferred_query_column_count: None,
@@ -70713,9 +70733,7 @@ impl Connection {
                         local_ddl_epoch: self.local_ddl_epoch(),
                         schema_generation: self.schema_generation(),
                         function_registry_generation,
-                        dml_dispatch: Some(PreparedDmlDispatch::Deferred(Arc::new(
-                            statement.clone(),
-                        ))),
+                        dml_dispatch: Some(PreparedDmlDispatch::deferred(statement)?),
                         prepared_update_delete_fast_path: Some(fast_path),
                         deferred_query_statement: None,
                         deferred_query_column_count: None,
@@ -70740,9 +70758,7 @@ impl Connection {
                         local_ddl_epoch: self.local_ddl_epoch(),
                         schema_generation: self.schema_generation(),
                         function_registry_generation,
-                        dml_dispatch: Some(PreparedDmlDispatch::Deferred(Arc::new(
-                            statement.clone(),
-                        ))),
+                        dml_dispatch: Some(PreparedDmlDispatch::deferred(statement)?),
                         prepared_update_delete_fast_path: None,
                         deferred_query_statement: None,
                         deferred_query_column_count: None,
@@ -86336,7 +86352,7 @@ impl Connection {
         // Besides keeping the parser/schema/catalog representations identical,
         // this is what makes `%_idx` and `%_config` real WITHOUT ROWID b-trees
         // with owned roots and primary-key metadata, exactly like stock SQLite.
-        self.execute_create_table(&create, CreateTableRun::Execute)
+        self.execute_create_table(&create, None, CreateTableRun::Execute)
             .await
     }
 
@@ -86420,7 +86436,7 @@ impl Connection {
             // The ordinary CREATE TABLE stores the pending source verbatim, so
             // sqlite_schema carries stock's exact shadow-table text.
             *self.pending_ddl_source.borrow_mut() = Some(sql);
-            self.execute_create_table(&create, CreateTableRun::Execute)
+            self.execute_create_table(&create, None, CreateTableRun::Execute)
                 .await?;
         }
         self.persist_rtree_shadow_writes(table_name).await?;
@@ -96561,11 +96577,12 @@ impl Connection {
     /// With [`CreateTableRun::PrepareChecks`] it makes only the checks stock's
     /// parser makes while it prepares the statement (its name, and a column
     /// list's body; a CREATE TABLE ... AS SELECT's SELECT is checked by its
-    /// caller) and changes nothing (bd-nnnd8).
+    /// caller) and changes nothing (bd-nnnd8). `params` are for that SELECT.
     #[allow(clippy::too_many_lines)]
     async fn execute_create_table(
         &self,
         create: &fsqlite_ast::CreateTableStatement,
+        params: Option<&[SqliteValue]>,
         run: CreateTableRun,
     ) -> Result<()> {
         let table_name = create.name.name.clone();
@@ -97340,7 +97357,7 @@ impl Connection {
                 }
                 let ddl_source = self.pending_ddl_source.borrow().clone();
                 let rows = self
-                    .materialize_create_table_as_select_source_rows(select_stmt, None)
+                    .materialize_create_table_as_select_source_rows(select_stmt, params)
                     .await?;
                 let col_infos = self.infer_create_table_as_select_column_infos(
                     select_stmt,
@@ -122107,6 +122124,9 @@ impl Connection {
             .schema
             .as_deref()
             .map(str::to_ascii_lowercase);
+        if pragma_schema.as_deref() == Some("temp") {
+            self.temp_db_initialized.set(true);
+        }
         if pragma_schema.as_deref() == Some("fsqlite") && pragma_name == "strict_pragmas" {
             if let Some(value) = &pragma.value {
                 self.set_strict_pragmas(parse_pragma_bool(value)?);
@@ -125424,12 +125444,9 @@ impl Connection {
                         render_path(&self.path),
                     ],
                 }];
-                // bd-c2387: SQLite lists the `temp` database only once it has
-                // objects (temp tables/triggers), not unconditionally.
-                let temp_active = !self.temp_table_names.borrow().is_empty()
-                    || self.views.borrow().iter().any(|view| view.temporary)
-                    || self.triggers.borrow().iter().any(|t| t.temporary);
-                if temp_active {
+                // bd-c2387: SQLite lists the `temp` database only once a
+                // statement has used it, not unconditionally.
+                if self.temp_database_is_open() {
                     rows.push(Row {
                         values: vec![
                             SqliteValue::Integer(1),
@@ -153446,6 +153463,7 @@ impl Connection {
     /// an unrelated pager write (and can conflict with a concurrent main-db
     /// snapshot). `schema_generation` is the local prepared-statement guard.
     fn note_temp_schema_change(&self) {
+        self.temp_db_initialized.set(true);
         self.set_fast_path_bit(fast_path_gate::SCHEMA_STABLE, false);
         self.schema_generation
             .set(self.schema_generation.get().wrapping_add(1));
@@ -164346,6 +164364,34 @@ enum AttachedEnrolment {
 
 fn attached_schema_key(schema: &str) -> String {
     schema.to_ascii_lowercase()
+}
+
+/// `SELECT expressions` without a FROM.
+fn select_of_expressions(expressions: &[&Expr]) -> SelectStatement {
+    let columns = expressions
+        .iter()
+        .map(|expr| ResultColumn::Expr {
+            expr: (*expr).clone(),
+            alias: None,
+        })
+        .collect();
+    SelectStatement {
+        with: None,
+        body: SelectBody {
+            select: SelectCore::Select {
+                distinct: Distinctness::All,
+                columns,
+                from: None,
+                where_clause: None,
+                group_by: Vec::new(),
+                having: None,
+                windows: Vec::new(),
+            },
+            compounds: Vec::new(),
+        },
+        order_by: Vec::new(),
+        limit: None,
+    }
 }
 
 fn is_builtin_schema(schema: &str) -> bool {
@@ -206648,7 +206694,11 @@ fn statement_contains_deferred_values(statement: &Statement) -> bool {
             &alter.action,
             AlterTableAction::AddColumn(column) if column_def_contains_deferred_values(column)
         ),
-        Statement::Attach(attach) => expr_contains_deferred_values(&attach.expr),
+        Statement::Attach(attach) => {
+            expr_contains_deferred_values(&attach.expr)
+                || expr_contains_deferred_values(&attach.schema)
+        }
+        Statement::Detach(schema) => expr_contains_deferred_values(schema),
         Statement::Pragma(pragma) => pragma.value.as_ref().is_some_and(|value| match value {
             PragmaValue::Assign(expr) | PragmaValue::Call(expr) => {
                 expr_contains_deferred_values(expr)
@@ -206666,7 +206716,6 @@ fn statement_contains_deferred_values(statement: &Statement) -> bool {
         | Statement::Rollback(_)
         | Statement::Savepoint(_)
         | Statement::Release(_)
-        | Statement::Detach(_)
         | Statement::Reindex(_)
         | Statement::Analyze(_) => false,
     }
@@ -207062,6 +207111,10 @@ fn freeze_values_donors_in_statement(
         }
         Statement::Attach(attach) => {
             freeze_values_donors_in_expr(&mut attach.expr, function_registry, context);
+            freeze_values_donors_in_expr(&mut attach.schema, function_registry, context);
+        }
+        Statement::Detach(schema) => {
+            freeze_values_donors_in_expr(schema, function_registry, context);
         }
         Statement::Pragma(pragma) => {
             if let Some(PragmaValue::Assign(value) | PragmaValue::Call(value)) = &mut pragma.value {
@@ -207083,7 +207136,6 @@ fn freeze_values_donors_in_statement(
         | Statement::Rollback(_)
         | Statement::Savepoint(_)
         | Statement::Release(_)
-        | Statement::Detach(_)
         | Statement::Reindex(_)
         | Statement::Analyze(_) => {}
     }

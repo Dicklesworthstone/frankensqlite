@@ -330,7 +330,11 @@ fn push_statement_children<'a>(
             }
         }
         Statement::Explain { stmt, .. } => pending.push((Pending::Statement(stmt), depth)),
-        Statement::Attach(attach) => push(&attach.expr),
+        Statement::Attach(attach) => {
+            push(&attach.expr);
+            push(&attach.schema);
+        }
+        Statement::Detach(schema) => push(schema),
         Statement::Vacuum(vacuum) => vacuum.into.iter().for_each(&mut push),
         Statement::Pragma(pragma) => {
             if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &pragma.value {
@@ -348,7 +352,6 @@ fn push_statement_children<'a>(
         | Statement::Rollback(_)
         | Statement::Savepoint(_)
         | Statement::Release(_)
-        | Statement::Detach(_)
         | Statement::Reindex(_)
         | Statement::Analyze(_) => {}
     }

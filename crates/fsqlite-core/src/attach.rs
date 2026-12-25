@@ -46,41 +46,34 @@ impl SchemaRegistry {
         }
     }
 
+    /// Whether a database can be attached under the given schema name. The
+    /// checks, their order and their texts are stock's (`attachFunc`), which
+    /// makes them before it opens the file.
+    ///
+    /// # Errors
+    /// Returns error if the maximum number of attached databases would be
+    /// exceeded (invariant #8), or if the name is already in use. "main" and
+    /// "temp" always are.
+    pub fn check_attach(&self, schema: &str) -> Result<()> {
+        if self.attached.len() >= SQLITE_MAX_ATTACHED {
+            return Err(FrankenError::function_error(format!(
+                "too many attached databases - max {SQLITE_MAX_ATTACHED}"
+            )));
+        }
+        if self.is_valid_schema(schema) {
+            return Err(FrankenError::function_error(format!(
+                "database {schema} is already in use"
+            )));
+        }
+        Ok(())
+    }
+
     /// Attach a database file with the given schema name.
     ///
     /// # Errors
-    /// Returns error if the name is already in use, or if the maximum number
-    /// of attached databases would be exceeded (invariant #8).
+    /// As [`Self::check_attach`].
     pub fn attach(&mut self, schema: String, path: String) -> Result<()> {
-        let lower = schema.to_ascii_lowercase();
-
-        // "main" and "temp" are always in use; stock reports re-attaching them
-        // the same as any duplicate — "database X is already in use" (name
-        // as-written) under SQLITE_ERROR, not an internal error. bd-errmsg-batch3.
-        if lower == "main" || lower == "temp" {
-            return Err(FrankenError::function_error(format!(
-                "database {schema} is already in use"
-            )));
-        }
-
-        // Check for duplicate.
-        if self
-            .attached
-            .iter()
-            .any(|db| db.schema.eq_ignore_ascii_case(&schema))
-        {
-            // Stock: "database X is already in use" under SQLITE_ERROR. bd-6mj9n.
-            return Err(FrankenError::function_error(format!(
-                "database {schema} is already in use"
-            )));
-        }
-
-        // Enforce SQLITE_MAX_ATTACHED (invariant #8).
-        if self.attached.len() >= SQLITE_MAX_ATTACHED {
-            return Err(FrankenError::internal(format!(
-                "too many attached databases (max {SQLITE_MAX_ATTACHED})"
-            )));
-        }
+        self.check_attach(&schema)?;
 
         info!(
             schema = %schema,
@@ -101,9 +94,9 @@ impl SchemaRegistry {
 
         if lower == "main" {
             // Stock: "cannot detach database main" under SQLITE_ERROR. `temp` is
-            // NOT a reserved-detach case in stock — it is simply not in the
-            // attach list, so it falls through to the lookup below and reports
-            // "no such database: temp". bd-6mj9n.
+            // refused the same way once it is open, which the connection
+            // knows; until then it falls through to the lookup below and
+            // reports "no such database: temp". bd-6mj9n.
             return Err(FrankenError::function_error(format!(
                 "cannot detach database {schema}"
             )));
@@ -226,8 +219,12 @@ mod tests {
         assert_eq!(reg.count(), SQLITE_MAX_ATTACHED);
 
         // The 11th attach should fail.
-        let result = reg.attach("overflow".to_owned(), "/tmp/overflow.db".to_owned());
-        assert!(result.is_err());
+        for name in ["overflow", "main"] {
+            let error = reg
+                .attach(name.to_owned(), "/tmp/overflow.db".to_owned())
+                .unwrap_err();
+            assert_eq!(error.to_string(), "too many attached databases - max 10");
+        }
     }
 
     // === Test 19: Cross-database transaction tracking ===

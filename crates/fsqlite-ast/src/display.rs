@@ -663,10 +663,7 @@ fn write_expr_tasks(f: &mut fmt::Formatter<'_>, root: ExprWriteTask<'_>) -> fmt:
                     write_ident(f, name)?;
                 }
                 Statement::Attach(attach) => write!(f, "{attach}")?,
-                Statement::Detach(schema) => {
-                    f.write_str("DETACH ")?;
-                    write_ident(f, schema)?;
-                }
+                Statement::Detach(schema) => write!(f, "DETACH {schema}")?,
                 Statement::Pragma(pragma) => write!(f, "{pragma}")?,
                 Statement::Vacuum(vacuum) => write!(f, "{vacuum}")?,
                 Statement::Reindex(None) => f.write_str("REINDEX")?,
@@ -2549,8 +2546,7 @@ impl fmt::Display for RollbackStatement {
 
 impl fmt::Display for AttachStatement {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ATTACH {} AS ", self.expr)?;
-        write_ident(f, &self.schema)
+        write!(f, "ATTACH {} AS {}", self.expr, self.schema)
     }
 }
 

@@ -1121,7 +1121,7 @@ impl Parser {
             TokenKind::KwDetach => {
                 parser.advance();
                 let _ = parser.eat_kw(&TokenKind::KwDatabase);
-                Ok(Statement::Detach(parser.parse_identifier()?))
+                Ok(Statement::Detach(parser.parse_database_operand()?))
             }
             TokenKind::KwPragma => parser.parse_pragma(),
             TokenKind::KwVacuum => parser.parse_vacuum(),
@@ -3115,20 +3115,42 @@ impl Parser {
     fn parse_attach(&mut self) -> Result<Statement, ParseError> {
         self.expect_kw(&TokenKind::KwAttach)?;
         let _ = self.eat_kw(&TokenKind::KwDatabase);
-        let expr = self.parse_expr()?;
+        let expr = self.parse_database_operand()?;
         self.expect_kw(&TokenKind::KwAs)?;
-        let alias_pos = self.pos;
-        let mut schema = self.parse_identifier()?;
-        // Keyword tokens carry only their kind. Database names also appear
-        // in database_list, grouped integrity findings and SQL diagnostics.
-        let token = &self.tokens[alias_pos];
-        if token.kind.keyword_str().is_some()
-            && let Some(sql) = &self.source_sql
-            && let Some(spelling) = sql.get(token.span.start as usize..token.span.end as usize)
-        {
-            spelling.clone_into(&mut schema);
-        }
+        let schema = self.parse_database_operand()?;
         Ok(Statement::Attach(AttachStatement { expr, schema }))
+    }
+
+    /// An operand of ATTACH or DETACH: an expression, in which a name alone
+    /// stands for its text (`resolveAttachExpr` in SQLite).
+    fn parse_database_operand(&mut self) -> Result<Expr, ParseError> {
+        let start = self.pos;
+        let alone = matches!(
+            self.peek_nth(1),
+            TokenKind::KwAs | TokenKind::Semicolon | TokenKind::Eof
+        );
+        if alone
+            && starts_post_dot_identifier(self.peek())
+            && !matches!(self.peek(), TokenKind::KwNull)
+        {
+            let mut name = self.parse_identifier()?;
+            // Keyword tokens carry only their kind. Database names also appear
+            // in database_list, grouped integrity findings and SQL diagnostics.
+            let token = &self.tokens[start];
+            if token.kind.keyword_str().is_some()
+                && let Some(sql) = &self.source_sql
+                && let Some(spelling) = sql.get(token.span.start as usize..token.span.end as usize)
+            {
+                spelling.clone_into(&mut name);
+            }
+            return Ok(Expr::Literal(Literal::String(name), token.span));
+        }
+        Ok(match self.parse_expr()? {
+            Expr::Column(name, span) if name.table.is_none() => {
+                Expr::Literal(Literal::String(name.column.to_string()), span)
+            }
+            operand => operand,
+        })
     }
 
     fn parse_pragma_value_expr(
@@ -11462,7 +11484,55 @@ mod tests {
             else {
                 unreachable!("expected Attach");
             };
-            assert_eq!(attach.schema, expected);
+            assert_eq!(string_operand(&attach.schema), Some(expected));
+        }
+    }
+
+    fn string_operand(expr: &Expr) -> Option<&str> {
+        match expr {
+            Expr::Literal(Literal::String(text), _) => Some(text),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn test_attach_and_detach_take_expressions() {
+        let operands = |sql: &str| match parse_one(sql) {
+            Statement::Attach(attach) => vec![attach.expr, attach.schema],
+            Statement::Detach(schema) => vec![schema],
+            other => unreachable!("expected ATTACH or DETACH, got {other:?}"),
+        };
+        // A name alone is its text, also in parentheses and with a quote.
+        for (sql, expected) in [
+            ("ATTACH file AS (x)", vec!["file", "x"]),
+            ("ATTACH \"a.db\" AS [b c]", vec!["a.db", "b c"]),
+            ("DETACH (x)", vec!["x"]),
+            ("DETACH DATABASE Temp;", vec!["Temp"]),
+        ] {
+            let operands = operands(sql);
+            let texts: Vec<_> = operands.iter().filter_map(string_operand).collect();
+            assert_eq!(texts, expected, "{sql}");
+        }
+        // Everything else is evaluated.
+        for sql in [
+            "ATTACH ? AS ?",
+            "ATTACH :file AS :name",
+            "ATTACH 'a' || '.db' AS 'a' || 1",
+            "ATTACH x.y AS upper('n')",
+            "ATTACH (SELECT 'a.db') AS NULL",
+            "DETACH ?1",
+            "DETACH 'a' || 'b'",
+        ] {
+            assert!(
+                operands(sql)
+                    .iter()
+                    .all(|expr| string_operand(expr).is_none()),
+                "{sql}"
+            );
+            assert_roundtrip(sql);
+        }
+        for sql in ["ATTACH 'a'", "ATTACH 'a' AS", "ATTACH 'a' AS b c", "DETACH"] {
+            assert!(!Parser::from_sql(sql).parse_all().1.is_empty(), "{sql}");
         }
     }
 
@@ -11491,7 +11561,9 @@ mod tests {
     #[test]
     fn test_detach_database() {
         let stmt = parse_one("DETACH DATABASE other");
-        assert!(matches!(stmt, Statement::Detach(ref name) if name == "other"));
+        assert!(
+            matches!(stmt, Statement::Detach(ref name) if string_operand(name) == Some("other"))
+        );
     }
 
     #[test]

@@ -1102,3 +1102,504 @@ fn schema_statements_prepare_and_step_like_stock() {
         );
     });
 }
+
+// --------------------------------------------------------- bound values --
+
+/// A value bound to the next parameter of a statement.
+#[derive(Clone, Copy)]
+enum Bound {
+    Null,
+    Int(i64),
+    Real(f64),
+    Text(&'static str),
+}
+
+use Bound::{Int, Null, Real, Text};
+
+impl From<Bound> for SqliteValue {
+    fn from(value: Bound) -> Self {
+        match value {
+            Null => Self::Null,
+            Int(n) => Self::Integer(n),
+            Real(f) => Self::Float(f),
+            Text(s) => Self::from(s),
+        }
+    }
+}
+
+impl From<Bound> for rusqlite::types::Value {
+    fn from(value: Bound) -> Self {
+        match value {
+            Null => Self::Null,
+            Int(n) => Self::Integer(n),
+            Real(f) => Self::Real(f),
+            Text(s) => Self::Text(s.to_owned()),
+        }
+    }
+}
+
+/// A statement, the values of its parameters in slot order, and stock's
+/// outcome.
+type BoundStep = (&'static str, &'static [Bound], &'static str);
+
+/// Statements that a prepared statement runs from its text or its tree have
+/// to number and bind their parameters like every other one. A plain `?` or
+/// `:name` in an INSERT into a virtual table was refused as an internal
+/// error, CREATE TABLE ... AS SELECT stored NULL for every parameter, and
+/// ATTACH and DETACH took only a literal name.
+const BOUND_SCENARIOS: &[(&str, &[BoundStep])] = &[
+    (
+        "fts5",
+        &[
+            ("CREATE VIRTUAL TABLE v USING fts5(a, b)", &[], NO_ROWS),
+            (
+                "INSERT INTO v VALUES (?, ?)",
+                &[Text("one"), Text("two")],
+                NO_ROWS,
+            ),
+            (
+                "INSERT INTO v VALUES (:p0, :p1)",
+                &[Text("one"), Text("two")],
+                NO_ROWS,
+            ),
+            (
+                "INSERT INTO v(a) VALUES (?), (?), (?)",
+                &[Text("x"), Text("y"), Text("z")],
+                NO_ROWS,
+            ),
+            (
+                "INSERT INTO v(rowid, a) VALUES (?, upper(?))",
+                &[Int(10), Text("low")],
+                NO_ROWS,
+            ),
+            (
+                "INSERT INTO v(a, b) VALUES ((SELECT ?), ? || ?)",
+                &[Text("s"), Text("p"), Text("q")],
+                NO_ROWS,
+            ),
+            (
+                "INSERT INTO v(rowid, a) VALUES ((SELECT count(*) + ? FROM v), ?)",
+                &[Int(50), Text("n")],
+                NO_ROWS,
+            ),
+            (
+                "INSERT INTO v(a) SELECT ? WHERE ?",
+                &[Text("sel"), Int(1)],
+                NO_ROWS,
+            ),
+            (
+                "INSERT OR REPLACE INTO v(rowid, a) VALUES (?, ?)",
+                &[Int(10), Text("again")],
+                NO_ROWS,
+            ),
+            (
+                "UPDATE v SET b = ? WHERE rowid = ?",
+                &[Text("up"), Int(10)],
+                NO_ROWS,
+            ),
+            ("DELETE FROM v WHERE rowid = ?", &[Int(3)], NO_ROWS),
+            (
+                "INSERT INTO v(v, rank) VALUES (?, ?)",
+                &[Text("rank"), Text("bm25(2.0)")],
+                NO_ROWS,
+            ),
+            (
+                "SELECT rowid FROM v WHERE v MATCH ? ORDER BY rowid",
+                &[Text("one")],
+                "rows=[[\"1\"], [\"2\"]]",
+            ),
+            (
+                "SELECT rowid, a, b FROM v ORDER BY rowid",
+                &[],
+                "rows=[[\"1\", \"'one'\", \"'two'\"], [\"2\", \"'one'\", \"'two'\"], \
+                 [\"4\", \"'y'\", \"NULL\"], [\"5\", \"'z'\", \"NULL\"], \
+                 [\"10\", \"'again'\", \"'up'\"], [\"11\", \"'s'\", \"'pq'\"], \
+                 [\"57\", \"'n'\", \"NULL\"], [\"58\", \"'sel'\", \"NULL\"]]",
+            ),
+        ],
+    ),
+    (
+        "rtree",
+        &[
+            (
+                "CREATE VIRTUAL TABLE r USING rtree(id, x0, x1)",
+                &[],
+                NO_ROWS,
+            ),
+            (
+                "INSERT INTO r VALUES (?, ?, ?)",
+                &[Int(1), Real(1.0), Real(2.0)],
+                NO_ROWS,
+            ),
+            (
+                "INSERT INTO r VALUES (:id, @lo, $hi)",
+                &[Int(2), Real(1.0), Real(2.0)],
+                NO_ROWS,
+            ),
+            (
+                "INSERT INTO r VALUES (?, ?, ?), (?, ?, ?)",
+                &[Int(3), Int(1), Int(2), Int(4), Int(5), Int(6)],
+                NO_ROWS,
+            ),
+            (
+                "UPDATE r SET x0 = ? WHERE id = ?",
+                &[Int(0), Int(1)],
+                NO_ROWS,
+            ),
+            ("DELETE FROM r WHERE id = ?", &[Int(4)], NO_ROWS),
+            (
+                "SELECT id, x0, x1 FROM r ORDER BY id",
+                &[],
+                "rows=[[\"1\", \"0.0\", \"2.0\"], [\"2\", \"1.0\", \"2.0\"], \
+                 [\"3\", \"1.0\", \"2.0\"]]",
+            ),
+        ],
+    ),
+    (
+        "CREATE TABLE ... AS SELECT",
+        &[
+            ("CREATE TABLE s(id, title, st)", &[], NO_ROWS),
+            (
+                "INSERT INTO s VALUES (1, 'a', 1), (2, 'b', 0), (3, 'c', 1)",
+                &[],
+                NO_ROWS,
+            ),
+            (
+                "CREATE TABLE c1 AS SELECT id, title FROM s WHERE st = ?",
+                &[Int(1)],
+                NO_ROWS,
+            ),
+            (
+                "SELECT * FROM c1 ORDER BY id",
+                &[],
+                "rows=[[\"1\", \"'a'\"], [\"3\", \"'c'\"]]",
+            ),
+            (
+                "CREATE TABLE c2 AS SELECT id, CASE st WHEN ? THEN ? ELSE ? END AS status FROM s",
+                &[Int(1), Text("pub"), Text("no")],
+                NO_ROWS,
+            ),
+            (
+                "SELECT * FROM c2 ORDER BY id",
+                &[],
+                "rows=[[\"1\", \"'pub'\"], [\"2\", \"'no'\"], [\"3\", \"'pub'\"]]",
+            ),
+            // The second use of `:a` is the same parameter, and a parameter
+            // names its column by its text.
+            (
+                "CREATE TEMP TABLE c3 AS SELECT :a AS a, :b, :a + 1",
+                &[Int(5), Text("x")],
+                NO_ROWS,
+            ),
+            (
+                "SELECT * FROM c3",
+                &[],
+                "rows=[[\"5\", \"'x'\", \"6\"]]",
+            ),
+            (
+                "SELECT sql FROM sqlite_temp_master",
+                &[],
+                "rows=[[\"'CREATE TABLE c3(a,\\\":b\\\",\\\":a + 1\\\")'\"]]",
+            ),
+            (
+                "CREATE TABLE c4 AS WITH q(x) AS (VALUES (?)) \
+                 SELECT x FROM q UNION ALL SELECT ? LIMIT ?",
+                &[Int(7), Int(8), Int(2)],
+                NO_ROWS,
+            ),
+            ("SELECT x FROM c4", &[], "rows=[[\"7\"], [\"8\"]]"),
+            (
+                "CREATE TABLE c5 AS VALUES (?, ?), (?, 'k')",
+                &[Int(1), Null, Int(3)],
+                NO_ROWS,
+            ),
+            (
+                "SELECT * FROM c5",
+                &[],
+                "rows=[[\"1\", \"NULL\"], [\"3\", \"'k'\"]]",
+            ),
+            (
+                "CREATE TABLE c6 AS SELECT ?, id + ?, upper(title) FROM s WHERE id = ?",
+                &[Int(9), Int(1), Int(2)],
+                NO_ROWS,
+            ),
+            ("SELECT * FROM c6", &[], "rows=[[\"9\", \"3\", \"'B'\"]]"),
+            ("ATTACH ':memory:' AS x", &[], NO_ROWS),
+            (
+                "CREATE TABLE x.c7 AS SELECT ? AS v, ?",
+                &[Int(4), Int(5)],
+                NO_ROWS,
+            ),
+            ("SELECT * FROM x.c7", &[], "rows=[[\"4\", \"5\"]]"),
+            (
+                "SELECT sql FROM x.sqlite_master",
+                &[],
+                "rows=[[\"'CREATE TABLE c7(v,\\\"?\\\")'\"]]",
+            ),
+            // The schema keeps the text of these as written, however they run.
+            ("CREATE TABLE p (a  INT /* kept */, b)", &[], NO_ROWS),
+            (
+                "ALTER TABLE p ADD COLUMN c  TEXT  DEFAULT 'q'",
+                &[],
+                NO_ROWS,
+            ),
+            ("CREATE INDEX pb ON p( b  DESC )", &[], NO_ROWS),
+            (
+                "SELECT sql FROM sqlite_master WHERE name IN ('c1', 'c2', 'c4', 'c6', 'p', 'pb') \
+                 ORDER BY name",
+                &[],
+                "rows=[[\"'CREATE TABLE c1(id,title)'\"], \
+                 [\"'CREATE TABLE c2(id,status)'\"], \
+                 [\"'CREATE TABLE c4(x)'\"], \
+                 [\"'CREATE TABLE c6(\\\"?\\\",\\\"id + ?\\\",\\\"upper(title)\\\")'\"], \
+                 [\"'CREATE TABLE p (a  INT /* kept */, b, c  TEXT  DEFAULT 'q')'\"], \
+                 [\"'CREATE INDEX pb ON p( b  DESC )'\"]]",
+            ),
+        ],
+    ),
+    (
+        "ATTACH and DETACH",
+        &[
+            (
+                "ATTACH DATABASE ? AS ?",
+                &[Text(":memory:"), Text("x y")],
+                NO_ROWS,
+            ),
+            ("ATTACH ? AS Other", &[Text(":memory:")], NO_ROWS),
+            ("ATTACH ':memory:' AS 'a' || 'b'", &[], NO_ROWS),
+            ("ATTACH ':memory:' AS 5", &[], NO_ROWS),
+            ("ATTACH ':memory:' AS NULL", &[], NO_ROWS),
+            (
+                "ATTACH ':memory:' AS ?",
+                &[Null],
+                "step error: database  is already in use",
+            ),
+            (
+                "ATTACH ':memory:' AS x.y",
+                &[],
+                "prepare error: no such column: x.y",
+            ),
+            (
+                "ATTACH ':memory:' AS (temp)",
+                &[],
+                "step error: database temp is already in use",
+            ),
+            ("ATTACH ':memory:' AS upper(?)", &[Text("fn")], NO_ROWS),
+            ("ATTACH ':memory:' AS (SELECT ?)", &[Text("q1")], NO_ROWS),
+            ("ATTACH ? AS ?", &[Text(""), Text("q2")], NO_ROWS),
+            ("ATTACH ':memory:' AS [q 3]", &[], NO_ROWS),
+            ("ATTACH ':memory:' AS \"q 4\"", &[], NO_ROWS),
+            (
+                "ATTACH ':memory:' AS main",
+                &[],
+                "step error: too many attached databases - max 10",
+            ),
+            (
+                "SELECT seq, name FROM pragma_database_list",
+                &[],
+                "rows=[[\"0\", \"'main'\"], [\"2\", \"'x y'\"], [\"3\", \"'Other'\"], \
+                 [\"4\", \"'ab'\"], [\"5\", \"'5'\"], [\"6\", \"''\"], [\"7\", \"'FN'\"], \
+                 [\"8\", \"'q1'\"], [\"9\", \"'q2'\"], [\"10\", \"'q 3'\"], [\"11\", \"'q 4'\"]]",
+            ),
+            ("CREATE TABLE \"x y\".t(a)", &[], NO_ROWS),
+            ("CREATE TABLE q2.t(a)", &[], NO_ROWS),
+            ("INSERT INTO q2.t VALUES (?)", &[Int(1)], NO_ROWS),
+            ("SELECT a FROM q2.t", &[], "rows=[[\"1\"]]"),
+            ("DETACH ?", &[Text("X Y")], NO_ROWS),
+            ("DETACH DATABASE 'a' || 'b'", &[], NO_ROWS),
+            ("DETACH ?", &[Null], NO_ROWS),
+            (
+                "DETACH nosuch",
+                &[],
+                "step error: no such database: nosuch",
+            ),
+            ("DETACH x.y", &[], "prepare error: no such column: x.y"),
+            (
+                "DETACH main",
+                &[],
+                "step error: cannot detach database main",
+            ),
+            // TEMP is no database until a statement has used it.
+            ("DETACH temp", &[], "step error: no such database: temp"),
+            ("PRAGMA temp.table_info(t)", &[], NO_ROWS),
+            (
+                "DETACH temp",
+                &[],
+                "step error: cannot detach database temp",
+            ),
+            (
+                "SELECT seq, name FROM pragma_database_list",
+                &[],
+                "rows=[[\"0\", \"'main'\"], [\"1\", \"'temp'\"], [\"2\", \"'Other'\"], \
+                 [\"3\", \"'5'\"], [\"4\", \"'FN'\"], [\"5\", \"'q1'\"], [\"6\", \"'q2'\"], \
+                 [\"7\", \"'q 3'\"], [\"8\", \"'q 4'\"]]",
+            ),
+        ],
+    ),
+    (
+        "TEMP opened by a transaction that is rolled back",
+        &[
+            ("BEGIN", &[], NO_ROWS),
+            ("CREATE TEMP TABLE tt(a)", &[], NO_ROWS),
+            ("ROLLBACK", &[], NO_ROWS),
+            (
+                "SELECT seq, name FROM pragma_database_list",
+                &[],
+                "rows=[[\"0\", \"'main'\"], [\"1\", \"'temp'\"]]",
+            ),
+        ],
+    ),
+];
+
+fn stock_bound_outcome(conn: &rusqlite::Connection, sql: &str, values: &[Bound]) -> String {
+    let mut statement = match conn.prepare(sql) {
+        Ok(statement) => statement,
+        Err(error) => return format!("prepare error: {}", stock_message(&error)),
+    };
+    let columns = statement.column_count();
+    let values = values
+        .iter()
+        .map(|value| rusqlite::types::Value::from(*value));
+    let result = (|| -> rusqlite::Result<Vec<Vec<String>>> {
+        let mut rows = Vec::new();
+        let mut cursor = statement.query(rusqlite::params_from_iter(values))?;
+        while let Some(row) = cursor.next()? {
+            rows.push(
+                (0..columns)
+                    .map(|i| render_stock(&row.get_unwrap::<_, rusqlite::types::Value>(i)))
+                    .collect(),
+            );
+        }
+        Ok(rows)
+    })();
+    match result {
+        Ok(rows) => format!("rows={rows:?}"),
+        Err(error) => format!("step error: {}", stock_message(&error)),
+    }
+}
+
+async fn fsqlite_bound_outcome(
+    conn: &Connection,
+    sql: &str,
+    values: &[Bound],
+    mode: Mode,
+) -> String {
+    let values: Vec<SqliteValue> = values.iter().map(|value| (*value).into()).collect();
+    if mode == Mode::Direct {
+        let result = if returns_rows(sql) {
+            conn.query_with_params(sql, &values).await
+        } else {
+            conn.execute_with_params(sql, &values)
+                .await
+                .map(|_| Vec::new())
+        };
+        return match result {
+            Ok(rows) => render_fsqlite_rows(&rows),
+            Err(error) => format!("error: {error}"),
+        };
+    }
+    let statement = match conn.prepare(sql).await {
+        Ok(statement) => statement,
+        Err(error) => return format!("prepare error: {error}"),
+    };
+    let result = if (mode == Mode::PreparedExecute && !returns_rows(sql)) || is_dml(sql) {
+        statement
+            .execute_with_params(&values)
+            .await
+            .map(|_| Vec::new())
+    } else {
+        statement.query_with_params(&values).await
+    };
+    match result {
+        Ok(rows) => render_fsqlite_rows(&rows),
+        Err(error) => format!("step error: {error}"),
+    }
+}
+
+#[test]
+fn bound_values_reach_every_statement_like_stock() {
+    for (name, steps) in BOUND_SCENARIOS {
+        let stock = rusqlite::Connection::open_in_memory().unwrap();
+        for (sql, values, pinned) in *steps {
+            assert_eq!(
+                stock_bound_outcome(&stock, sql, values),
+                *pinned,
+                "{name}: stock on `{sql}`"
+            );
+        }
+    }
+    asupersync::test_utils::run_test(|| async {
+        let mut mismatches = Vec::new();
+        for file_backed in [false, true] {
+            for mode in [Mode::Direct, Mode::PreparedQuery, Mode::PreparedExecute] {
+                for (name, steps) in BOUND_SCENARIOS {
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = if file_backed {
+                        dir.path().join("bound.db").to_str().unwrap().to_owned()
+                    } else {
+                        ":memory:".to_owned()
+                    };
+                    let conn = Connection::open(&path).await.unwrap();
+                    for (sql, values, pinned) in *steps {
+                        let got = fsqlite_bound_outcome(&conn, sql, values, mode).await;
+                        let want = if mode == Mode::Direct {
+                            collapse_timing(pinned)
+                        } else {
+                            (*pinned).to_owned()
+                        };
+                        if got != want {
+                            mismatches.push(format!(
+                                "{name} (file_backed={file_backed} mode={mode:?}) `{sql}`:\n    \
+                                 got  {got}\n    want {want}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "{} bound outcome(s) differ from stock:\n{}",
+            mismatches.len(),
+            mismatches.join("\n")
+        );
+    });
+}
+
+/// `PRAGMA database_list` shows where each attached file is, not the spelling
+/// that ATTACH was given, as it does for the main database.
+#[test]
+fn attached_files_are_listed_by_their_full_path() {
+    const LIST: &str = "SELECT name, file FROM pragma_database_list";
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().canonicalize().unwrap();
+    std::fs::create_dir(root.join("sub")).unwrap();
+    let spelled = |file: &str| format!("{}/sub/../{file}", root.display());
+
+    let stock = rusqlite::Connection::open(spelled("stock.db")).unwrap();
+    stock
+        .execute("ATTACH ? AS x", [spelled("stock_x.db")])
+        .unwrap();
+    let expected = stock_run(&stock, LIST);
+    assert_eq!(
+        expected,
+        format!(
+            "rows=[[\"'main'\", \"'{0}/stock.db'\"], [\"'x'\", \"'{0}/stock_x.db'\"]]",
+            root.display()
+        )
+    );
+
+    asupersync::test_utils::run_test(|| async {
+        let conn = Connection::open(spelled("ours.db")).await.unwrap();
+        conn.execute_with_params(
+            "ATTACH ? AS x",
+            &[SqliteValue::from(spelled("ours_x.db").as_str())],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fsqlite_direct(&conn, LIST).await,
+            expected.replace("/stock", "/ours")
+        );
+    });
+}

@@ -120,14 +120,18 @@ pub enum Statement {
 
     // Database operations
     Attach(AttachStatement),
-    Detach(String),
+    /// `DETACH`, with the schema name as in [`AttachStatement::schema`].
+    Detach(Expr),
     Pragma(PragmaStatement),
     Vacuum(VacuumStatement),
 
     // Meta / utility
     Reindex(Option<QualifiedName>),
     Analyze(Option<QualifiedName>),
-    Explain { query_plan: bool, stmt: Box<Self> },
+    Explain {
+        query_plan: bool,
+        stmt: Box<Self>,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -2795,8 +2799,9 @@ pub struct RollbackStatement {
 pub struct AttachStatement {
     /// The database file expression.
     pub expr: Expr,
-    /// The schema name.
-    pub schema: String,
+    /// The schema name, which is an expression as well. A name alone, here and
+    /// in DETACH, stands for its text and is a string literal.
+    pub schema: Expr,
 }
 
 // ---------------------------------------------------------------------------
@@ -3255,9 +3260,9 @@ mod tests {
 
         let _ = Statement::Attach(AttachStatement {
             expr: Expr::Literal(Literal::String("file.db".to_owned()), Span::ZERO),
-            schema: "aux".to_owned(),
+            schema: Expr::Literal(Literal::String("aux".to_owned()), Span::ZERO),
         });
-        let _ = Statement::Detach("aux".to_owned());
+        let _ = Statement::Detach(Expr::Literal(Literal::String("aux".to_owned()), Span::ZERO));
 
         let _ = Statement::Pragma(PragmaStatement {
             name: QualifiedName::bare("cache_size"),
