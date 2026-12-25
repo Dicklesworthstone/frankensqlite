@@ -4166,6 +4166,14 @@ pub fn codegen_select(
                     Some((col_name, idx, range))
                 })
             })
+            .or_else(|| {
+                // bd-w4pr1.38.22: the walk is in NOCASE order, which no ORDER
+                // BY of the column's own collation follows.
+                if !stmt.order_by.is_empty() || table.without_rowid {
+                    return None;
+                }
+                nocase_like_prefix_index_range(where_clause.as_deref(), table, table_alias)
+            })
     };
     // Check for a simple indexed equality probe (only for non-aggregate queries).
     // We probe with [bound_value, i64::MIN] so SeekGE anchors on the first
@@ -4946,13 +4954,16 @@ pub fn codegen_select(
     // seeks; the emitted rows are index-ordered (spec-legal without ORDER BY) and byte-identical as a
     // set to the full scan (same oracle-tested emitter used at the heuristic below). Rowid tables only;
     // non-covering ranges are left to the planner's full scan to avoid random-lookup regressions.
+    // bd-w4pr1.38.22: except a LIKE prefix through a NOCASE index, which the planner does not model
+    // either: stock's planner takes that index with a table lookup per row, so this walk does too.
     if let Some((_range_col, idx_schema, range)) = index_range.as_ref()
         && !table.without_rowid
         && ctx.planner_select_directive.as_ref().is_some_and(|d| {
             d.table_name.eq_ignore_ascii_case(&table.name)
                 && matches!(d.access_kind, PlannerSelectAccessKind::FullTableScan)
         })
-        && (resolve_covering_output_sources(columns, table, table_alias, idx_schema).is_some()
+        && (range.like_retest.is_some()
+            || resolve_covering_output_sources(columns, table, table_alias, idx_schema).is_some()
             || columns_covered_by_index_expr(columns, table, table_alias, idx_schema))
     {
         return codegen_select_index_range_scan(
@@ -4969,6 +4980,7 @@ pub fn codegen_select(
             end_label,
             idx_schema,
             planner_index_range_target_from_column_range(range),
+            range.like_retest,
         );
     }
 
@@ -5688,6 +5700,7 @@ pub fn codegen_select(
                                                 end_label,
                                                 idx_schema,
                                                 directive_range_target.clone(),
+                                                None,
                                             );
                                         }
                                         Some(_) => Some("index_range_target_mismatch"),
@@ -5696,13 +5709,18 @@ pub fn codegen_select(
                                 } else {
                                     Some("index_range_target_missing")
                                 }
-                            } else if let Some((index_column_name, _candidate_idx, range_target)) =
+                            } else if let Some((index_column_name, candidate_idx, range_target)) =
                                 index_range.as_ref()
                             {
                                 if directive.index_key_label.as_deref().is_none_or(|label| {
                                     !label.eq_ignore_ascii_case(index_column_name)
                                 }) {
                                     Some("index_key_label_mismatch")
+                                } else if range_target.like_retest.is_some()
+                                    && !candidate_idx.name.eq_ignore_ascii_case(&idx_schema.name)
+                                {
+                                    // bd-w4pr1.38.22: its bounds are those of its own index.
+                                    Some("index_range_target_mismatch")
                                 } else {
                                     log_planner_select_directive_outcome(
                                         directive,
@@ -5724,6 +5742,7 @@ pub fn codegen_select(
                                         end_label,
                                         idx_schema,
                                         planner_index_range_target_from_column_range(range_target),
+                                        range_target.like_retest,
                                     );
                                 }
                             } else {
@@ -5859,6 +5878,7 @@ pub fn codegen_select(
             end_label,
             idx_schema,
             planner_index_range_target_from_column_range(&index_range),
+            index_range.like_retest,
         )
     } else if let Some((idx_schema, target_expr)) = heuristic_index_eq.filter(|_| {
         // bd-nonagg-index-eq-order-rowid: the index-equality seek returns rows in index-key order — for a
@@ -9106,6 +9126,10 @@ struct ColumnRangeTarget<'a> {
     upper: Option<ColumnRangeBound<'a>>,
     /// The bounds are those of a LIKE or GLOB prefix: see [`KeyRangeWalk`].
     like_prefix: bool,
+    /// bd-w4pr1.38.22: the pattern and ESCAPE of a LIKE whose bounds hold more
+    /// keys than it matches, tested on each key of the walk
+    /// ([`nocase_like_prefix_index_range`]).
+    like_retest: Option<(&'a Expr, Option<&'a Expr>)>,
 }
 
 /// A walk over the entries of an index between two bounds.
@@ -9386,6 +9410,7 @@ fn codegen_select_index_range_scan(
     end_label: crate::Label,
     idx_schema: &IndexSchema,
     index_range: PlannerIndexRangeTarget,
+    like_retest: Option<(&Expr, Option<&Expr>)>,
 ) -> Result<(), CodegenError> {
     let idx_cursor = cursor + 1;
     let (limit_reg, offset_reg) = emit_limit_offset_registers(b, limit_clause, done_label);
@@ -9544,13 +9569,31 @@ fn codegen_select_index_range_scan(
         } else {
             Opcode::Ge
         };
+        // bd-w4pr1.38.22: the bounds of a LIKE retest are compared as the
+        // index orders its key, so the walk stops where its keys pass them.
+        let stop_p4 = match like_retest.and_then(|_| idx_schema.key_term_collation(0)) {
+            Some(collation) if !collation.eq_ignore_ascii_case("BINARY") => {
+                P4::Collation(collation.to_owned())
+            }
+            _ => P4::None,
+        };
         b.emit_jump_to_label(
             stop_opcode,
             upper_reg.expect("upper bound register should exist"),
             current_key_reg.expect("upper bound should read current key"),
             walk.range_done,
-            P4::None,
+            stop_p4,
             0,
+        );
+    }
+
+    if let Some((pattern, escape)) = like_retest {
+        emit_like_retest_on_key(
+            b,
+            pattern,
+            escape,
+            current_key_reg.expect("a LIKE retest has an upper bound, which reads the key"),
+            skip_label,
         );
     }
 
@@ -53957,6 +54000,7 @@ fn composite_index_prefix_range_target<'a>(
                 lower: Some(borrowed_column_range_bound(last, true)),
                 upper: Some(borrowed_column_range_bound(last, true)),
                 like_prefix: false,
+                like_retest: None,
             };
             (prefix, key_terms - 1, range)
         } else {
@@ -54244,6 +54288,123 @@ fn prefix_upper_bound(prefix: &str) -> Option<String> {
     let last = bytes.last_mut()?;
     *last = last.checked_add(1)?;
     String::from_utf8(bytes).ok()
+}
+
+/// bd-w4pr1.38.22: a WHERE that is one case-insensitive LIKE prefix, through a
+/// plain index whose single key is the column under NOCASE, as stock's
+/// `exprAnalyze` takes it: from the prefix in upper case to the prefix in
+/// lower case with its last character plus one, compared under NOCASE.
+///
+/// Those bounds hold every key the LIKE matches, but not only those: a prefix
+/// ending in `@` (the key after it is `A`, which NOCASE reads as `a`), the
+/// BLOB keys of the second walk (in byte order, which interleaves the case
+/// variants with other keys) and a statement run after `PRAGMA
+/// case_sensitive_like = ON`. So the walk tests the LIKE itself on each key
+/// ([`emit_like_retest_on_key`]), as stock keeps the LIKE term when its range
+/// is not exact. A prefix that is not ASCII is left to the scan: NOCASE folds
+/// ASCII letters only.
+fn nocase_like_prefix_index_range<'a, 't>(
+    where_clause: Option<&'a Expr>,
+    table: &'t TableSchema,
+    table_alias: Option<&str>,
+) -> Option<(String, &'t IndexSchema, ColumnRangeTarget<'a>)> {
+    let Some(Expr::Like {
+        expr: operand,
+        pattern,
+        op: fsqlite_ast::LikeOp::Like,
+        not: false,
+        escape,
+        ..
+    }) = where_clause
+    else {
+        return None;
+    };
+    if !use_builtin_like_glob_semantics() {
+        return None;
+    }
+    let column_name = column_name(operand, table, table_alias)?;
+    let prefix = extract_pure_like_prefix(pattern, escape.as_deref())?;
+    if !prefix.is_ascii() {
+        return None;
+    }
+    // As in `extract_like_glob_prefix_range`: an index keeps numbers before
+    // all text, and a number's text may begin with a digit, a minus sign or
+    // the I of Inf, which this LIKE matches in either case.
+    let may_match_numbers = prefix
+        .starts_with(|first: char| first.is_ascii_digit() || matches!(first, '-' | 'I' | 'i'));
+    if may_match_numbers && table.columns[table.column_index(&column_name)?].affinity != 'B' {
+        return None;
+    }
+    let index = table.indexes.iter().find(|index| {
+        index.supports_direct_column_lookup()
+            && index.where_clause.is_none()
+            && index.key_term_count() == 1
+            && !index.key_term_descending(0)
+            && index
+                .key_term_collation(0)
+                .is_some_and(|collation| collation.eq_ignore_ascii_case("NOCASE"))
+            && index
+                .columns
+                .first()
+                .is_some_and(|column| column.eq_ignore_ascii_case(&column_name))
+    })?;
+    let upper_bound = prefix_upper_bound(&prefix.to_ascii_lowercase())?;
+    Some((
+        column_name,
+        index,
+        ColumnRangeTarget {
+            lower: Some(owned_string_column_range_bound(
+                prefix.to_ascii_uppercase(),
+                true,
+            )),
+            upper: Some(owned_string_column_range_bound(upper_bound, false)),
+            like_prefix: true,
+            like_retest: Some((pattern.as_ref(), escape.as_deref())),
+        },
+    ))
+}
+
+/// bd-w4pr1.38.22: go to `skip` unless the index key in `key_reg` matches
+/// `pattern` (and `escape`) as the LIKE operator does, under the
+/// `case_sensitive_like` of the statement's run.
+fn emit_like_retest_on_key(
+    b: &mut ProgramBuilder,
+    pattern: &Expr,
+    escape: Option<&Expr>,
+    key_reg: i32,
+    skip: crate::Label,
+) {
+    let matched = b.alloc_reg();
+    if escape.is_none()
+        && let Expr::Literal(Literal::String(pattern_text), _) = pattern
+        && let Some((kind, literal)) = classify_sql_like_fast_path(pattern_text, None)
+    {
+        b.emit_op(
+            Opcode::LikeConstFast,
+            key_reg,
+            matched,
+            kind.opcode_tag(),
+            P4::Str(literal.to_owned()),
+            0,
+        );
+    } else {
+        let nargs: u16 = if escape.is_some() { 3 } else { 2 };
+        let args = b.alloc_regs(i32::from(nargs));
+        emit_expr(b, pattern, args, None);
+        b.emit_op(Opcode::Copy, key_reg, args + 1, 0, P4::None, 0);
+        if let Some(escape) = escape {
+            emit_expr(b, escape, args + 2, None);
+        }
+        b.emit_op(
+            Opcode::PureFunc,
+            0,
+            args,
+            matched,
+            P4::FuncName("LIKE".to_owned()),
+            nargs,
+        );
+    }
+    b.emit_jump_to_label(Opcode::IfNot, matched, 1, skip, P4::None, 0);
 }
 
 fn extract_like_glob_prefix_range<'a>(
