@@ -1105,6 +1105,21 @@ fn parse_raw_leaf_table_cells(
     page_size: PageSize,
     reserved_per_page: u8,
 ) -> Result<Option<Vec<RawLeafTableCell<'_>>>, MergeError> {
+    let Some(pointers) = raw_leaf_table_cell_pointers(page, page_size, reserved_per_page)? else {
+        return Ok(None);
+    };
+    let usable = page_size.usable(reserved_per_page) as usize;
+    let every_cell = 0..pointers.len();
+    parse_raw_leaf_table_cells_at(page, usable, pointers, std::slice::from_ref(&every_cell))
+}
+
+/// The cell pointers of a non-page-1 `LeafTable` (`0x0D`) page, `Ok(None)` for
+/// any other page.
+fn raw_leaf_table_cell_pointers(
+    page: &[u8],
+    page_size: PageSize,
+    reserved_per_page: u8,
+) -> Result<Option<&[[u8; 2]]>, MergeError> {
     let size = page_size.as_usize();
     if page.len() != size || page.first() != Some(&0x0D) {
         return Ok(None);
@@ -1118,14 +1133,24 @@ fn parse_raw_leaf_table_cells(
     if ptr_array_end > usable {
         return Err(MergeError::InvalidPageBuffer);
     }
+    Ok(Some(page[8..ptr_array_end].as_chunks::<2>().0))
+}
 
-    let mut cells = Vec::with_capacity(cell_count);
+/// Parse the cells at `positions` among a leaf's cell `pointers`. Returns
+/// `Ok(None)` if their rowids are not strictly ascending.
+fn parse_raw_leaf_table_cells_at<'a>(
+    page: &'a [u8],
+    usable: usize,
+    pointers: &[[u8; 2]],
+    positions: &[std::ops::Range<usize>],
+) -> Result<Option<Vec<RawLeafTableCell<'a>>>, MergeError> {
+    let ptr_array_end = 8 + pointers.len() * 2;
+    let mut cells = Vec::with_capacity(positions.iter().map(ExactSizeIterator::len).sum());
     let mut prev_rowid: Option<i64> = None;
     let usable_u32 = u32::try_from(usable).unwrap_or(u32::MAX);
 
-    for i in 0..cell_count {
-        let ptr_offset = 8 + i * 2;
-        let cell_offset = usize::from(u16::from_be_bytes([page[ptr_offset], page[ptr_offset + 1]]));
+    for i in positions.iter().cloned().flatten() {
+        let cell_offset = usize::from(cell_pointer_offset(pointers[i]));
         if cell_offset >= usable || cell_offset < ptr_array_end {
             return Err(MergeError::PageParseError(format!(
                 "cell pointer {i} out of bounds: {cell_offset}"
@@ -1160,6 +1185,211 @@ fn parse_raw_leaf_table_cells(
     }
 
     Ok(Some(cells))
+}
+
+/// Positions among the cell pointers of a page, as ascending ranges.
+type CellPositions = smallvec::SmallVec<[std::ops::Range<usize>; 6]>;
+
+fn cell_pointer_offset(pointer: [u8; 2]) -> u16 {
+    u16::from_be_bytes(pointer)
+}
+
+/// From the lowest to the highest offset the `pointers` name.
+fn cell_pointer_span(pointers: &[[u8; 2]]) -> std::ops::Range<u16> {
+    let offsets = pointers.iter().map(|pointer| cell_pointer_offset(*pointer));
+    let (lowest, highest) = offsets.fold((u16::MAX, 0), |(lowest, highest), offset| {
+        (offset.min(lowest), offset.max(highest))
+    });
+    lowest..highest
+}
+
+/// The cells of two images of a leaf that need a look to tell which rows
+/// differ, for each image.
+///
+/// A change of one row leaves most cells where they were, and a removal that
+/// closes its gap moves the others together. So a cell is kept if both images
+/// point to the same offset at its place, counted from the front of their cell
+/// pointers, or to offsets one common distance apart at its place counted from
+/// the back. A kept cell that [`cells_in_changed_bytes`] does not name is the
+/// same row with the same bytes in both images, and neither list names it.
+fn cells_that_may_differ(
+    base_page: &[u8],
+    base: &[[u8; 2]],
+    txn_page: &[u8],
+    txn: &[[u8; 2]],
+) -> (CellPositions, CellPositions) {
+    let shorter = base.len().min(txn.len());
+    let mut front = equal_cell_pointers(base, txn);
+    let moved = match (base.last(), txn.last()) {
+        (Some(base), Some(txn)) => {
+            cell_pointer_offset(*txn).wrapping_sub(cell_pointer_offset(*base))
+        }
+        _ => 0,
+    };
+    let mut back = cell_pointers_moved_together(base, txn, moved);
+    if moved != 0 && front + back > shorter {
+        // Both ways of counting fit some cells. Rows of one size do that: with
+        // one of them gone the pointers stay as they are, but behind the gap
+        // each now names the next row. So the cells counted from the front end
+        // where the bytes begin to differ.
+        let first = shorter - back;
+        front = first + cells_above_changed_bytes(base_page, txn_page, &base[first..front]);
+    }
+    back = back.min(shorter - front);
+    let (base_back, txn_back) = (base.len() - back, txn.len() - back);
+
+    let (mut in_base, mut in_txn) = (CellPositions::new(), CellPositions::new());
+    for at in cells_in_changed_bytes(base_page, txn_page, &base[..front], 0) {
+        in_base.push(at.clone());
+        in_txn.push(at);
+    }
+    in_base.push(front..base_back);
+    in_txn.push(front..txn_back);
+    for at in cells_in_changed_bytes(base_page, txn_page, &base[base_back..], moved) {
+        in_base.push(base_back + at.start..base_back + at.end);
+        in_txn.push(txn_back + at.start..txn_back + at.end);
+    }
+    (in_base, in_txn)
+}
+
+/// Cell pointers compared at a time. A leaf of small rows has hundreds.
+const POINTER_BLOCK: usize = 32;
+
+/// How many cell pointers are the same in both images, from the front.
+fn equal_cell_pointers(base: &[[u8; 2]], txn: &[[u8; 2]]) -> usize {
+    let (base_blocks, _) = base.as_chunks::<POINTER_BLOCK>();
+    let (txn_blocks, _) = txn.as_chunks::<POINTER_BLOCK>();
+    let blocks = base_blocks.iter().zip(txn_blocks);
+    let equal = blocks.take_while(|(base, txn)| base == txn).count() * POINTER_BLOCK;
+    let rest = base[equal..].iter().zip(&txn[equal..]);
+    equal + rest.take_while(|(base, txn)| base == txn).count()
+}
+
+/// How many cell pointers lie `moved` bytes further on in the transaction's
+/// image, from the back.
+fn cell_pointers_moved_together(base: &[[u8; 2]], txn: &[[u8; 2]], moved: u16) -> usize {
+    let has_moved = |base: &[u8; 2], txn: &[u8; 2]| {
+        cell_pointer_offset(*txn).wrapping_sub(cell_pointer_offset(*base)) == moved
+    };
+    let (_, base_blocks) = base.as_rchunks::<POINTER_BLOCK>();
+    let (_, txn_blocks) = txn.as_rchunks::<POINTER_BLOCK>();
+    let blocks = base_blocks.iter().rev().zip(txn_blocks.iter().rev());
+    // Without an early exit in a block, the compiler compares several at once.
+    let have_moved = blocks.take_while(|(base, txn)| {
+        let pairs = base.iter().zip(txn.iter());
+        pairs.fold(true, |all, (base, txn)| all & has_moved(base, txn))
+    });
+    let together = have_moved.count() * POINTER_BLOCK;
+    let base_rest = base[..base.len() - together].iter().rev();
+    let txn_rest = txn[..txn.len() - together].iter().rev();
+    let rest = base_rest.zip(txn_rest);
+    together + rest.take_while(|(base, txn)| has_moved(base, txn)).count()
+}
+
+/// How many of the cells that both images point to, from the front, start above
+/// the last byte that differs below the highest of them.
+fn cells_above_changed_bytes(base_page: &[u8], txn_page: &[u8], kept: &[[u8; 2]]) -> usize {
+    const BLOCK: usize = 64;
+
+    fn last_difference(base: &[u8], txn: &[u8]) -> Option<usize> {
+        base.iter().zip(txn).rposition(|(base, txn)| base != txn)
+    }
+
+    let span = cell_pointer_span(kept);
+    let bytes = usize::from(span.start)..usize::from(span.end);
+    let (Some(base), Some(txn)) = (base_page.get(bytes.clone()), txn_page.get(bytes.clone()))
+    else {
+        return kept.len();
+    };
+    let (base_head, base_blocks) = base.as_rchunks::<BLOCK>();
+    let (txn_head, txn_blocks) = txn.as_rchunks::<BLOCK>();
+    let block = base_blocks
+        .iter()
+        .zip(txn_blocks)
+        .rposition(|(base, txn)| base != txn);
+    let differs_at = match block {
+        Some(block) => last_difference(&base_blocks[block], &txn_blocks[block])
+            .map(|at| base_head.len() + block * BLOCK + at),
+        None => last_difference(base_head, txn_head),
+    };
+    let Some(differs_at) = differs_at else {
+        return kept.len();
+    };
+    let differs_at = bytes.start + differs_at;
+    let offsets = kept.iter().map(|pointer| cell_pointer_offset(*pointer));
+    offsets
+        .take_while(|offset| usize::from(*offset) > differs_at)
+        .count()
+}
+
+/// Which of the `kept` cells of the base image, by position, may hold other
+/// bytes in the transaction's image, where each lies `moved` bytes further on.
+///
+/// Cells do not overlap, so each ends before the next one starts, and a run of
+/// differing blocks can reach only into the cells that start in it and into the
+/// last one that starts before it. Nothing shows where the cell that starts
+/// last ends: it is always named.
+fn cells_in_changed_bytes(
+    base_page: &[u8],
+    txn_page: &[u8],
+    kept: &[[u8; 2]],
+    moved: u16,
+) -> CellPositions {
+    const BLOCK: usize = 64;
+    const MAX_RUNS: usize = 4;
+
+    let mut named = CellPositions::new();
+    if kept.is_empty() {
+        return named;
+    }
+    let std::ops::Range { start, end } = cell_pointer_span(kept);
+    let in_base = usize::from(start)..usize::from(end);
+    let in_txn = usize::from(start.wrapping_add(moved))..usize::from(end.wrapping_add(moved));
+    let (Some(base_bytes), Some(txn_bytes)) = (base_page.get(in_base), txn_page.get(in_txn)) else {
+        // A pointer out of the page: the parse reports it.
+        named.push(0..kept.len());
+        return named;
+    };
+    let mut offsets = kept.iter().map(|pointer| cell_pointer_offset(*pointer));
+    if base_bytes == txn_bytes {
+        named.extend(
+            offsets
+                .position(|offset| offset == end)
+                .map(|at| at..at + 1),
+        );
+        return named;
+    }
+
+    // The last run takes in all that would make one run too many, with what
+    // lies between.
+    let mut runs: smallvec::SmallVec<[std::ops::Range<usize>; MAX_RUNS]> =
+        smallvec::SmallVec::new();
+    let (base_blocks, base_tail) = base_bytes.as_chunks::<BLOCK>();
+    let (txn_blocks, txn_tail) = txn_bytes.as_chunks::<BLOCK>();
+    let blocks = base_blocks.iter().zip(txn_blocks).map(|(a, b)| a != b);
+    let differs = blocks.chain(std::iter::once(base_tail != txn_tail));
+    for (block, _) in differs.enumerate().filter(|(_, differs)| *differs) {
+        let from = usize::from(start) + block * BLOCK;
+        let is_full = runs.len() == MAX_RUNS;
+        match runs.last_mut() {
+            Some(run) if is_full || run.end == from => run.end = from + BLOCK,
+            _ => runs.push(from..from + BLOCK),
+        }
+    }
+    for run in &mut runs {
+        let before = offsets.clone().map(usize::from);
+        let before = before.filter(|offset| *offset < run.start).max();
+        run.start = before.unwrap_or(run.start);
+    }
+    for (at, offset) in offsets.enumerate() {
+        if offset == end || runs.iter().any(|run| run.contains(&usize::from(offset))) {
+            match named.last_mut() {
+                Some(cells) if cells.end == at => cells.end += 1,
+                _ => named.push(at..at + 1),
+            }
+        }
+    }
+    named
 }
 
 /// Canonical repacker for sorted `LeafTable` (`0x0D`) cell slices, matching
@@ -1217,13 +1447,16 @@ fn repack_leaf_table_slices_canonical(
     Ok(page)
 }
 
-/// Diff two non-page-1 `LeafTable` (`0x0D`) pages in a single O(N) sorted-rowid
-/// pass without BLAKE3 hashing or hash maps (GH#549).
+/// Diff two non-page-1 `LeafTable` (`0x0D`) pages in a single sorted-rowid pass
+/// without BLAKE3 hashing or hash maps (GH#549).
 ///
-/// Returns `Ok(Some(changed_rowids))` when both pages are valid non-page-1
-/// `0x0D` pages with strictly ascending rowids and no mutated cell uses an
-/// overflow chain; returns `Ok(None)` to fail closed on any unsupported layout
-/// or overflow mutation.
+/// The pass parses only the cells that may differ, so a commit that changed one
+/// row of a leaf does not pay for all of its rows.
+///
+/// Returns `Ok(Some(changed_rowids))` when both pages are non-page-1 `0x0D`
+/// pages, the parsed cells have strictly ascending rowids and no mutated cell
+/// uses an overflow chain; returns `Ok(None)` to fail closed on any unsupported
+/// layout or overflow mutation.
 pub fn diff_leaf_table_changed_rowids_no_overflow(
     base_page: &[u8],
     txn_page: &[u8],
@@ -1233,12 +1466,18 @@ pub fn diff_leaf_table_changed_rowids_no_overflow(
     if base_page == txn_page {
         return Ok(Some(Vec::new()));
     }
-    let Some(base_cells) = parse_raw_leaf_table_cells(base_page, page_size, reserved_per_page)?
-    else {
+    let Some(base) = raw_leaf_table_cell_pointers(base_page, page_size, reserved_per_page)? else {
         return Ok(None);
     };
-    let Some(txn_cells) = parse_raw_leaf_table_cells(txn_page, page_size, reserved_per_page)?
-    else {
+    let Some(txn) = raw_leaf_table_cell_pointers(txn_page, page_size, reserved_per_page)? else {
+        return Ok(None);
+    };
+    let usable = page_size.usable(reserved_per_page) as usize;
+    let (base_at, txn_at) = cells_that_may_differ(base_page, base, txn_page, txn);
+    let Some(base_cells) = parse_raw_leaf_table_cells_at(base_page, usable, base, &base_at)? else {
+        return Ok(None);
+    };
+    let Some(txn_cells) = parse_raw_leaf_table_cells_at(txn_page, usable, txn, &txn_at)? else {
         return Ok(None);
     };
 
@@ -2615,6 +2854,233 @@ mod tests {
                 txn_changed_rowids: vec![2, 20, 30]
             }
         );
+    }
+
+    /// A leaf whose cells stay where they are while others change, as on a page
+    /// that a B-tree keeps.
+    #[derive(Clone)]
+    struct LeafInPlace {
+        page: Vec<u8>,
+        /// For each rowid the offset of its cell and its payload.
+        rows: BTreeMap<i64, (usize, Vec<u8>)>,
+        /// The lowest offset a cell ever had.
+        content_start: usize,
+    }
+
+    impl LeafInPlace {
+        fn new(page_size: PageSize) -> Self {
+            let mut page = vec![0; page_size.as_usize()];
+            page[0] = 0x0D;
+            Self {
+                content_start: page.len(),
+                page,
+                rows: BTreeMap::new(),
+            }
+        }
+
+        fn cell(rowid: i64, payload: &[u8]) -> Vec<u8> {
+            let mut varint = [0; 9];
+            let len = encode_varint(&mut varint, payload.len() as u64);
+            let mut cell = varint[..len].to_vec();
+            let len = encode_varint(&mut varint, rowid.cast_unsigned());
+            cell.extend_from_slice(&varint[..len]);
+            cell.extend_from_slice(payload);
+            cell
+        }
+
+        /// Write a row's cell at `offset`, or below all others if there is room.
+        fn put(&mut self, offset: Option<usize>, rowid: i64, payload: &[u8]) {
+            let cell = Self::cell(rowid, payload);
+            let at = offset.unwrap_or_else(|| self.content_start.saturating_sub(cell.len()));
+            if at < 8 + 2 * (self.rows.len() + 1) {
+                return;
+            }
+            self.content_start = self.content_start.min(at);
+            self.page[at..at + cell.len()].copy_from_slice(&cell);
+            self.rows.insert(rowid, (at, payload.to_vec()));
+            self.point_to_cells();
+        }
+
+        /// Remove a row. Its cell becomes a free block.
+        fn remove(&mut self, rowid: i64) {
+            let (at, _) = self.rows.remove(&rowid).expect("a row of the leaf");
+            self.page[at..at + 4].copy_from_slice(&[0, 0, 0, 9]);
+            self.point_to_cells();
+        }
+
+        /// Remove a row and move the cells below its own up to close the gap.
+        fn remove_and_close_gap(&mut self, rowid: i64) {
+            let (gap, payload) = self.rows.remove(&rowid).expect("a row of the leaf");
+            let size = Self::cell(rowid, &payload).len();
+            let start = self.content_start;
+            self.page.copy_within(start..gap, start + size);
+            self.content_start += size;
+            for (at, _) in self.rows.values_mut().filter(|(at, _)| *at < gap) {
+                *at += size;
+            }
+            self.point_to_cells();
+        }
+
+        fn point_to_cells(&mut self) {
+            let be_bytes = |n: usize| u16::try_from(n).expect("within a page").to_be_bytes();
+            self.page[3..5].copy_from_slice(&be_bytes(self.rows.len()));
+            for (i, (at, _)) in self.rows.values().enumerate() {
+                self.page[8 + 2 * i..10 + 2 * i].copy_from_slice(&be_bytes(*at));
+            }
+        }
+    }
+
+    /// The rows a page comparison names are the rows that were changed, and it
+    /// looks at few others.
+    #[test]
+    fn a_leaf_comparison_names_the_changed_rows() {
+        fn compare(base: &[u8], txn: &[u8]) -> Result<Option<Vec<i64>>, MergeError> {
+            let page_size = PageSize::new(u32::try_from(base.len()).unwrap()).unwrap();
+            diff_leaf_table_changed_rowids_no_overflow(base, txn, page_size, 0)
+        }
+        /// The cells both leaves hold, and how many of them a comparison parses.
+        fn cells_and_looked_at(base: &[u8], txn: &[u8]) -> (usize, usize) {
+            let page_size = PageSize::new(u32::try_from(base.len()).unwrap()).unwrap();
+            let pointers = |page| raw_leaf_table_cell_pointers(page, page_size, 0);
+            let of_base = pointers(base).unwrap().unwrap();
+            let of_txn = pointers(txn).unwrap().unwrap();
+            let (in_base, in_txn) = cells_that_may_differ(base, of_base, txn, of_txn);
+            let looked_at = in_base.iter().chain(&in_txn).map(ExactSizeIterator::len);
+            (of_base.len() + of_txn.len(), looked_at.sum())
+        }
+
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut below = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            usize::try_from(state % bound as u64).expect("below a usize bound")
+        };
+        let (mut cells, mut looked_at) = (0, 0);
+        for case in 0..3_000 {
+            let page_size = PageSize::new([512, 4096, 65_536][case % 3]).unwrap();
+            // In some leaves all rows have one size.
+            let one_size = (case % 5 == 0).then(|| 3 + below(48));
+            let new_row = |below: &mut dyn FnMut(usize) -> usize| {
+                let size = one_size.unwrap_or_else(|| 3 + below(48));
+                let payload = (0..size).map(|_| below(256).to_le_bytes()[0]);
+                let payload: Vec<u8> = payload.collect();
+                (i64::try_from(below(400)).unwrap() - 100, payload)
+            };
+            // Half of the leaves were filled in the order of their rowids.
+            let in_order = case % 2 == 0;
+            let mut rows: Vec<_> = (0..below(90)).map(|_| new_row(&mut below)).collect();
+            if in_order {
+                rows.sort_by_key(|row| row.0);
+            }
+            let mut base = LeafInPlace::new(page_size);
+            for (rowid, payload) in rows {
+                base.put(None, rowid, &payload);
+            }
+
+            // One change, a few, or many.
+            let mut txn = base.clone();
+            let changes = [1, 1, 3, 60][below(4)];
+            for _ in 0..changes {
+                let (rowid, payload) = new_row(&mut below);
+                let nth = below(txn.rows.len() + 1);
+                let row = txn.rows.iter().nth(nth);
+                let row = row.map(|(id, (at, payload))| (*id, *at, payload.clone()));
+                match (below(5), row) {
+                    (4, Some((id, ..))) => txn.remove_and_close_gap(id),
+                    (0, Some((id, at, mut old))) => {
+                        let byte = below(old.len());
+                        old[byte] ^= 1;
+                        txn.put(Some(at), id, &old);
+                    }
+                    (1, Some((id, ..))) => txn.remove(id),
+                    // Another row in the space of this one.
+                    (2, Some((id, at, old)))
+                        if old.len() > 3 && !txn.rows.contains_key(&(id + 1)) =>
+                    {
+                        txn.remove(id);
+                        txn.put(Some(at), id + 1, &old[1..]);
+                    }
+                    _ => txn.put(None, rowid, &payload),
+                }
+            }
+
+            let payload_in = |leaf: &LeafInPlace, id| leaf.rows.get(&id).map(|row| row.1.clone());
+            let mut expected: Vec<i64> = base.rows.keys().chain(txn.rows.keys()).copied().collect();
+            expected.sort_unstable();
+            expected.dedup();
+            expected.retain(|&id| payload_in(&base, id) != payload_in(&txn, id));
+            assert_eq!(
+                compare(&base.page, &txn.page).expect("valid pages"),
+                Some(expected),
+                "case {case}, {changes} changes"
+            );
+
+            if changes == 1 && in_order && page_size.get() >= 4096 {
+                let (held, looked) = cells_and_looked_at(&base.page, &txn.page);
+                cells += held;
+                looked_at += looked;
+            }
+        }
+        assert!(looked_at * 8 < cells, "{looked_at} of {cells} cells");
+
+        // A removal in a full leaf that closes its gap moves the cells behind it,
+        // and an update of a row that grows does so before it writes the row. If
+        // the rows have one size, the cell pointers do not tell which one it was.
+        for (rows, size) in [(100, 30), (290, 5)] {
+            let mut full = LeafInPlace::new(PageSize::new(4096).unwrap());
+            for rowid in 1..=rows {
+                full.put(None, rowid, &[7; 31][..size]);
+            }
+            for rowid in 1..=rows {
+                let mut without = full.clone();
+                without.remove_and_close_gap(rowid);
+                let mut grown = without.clone();
+                grown.put(None, rowid, &[7; 31][..=size]);
+                for other in [without, grown] {
+                    assert_eq!(compare(&full.page, &other.page), Ok(Some(vec![rowid])));
+                    let (_, looked) = cells_and_looked_at(&full.page, &other.page);
+                    assert!(looked <= 6, "{looked} cells looked at for row {rowid}");
+                }
+            }
+            let mut without = full.clone();
+            for rowid in 50..53 {
+                without.remove_and_close_gap(rowid);
+            }
+            assert_eq!(
+                compare(&full.page, &without.page),
+                Ok(Some(vec![50, 51, 52]))
+            );
+            let (_, looked) = cells_and_looked_at(&full.page, &without.page);
+            assert!(looked <= 7, "{looked} cells looked at for three rows");
+        }
+
+        let mut leaf = LeafInPlace::new(PageSize::new(4096).unwrap());
+        leaf.put(None, 5, b"row");
+        // Bytes that belong to no cell name no row.
+        let mut litter = leaf.page.clone();
+        litter[100] = 1;
+        assert_eq!(compare(&leaf.page, &litter), Ok(Some(vec![])));
+        // A cell that starts among the cell pointers, and a page of another kind.
+        let mut astray = leaf.page.clone();
+        astray[8..10].copy_from_slice(&[0, 9]);
+        assert!(compare(&leaf.page, &astray).is_err());
+        let mut interior = leaf.page.clone();
+        interior[0] = 0x05;
+        assert_eq!(compare(&leaf.page, &interior), Ok(None));
+
+        // A cell with an overflow chain names no row: the chain may differ too.
+        let mut chained = LeafInPlace::new(PageSize::new(4096).unwrap()).page;
+        chained[4] = 1;
+        chained[8..10].copy_from_slice(&1000_u16.to_be_bytes());
+        // 8,192 bytes of payload, row 5; 489 of them are on this page.
+        chained[1000..1003].copy_from_slice(&[0xC0, 0x00, 5]);
+        let mut other = chained.clone();
+        other[1010] = 1;
+        assert_eq!(compare(&chained, &other), Ok(None));
+        other[1010] = 0;
+        other[1500] = 1;
+        assert_eq!(compare(&chained, &other), Ok(Some(vec![])));
     }
 
     #[test]
