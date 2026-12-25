@@ -182,8 +182,10 @@ share on a named workload, a named redesign or bead it waits for, a gate value t
   | UPDATE by id | 1.68, 1.66 | 5.98, 7.59 | 6.21, 5.07 |
   | INSERT of literals | 1.57, 1.49 | 1.42, 1.20 | 1.32, 1.24 |
 
-- Prediction: a later SELECT at most 6.4 us, a later UPDATE at most 5.7 us, the first 1,000 no dearer. Met; the arm run
-  again at the end of the invocation agrees within 2%, and a second invocation of 7 runs gives the same picture.
+- Prediction: a later SELECT at most 6.4 us, a later UPDATE at most 5.7 us, the first 1,000 no dearer. Met. A second
+  invocation of 15 runs gives 5.58 and 5.10 us. The times of the first 1,000 decide nothing: one binary run twice
+  differs by 2% to 9%. By `perf`, 15 runs, they take 5% to 6% fewer user instructions (44.1k to 41.4k, 39.7k to 37.7k), and
+  cycles within the 4% that two runs of one binary differ by.
 - Keeper: `route_history_holds_the_newest_statements_in_order` (fsqlite-e2e).
 - Next: 2.1x stock for a SELECT by id, 3.1x for an UPDATE. The rest is parsing, preparing and dispatching a statement
   that is written out in full each time.
