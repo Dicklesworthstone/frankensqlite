@@ -75,7 +75,7 @@ fsqlite-func = { workspace = true }
 fsqlite-pager = { workspace = true }
 fsqlite-wal = { workspace = true }
 rand = { workspace = true }
-rusqlite = { workspace = true, features = ["functions", "collation", "window"] }
+rusqlite = { workspace = true, features = ["backup", "blob", "functions", "collation", "hooks", "window"] }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 

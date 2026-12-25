@@ -32,10 +32,14 @@
 //! user-defined scalar, aggregate, and window functions ([`Connection::create_scalar_function`],
 //! [`Connection::create_aggregate_function`], [`Connection::create_window_function`]),
 //! custom collations ([`Connection::create_collation`]),
+//! online [`backup`] and restore, interrupting a statement from another thread
+//! ([`Connection::get_interrupt_handle`]) and progress handlers
+//! ([`Connection::progress_handler`]),
 //! and an [`Error`] whose variants and [`ErrorCode`]s match rusqlite's. Not
-//! yet: online backup, blob I/O, hooks, and
+//! yet: blob I/O, the commit, rollback, update and authorizer hooks, and
 //! the `chrono`/`uuid`/`serde_json` conversions.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::HashMap;
@@ -58,6 +62,7 @@ use fsqlite_parser::{
 use fsqlite_types::SmallText;
 use fsqlite_types::value::SqliteValue;
 
+pub use crate::InterruptHandle;
 pub use crate::compat::OpenFlags;
 pub use fallible_iterator;
 pub use ffi::ErrorCode;
@@ -1474,6 +1479,193 @@ pub mod functions {
     }
 }
 
+/// Online backup, as rusqlite's `backup` module: copy a live database into
+/// another connection's database a few pages at a time.
+///
+/// [`Connection::backup`] and [`Connection::restore`] copy to and from a file;
+/// a [`Backup`](backup::Backup) copies between two open connections and lets
+/// the caller choose the pace. [`crate::OnlineBackup`] says how the engine's
+/// backup differs from stock SQLite's.
+pub mod backup {
+    use std::cell::RefCell;
+    use std::path::Path;
+    use std::thread;
+    use std::time::Duration;
+
+    use super::{Connection, Error, MAIN_DB, Name, Result, block_on, ffi};
+    use crate::{BackupStep, OnlineBackup};
+
+    /// Pages per step in [`Connection::backup`] and [`Connection::restore`].
+    const PAGES_PER_STEP: i32 = 100;
+
+    /// Ignore backup / restore progress.
+    pub const NO_PROGRESS: Option<fn(_: Progress)> = None;
+
+    /// What a [`Backup::step`] did.
+    #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+    #[non_exhaustive]
+    pub enum StepResult {
+        /// The backup is complete.
+        Done,
+        /// Pages were copied and more remain.
+        More,
+        /// The source or the destination is in use; the step can be retried.
+        Busy,
+        /// The source connection is writing; the step can be retried. This
+        /// engine reports that as [`Self::Busy`], as SQLite does without a
+        /// shared cache.
+        Locked,
+    }
+
+    /// The progress of a backup, as of its last [`Backup::step`].
+    #[derive(Copy, Clone, Debug)]
+    pub struct Progress {
+        /// Source pages that still need to be copied.
+        pub remaining: i32,
+        /// Pages in the source database.
+        pub pagecount: i32,
+    }
+
+    /// An online backup from one connection to another.
+    #[derive(Debug)]
+    pub struct Backup<'a, 'b> {
+        inner: RefCell<OnlineBackup<'a, 'b>>,
+    }
+
+    impl Backup<'_, '_> {
+        /// Prepare to back up the main database of `from` to the main database
+        /// of `to`.
+        pub fn new<'a, 'b>(from: &'a Connection, to: &'b mut Connection) -> Result<Backup<'a, 'b>> {
+            Backup::new_with_names(from, MAIN_DB, to, MAIN_DB)
+        }
+
+        /// Prepare to back up database `from_name` of `from` to database
+        /// `to_name` of `to`.
+        #[allow(clippy::needless_pass_by_value)] // rusqlite's signature
+        pub fn new_with_names<'a, 'b, F: Name, T: Name>(
+            from: &'a Connection,
+            from_name: F,
+            to: &'b mut Connection,
+            to_name: T,
+        ) -> Result<Backup<'a, 'b>> {
+            let to: &'b Connection = to;
+            let inner = OnlineBackup::new(
+                from.as_async(),
+                &from_name.as_schema()?,
+                to.as_async(),
+                &to_name.as_schema()?,
+            )?;
+            Ok(Backup {
+                inner: RefCell::new(inner),
+            })
+        }
+
+        /// Progress as of the last [`Self::step`]; zero before the first.
+        #[must_use]
+        pub fn progress(&self) -> Progress {
+            let progress = self.inner.borrow().progress();
+            Progress {
+                remaining: i32::try_from(progress.remaining).unwrap_or(i32::MAX),
+                pagecount: i32::try_from(progress.page_count).unwrap_or(i32::MAX),
+            }
+        }
+
+        /// Copy up to `num_pages` pages, or all that remain if it is negative.
+        pub fn step(&self, num_pages: i32) -> Result<StepResult> {
+            let step = block_on(self.inner.borrow_mut().step(num_pages))?;
+            Ok(match step {
+                BackupStep::Done => StepResult::Done,
+                BackupStep::More => StepResult::More,
+                BackupStep::Busy => StepResult::Busy,
+            })
+        }
+
+        /// Run the whole backup, `pages_per_step` pages at a time, sleeping for
+        /// `pause_between_pages` after every step and calling `progress` with
+        /// the state it left.
+        ///
+        /// # Panics
+        ///
+        /// If `pages_per_step` is not positive.
+        pub fn run_to_completion(
+            &self,
+            pages_per_step: i32,
+            pause_between_pages: Duration,
+            progress: Option<fn(Progress)>,
+        ) -> Result<()> {
+            assert!(pages_per_step > 0, "pages_per_step must be positive");
+            loop {
+                let result = self.step(pages_per_step)?;
+                if let Some(progress) = progress {
+                    progress(self.progress());
+                }
+                if result == StepResult::Done {
+                    return Ok(());
+                }
+                thread::sleep(pause_between_pages);
+            }
+        }
+    }
+
+    impl Connection {
+        /// Back up database `name` to the file at `dst_path`, calling
+        /// `progress` after every step.
+        pub fn backup<N: Name, P: AsRef<Path>, F: Fn(Progress)>(
+            &self,
+            name: N,
+            dst_path: P,
+            progress: Option<F>,
+        ) -> Result<()> {
+            let mut dst = Self::open(dst_path)?;
+            let backup = Backup::new_with_names(self, name, &mut dst, MAIN_DB)?;
+            finish(&backup, progress, 1)
+        }
+
+        /// Restore database `name` from the file at `src_path`, calling
+        /// `progress` after every step. A busy database is tried three times,
+        /// 100 ms apart.
+        pub fn restore<N: Name, P: AsRef<Path>, F: Fn(Progress)>(
+            &mut self,
+            name: N,
+            src_path: P,
+            progress: Option<F>,
+        ) -> Result<()> {
+            let src = Self::open(src_path)?;
+            let restore = Backup::new_with_names(&src, MAIN_DB, self, name)?;
+            finish(&restore, progress, 3)
+        }
+    }
+
+    /// Step `backup` until it is done or a database was busy `busy_limit` times.
+    fn finish<F: Fn(Progress)>(
+        backup: &Backup<'_, '_>,
+        progress: Option<F>,
+        busy_limit: u32,
+    ) -> Result<()> {
+        let mut busy = 0;
+        loop {
+            let result = backup.step(PAGES_PER_STEP)?;
+            if let Some(progress) = &progress {
+                progress(backup.progress());
+            }
+            match result {
+                StepResult::Done => return Ok(()),
+                StepResult::More => {}
+                StepResult::Busy | StepResult::Locked => {
+                    busy += 1;
+                    if busy >= busy_limit {
+                        return Err(Error::SqliteFailure(
+                            ffi::Error::new(ffi::SQLITE_BUSY),
+                            None,
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+        }
+    }
+}
+
 /// Parameters for a statement, positional or named.
 ///
 /// Positional: `[]`, arrays, tuples, slices of `&dyn ToSql`, [`params!`],
@@ -1663,7 +1855,7 @@ macro_rules! __fsqlite_blocking_named_params {
 pub use crate::__fsqlite_blocking_named_params as named_params;
 pub use crate::__fsqlite_blocking_params as params;
 
-/// A schema name for pragma helpers.
+/// A schema name for pragma helpers and [`backup`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DatabaseName<'a> {
     Main,
@@ -1681,6 +1873,35 @@ impl fmt::Display for DatabaseName<'_> {
             Self::Temp => f.write_str("temp"),
             Self::Attached(name) => f.write_str(&quote_identifier(name)),
         }
+    }
+}
+
+/// The name of an open database: `"main"`, `"temp"`, or the name given to
+/// `ATTACH`, as text or as a [`DatabaseName`].
+pub trait Name: fmt::Debug {
+    fn as_schema(&self) -> Result<Cow<'_, str>>;
+}
+
+impl Name for DatabaseName<'_> {
+    fn as_schema(&self) -> Result<Cow<'_, str>> {
+        match self {
+            Self::Main => Ok(Cow::Borrowed("main")),
+            Self::Temp => Ok(Cow::Borrowed("temp")),
+            Self::Attached(name) => name.as_schema(),
+        }
+    }
+}
+
+impl Name for &str {
+    fn as_schema(&self) -> Result<Cow<'_, str>> {
+        std::ffi::CString::new(*self)?;
+        Ok(Cow::Borrowed(self))
+    }
+}
+
+impl Name for &std::ffi::CStr {
+    fn as_schema(&self) -> Result<Cow<'_, str>> {
+        Ok(Cow::Borrowed(self.to_str()?))
     }
 }
 
@@ -1912,6 +2133,61 @@ impl Connection {
             .expect("connection is open until dropped")
     }
 
+    /// Drive one engine call as a statement that an [`InterruptHandle`] or the
+    /// progress handler can stop. `sql` is the text being executed, `None`
+    /// while it is only being prepared.
+    fn run<T>(
+        &self,
+        sql: Option<&str>,
+        operation: impl Future<Output = std::result::Result<T, FrankenError>>,
+    ) -> std::result::Result<T, FrankenError> {
+        let Some(statement) = self.as_async().begin_interruptible()? else {
+            return block_on(operation);
+        };
+        let result = block_on(operation);
+        block_on(statement.finish(sql, result))
+    }
+
+    /// A handle that stops whatever statement this connection is running, from
+    /// any thread. The statement fails with [`ErrorCode::OperationInterrupted`],
+    /// and an interrupted write rolls back the transaction it is in.
+    ///
+    /// One difference from rusqlite: when a [`Rows`] is still being stepped,
+    /// starting another statement ends the interrupt, which here no longer
+    /// reaches the older rows.
+    #[must_use]
+    pub fn get_interrupt_handle(&self) -> InterruptHandle {
+        self.as_async().interrupt_handle()
+    }
+
+    /// Whether an interrupt is in effect: one was requested, and no statement
+    /// has started since.
+    #[must_use]
+    pub fn is_interrupted(&self) -> bool {
+        self.as_async().is_interrupted()
+    }
+
+    /// Call `handler` about every `num_ops` virtual-machine instructions of a
+    /// running statement; the statement is interrupted when it returns `true`.
+    /// `None`, or a `num_ops` below one, removes the handler.
+    ///
+    /// A handler that panics lets the statement go on. The engine reports
+    /// instructions a few thousand at a time, so with a small `num_ops` the
+    /// handler is called less often than in rusqlite.
+    pub fn progress_handler<F>(&mut self, num_ops: i32, handler: Option<F>) -> Result<()>
+    where
+        F: FnMut() -> bool + Send + 'static,
+    {
+        let handler = handler.map(|mut handler| {
+            Box::new(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(&mut handler))
+                    .unwrap_or(false)
+            }) as Box<dyn FnMut() -> bool + Send>
+        });
+        self.as_async().set_progress_handler(num_ops, handler);
+        Ok(())
+    }
+
     /// The parameter layout of `sql`, cached per SQL text.
     fn slots(&self, sql: &str) -> Arc<BindParameterSlots> {
         if !sql
@@ -1942,18 +2218,27 @@ impl Connection {
         // of parsing, planning and compiling its own. Any template that does
         // not prepare, or whose execution meets a schema change, takes the
         // statement's own path below, which reports exactly as before.
-        if let Some((template, values)) = self.as_async().literal_parameterized_form(text)
-            && let Ok(stmt) = block_on(self.as_async().prepare(&template))
-        {
-            // The text has no parameters, so this rejects exactly the
-            // parameter lists its own statement would reject.
-            params.bind_to(&self.slots(text), &mut [])?;
-            return match block_on(stmt.execute_with_params(&values)).map_err(Error::from) {
-                Err(error) if error.sqlite_error_code() == Some(ErrorCode::SchemaChanged) => {
-                    self.prepare(sql)?.raw_execute()
+        if let Some((template, values)) = self.as_async().literal_parameterized_form(text) {
+            match self.run(None, self.as_async().prepare(&template)) {
+                Ok(stmt) => {
+                    // The text has no parameters, so this rejects exactly the
+                    // parameter lists its own statement would reject.
+                    params.bind_to(&self.slots(text), &mut [])?;
+                    return match self
+                        .run(Some(text), stmt.execute_with_params(&values))
+                        .map_err(Error::from)
+                    {
+                        Err(error)
+                            if error.sqlite_error_code() == Some(ErrorCode::SchemaChanged) =>
+                        {
+                            self.prepare(sql)?.raw_execute()
+                        }
+                        other => other,
+                    };
                 }
-                other => other,
-            };
+                Err(error @ FrankenError::Interrupt) => return Err(error.into()),
+                Err(_) => {}
+            }
         }
         self.prepare(sql)?.execute(params)
     }
@@ -1963,13 +2248,14 @@ impl Connection {
     pub fn execute_batch(&self, sql: &str) -> Result<()> {
         let text = sql_before_nul(sql);
         if !text.trim_end().trim_end_matches(';').contains(';') {
-            return block_on(self.as_async().execute_batch(text))
+            return self
+                .run(Some(text), self.as_async().execute_batch(text))
                 .map_err(|error| prepare_error(sql, error));
         }
         let mut batch = Batch::new(self, sql);
         while batch
             .next_with(|conn, statement| {
-                block_on(conn.as_async().execute_batch(statement))
+                conn.run(Some(statement), conn.as_async().execute_batch(statement))
                     .map_err(|error| prepare_error(statement, error))
             })?
             .is_some()
@@ -1980,10 +2266,11 @@ impl Connection {
     /// Compile `sql` into a statement. A NUL ends the SQL, as in SQLite.
     pub fn prepare(&self, sql: &str) -> Result<Statement<'_>> {
         let text = sql_before_nul(sql);
-        let stmt: Box<dyn EngineStatement + '_> = match block_on(self.as_async().prepare(text)) {
-            Ok(stmt) => Box::new(stmt),
-            Err(error) => self.prepare_empty_or_multiple(sql, error)?,
-        };
+        let stmt: Box<dyn EngineStatement + '_> =
+            match self.run(None, self.as_async().prepare(text)) {
+                Ok(stmt) => Box::new(stmt),
+                Err(error) => self.prepare_empty_or_multiple(sql, error)?,
+            };
         let slots = self.slots(text);
         let names = stmt.column_names();
         let reprepare_count = stmt.reprepare_count();
@@ -2027,7 +2314,8 @@ impl Connection {
             Ok(Some((_, end))) if end < sql.len() => end,
             _ => return Err(prepare_error(given, original_error)),
         };
-        let first = block_on(self.as_async().prepare(&sql[..first_end]))
+        let first = self
+            .run(None, self.as_async().prepare(&sql[..first_end]))
             .map_err(|error| prepare_error(given, error))?;
         let mut tail = &sql[first_end..];
         let mut multiple = false;
@@ -2037,14 +2325,16 @@ impl Connection {
                 Ok(Some((_, end))) => {
                     // Preparing must not run earlier writes or use their schema
                     // changes to make a later statement valid.
-                    let _prepared = block_on(self.as_async().prepare(&tail[..end]))
+                    let _prepared = self
+                        .run(None, self.as_async().prepare(&tail[..end]))
                         .map_err(|error| prepare_error(given, error))?;
                     multiple = true;
                     tail = &tail[end..];
                 }
                 Err(_) => {
                     // Preserve the core's SQLite error formatting for the tail.
-                    let _prepared = block_on(self.as_async().prepare(tail))
+                    let _prepared = self
+                        .run(None, self.as_async().prepare(tail))
                         .map_err(|error| prepare_error(given, error))?;
                     return Err(prepare_error(given, original_error));
                 }
@@ -2503,20 +2793,32 @@ impl<'conn> fallible_iterator::FallibleIterator for Batch<'conn, '_> {
 /// in `'conn` and the engine's `PreparedStatement<'conn>` is not. That lets a
 /// [`Row`] hold `&'stmt Statement<'stmt>` and lend it out through `AsRef`,
 /// as rusqlite's does (`row.as_ref().column_index(name)`).
+///
+/// `conn` and `sql` are the statement's own connection and text.
 trait EngineStatement {
-    fn execute(&self, values: &[SqliteValue]) -> Result<usize>;
-    fn query(&self, values: &[SqliteValue]) -> Result<Vec<crate::Row>>;
+    fn execute(&self, conn: &Connection, sql: &str, values: &[SqliteValue]) -> Result<usize>;
+    fn query(
+        &self,
+        conn: &Connection,
+        sql: &str,
+        values: &[SqliteValue],
+    ) -> Result<Vec<crate::Row>>;
     fn column_names(&self) -> Vec<String>;
     fn reprepare_count(&self) -> u64;
 }
 
 impl EngineStatement for crate::PreparedStatement<'_> {
-    fn execute(&self, values: &[SqliteValue]) -> Result<usize> {
-        Ok(block_on(self.execute_with_params(values))?)
+    fn execute(&self, conn: &Connection, sql: &str, values: &[SqliteValue]) -> Result<usize> {
+        Ok(conn.run(Some(sql), self.execute_with_params(values))?)
     }
 
-    fn query(&self, values: &[SqliteValue]) -> Result<Vec<crate::Row>> {
-        Ok(block_on(self.query_with_params(values))?)
+    fn query(
+        &self,
+        conn: &Connection,
+        sql: &str,
+        values: &[SqliteValue],
+    ) -> Result<Vec<crate::Row>> {
+        Ok(conn.run(Some(sql), self.query_with_params(values))?)
     }
 
     fn column_names(&self) -> Vec<String> {
@@ -2542,11 +2844,16 @@ impl EmptyStatement {
 }
 
 impl EngineStatement for EmptyStatement {
-    fn execute(&self, _values: &[SqliteValue]) -> Result<usize> {
+    fn execute(&self, _conn: &Connection, _sql: &str, _values: &[SqliteValue]) -> Result<usize> {
         Err(Self::step_error())
     }
 
-    fn query(&self, _values: &[SqliteValue]) -> Result<Vec<crate::Row>> {
+    fn query(
+        &self,
+        _conn: &Connection,
+        _sql: &str,
+        _values: &[SqliteValue],
+    ) -> Result<Vec<crate::Row>> {
         Err(Self::step_error())
     }
 
@@ -2626,7 +2933,9 @@ impl Statement<'_> {
     }
 
     fn reprepare_from_sql(&mut self) -> Result<()> {
-        let fresh = block_on(self.conn.as_async().prepare(&self.sql))?;
+        let fresh = self
+            .conn
+            .run(None, self.conn.as_async().prepare(&self.sql))?;
         self.names = fresh.column_names();
         self.reprepare_count = fresh.reprepare_count();
         self.stmt = Box::new(fresh);
@@ -2635,7 +2944,7 @@ impl Statement<'_> {
 
     fn run_execute(&mut self) -> Result<usize> {
         for attempt in 0..=MAX_SCHEMA_REPREPARE_RETRIES {
-            let result = self.stmt.execute(&self.bindings);
+            let result = self.stmt.execute(self.conn, &self.sql, &self.bindings);
             self.sync_metadata_if_reprepared();
             match result {
                 Err(err)
@@ -2652,7 +2961,7 @@ impl Statement<'_> {
 
     fn run_query(&mut self) -> Result<Vec<crate::Row>> {
         for attempt in 0..=MAX_SCHEMA_REPREPARE_RETRIES {
-            let result = self.stmt.query(&self.bindings);
+            let result = self.stmt.query(self.conn, &self.sql, &self.bindings);
             self.sync_metadata_if_reprepared();
             match result {
                 Err(err)
@@ -2863,6 +3172,13 @@ impl<'stmt> Rows<'stmt> {
         let Some(stmt) = self.stmt else {
             return Ok(None);
         };
+        // The rows are materialized, but as in SQLite an interrupt between two
+        // of them ends the query.
+        if self.pending.len() > 0 && stmt.conn.is_interrupted() {
+            self.pending = Vec::new().into_iter();
+            self.stmt = None;
+            return Err(FrankenError::Interrupt.into());
+        }
         self.current = self.pending.next().map(|values| Row { stmt, values });
         if self.current.is_none() {
             self.stmt = None;
@@ -4851,6 +5167,652 @@ mod tests {
                 .any(|line| line.contains("ConstraintViolation")),
             "the scenario must exercise a constraint error: {theirs:?}"
         );
+    }
+
+    /// The same backup code, compiled against module `$m`, with its files in
+    /// directory `$dir`. Page counts differ by engine, so the trace holds what
+    /// a step did and what the databases then answer.
+    macro_rules! backup_scenario {
+        ($m:ident, $dir:expr) => {{
+            use $m::backup::{Backup, NO_PROGRESS, Progress, StepResult};
+            use $m::{Connection, MAIN_DB};
+
+            fn answer(conn: &Connection, sql: &str) -> String {
+                match conn.query_row(sql, [], |row| row.get::<_, $m::types::Value>(0)) {
+                    Ok($m::types::Value::Integer(value)) => value.to_string(),
+                    Ok($m::types::Value::Text(value)) => value,
+                    Ok(value) => format!("{value:?}"),
+                    Err($m::Error::SqliteFailure(error, _)) => format!("code {:?}", error.code),
+                    Err(error) => format!("error {error}"),
+                }
+            }
+            fn refusal<T>(result: $m::Result<T>) -> String {
+                match result {
+                    Ok(_) => "accepted".to_owned(),
+                    Err($m::Error::SqliteFailure(error, message)) => {
+                        format!("{} {}", error.extended_code, message.unwrap_or_default())
+                    }
+                    Err(error) => format!("error {error}"),
+                }
+            }
+            const FILL: &str = "WITH RECURSIVE n(i) AS \
+                (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) \
+                INSERT INTO t SELECT i, printf('%0400d', i) FROM n";
+            const SUM: &str =
+                "SELECT count(*) || ' ' || total(id) || ' ' || total(length(v)) FROM t";
+            const TABLES: &str = "SELECT group_concat(name, ' ') FROM \
+                (SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name)";
+
+            let dir: &std::path::Path = $dir;
+            let mut trace: Vec<String> = Vec::new();
+
+            // An in-memory database to a new file, over itself, and back.
+            let source = Connection::open_in_memory().unwrap();
+            source
+                .execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+            source.execute_batch(FILL).unwrap();
+            let steps = std::cell::RefCell::new(Vec::new());
+            let copy = dir.join("copy.db");
+            source
+                .backup(
+                    MAIN_DB,
+                    &copy,
+                    Some(|progress: Progress| {
+                        steps
+                            .borrow_mut()
+                            .push((progress.remaining, progress.pagecount));
+                    }),
+                )
+                .unwrap();
+            let steps = steps.into_inner();
+            trace.push(format!(
+                "copied to the end {} of more than 20 pages {}",
+                steps.last().unwrap().0 == 0,
+                steps.last().unwrap().1 > 20
+            ));
+            source.backup(MAIN_DB, &copy, NO_PROGRESS).unwrap();
+            let stock_view = rusqlite::Connection::open(&copy).unwrap();
+            trace.push(
+                stock_view
+                    .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+                    .unwrap(),
+            );
+            trace.push(stock_view.query_row(SUM, [], |row| row.get(0)).unwrap());
+            drop(stock_view);
+            let mut restored = Connection::open_in_memory().unwrap();
+            restored
+                .execute_batch("CREATE TABLE gone(x); INSERT INTO gone VALUES (1)")
+                .unwrap();
+            trace.push(answer(&restored, "SELECT x FROM gone"));
+            restored.restore(MAIN_DB, &copy, NO_PROGRESS).unwrap();
+            trace.push(answer(&restored, SUM));
+            trace.push(answer(&restored, "SELECT x FROM gone"));
+            trace.push(answer(&restored, TABLES));
+            restored
+                .execute_batch("INSERT INTO t VALUES (1000, 'after'); CREATE TABLE later(y)")
+                .unwrap();
+            trace.push(answer(&restored, SUM));
+
+            // Step by step from a WAL file that another connection writes to.
+            let live = dir.join("live.db");
+            let source = Connection::open(&live).unwrap();
+            source
+                .query_row("PRAGMA journal_mode = WAL", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .unwrap();
+            source
+                .execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+                .unwrap();
+            source.execute_batch(FILL).unwrap();
+            let writer = Connection::open(&live).unwrap();
+            let mut target = Connection::open(dir.join("target.db")).unwrap();
+            {
+                let backup = Backup::new(&source, &mut target).unwrap();
+                let start = backup.progress();
+                trace.push(format!("before {} {}", start.remaining, start.pagecount));
+                trace.push(format!("{:?}", backup.step(0).unwrap()));
+                let none = backup.progress();
+                trace.push(format!("all remain {}", none.remaining == none.pagecount));
+                trace.push(format!("{:?}", backup.step(5).unwrap()));
+                let five = backup.progress();
+                trace.push(format!("copied {}", five.pagecount - five.remaining));
+                writer
+                    .execute_batch(
+                        "UPDATE t SET v = 'changed' WHERE id = 1; DELETE FROM t WHERE id = 2",
+                    )
+                    .unwrap();
+                source
+                    .execute_batch("INSERT INTO t VALUES (3000, 'own')")
+                    .unwrap();
+                source
+                    .execute_batch("BEGIN IMMEDIATE; INSERT INTO t VALUES (4000, 'open')")
+                    .unwrap();
+                trace.push(format!("source writing {:?}", backup.step(-1).unwrap()));
+                source.execute_batch("ROLLBACK").unwrap();
+                source.execute_batch("BEGIN").unwrap();
+                trace.push(answer(&source, SUM));
+                trace.push(format!("source reading {:?}", backup.step(-1).unwrap()));
+                source.execute_batch("COMMIT").unwrap();
+                trace.push(format!("again {:?}", backup.step(5).unwrap()));
+                trace.push(format!("left {}", backup.progress().remaining));
+            }
+            trace.push(answer(&target, SUM));
+            trace.push(answer(&target, "SELECT v FROM t WHERE id = 1"));
+            trace.push(answer(&target, "PRAGMA integrity_check"));
+
+            // A second connection to the target follows a later backup.
+            let reader = Connection::open(dir.join("target.db")).unwrap();
+            trace.push(answer(&reader, SUM));
+            writer.execute_batch("DELETE FROM t WHERE id > 10").unwrap();
+            Backup::new(&source, &mut target)
+                .unwrap()
+                .run_to_completion(1000, std::time::Duration::ZERO, None)
+                .unwrap();
+            trace.push(answer(&reader, SUM));
+            trace.push(answer(&target, SUM));
+
+            // Attached databases, as source and as destination.
+            source
+                .execute_batch(
+                    "ATTACH ':memory:' AS side; CREATE TABLE side.s(x); \
+                     INSERT INTO side.s VALUES (42)",
+                )
+                .unwrap();
+            let mut other = Connection::open_in_memory().unwrap();
+            other.execute_batch("ATTACH ':memory:' AS dest").unwrap();
+            let done = Backup::new_with_names(&source, c"side", &mut other, "main")
+                .unwrap()
+                .step(-1)
+                .unwrap();
+            trace.push(format!(
+                "{done:?} {}",
+                answer(&other, "SELECT x FROM main.s")
+            ));
+            let done = Backup::new_with_names(&source, MAIN_DB, &mut other, "dest")
+                .unwrap()
+                .step(-1)
+                .unwrap();
+            trace.push(format!(
+                "{done:?} {}",
+                answer(&other, "SELECT max(id) FROM dest.t")
+            ));
+            trace.push(answer(&other, "SELECT x FROM main.s"));
+
+            // Another page size, into a new file.
+            let mut small = Connection::open_in_memory().unwrap();
+            small
+                .execute_batch(
+                    "PRAGMA page_size = 1024; CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)",
+                )
+                .unwrap();
+            small.execute_batch(FILL).unwrap();
+            let mut sized = Connection::open(dir.join("sized.db")).unwrap();
+            let done = Backup::new(&small, &mut sized).unwrap().step(-1).unwrap();
+            trace.push(format!("{done:?} {}", answer(&sized, "PRAGMA page_size")));
+            trace.push(answer(&sized, SUM));
+            sized
+                .execute_batch("INSERT INTO t VALUES (9000, 'x')")
+                .unwrap();
+            trace.push(answer(&sized, "PRAGMA integrity_check"));
+
+            // An empty source empties the destination.
+            let empty = Connection::open_in_memory().unwrap();
+            let done = Backup::new(&empty, &mut restored)
+                .unwrap()
+                .step(-1)
+                .unwrap();
+            trace.push(format!(
+                "{done:?} {}",
+                answer(&restored, "SELECT count(*) FROM sqlite_master")
+            ));
+            restored.execute_batch("CREATE TABLE fresh(x)").unwrap();
+            trace.push(answer(&restored, TABLES));
+
+            // Refusals.
+            trace.push(refusal(Backup::new_with_names(
+                &empty, "nope", &mut small, MAIN_DB,
+            )));
+            trace.push(refusal(Backup::new_with_names(
+                &empty, MAIN_DB, &mut small, "nope",
+            )));
+            small.execute_batch("BEGIN; CREATE TABLE open(x)").unwrap();
+            trace.push(refusal(Backup::new(&empty, &mut small)));
+            small.execute_batch("ROLLBACK").unwrap();
+            let mut read_only =
+                Connection::open_with_flags(&copy, $m::OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+            let step = Backup::new(&empty, &mut read_only).unwrap().step(-1);
+            trace.push(match step {
+                Err($m::Error::SqliteFailure(error, _)) => format!("{:?}", error.code),
+                other => format!("{other:?}"),
+            });
+            trace.push(answer(&read_only, SUM));
+            assert_eq!(StepResult::Done, done);
+            trace
+        }};
+    }
+
+    #[test]
+    fn backup_copies_a_live_database_like_rusqlite() {
+        let stock_dir = tempfile::tempdir().unwrap();
+        let our_dir = tempfile::tempdir().unwrap();
+        let theirs = backup_scenario!(stock, stock_dir.path());
+        let mine = backup_scenario!(ours, our_dir.path());
+        for (index, (expected, actual)) in theirs.iter().zip(&mine).enumerate() {
+            assert_eq!(actual, expected, "trace step {index} of {theirs:#?}");
+        }
+        assert_eq!(mine.len(), theirs.len());
+        for needed in [
+            "source writing Busy",
+            "source reading Done",
+            "copied 5",
+            "ReadOnly",
+        ] {
+            assert!(
+                theirs.iter().any(|line| line == needed),
+                "the scenario must reach {needed:?}: {theirs:#?}"
+            );
+        }
+    }
+
+    /// The parts stock SQLite does otherwise: the destination keeps its
+    /// contents until the last step and may be used meanwhile, an abandoned
+    /// backup leaves nothing behind, and no writer waits for a backup.
+    #[test]
+    fn an_unfinished_backup_leaves_its_destination_and_its_writers_alone() {
+        use super::backup::{Backup, StepResult};
+
+        let count = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT count(*) FROM t", [], |row| row.get(0))
+                .unwrap()
+        };
+        let files = |dir: &tempfile::TempDir| -> Vec<String> {
+            let mut names: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        let source_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let source = Connection::open(temp_path(&source_dir, "source.db")).unwrap();
+        source
+            .execute_batch(
+                "CREATE TABLE t(v); WITH RECURSIVE n(i) AS \
+                 (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300) \
+                 INSERT INTO t SELECT printf('%0300d', i) FROM n",
+            )
+            .unwrap();
+        for mode in ["wal", "delete"] {
+            let name = format!("{mode}.db");
+            let mut target = Connection::open(temp_path(&target_dir, &name)).unwrap();
+            let set: String = target
+                .query_row(&format!("PRAGMA journal_mode = {mode}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(set, mode);
+            target
+                .execute_batch("CREATE TABLE t(v); INSERT INTO t VALUES ('old')")
+                .unwrap();
+            let peer = Connection::open(temp_path(&target_dir, &name)).unwrap();
+            peer.busy_timeout(Duration::ZERO).unwrap();
+            let before = files(&target_dir);
+            {
+                let backup = Backup::new(&source, &mut target).unwrap();
+                assert_eq!(backup.step(3).unwrap(), StepResult::More);
+                peer.execute("INSERT INTO t VALUES ('meanwhile')", [])
+                    .unwrap();
+                source.execute("INSERT INTO t VALUES ('more')", []).unwrap();
+                assert_eq!(backup.step(3).unwrap(), StepResult::More);
+                assert_eq!(count(&peer), 2);
+            }
+            assert_eq!(
+                files(&target_dir),
+                before,
+                "{mode}: staging file left behind"
+            );
+            assert_eq!(count(&target), 2);
+
+            let backup = Backup::new(&source, &mut target).unwrap();
+            assert_eq!(backup.step(3).unwrap(), StepResult::More);
+            peer.execute("INSERT INTO t VALUES ('replaced')", [])
+                .unwrap();
+            assert_eq!(backup.step(-1).unwrap(), StepResult::Done);
+            drop(backup);
+            assert_eq!(count(&target), count(&source));
+            assert_eq!(count(&peer), count(&source));
+            assert_eq!(
+                files(&target_dir),
+                before,
+                "{mode}: staging file left behind"
+            );
+            let kept: String = target
+                .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(kept, mode);
+        }
+
+        let mut target = Connection::open_in_memory().unwrap();
+        let temp = Backup::new_with_names(&source, TEMP_DB, &mut target, MAIN_DB).unwrap_err();
+        assert!(temp.to_string().contains("temp database"), "{temp}");
+    }
+
+    /// 400 rows in `t`: joining it with itself is work for minutes.
+    const INTERRUPT_SCHEMA: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER); \
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) \
+        INSERT INTO t SELECT i, i * 7 FROM n";
+
+    /// One statement of each kind of plan the engine has, each far too long to
+    /// finish by itself.
+    const ENDLESS: [&str; 8] = [
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500000000) \
+         SELECT count(*) FROM n",
+        "SELECT count(*) FROM t a, t b, t c, t d WHERE a.id + b.id + c.id + d.id = -1",
+        "SELECT a.id, sum(b.id * c.id) FROM t a, t b, t c, t d GROUP BY a.id",
+        "SELECT sum((SELECT count(*) FROM t b, t c, t d WHERE b.id + c.id + d.id > a.id)) FROM t a",
+        "SELECT count(*) FROM t a LEFT JOIN t b ON a.id * b.id < 0 \
+         JOIN t c ON c.id * a.id > 0 JOIN t d ON d.id * c.id < 0 WHERE a.v * c.v * d.v < 0",
+        "SELECT count(*) FROM t a WHERE NOT EXISTS \
+         (SELECT 1 FROM t b, t c, t d WHERE b.id * c.id * d.id = -a.id)",
+        "UPDATE t SET v = (SELECT count(*) FROM t b, t c, t d WHERE b.id * c.id * d.id > t.id)",
+        "INSERT INTO t(v) SELECT a.id * b.id FROM t a, t b, t c, t d WHERE a.id * b.id * c.id = -d.id",
+    ];
+
+    /// What an interrupt leaves behind, step by step, as text. A macro because
+    /// `rusqlite` and this module share names, not types.
+    macro_rules! interrupt_scenario {
+        ($m:ident) => {{
+            use $m::functions::FunctionFlags;
+            use $m::{Connection, InterruptHandle};
+
+            fn shown<T: std::fmt::Debug>(result: $m::Result<T>) -> String {
+                match result {
+                    Ok(value) => format!("{value:?}"),
+                    Err($m::Error::SqliteFailure(error, message)) => {
+                        format!("{:?} {} {message:?}", error.code, error.extended_code)
+                    }
+                    Err(error) => format!("error {error}"),
+                }
+            }
+            fn ints(conn: &Connection, sql: &str) -> $m::Result<Vec<i64>> {
+                conn.prepare(sql)?
+                    .query_map([], |row| row.get(0))?
+                    .collect()
+            }
+            /// A connection whose SQL function `stop(x)` interrupts it.
+            fn open() -> (Connection, InterruptHandle) {
+                let conn = Connection::open_in_memory().unwrap();
+                conn.execute_batch(INTERRUPT_SCHEMA).unwrap();
+                let handle = conn.get_interrupt_handle();
+                conn.create_scalar_function("stop", 1, FunctionFlags::default(), move |context| {
+                    handle.interrupt();
+                    context.get::<i64>(0)
+                })
+                .unwrap();
+                let handle = conn.get_interrupt_handle();
+                (conn, handle)
+            }
+            const STATE: &str = "SELECT count(*) FROM t UNION ALL SELECT ifnull(sum(id), 0) FROM t \
+                UNION ALL SELECT ifnull(sum(v), 0) FROM t";
+
+            let mut trace: Vec<String> = Vec::new();
+            let (conn, handle) = open();
+
+            // With nothing running, an interrupt only lasts until the next statement.
+            trace.push(format!("idle {}", conn.is_interrupted()));
+            handle.interrupt();
+            trace.push(format!("requested {}", conn.is_interrupted()));
+            trace.push(shown(ints(&conn, "SELECT 1")));
+            trace.push(format!("after a statement {}", conn.is_interrupted()));
+
+            // A statement that is running stops, and the connection goes on.
+            trace.push(shown(ints(&conn, "SELECT stop(id) FROM t")));
+            trace.push(format!(
+                "after an interrupted one {}",
+                conn.is_interrupted()
+            ));
+            trace.push(shown(ints(&conn, STATE)));
+
+            // Between two rows.
+            let mut stmt = conn.prepare("SELECT id FROM t ORDER BY id").unwrap();
+            let mut rows = stmt.query([]).unwrap();
+            for step in 0..5 {
+                if step == 2 {
+                    handle.interrupt();
+                }
+                let row = rows
+                    .next()
+                    .map(|row| row.map(|row| row.get::<_, i64>(0).unwrap()));
+                trace.push(format!("step {step}: {}", shown(row)));
+                if step == 3 {
+                    break;
+                }
+            }
+            drop(rows);
+            drop(stmt);
+
+            // Writes, alone and inside a transaction, which goes with them.
+            for write in [
+                "INSERT INTO t(v) SELECT stop(id) FROM t",
+                "UPDATE t SET v = stop(v) + 1",
+                "DELETE FROM t WHERE stop(id) > 0",
+                "CREATE TABLE made AS SELECT stop(id) AS id FROM t",
+                "INSERT INTO t VALUES (-7, stop(1)), (-8, 2)",
+            ] {
+                trace.push(format!("{write}: {}", shown(conn.execute(write, []))));
+                trace.push(shown(ints(&conn, STATE)));
+                conn.execute_batch("BEGIN; INSERT INTO t VALUES (-1, 1)")
+                    .unwrap();
+                trace.push(format!("in BEGIN: {}", shown(conn.execute_batch(write))));
+                trace.push(format!("autocommit {}", conn.is_autocommit()));
+                if !conn.is_autocommit() {
+                    conn.execute_batch("ROLLBACK").unwrap();
+                }
+                trace.push(shown(ints(&conn, STATE)));
+            }
+            trace.push(shown(ints(&conn, "SELECT count(*) FROM sqlite_master")));
+
+            // A read inside a transaction leaves it open.
+            conn.execute_batch("BEGIN; INSERT INTO t VALUES (-1, 1)")
+                .unwrap();
+            trace.push(shown(ints(&conn, "SELECT stop(id) FROM t")));
+            trace.push(format!("autocommit {}", conn.is_autocommit()));
+            conn.execute_batch("COMMIT").unwrap();
+            trace.push(shown(ints(&conn, STATE)));
+
+            // From another thread, whatever the plan. The request is repeated:
+            // the first may come before the statement has started.
+            for sql in ENDLESS {
+                let done = std::sync::atomic::AtomicBool::new(false);
+                let start = std::time::Instant::now();
+                let result = std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        while !done.load(std::sync::atomic::Ordering::Acquire) {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                            handle.interrupt();
+                        }
+                    });
+                    let result = conn.execute_batch(sql);
+                    done.store(true, std::sync::atomic::Ordering::Release);
+                    result
+                });
+                let took = start.elapsed();
+                assert!(took.as_secs() < 30, "{sql}: stopped after {took:?}");
+                trace.push(format!("{sql}: {}", shown(result)));
+                trace.push(shown(ints(&conn, STATE)));
+            }
+
+            conn.close().unwrap();
+            handle.interrupt();
+            trace
+        }};
+    }
+
+    #[test]
+    fn interrupting_a_statement_leaves_what_rusqlite_leaves() {
+        let theirs = interrupt_scenario!(stock);
+        let mine = interrupt_scenario!(ours);
+        for (index, (expected, actual)) in theirs.iter().zip(&mine).enumerate() {
+            assert_eq!(actual, expected, "trace step {index} of {theirs:#?}");
+        }
+        assert_eq!(mine.len(), theirs.len());
+        let interrupted = theirs
+            .iter()
+            .filter(|line| line.contains("OperationInterrupted 9 Some(\"interrupted\")"))
+            .count();
+        assert!(interrupted >= 18, "only {interrupted}: {theirs:#?}");
+        let untouched = theirs
+            .iter()
+            .filter(|line| *line == "[400, 80200, 561400]")
+            .count();
+        assert!(untouched >= 10, "only {untouched}: {theirs:#?}");
+    }
+
+    macro_rules! progress_scenario {
+        ($m:ident) => {{
+            use $m::Connection;
+
+            fn shown<T: std::fmt::Debug>(result: $m::Result<T>) -> String {
+                match result {
+                    Ok(value) => format!("{value:?}"),
+                    Err($m::Error::SqliteFailure(error, message)) => {
+                        format!("{:?} {} {message:?}", error.code, error.extended_code)
+                    }
+                    Err(error) => format!("error {error}"),
+                }
+            }
+            fn count(conn: &Connection, sql: &str) -> $m::Result<i64> {
+                conn.query_row(sql, [], |row| row.get(0))
+            }
+            /// Run a statement that the progress handler has to stop. One it
+            /// never hears about is interrupted instead, and named.
+            fn stopped(conn: &Connection, sql: &str) -> String {
+                const LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+                let handle = conn.get_interrupt_handle();
+                let (running, ended) = std::sync::mpsc::channel::<()>();
+                let start = std::time::Instant::now();
+                let result = std::thread::scope(|scope| {
+                    scope.spawn(move || {
+                        while ended.recv_timeout(LIMIT)
+                            == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        {
+                            handle.interrupt();
+                        }
+                    });
+                    let result = conn.execute_batch(sql);
+                    drop(running);
+                    result
+                });
+                let took = start.elapsed();
+                assert!(took < LIMIT, "{sql}: not stopped by the progress handler");
+                shown(result)
+            }
+            const ROWS: &str = "SELECT count(*) FROM t";
+            const WORK: &str = "WITH RECURSIVE n(i) AS \
+                (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100000) SELECT count(*) FROM n";
+
+            let mut trace: Vec<String> = Vec::new();
+            let mut conn = Connection::open_in_memory().unwrap();
+            conn.execute_batch(INTERRUPT_SCHEMA).unwrap();
+
+            // It is called along the way and may let the statement finish.
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = || calls.load(std::sync::atomic::Ordering::Relaxed);
+            let counter = Arc::clone(&calls);
+            conn.progress_handler(
+                10_000,
+                Some(move || {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    false
+                }),
+            )
+            .unwrap();
+            trace.push(shown(count(&conn, WORK)));
+            trace.push(format!("called often {}", seen() > 10));
+
+            // Neither a step count of zero nor no handler calls it again.
+            let before = seen();
+            let counter = Arc::clone(&calls);
+            conn.progress_handler(
+                0,
+                Some(move || {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    true
+                }),
+            )
+            .unwrap();
+            trace.push(shown(count(&conn, WORK)));
+            conn.progress_handler(1, None::<fn() -> bool>).unwrap();
+            trace.push(shown(count(&conn, WORK)));
+            trace.push(format!("called again {}", seen() != before));
+
+            // It stops the statement on its fifth call.
+            for sql in ENDLESS {
+                let mut left = 5;
+                conn.progress_handler(
+                    20_000,
+                    Some(move || {
+                        left -= 1;
+                        left == 0
+                    }),
+                )
+                .unwrap();
+                trace.push(format!("{sql}: {}", stopped(&conn, sql)));
+                trace.push(format!("flagged {}", conn.is_interrupted()));
+                conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+                trace.push(shown(count(&conn, ROWS)));
+            }
+
+            // A write it stops takes its transaction along; a read does not.
+            for (sql, stays_open) in [(ENDLESS[7], false), (ENDLESS[1], true)] {
+                conn.execute_batch("BEGIN; INSERT INTO t VALUES (-1, 1)").unwrap();
+                conn.progress_handler(20_000, Some(|| true)).unwrap();
+                trace.push(stopped(&conn, sql));
+                conn.progress_handler(0, None::<fn() -> bool>).unwrap();
+                assert_eq!(!conn.is_autocommit(), stays_open, "{sql}");
+                trace.push(shown(count(&conn, ROWS)));
+                if stays_open {
+                    conn.execute_batch("ROLLBACK").unwrap();
+                }
+                trace.push(shown(count(&conn, ROWS)));
+            }
+
+            // One that panics is called again, and the statement finishes.
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = Arc::clone(&calls);
+            conn.progress_handler(
+                20_000,
+                Some(move || -> bool {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    std::panic::resume_unwind(Box::new("from a progress handler"))
+                }),
+            )
+            .unwrap();
+            trace.push(shown(count(&conn, WORK)));
+            let calls = calls.load(std::sync::atomic::Ordering::Relaxed);
+            trace.push(format!("panicked more than once {}", calls > 1));
+
+            // With a step count of one, even the shortest statement is stopped.
+            conn.progress_handler(1, Some(|| true)).unwrap();
+            trace.push(shown(conn.execute_batch("BEGIN; CREATE TABLE foo (t TEXT); COMMIT;")));
+            conn.progress_handler(1, None::<fn() -> bool>).unwrap();
+            trace.push(shown(count(&conn, "SELECT count(*) FROM sqlite_master")));
+            trace
+        }};
+    }
+
+    #[test]
+    fn a_progress_handler_watches_and_stops_statements_like_rusqlite() {
+        let theirs = progress_scenario!(stock);
+        let mine = progress_scenario!(ours);
+        for (index, (expected, actual)) in theirs.iter().zip(&mine).enumerate() {
+            assert_eq!(actual, expected, "trace step {index} of {theirs:#?}");
+        }
+        assert_eq!(mine.len(), theirs.len());
+        assert!(theirs.iter().any(|line| line == "called often true"));
     }
 
     /// bd-e64z4: `changes()` and `total_changes()` read the connection's

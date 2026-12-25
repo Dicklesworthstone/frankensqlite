@@ -2375,6 +2375,41 @@ fn cleanup_abandoned_private_database_with_hooks(
     })
 }
 
+/// Remove a private file that its creator never gave to a pager.
+///
+/// [`cleanup_abandoned_private_database`] proves that nobody uses a database by
+/// locking its namespace files, which the first pager to open it creates. This
+/// is for a file abandoned before that. Returns `false`, having removed
+/// nothing, if the file has any companion or `database_path` no longer names
+/// the file `expected_identity` was taken from, whose descriptor the caller
+/// must still hold.
+///
+/// # Errors
+///
+/// If `database_path` is not absolute, or the file cannot be removed.
+pub fn remove_unopened_private_file(
+    database_path: &Path,
+    expected_identity: FileIdentity,
+) -> Result<bool> {
+    validate_stable_path(database_path)?;
+    let mut companions = cleanup_companion_paths(database_path);
+    companions.push(sidecar_path(database_path, GATE_SUFFIX));
+    companions.push(sidecar_path(database_path, USE_SUFFIX));
+    let has_companion = companions
+        .iter()
+        .any(|path| !matches!(observe_cleanup_entry(path), CleanupEntryObservation::Absent));
+    if has_companion {
+        return Ok(false);
+    }
+    match observe_cleanup_entry(database_path) {
+        CleanupEntryObservation::Present { identity, .. } if identity == expected_identity => {
+            std::fs::remove_file(database_path)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 #[cfg(not(unix))]
 fn open_identity_probe(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
@@ -6521,6 +6556,51 @@ mod tests {
                 .all(|path| path.exists()),
             "retry must preserve the namespace records without a fresh main proof"
         );
+    }
+
+    #[test]
+    fn an_unopened_private_file_is_removed_only_while_nothing_else_claims_it() {
+        let dir = tempdir().expect("tempdir");
+
+        let unopened = dir.path().join("unopened.db");
+        let identity = create_database(&unopened, b"staged pages");
+        assert!(
+            cleanup_abandoned_private_database(&unopened, identity)
+                .expect("no namespace to lock")
+                .is_not_owned()
+        );
+        assert!(remove_unopened_private_file(&unopened, identity).expect("remove"));
+        assert!(!unopened.exists());
+        assert!(!remove_unopened_private_file(&unopened, identity).expect("nothing left"));
+
+        let opened = dir.path().join("opened.db");
+        let (identity, paths) = seed_cleanup_fixture(&opened, None);
+        for claim in paths.iter().filter(|path| **path != opened) {
+            let database = dir.path().join("claimed.db");
+            let suffix = claim
+                .to_string_lossy()
+                .strip_prefix(&*opened.to_string_lossy())
+                .expect("companion of the database")
+                .to_owned();
+            let claimed = create_database(&database, b"staged pages");
+            fs::write(sidecar_path(&database, &suffix), b"claim").expect("seed companion");
+            assert!(
+                !remove_unopened_private_file(&database, claimed).expect("claimed"),
+                "{suffix} must keep the file"
+            );
+            assert!(database.exists() && sidecar_path(&database, &suffix).exists());
+            fs::remove_file(sidecar_path(&database, &suffix)).expect("drop the claim");
+            assert!(remove_unopened_private_file(&database, claimed).expect("unclaimed"));
+        }
+        assert!(!remove_unopened_private_file(&opened, identity).expect("opened"));
+        assert!(paths.iter().all(|path| path.exists()));
+
+        let replaced = dir.path().join("replaced.db");
+        let identity = create_database(&replaced, b"staged pages");
+        fs::rename(&replaced, dir.path().join("displaced.db")).expect("displace");
+        fs::write(&replaced, b"replacement").expect("seed replacement");
+        assert!(!remove_unopened_private_file(&replaced, identity).expect("replaced"));
+        assert_eq!(fs::read(&replaced).expect("read"), b"replacement");
     }
 
     #[test]

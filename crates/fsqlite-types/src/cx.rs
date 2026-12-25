@@ -539,6 +539,19 @@ struct CxInner {
     // mode before loading the value.
     unix_millis: AtomicU64,
     unix_millis_is_fixed: AtomicBool,
+    /// Told about the work done under this context; children share it.
+    work_observer: std::sync::OnceLock<Arc<dyn WorkObserver>>,
+}
+
+/// Told how much work an operation has done, at its checkpoints.
+///
+/// The engine reports virtual-machine instructions and rows as it goes, see
+/// [`Cx::checkpoint_after`]. An observer that wants the operation to stop
+/// cancels it, through a [`LocalCancelRelay`] for instance: the checkpoint
+/// that made the report sees the cancellation.
+pub trait WorkObserver: std::fmt::Debug + Send + Sync {
+    /// `steps` more units of work are done.
+    fn work_done(&self, steps: u32);
 }
 
 impl CxInner {
@@ -574,6 +587,7 @@ impl CxInner {
             blocking_io_inline_safe: AtomicBool::new(false),
             unix_millis: AtomicU64::new(0),
             unix_millis_is_fixed: AtomicBool::new(false),
+            work_observer: std::sync::OnceLock::new(),
         }
     }
 }
@@ -2249,6 +2263,29 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
         Err(Error::cancelled())
     }
 
+    /// Attach an observer of the work done under this context. Contexts
+    /// derived from it afterwards share the observer. The first one attached
+    /// stays.
+    pub fn set_work_observer(&self, observer: Arc<dyn WorkObserver>) {
+        let _ = self.inner.work_observer.set(observer);
+    }
+
+    /// Report `steps` units of work, then [`Self::checkpoint`].
+    #[inline]
+    pub fn checkpoint_after(&self, steps: u32) -> Result<()> {
+        self.report_work(steps);
+        self.checkpoint()
+    }
+
+    /// Report `steps` units of work where the operation cannot stop, such as
+    /// at its end. An observer's wish to stop is met at the next checkpoint.
+    #[inline]
+    pub fn report_work(&self, steps: u32) {
+        if let Some(observer) = self.inner.work_observer.get() {
+            observer.work_done(steps);
+        }
+    }
+
     /// Check for cancellation and record a progress message.
     pub fn checkpoint_with(&self, msg: impl Into<String>) -> Result<()> {
         {
@@ -2444,6 +2481,9 @@ impl<Caps: cap::SubsetOf<cap::All>> Cx<Caps> {
         }
         if let Some(oracle) = self.inner.eprocess_oracle.get().cloned() {
             child.set_eprocess_oracle(oracle);
+        }
+        if let Some(observer) = self.inner.work_observer.get() {
+            child.set_work_observer(Arc::clone(observer));
         }
         // bd-bjm5d: inline-safety is a property of the owning OS thread,
         // not of the native runtime handle. Ordinary same-thread children
@@ -3340,6 +3380,48 @@ mod tests {
                 .last_signal,
             Some(signal)
         );
+    }
+
+    /// Children report to the observer of the context they came from, and the
+    /// checkpoint that made a report sees the cancellation it led to.
+    #[test]
+    fn a_work_observer_is_inherited_and_can_stop_the_reporting_checkpoint() {
+        #[derive(Debug)]
+        struct StopAfter {
+            limit: u64,
+            done: AtomicU64,
+            relay: LocalCancelRelay,
+        }
+        impl WorkObserver for StopAfter {
+            fn work_done(&self, steps: u32) {
+                let steps = u64::from(steps);
+                if self.done.fetch_add(steps, Ordering::Relaxed) + steps >= self.limit {
+                    let _ = self.relay.cancel_local(CancelReason::UserInterrupt);
+                }
+            }
+        }
+
+        let root = Cx::<FullCaps>::with_budget(Budget::INFINITE);
+        let unobserved = root.create_child();
+        let (operation, relay) = root.create_child_with_local_cancel_relay();
+        let observer = Arc::new(StopAfter {
+            limit: 10,
+            done: AtomicU64::new(0),
+            relay,
+        });
+        operation.set_work_observer(observer.clone());
+        let child = operation.create_child();
+
+        operation.checkpoint_after(4).unwrap();
+        child.checkpoint_after(5).unwrap();
+        child.checkpoint().unwrap();
+        assert_eq!(observer.done.load(Ordering::Relaxed), 9);
+
+        let err = child.checkpoint_after(1).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Cancelled);
+        assert_eq!(operation.cancel_reason(), Some(CancelReason::UserInterrupt));
+        unobserved.checkpoint_after(100).unwrap();
+        assert_eq!(observer.done.load(Ordering::Relaxed), 10);
     }
 
     #[test]

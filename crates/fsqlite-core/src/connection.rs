@@ -37,7 +37,13 @@ mod cte_cursor_budget;
 #[cfg(all(test, feature = "native", unix))]
 mod hole_reclaim_tests;
 mod insert_batch;
+mod interrupt;
+pub use interrupt::{InterruptHandle, InterruptibleStatement};
 mod literal_params;
+#[cfg(not(target_arch = "wasm32"))]
+mod online_backup;
+#[cfg(not(target_arch = "wasm32"))]
+pub use online_backup::{BackupProgress, BackupStep, OnlineBackup};
 
 #[allow(clippy::wildcard_imports)]
 use bounded_stacks::*;
@@ -2435,7 +2441,14 @@ static FSQLITE_BACKGROUND_COMPILE_INTERFERENCE_TIME_NS: AtomicU64 = AtomicU64::n
 /// cooperative cancellation, which every round checks.
 /// Cancellation is polled at this stride inside the tight integer-series sum
 /// loop so an enormous bound stays interruptible without a per-step check.
-const RECURSIVE_CTE_CANCEL_CHECK_STRIDE: u64 = 1 << 16;
+const RECURSIVE_CTE_CANCEL_CHECK_STRIDE: u32 = 1 << 16;
+
+/// The cancellation check of a loop that has handled `rows` rows since its
+/// last one, which a progress handler hears about.
+fn checkpoint_after_rows(cx: &Cx, rows: usize) -> Result<()> {
+    cx.checkpoint_after(u32::try_from(rows).unwrap_or(u32::MAX))
+        .map_err(|_| FrankenError::Abort)
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ParserHotPathProfileSnapshot {
@@ -19935,6 +19948,9 @@ pub struct Connection {
     /// admitted operation. The actor is the sole owner of its `Connection`, so
     /// a single-slot override is sufficient and cannot cross worker threads.
     operation_cx_override: RefCell<Option<Cx>>,
+    /// Shared with interrupt handles and the progress handler, and empty
+    /// until one of them exists.
+    interrupts: OnceCell<Arc<interrupt::InterruptState>>,
     /// Connection-scoped e-process oracle for adaptive cancellation decisions.
     eprocess_oracle: Arc<EProcessOracle>,
     /// Counter for throttling e-process oracle refresh (every 64 statements).
@@ -22347,6 +22363,7 @@ impl Connection {
             fail_alter_drop_after_storage_once: Cell::new(false),
             root_cx,
             operation_cx_override: RefCell::new(None),
+            interrupts: OnceCell::new(),
             eprocess_oracle,
             statement_count_since_oracle_refresh: Cell::new(0),
             version_store: OnceCell::new(),
@@ -23657,6 +23674,7 @@ impl Connection {
             // Cx capability context (bd-2g5.6)
             root_cx,
             operation_cx_override: RefCell::new(None),
+            interrupts: OnceCell::new(),
             eprocess_oracle,
             statement_count_since_oracle_refresh: Cell::new(0),
             // MVCC version-chain reclamation (bd-3wop3.5)
@@ -37566,11 +37584,17 @@ impl Connection {
     /// existing context so this check does not allocate a new decision ID or
     /// advance statement accounting. The borrow ends before execution resumes.
     fn check_operation_cancellation(&self) -> Result<()> {
+        self.check_operation_cancellation_after(0)
+    }
+
+    /// [`Self::check_operation_cancellation`], reporting `steps` more units of
+    /// work to a progress handler.
+    fn check_operation_cancellation_after(&self, steps: u32) -> Result<()> {
         self.operation_cx_override
             .borrow()
             .as_ref()
             .unwrap_or(&self.root_cx)
-            .checkpoint()
+            .checkpoint_after(steps)
             .map_err(|_| FrankenError::Abort)
     }
 
@@ -37581,7 +37605,7 @@ impl Connection {
     pub(super) fn checkpoint_bounded_work(&self, step: &mut usize) -> Result<()> {
         *step = step.wrapping_add(1);
         if step.is_multiple_of(64) {
-            self.check_operation_cancellation()?;
+            self.check_operation_cancellation_after(64)?;
         }
         Ok(())
     }
@@ -129094,7 +129118,8 @@ impl Connection {
                             let mut until_checkpoint = 4096_u16;
                             for idx in 0..iter_count {
                                 if until_checkpoint == 0 {
-                                    cx.checkpoint().map_err(|_| FrankenError::Interrupt)?;
+                                    cx.checkpoint_after(4096)
+                                        .map_err(|_| FrankenError::Interrupt)?;
                                     until_checkpoint = 4096;
                                 }
                                 until_checkpoint -= 1;
@@ -129135,7 +129160,8 @@ impl Connection {
                         let mut until_checkpoint = 4096_u16;
                         for idx in 0..iter_count {
                             if until_checkpoint == 0 {
-                                cx.checkpoint().map_err(|_| FrankenError::Interrupt)?;
+                                cx.checkpoint_after(4096)
+                                    .map_err(|_| FrankenError::Interrupt)?;
                                 until_checkpoint = 4096;
                             }
                             until_checkpoint -= 1;
@@ -129197,13 +129223,15 @@ impl Connection {
                 row[columns.clone()].clone_from_slice(&rows[0]);
             }
             let cx = self.op_cx()?;
-            let mut rows_until_checkpoint = 0_u16;
+            let mut rows_until_checkpoint = 256_u16;
+            cx.checkpoint().map_err(|_| FrankenError::Interrupt)?;
             self.with_fallback_function_registry(|| -> Result<()> {
                 loop {
                     // Once the source cursors have closed, tuple enumeration
                     // must still observe cancellation and operation budgets.
                     if rows_until_checkpoint == 0 {
-                        cx.checkpoint().map_err(|_| FrankenError::Interrupt)?;
+                        cx.checkpoint_after(256)
+                            .map_err(|_| FrankenError::Interrupt)?;
                         rows_until_checkpoint = 256;
                     }
                     rows_until_checkpoint -= 1;
@@ -142174,7 +142202,7 @@ impl Connection {
                 break;
             }
             // GH#419: no round cap; an unbounded recursion must stay interruptible.
-            cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+            checkpoint_after_rows(&cx, working_set.len())?;
             let mut new_rows: Vec<Vec<SqliteValue>> = Vec::new();
             for (op, execution_plan) in &recursive_arms {
                 let arm_rows = self
@@ -142241,8 +142269,9 @@ impl Connection {
                 .checked_add(current)
                 .ok_or(FrankenError::IntegerOverflow)?;
             steps = steps.wrapping_add(1);
-            if steps.is_multiple_of(RECURSIVE_CTE_CANCEL_CHECK_STRIDE) {
-                cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+            if steps.is_multiple_of(u64::from(RECURSIVE_CTE_CANCEL_CHECK_STRIDE)) {
+                cx.checkpoint_after(RECURSIVE_CTE_CANCEL_CHECK_STRIDE)
+                    .map_err(|_| FrankenError::Abort)?;
             }
         }
         FSQLITE_RECURSIVE_CTE_INTEGER_SERIES_SUM_HITS.fetch_add(1, AtomicOrdering::Relaxed);
@@ -143450,14 +143479,15 @@ impl Connection {
                 let mut emitted_cte_rows: usize = 0;
                 let mut frontier_pos: usize = 0;
                 let mut cte_done = false;
+                let mut steps_in_chunk: usize = 0;
 
                 while !frontier.is_empty() && !cte_done {
-                    cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+                    checkpoint_after_rows(&cx, steps_in_chunk)?;
                     {
                         let _collation_guard = JoinEvalCollationContextGuard::push_shared(
                             Arc::clone(&collation_ctx),
                         );
-                        let mut steps_in_chunk: usize = 0;
+                        steps_in_chunk = 0;
                         while !frontier.is_empty()
                             && !cte_done
                             && pending_out.len() < STREAM_CHUNK_ROWS
@@ -144547,7 +144577,7 @@ impl Connection {
                 let mut kept_rows: Vec<Vec<SqliteValue>> = Vec::new();
                 let mut frontier: Vec<Vec<SqliteValue>> = all_rows;
                 while !frontier.is_empty() {
-                    cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+                    checkpoint_after_rows(&cx, frontier.len())?;
                     {
                         let _collation_guard =
                             JoinEvalCollationContextGuard::push_shared(Arc::clone(&filter_context));
@@ -144604,7 +144634,7 @@ impl Connection {
             if frontier_start >= frontier_end {
                 break;
             }
-            cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+            checkpoint_after_rows(&cx, frontier_end - frontier_start)?;
             if recursive_arms_require_temp_table {
                 // Put only the working set (current frontier slice) in the temp
                 // table for recursive arms that still read through the ordinary
@@ -144805,7 +144835,7 @@ impl Connection {
         let cx = self.op_cx_after_background_status();
         let mut skipped: usize = 0;
         while let Some(entry) = queue.pop() {
-            cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+            checkpoint_after_rows(&cx, 1)?;
             let row = entry.row;
             let emit = skipped >= offset;
             if !emit {
@@ -147013,7 +147043,8 @@ impl Connection {
                                 let mut until_checkpoint = 4096_u16;
                                 for idx in 0..emit_count {
                                     if until_checkpoint == 0 {
-                                        cx.checkpoint().map_err(|_| FrankenError::Interrupt)?;
+                                        cx.checkpoint_after(4096)
+                                            .map_err(|_| FrankenError::Interrupt)?;
                                         until_checkpoint = 4096;
                                     }
                                     until_checkpoint -= 1;
@@ -148141,6 +148172,7 @@ impl Connection {
                             let mut hoisted: SmallVec<[ScanVal<'_>; 8]> =
                                 SmallVec::with_capacity(program.hoisted_roots.len());
                             let mut filtered: Vec<Vec<SqliteValue>> = Vec::new();
+                            let mut work = 0;
                             let run_res: Result<()> = (|| {
                                 'fast_outer: for left_row in &left_rows {
                                     if left_prefix_len > 0 {
@@ -148182,6 +148214,7 @@ impl Connection {
                                         )?;
                                     }
                                     for right_row in right_rows {
+                                        self.checkpoint_bounded_work(&mut work)?;
                                         let outer = SplitOuterRow {
                                             left: left_row,
                                             right: &right_row[..right_width],
@@ -148246,6 +148279,7 @@ impl Connection {
                                 let mut filtered: Vec<Vec<SqliteValue>> = Vec::new();
                                 let mut scratch: Vec<SqliteValue> =
                                     Vec::with_capacity(combined_width);
+                                let mut work = 0;
                                 'outer: for left_row in left_rows {
                                     if left_prefix_len > 0 {
                                         let _left_guard = left_prefix_bindings
@@ -148267,6 +148301,7 @@ impl Connection {
                                     scratch.clear();
                                     scratch.extend_from_slice(&left_row);
                                     for right_row in right_rows {
+                                        self.checkpoint_bounded_work(&mut work)?;
                                         scratch.truncate(current_width);
                                         scratch.extend_from_slice(&right_row[..right_width]);
                                         let keep = if remaining_conjuncts.is_empty() {
@@ -148388,7 +148423,9 @@ impl Connection {
                         let initial_cap =
                             where_row_limit.map_or(combined.len(), |cap| combined.len().min(cap));
                         let mut filtered = Vec::with_capacity(initial_cap);
+                        let mut work = 0;
                         for row in combined {
+                            self.checkpoint_bounded_work(&mut work)?;
                             // WHERE is a truthiness context: stock compiles it through
                             // ExprIfTrue, so AND/OR short-circuit left-to-right and a
                             // would-be-skipped operand is never evaluated once the chain's
@@ -148825,7 +148862,9 @@ impl Connection {
         // the same size reuses its block. Freeing them all after the loop left
         // their blocks in the middle of the heap, where the next phase's large
         // allocations never reuse them (bd-w4pr1.12).
+        let mut work = 0;
         for row in combined {
+            self.checkpoint_bounded_work(&mut work)?;
             let row = &row;
             let mut values = Vec::with_capacity(projected_row_width);
             for ((col, direct_slot), table_star_indices) in columns
@@ -225354,6 +225393,38 @@ fn try_extract_equi_join_indices(
         .collect()
 }
 
+/// The cancellation checks of an interpreted join, whose loops run without
+/// awaiting anything and can take minutes.
+struct JoinWork {
+    cx: Option<Cx>,
+    candidates: u32,
+}
+
+impl JoinWork {
+    const INTERVAL: u32 = 256;
+
+    fn new() -> Self {
+        Self {
+            cx: current_route_cx(),
+            candidates: 0,
+        }
+    }
+
+    /// Count one candidate row.
+    #[inline]
+    fn candidate(&mut self) -> Result<()> {
+        self.candidates += 1;
+        if self.candidates == Self::INTERVAL {
+            self.candidates = 0;
+            if let Some(cx) = &self.cx {
+                cx.checkpoint_after(Self::INTERVAL)
+                    .map_err(|_| FrankenError::Abort)?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Hash-join: build a multi-map on the right table, probe for each left row.
 /// O(n+m) instead of O(n*m). With `left_coalesce`, pair `i`'s left key is the
 /// first non-NULL value among `left_coalesce[i]`'s slots (a chained USING
@@ -225392,6 +225463,7 @@ fn execute_hash_join(
         Vec::new()
     };
     let mut result = Vec::with_capacity(row_limit.map_or(left.len(), |cap| left.len().min(cap)));
+    let mut work = JoinWork::new();
     for left_row in left {
         let mut matched = false;
         let probe_key = match left_coalesce {
@@ -225406,6 +225478,7 @@ fn execute_hash_join(
             && let Some(matching_indices) = right_index.get(&probe_key)
         {
             for &ri in matching_indices {
+                work.candidate()?;
                 let right_row = &right[ri];
                 let mut combined = Vec::with_capacity(combined_width);
                 combined.extend_from_slice(left_row);
@@ -226083,11 +226156,13 @@ fn execute_single_join(
     };
 
     let mut scratch = Vec::with_capacity(combined_width);
+    let mut work = JoinWork::new();
 
     for left_row in left {
         let mut matched = false;
 
         for (ri, right_row) in right.iter().enumerate() {
+            work.candidate()?;
             scratch.clear();
             scratch.extend_from_slice(left_row);
             scratch.extend_from_slice(&right_row[..right_width]);

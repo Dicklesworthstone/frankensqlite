@@ -572,6 +572,28 @@ fn observe_execution_cancellation(cx: &Cx) -> Result<()> {
     cx.checkpoint().map_err(|_| FrankenError::Abort)
 }
 
+/// The checkpoint of the opcode loops, due when `opcode_count` is a multiple
+/// of [`VDBE_EXECUTION_CHECKPOINT_INTERVAL`]. It also tells a progress handler
+/// about the opcodes run since the one before.
+#[inline]
+fn observe_execution_interval(cx: &Cx, opcode_count: u64) -> Result<()> {
+    #[allow(clippy::cast_possible_truncation)]
+    const STEPS: u32 = VDBE_EXECUTION_CHECKPOINT_INTERVAL as u32;
+    let steps = if opcode_count == 0 { 0 } else { STEPS };
+    cx.checkpoint_after(steps).map_err(|_| FrankenError::Abort)
+}
+
+/// Tell a progress handler about the opcodes a finished program ran after its
+/// last [`observe_execution_interval`]. A statement made of many short
+/// programs, such as a subquery run once per row, reports its work only here.
+#[inline]
+fn report_last_opcodes(cx: &Cx, opcode_count: u64) {
+    #[allow(clippy::cast_possible_truncation)]
+    let steps =
+        (opcode_count.saturating_sub(1) & (VDBE_EXECUTION_CHECKPOINT_INTERVAL - 1)) as u32 + 1;
+    cx.report_work(steps);
+}
+
 /// Per-row boundary around a function call: observe a cancellation already
 /// requested (including one the call itself requested) with one atomic load.
 /// A full checkpoint also consults the deadline/budget plane, which reads the
@@ -587,10 +609,12 @@ fn observe_requested_execution_cancellation(cx: &Cx) -> Result<()> {
 
 #[inline]
 fn observe_bulk_execution_cancellation(cx: &Cx, completed: usize) -> Result<()> {
-    if completed.is_multiple_of(VDBE_BULK_CHECKPOINT_INTERVAL) || cx.is_cancel_requested() {
-        observe_execution_cancellation(cx)?;
+    if completed.is_multiple_of(VDBE_BULK_CHECKPOINT_INTERVAL) {
+        #[allow(clippy::cast_possible_truncation)]
+        const STEPS: u32 = VDBE_BULK_CHECKPOINT_INTERVAL as u32;
+        return cx.checkpoint_after(STEPS).map_err(|_| FrankenError::Abort);
     }
-    Ok(())
+    observe_requested_execution_cancellation(cx)
 }
 
 /// Pages a one-thread snapshot count walks between two full checkpoints
@@ -609,7 +633,7 @@ fn snapshot_count_should_stop(cx: &Cx, pages: &AtomicU32) -> bool {
     }
     let walked = pages.fetch_add(1, AtomicOrdering::Relaxed);
     walked % SNAPSHOT_COUNT_CHECKPOINT_PAGES == SNAPSHOT_COUNT_CHECKPOINT_PAGES - 1
-        && cx.checkpoint().is_err()
+        && cx.checkpoint_after(SNAPSHOT_COUNT_CHECKPOINT_PAGES).is_err()
 }
 
 #[inline]
@@ -21016,6 +21040,7 @@ impl VdbeEngine {
             borrowed_bindings,
         ) {
             Ok(true) => {
+                report_last_opcodes(&self.execution_cx, opcode_count);
                 self.flush_pending_func_calls();
                 Ok(SyncExecuteAttempt::Finished(ExecOutcome::Done))
             }
@@ -21366,7 +21391,7 @@ impl VdbeEngine {
                 resumed_first_op = false;
             } else {
                 if opcode_count & (VDBE_EXECUTION_CHECKPOINT_INTERVAL - 1) == 0 {
-                    observe_execution_cancellation(&self.execution_cx)?;
+                    observe_execution_interval(&self.execution_cx, opcode_count)?;
                 }
 
                 let op = &ops[pc];
@@ -26994,6 +27019,7 @@ impl VdbeEngine {
                 }
             }
         };
+        report_last_opcodes(&self.execution_cx, opcode_count);
 
         // ── Post-execution metrics and tracing (bd-1rw.1) ──────────────────
         if !needs_statement_timing {
@@ -28924,7 +28950,7 @@ impl VdbeEngine {
             }
             #[allow(clippy::cast_possible_truncation)]
             if (count as u32) & (VDBE_EXECUTION_CHECKPOINT_INTERVAL as u32 - 1) == 0 {
-                observe_execution_cancellation(&self.execution_cx)?;
+                observe_execution_interval(&self.execution_cx, count)?;
             }
             count += 1;
         }

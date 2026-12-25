@@ -1160,7 +1160,7 @@ pub use namespace::{
     NamespaceGenerationTransitionOutcome, NamespaceOpenIntent, PendingNamespaceOpen,
     PreOpenLockSidecars, TransactionPathProof, WindowsLockSidecarPolicy,
     begin_database_namespace_generation_transition, cleanup_abandoned_private_database,
-    validate_reserved_database_artifacts,
+    remove_unopened_private_file, validate_reserved_database_artifacts,
 };
 pub use shm::ShmRegion;
 pub use traits::{

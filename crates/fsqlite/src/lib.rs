@@ -17,9 +17,11 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use fsqlite_core::connection::{
-    BackupReport, BoundedStructuralSnapshot, CompactionReport, DatabaseBuilderReservation,
-    DatabaseImagePublication, PendingDatabaseImagePublication,
+    BackupProgress, BackupReport, BackupStep, BoundedStructuralSnapshot, CompactionReport,
+    DatabaseBuilderReservation, DatabaseImagePublication, OnlineBackup,
+    PendingDatabaseImagePublication,
 };
+pub use fsqlite_core::connection::{InterruptHandle, InterruptibleStatement};
 /// Whole-database-image capture, bounded structural proof, and publication.
 ///
 /// These name the guards and proof counters returned by

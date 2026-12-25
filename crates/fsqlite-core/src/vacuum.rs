@@ -1,7 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
-use std::{ffi::OsString, fs::File};
+use std::{
+    ffi::OsString,
+    fs::File,
+    io::{Seek, SeekFrom, Write},
+};
 
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_func::collation::CollationRegistry;
@@ -157,6 +161,19 @@ impl VacuumTargetReservation {
         }
     }
 
+    /// Write `bytes` at `offset` of the reserved file.
+    pub(crate) fn write_all_at(&self, offset: u64, bytes: &[u8]) -> Result<()> {
+        let mut file = &self.reservation;
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(bytes)?;
+        Ok(())
+    }
+
+    /// Cut or extend the reserved file to `len` bytes; new bytes read as zero.
+    pub(crate) fn set_len(&self, len: u64) -> Result<()> {
+        Ok(self.reservation.set_len(len)?)
+    }
+
     /// Make a successful user-facing `VACUUM INTO` output durable before the
     /// statement reports success, then prove the requested name still refers
     /// to the reserved file.
@@ -222,6 +239,19 @@ impl VacuumTargetReservation {
         }
     }
 
+    /// Remove an internal file that a pager may or may not have opened.
+    pub(crate) fn discard(&self, cx: &Cx, context: &'static str) {
+        match fsqlite_vfs::remove_unopened_private_file(&self.path, self.identity) {
+            Ok(true) => {}
+            Ok(false) => self.cleanup_after_failure(cx, context),
+            Err(error) => tracing::warn!(
+                error = %error,
+                path = %self.path.display(),
+                "{context}"
+            ),
+        }
+    }
+
     pub(crate) fn cleanup_after_failure(&self, cx: &Cx, context: &'static str) {
         match self.cleanup_if_owned(cx) {
             Ok(PrivateDatabaseCleanupOutcome::Complete { .. }) => {}
@@ -249,6 +279,25 @@ impl VacuumTargetReservation {
     #[must_use]
     pub(crate) const fn kind(&self) -> VacuumTargetKind {
         self.kind
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn write_all_at(&self, _offset: u64, _bytes: &[u8]) -> Result<()> {
+        Err(FrankenError::not_implemented(
+            "online backup into a file requires native file support",
+        ))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn set_len(&self, _len: u64) -> Result<()> {
+        Err(FrankenError::not_implemented(
+            "online backup into a file requires native file support",
+        ))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn discard(&self, cx: &Cx, context: &'static str) {
+        self.cleanup_after_failure(cx, context);
     }
 
     pub(crate) fn finish_user_output(&self, _cx: &Cx) -> Result<()> {
@@ -443,6 +492,31 @@ pub(crate) fn reserve_temp_rebuild_target(
         "vacuum-rebuild",
         VacuumTargetKind::InternalRebuild,
     )
+}
+
+/// A private file beside `destination_path` that collects the pages of an
+/// online backup until they are complete.
+#[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+pub(crate) fn reserve_backup_staging_target(
+    cx: &Cx,
+    destination_path: &Path,
+) -> Result<VacuumTargetReservation> {
+    VacuumTargetReservation::reserve_random(
+        cx,
+        destination_path,
+        "backup-staging",
+        VacuumTargetKind::InternalRebuild,
+    )
+}
+
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "native")))]
+pub(crate) fn reserve_backup_staging_target(
+    _cx: &Cx,
+    _destination_path: &Path,
+) -> Result<VacuumTargetReservation> {
+    Err(FrankenError::not_implemented(
+        "online backup into a file requires native file support",
+    ))
 }
 
 #[cfg(any(target_arch = "wasm32", not(feature = "native")))]
