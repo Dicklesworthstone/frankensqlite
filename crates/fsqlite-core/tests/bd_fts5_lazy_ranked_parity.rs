@@ -229,10 +229,9 @@ fn bd_fts5_lazy_ranked_parity_matches_stock() {
     });
 }
 
-/// Ranked parity for the IN-MEMORY score source: a table created and queried in
-/// ONE connection (never reopened) scores from the in-memory inverted index, not
-/// the lazy on-disk path. This exercises the promote-path prefix scoring
-/// (`bm25_score_with_score_terms`) that the reopen-driven test above does not.
+/// Ranked parity for the in-memory index: a table created and queried in ONE
+/// connection (never reopened) counts a prefix's hits in the in-memory inverted
+/// index, which the reopen-driven test above does not.
 #[test]
 fn bd_fts5_inmemory_prefix_ranked_matches_stock() {
     asupersync::test_utils::run_test(|| async {

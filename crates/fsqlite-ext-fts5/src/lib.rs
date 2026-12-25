@@ -252,6 +252,18 @@ impl Fts5AveragesRecord {
         }
     }
 
+    fn corpus(&self) -> Fts5Corpus {
+        let total_tokens: u64 = self.column_token_totals.iter().sum();
+        Fts5Corpus {
+            total_docs: self.total_rows,
+            average_length: if self.total_rows == 0 {
+                0.0
+            } else {
+                total_tokens as f64 / self.total_rows as f64
+            },
+        }
+    }
+
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         if self.total_rows == 0 && self.column_token_totals.iter().all(|total| *total == 0) {
@@ -2294,14 +2306,13 @@ pub struct Fts5PendingHash {
 }
 
 impl Fts5PendingHash {
+    /// `prefix_lengths` as the table's options name them: the file numbers
+    /// its prefix indexes in that order, repeated lengths included.
     #[must_use]
     pub fn new(prefix_lengths: &[usize], detail: DetailMode, tokendata: bool) -> Self {
-        let mut prefix_lengths = prefix_lengths.to_vec();
-        prefix_lengths.sort_unstable();
-        prefix_lengths.dedup();
         Self {
             terms: BTreeMap::new(),
-            prefix_lengths,
+            prefix_lengths: prefix_lengths.to_vec(),
             detail,
             tokendata,
             pending_bytes: 0,
@@ -3329,490 +3340,215 @@ pub struct Fts5ShadowOpen {
     pub report: Fts5ShadowOpenReport,
 }
 
-/// BM25 scoring inputs for exactly the rows a MATCH query selected.
+/// A phrase that ranks rows, with the columns it may stand in.
 ///
-/// This lets `ORDER BY rank` / `bm25()` score a lazily-bound on-disk index
-/// WITHOUT hydrating the whole corpus into an in-memory index (the promote
-/// path). It holds only what BM25 needs — corpus size `N`, average doc length,
-/// each query term's document frequency, each matched doc's length, and each
-/// `(term, matched-rowid)` pair's per-column term frequency — so scoring is
-/// O(query_terms) per row for ANY weights (the `rank` directive's or an explicit
-/// `bm25(...)` call's). Building it walks each term's doclist ONCE and buckets by
-/// rowid, so it is O(total hits), not the O(hits^2) of a per-row doclist rescan.
-/// A single BM25 scoring unit from a MATCH query. A phrase is one unit
-/// even when it consists of several words. The column set is part of
-/// the key so that `a:x OR b:x` has two independent document frequencies.
-/// Prefixes are scored as ONE unit — stock FTS5's document
-/// frequency is the number of docs matching the prefix and the per-doc term
-/// frequency is the total count of prefix-matching token positions — so the
-/// prefix's aggregated doclist, not the literal prefix string, drives scoring.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Fts5ScoreTerm {
-    Exact(String),
-    Prefix(String),
-    Phrase {
-        operand: Fts5NearOperand,
-        columns: Option<Vec<u32>>,
-        initial: bool,
-    },
+/// A phrase is one unit even when it consists of several words, and
+/// `a:x OR b:x` has two units, each with its own document frequency. A prefix
+/// is one unit as well: the documents that have any token it starts, and all
+/// of those tokens in the row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Fts5ScoreTerm {
+    phrase: Fts5Phrase,
+    columns: Option<Vec<u32>>,
 }
 
 impl Fts5ScoreTerm {
-    /// The first token text (without the trailing `*` for a prefix).
-    #[must_use]
-    pub fn text(&self) -> &str {
-        match self {
-            Self::Exact(text) | Self::Prefix(text) => text,
-            Self::Phrase { operand, .. } => match operand {
-                Fts5NearOperand::Term(text) | Fts5NearOperand::Prefix(text) => text,
-                Fts5NearOperand::Phrase(words) => words.first().map_or("", String::as_str),
-                Fts5NearOperand::PhrasePrefix(words, prefix) => words.first().unwrap_or(prefix),
-            },
-        }
-    }
-
     // Only singleton terms are legal at reduced detail. Their postings
     // supply membership and the projected text supplies the true count.
-    fn matches_projected_token(&self, column: usize, token: &str) -> bool {
-        match self {
-            Self::Exact(text) => token == text,
-            Self::Prefix(text) => token.starts_with(text),
-            Self::Phrase {
-                operand, columns, ..
-            } => {
-                u32::try_from(column)
-                    .is_ok_and(|col| posting_matches_allowed_columns(col, columns.as_deref()))
-                    && match operand {
-                        Fts5NearOperand::Term(text) => token == text,
-                        Fts5NearOperand::Prefix(text) => token.starts_with(text),
-                        Fts5NearOperand::Phrase(_) | Fts5NearOperand::PhrasePrefix(..) => false,
-                    }
-            }
-        }
+    fn matches_projected_token(&self, column: u32, token: &str) -> bool {
+        let [term] = self.phrase.terms.as_slice() else {
+            return false;
+        };
+        term.matches(token) && posting_matches_allowed_columns(column, self.columns.as_deref())
     }
 }
 
-/// Count documents across the corpus, retaining per-column frequencies
-/// only for the rows being scored. A prefix can reach a row more than once.
-#[derive(Default)]
-struct Fts5HitCounts {
-    docs: HashSet<i64>,
-    columns: HashMap<i64, BTreeMap<u32, u32>>,
-}
-
-impl Fts5HitCounts {
-    fn record(&mut self, rowid: i64, column: u32, count: u32, keep: bool) {
-        self.docs.insert(rowid);
-        if keep {
-            let slot = self
-                .columns
-                .entry(rowid)
-                .or_default()
-                .entry(column)
-                .or_default();
-            *slot = slot.saturating_add(count);
-        }
-    }
-
-    fn from_spans(spans: Vec<Fts5NearSpan>, initial: bool, keep: impl Fn(i64) -> bool) -> Self {
-        let mut counts = Self::default();
-        for span in spans {
-            if !initial || span.start == 0 {
-                counts.record(span.docid, span.column, 1, keep(span.docid));
-            }
-        }
-        counts
-    }
-
-    fn frequency(&self) -> u64 {
-        u64::try_from(self.docs.len()).unwrap_or(u64::MAX)
-    }
-}
-
+/// How often a phrase that ranks stands in the documents.
 #[derive(Debug, Clone, Default)]
-pub struct Fts5PrecomputedScores {
-    total_docs: u64,
-    avgdl: f64,
-    term_df: HashMap<Fts5ScoreTerm, u64>,
-    /// The rows that have a `%_docsize` row.
-    doc_len: HashMap<i64, u32>,
-    /// Whether every row must have one (`columnsize=1`).
-    needs_sizes: bool,
-    term_rowid_cols: HashMap<(Fts5ScoreTerm, i64), Vec<(u32, u32)>>,
+struct Fts5PhraseCounts {
+    /// The documents that have the phrase, whatever else the query asks for.
+    docs: u64,
+    /// In each row to rank, the occurrences that count, by column.
+    rows: HashMap<i64, BTreeMap<u32, u32>>,
 }
 
-impl Fts5PrecomputedScores {
-    /// The stored length of a matched row, 0 where `columnsize=0` keeps none.
-    /// Otherwise a row without one was deleted from the table while the index
-    /// still lists it, and stock refuses to rank it.
-    fn stored_length(&self, rowid: i64) -> std::result::Result<u32, Fts5QueryError> {
-        match self.doc_len.get(&rowid) {
-            Some(length) => Ok(*length),
-            None if self.needs_sizes => Err(Fts5QueryError::ShadowStorage(format!(
-                "database disk image is malformed: row {rowid} is indexed but has no size"
-            ))),
-            None => Ok(0),
-        }
+impl Fts5PhraseCounts {
+    /// `docs` names the document of each occurrence, some of them repeatedly.
+    fn set_docs(&mut self, mut docs: Vec<i64>) {
+        docs.sort_unstable();
+        docs.dedup();
+        self.docs = u64::try_from(docs.len()).unwrap_or(u64::MAX);
     }
 
-    /// BM25 for `rowid` over `score_terms` with per-column `weights`. This is the
-    /// exact BM25 of [`bm25_score`] / the lazy provider's `bm25_score`, reading
-    /// from the precomputed maps instead of an in-memory index, so scores are
-    /// bit-identical to the promote path for the same corpus. Exact and prefix
-    /// terms are keyed distinctly, so a prefix `al*` scores from its aggregated
-    /// prefix doclist rather than the (empty) literal `al` doclist.
+    fn record(&mut self, rowid: i64, column: u32, count: u32) {
+        let counts = self.rows.entry(rowid).or_default();
+        let slot = counts.entry(column).or_default();
+        *slot = slot.saturating_add(count);
+    }
+}
+
+/// The statistics of a whole index that BM25 scores a row with.
+#[derive(Debug, Clone, Copy, Default)]
+struct Fts5Corpus {
+    total_docs: u64,
+    average_length: f64,
+}
+
+impl Fts5Corpus {
+    /// The BM25 score of a row of `length` tokens. Better matches score lower,
+    /// below zero. Each of `phrases` has the documents of the corpus with that
+    /// phrase, and how often this row has it in each column.
+    fn bm25<'a>(
+        &self,
+        phrases: impl Iterator<Item = (u64, &'a BTreeMap<u32, u32>)>,
+        weights: &[f64],
+        length: f64,
+    ) -> f64 {
+        let mut score = 0.0;
+        for (docs, counts) in phrases {
+            score -= self.phrase_score(docs, counts, weights, length);
+        }
+        score
+    }
+
+    /// What one phrase adds to the BM25 score of a row.
     // BM25 accumulates each weighted term frequency as a separate multiply and
     // add, exactly as stock SQLite's FTS5 does. Folding that into `mul_add`
     // fuses the two roundings into one, which drifts from the reference scores
-    // the conformance keepers pin and from the sibling scoring paths in this
-    // file that stay unfused. Accuracy here means "matches SQLite", not
+    // the conformance keepers pin. Accuracy here means "matches SQLite", not
     // "minimises error".
     #[allow(clippy::suboptimal_flops)]
-    fn bm25(&self, rowid: i64, score_terms: &[Fts5ScoreTerm], weights: &[f64], dl: f64) -> f64 {
-        let n = self.total_docs as f64;
-        let avgdl = self.avgdl;
-        let mut score = 0.0;
-        for term in score_terms {
-            let df_int = self.term_df.get(term).copied().unwrap_or(0);
-            if df_int == 0 {
-                continue;
-            }
-            let df = df_int as f64;
-            let idf = ((n - df + 0.5) / (df + 0.5)).ln().max(BM25_IDF_FLOOR);
-
-            let mut weighted_tf = 0.0;
-            if let Some(cols) = self.term_rowid_cols.get(&(term.clone(), rowid)) {
-                for &(column, tf) in cols {
-                    let col_weight = usize::try_from(column)
-                        .ok()
-                        .and_then(|index| weights.get(index).copied())
-                        .unwrap_or(1.0);
-                    weighted_tf += col_weight * f64::from(tf);
-                }
-            }
-            if weighted_tf == 0.0 {
-                continue;
-            }
-
-            let denom = if avgdl > 0.0 {
-                BM25_K1.mul_add(1.0 - BM25_B + BM25_B * dl / avgdl, weighted_tf)
-            } else {
-                weighted_tf + BM25_K1
-            };
-            score += idf * (weighted_tf * (BM25_K1 + 1.0)) / denom;
+    fn phrase_score(
+        &self,
+        docs: u64,
+        counts: &BTreeMap<u32, u32>,
+        weights: &[f64],
+        length: f64,
+    ) -> f64 {
+        let mut weighted_tf = 0.0;
+        for (&column, &count) in counts {
+            let weight = usize::try_from(column)
+                .ok()
+                .and_then(|column| weights.get(column).copied())
+                .unwrap_or(1.0);
+            weighted_tf += weight * f64::from(count);
         }
-        -score
+        if docs == 0 || weighted_tf == 0.0 {
+            return 0.0;
+        }
+        let (n, df) = (self.total_docs as f64, docs as f64);
+        let idf = ((n - df + 0.5) / (df + 0.5)).ln().max(BM25_IDF_FLOOR);
+        let denom = if self.average_length > 0.0 {
+            BM25_K1.mul_add(
+                1.0 - BM25_B + BM25_B * length / self.average_length,
+                weighted_tf,
+            )
+        } else {
+            weighted_tf + BM25_K1
+        };
+        idf * (weighted_tf * (BM25_K1 + 1.0)) / denom
     }
 }
 
-#[derive(Debug, Clone)]
-enum Fts5ScoreSource {
-    InMemory(InvertedIndex),
-    Shadow(Fts5ShadowRows),
-    /// Lazy on-disk scoring: BM25 inputs precomputed for the matched rows only,
-    /// so ranked queries do not promote (rebuild the whole corpus in memory).
-    Precomputed(Fts5PrecomputedScores),
-}
-
+/// What BM25 needs to score the rows that a MATCH query selects.
+///
+/// It is read from the index once, with one walk over the postings of each
+/// phrase. A row is then scored from its own counts, for any weights, and a
+/// table that is still on disk ranks without loading its whole index.
 #[derive(Debug, Clone)]
 pub struct Fts5ScoreSnapshot {
-    columns: Vec<String>,
-    tokenizer_name: String,
-    detail: DetailMode,
-    source: Fts5ScoreSource,
+    corpus: Fts5Corpus,
+    /// The phrases that rank, in the order of the query.
+    phrases: Vec<(Fts5ScoreTerm, Fts5PhraseCounts)>,
+    /// The stored lengths of the rows, if the table keeps them.
+    lengths: Option<HashMap<i64, u32>>,
     /// The length every document counts with, for a table that can neither
     /// read nor recompute one ([`Fts5Table::unknown_document_length`]).
     unknown_length: Option<f64>,
+    detail: DetailMode,
+    indexed_columns: Vec<bool>,
+    tokenizer_name: String,
 }
 
 impl Fts5ScoreSnapshot {
-    /// Recover missing frequencies or filtered phrase instances from the
-    /// projected row only. Corpus statistics still come from the index.
-    pub fn bm25_for_projected_row(
+    /// Whether the index alone cannot rank a row: with `columnsize=0` it lacks
+    /// the length, with reduced detail the number of occurrences.
+    #[must_use]
+    pub fn needs_row_values(&self) -> bool {
+        self.lengths.is_none() || self.detail != DetailMode::Full
+    }
+
+    /// The BM25 score of a row that the queries selected. `values` holds what
+    /// its columns contain now, if [`Self::needs_row_values`] asks for them.
+    pub fn bm25(
         &self,
         rowid: i64,
         weights: &[f64],
-        query: &Fts5AuxiliaryQuery,
         values: &[&SqliteValue],
     ) -> std::result::Result<f64, Fts5QueryError> {
-        let score_terms = query.score_terms.as_slice();
-        let indexed = &query.indexed_columns;
-        if query.filter_scoring_instances {
-            // A sibling OR branch can admit a row even though one of its
-            // other branches failed. NEAR can also discard individual hits.
-            // Use the same surviving instances as highlight and snippet.
-            let text: Vec<_> = values
-                .iter()
-                .map(|value| (!value.is_null()).then(|| value.to_text()))
-                .collect();
-            let columns: Vec<_> = text.iter().map(Option::as_deref).collect();
-            let (tokens, hits) = query.row_matches(&columns);
-            let length = tokens
-                .iter()
-                .zip(indexed)
-                .filter(|(_, enabled)| **enabled)
-                .map(|(tokens, _)| {
-                    u32::try_from(tokens.iter().filter(|t| !t.colocated).count())
-                        .unwrap_or(u32::MAX)
-                })
-                .fold(0_u32, u32::saturating_add);
-            let mut counts = vec![BTreeMap::<u32, u32>::new(); score_terms.len()];
-            for hit in hits {
-                let column = u32::try_from(hit.column).unwrap_or(u32::MAX);
-                let count = counts
-                    .get_mut(hit.phrase)
-                    .ok_or(Fts5QueryError::InvalidPhraseSyntax)?
-                    .entry(column)
-                    .or_default();
-                *count = count.saturating_add(1);
-            }
-            let mut row = Fts5PrecomputedScores::default();
-            let doc_len = self.populate_row_stats(rowid, score_terms, length, &mut row)?;
-            // Equal phrases in different branches can have different counts.
-            let mut score = 0.0;
-            for (term, by_col) in score_terms.iter().zip(counts) {
-                if !by_col.is_empty() {
-                    row.term_rowid_cols
-                        .insert((term.clone(), rowid), by_col.into_iter().collect());
-                    score += row.bm25(rowid, std::slice::from_ref(term), weights, doc_len);
-                }
-            }
-            return Ok(score);
-        }
-        if self.detail == DetailMode::Full {
-            // With columnsize=0 the postings still carry the true hit
-            // positions, but no _docsize record keeps the row's length. Stock
-            // tokenizes the row's current values for it (xColumnSize), which
-            // an external content table can change behind the index: the
-            // in-memory index's own length is that of the text it indexed.
-            if query.needs_score_values && !matches!(self.source, Fts5ScoreSource::Shadow(_)) {
-                let tokenizer = create_capped_tokenizer(&self.tokenizer_name);
-                let mut length = 0_u32;
-                for (value, &enabled) in values.iter().zip(indexed) {
-                    if enabled && !value.is_null() {
-                        tokenizer.visit_tokens(&value.to_text(), &mut |_, _, _, colocated| {
-                            length = length.saturating_add(u32::from(!colocated));
-                        });
-                    }
-                }
-                let length = self.unknown_length.unwrap_or_else(|| f64::from(length));
-                match &self.source {
-                    Fts5ScoreSource::Precomputed(scores) => {
-                        return Ok(scores.bm25(rowid, score_terms, weights, length));
-                    }
-                    Fts5ScoreSource::InMemory(index) => {
-                        return Ok(bm25_score_with_length(
-                            index,
-                            rowid,
-                            score_terms,
-                            weights,
-                            length,
-                        ));
-                    }
-                    Fts5ScoreSource::Shadow(_) => {}
-                }
-            }
-            return self.bm25_score_for_terms_with_weights(rowid, score_terms, weights);
-        }
+        // Stock asks for the size first. A row without one was deleted from
+        // the table while the index still lists it, and stock refuses it.
+        let missing = || {
+            Fts5QueryError::ShadowStorage(format!(
+                "database disk image is malformed: row {rowid} is indexed but has no size"
+            ))
+        };
+        let stored = self
+            .lengths
+            .as_ref()
+            .map(|lengths| lengths.get(&rowid).copied().ok_or_else(missing))
+            .transpose()?;
+        let (text_length, text_counts) = if self.needs_row_values() {
+            self.count_in_text(values)
+        } else {
+            (0, Vec::new())
+        };
+        // Stock tokenizes the row's current values for a length that is not
+        // stored (xColumnSize). An external content table can change them
+        // behind the index.
+        let length = self
+            .unknown_length
+            .unwrap_or_else(|| f64::from(stored.unwrap_or(text_length)));
+        let found = self
+            .phrases
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (_, phrase))| {
+                let counts = phrase.rows.get(&rowid)?;
+                let counts = if self.detail == DetailMode::Full {
+                    counts
+                } else {
+                    text_counts.get(index)?
+                };
+                Some((phrase.docs, counts))
+            });
+        Ok(self.corpus.bm25(found, weights, length))
+    }
+
+    /// The tokens in the indexed columns of a row, and how often each phrase
+    /// stands in every column.
+    fn count_in_text(&self, values: &[&SqliteValue]) -> (u32, Vec<BTreeMap<u32, u32>>) {
         let tokenizer = create_capped_tokenizer(&self.tokenizer_name);
-        let mut row = Fts5PrecomputedScores::default();
         let mut length = 0_u32;
-        let mut counts = vec![0_u32; score_terms.len()];
-        for (column, (value, enabled)) in values.iter().zip(indexed).enumerate() {
+        let mut counts = vec![BTreeMap::<u32, u32>::new(); self.phrases.len()];
+        for (column, (value, indexed)) in (0_u32..).zip(values.iter().zip(&self.indexed_columns)) {
             if value.is_null() {
                 continue;
             }
-            counts.fill(0);
             // SQLite reconstructs reduced-detail instances from all visible
             // text on a matching row, even UNINDEXED columns. Those columns
             // never admit a match or contribute to the document length.
             tokenizer.visit_tokens(&value.to_text(), &mut |token, _, _, colocated| {
-                length = length.saturating_add(u32::from(*enabled && !colocated));
-                for (term, count) in score_terms.iter().zip(&mut counts) {
+                length = length.saturating_add(u32::from(*indexed && !colocated));
+                for ((term, _), counts) in self.phrases.iter().zip(&mut counts) {
                     if term.matches_projected_token(column, token) {
+                        let count = counts.entry(column).or_default();
                         *count = count.saturating_add(1);
                     }
                 }
             });
-            for (term, &count) in score_terms.iter().zip(&counts) {
-                if count != 0 {
-                    let cols = row
-                        .term_rowid_cols
-                        .entry((term.clone(), rowid))
-                        .or_default();
-                    let col = u32::try_from(column).unwrap_or(u32::MAX);
-                    if cols.last().is_none_or(|&(id, _)| id != col) {
-                        cols.push((col, count));
-                    }
-                }
-            }
         }
-        if row.term_rowid_cols.is_empty() {
-            // Stock asks for the size first, and refuses a row without one.
-            if let Fts5ScoreSource::Precomputed(scores) = &self.source {
-                scores.stored_length(rowid)?;
-            }
-            return Ok(0.0);
-        }
-        let doc_len = self.populate_row_stats(rowid, score_terms, length, &mut row)?;
-        Ok(row.bm25(rowid, score_terms, weights, doc_len))
-    }
-
-    fn populate_row_stats(
-        &self,
-        rowid: i64,
-        score_terms: &[Fts5ScoreTerm],
-        length: u32,
-        row: &mut Fts5PrecomputedScores,
-    ) -> std::result::Result<f64, Fts5QueryError> {
-        let stored_length = match &self.source {
-            Fts5ScoreSource::Precomputed(scores) => {
-                row.total_docs = scores.total_docs;
-                row.avgdl = scores.avgdl;
-                for term in score_terms {
-                    if let Some(df) = scores.term_df.get(term) {
-                        row.term_df.insert(term.clone(), *df);
-                    }
-                }
-                scores.stored_length(rowid)?
-            }
-            Fts5ScoreSource::InMemory(index) => {
-                row.total_docs = index.total_docs();
-                row.avgdl = index.avg_doc_length();
-                for term in score_terms {
-                    let frequency = match term {
-                        Fts5ScoreTerm::Exact(text) => index.doc_frequency(text),
-                        Fts5ScoreTerm::Phrase {
-                            operand,
-                            columns,
-                            initial,
-                        } => Fts5HitCounts::from_spans(
-                            near_operand_spans(index, operand, columns.as_deref()),
-                            *initial,
-                            |_| false,
-                        )
-                        .frequency(),
-                        Fts5ScoreTerm::Prefix(text) => {
-                            let docs: HashSet<_> = index
-                                .get_prefix_postings(text)
-                                .iter()
-                                .map(|p| p.docid)
-                                .collect();
-                            u64::try_from(docs.len()).unwrap_or(u64::MAX)
-                        }
-                    };
-                    row.term_df.insert(term.clone(), frequency);
-                }
-                index.doc_length(rowid)
-            }
-            Fts5ScoreSource::Shadow(rows) => {
-                let tokenizer = create_capped_tokenizer(&self.tokenizer_name);
-                let query =
-                    Fts5ShadowQuery::new(rows, &self.columns, tokenizer.as_ref(), self.detail)?;
-                row.total_docs = query.total_docs()?;
-                row.avgdl = query.avg_doc_length()?;
-                for term in score_terms {
-                    let frequency = match term {
-                        Fts5ScoreTerm::Exact(text) => query.doc_frequency(text)?,
-                        Fts5ScoreTerm::Phrase { .. } => {
-                            query.score_hits(term, |_| false)?.frequency()
-                        }
-                        Fts5ScoreTerm::Prefix(text) => {
-                            let entries = query.prefix_entries(text)?;
-                            let docs: HashSet<_> = entries.iter().map(|e| e.rowid).collect();
-                            u64::try_from(docs.len()).unwrap_or(u64::MAX)
-                        }
-                    };
-                    row.term_df.insert(term.clone(), frequency);
-                }
-                query.doc_length(rowid)?
-            }
-        };
-        // columnsize=0 has no per-document size to read.
-        let doc_len = if stored_length == 0 {
-            length
-        } else {
-            stored_length
-        };
-        Ok(self.unknown_length.unwrap_or_else(|| f64::from(doc_len)))
-    }
-
-    pub fn query_terms_for_queries(
-        &self,
-        queries: &[&str],
-    ) -> std::result::Result<Vec<String>, Fts5QueryError> {
-        let tokenizer = create_capped_tokenizer(&self.tokenizer_name);
-        query_terms_for_query_strings(&self.columns, queries, tokenizer.as_ref(), self.detail)
-    }
-
-    /// The scoring units for `queries`, preserving exact-vs-prefix kind so BM25
-    /// scores a prefix operand correctly (from its aggregated prefix doclist).
-    pub fn score_terms_for_queries(
-        &self,
-        queries: &[&str],
-    ) -> std::result::Result<Vec<Fts5ScoreTerm>, Fts5QueryError> {
-        let tokenizer = create_capped_tokenizer(&self.tokenizer_name);
-        score_terms_for_query_strings(&self.columns, queries, tokenizer.as_ref(), self.detail)
-    }
-
-    pub fn bm25_score_for_terms_with_weights(
-        &self,
-        rowid: i64,
-        score_terms: &[Fts5ScoreTerm],
-        weights: &[f64],
-    ) -> std::result::Result<f64, Fts5QueryError> {
-        match &self.source {
-            // The in-memory index scores prefixes as one unit from their
-            // aggregated matching postings (bd-fts5-prefix-bm25-unranked).
-            Fts5ScoreSource::InMemory(index) => Ok(bm25_score_with_length(
-                index,
-                rowid,
-                score_terms,
-                weights,
-                self.unknown_length
-                    .unwrap_or_else(|| f64::from(index.doc_length(rowid))),
-            )),
-            // The shadow score source (reached only when a contentless table is
-            // promoted via the delete-of-pre-origin-row edge) scores each score
-            // term from its aggregated doclist — a prefix as ONE unit via
-            // `prefix_entries` (df = distinct docs, tf = summed positions),
-            // matching stock and the in-memory/precomputed paths
-            // (bd-fts5-prefix-bm25-unranked-bm17v). Flattening to token text
-            // scored a prefix as zero.
-            Fts5ScoreSource::Shadow(rows) => {
-                let tokenizer = create_capped_tokenizer(&self.tokenizer_name);
-                Fts5ShadowQuery::new(rows, &self.columns, tokenizer.as_ref(), self.detail)?
-                    .bm25_for_score_terms(rowid, score_terms, weights, self.unknown_length)
-            }
-            Fts5ScoreSource::Precomputed(scores) => Ok(scores.bm25(
-                rowid,
-                score_terms,
-                weights,
-                match self.unknown_length {
-                    Some(length) => length,
-                    None => f64::from(scores.stored_length(rowid)?),
-                },
-            )),
-        }
-    }
-
-    /// Build a snapshot that scores from precomputed lazy BM25 inputs (no
-    /// in-memory corpus). Used for ranked queries on lazily-bound on-disk tables
-    /// so `ORDER BY rank` / `bm25()` does not promote.
-    #[must_use]
-    pub fn from_precomputed(
-        columns: Vec<String>,
-        tokenizer_name: String,
-        detail: DetailMode,
-        scores: Fts5PrecomputedScores,
-    ) -> Self {
-        Self {
-            columns,
-            tokenizer_name,
-            detail,
-            source: Fts5ScoreSource::Precomputed(scores),
-            unknown_length: None,
-        }
+        (length, counts)
     }
 }
 
@@ -5193,16 +4929,38 @@ fn tokendata_query_key(term: &str) -> &str {
     }
 }
 
-fn parse_prefix_option(value: &str) -> Option<Vec<usize>> {
-    let mut prefix_lengths = Vec::new();
-    for segment in value.split_ascii_whitespace() {
-        let prefix_length = segment.parse::<usize>().ok()?;
-        if prefix_length == 0 {
-            return None;
+/// Add the lengths a `prefix=` option lists, divided by spaces, commas or
+/// both, to those of the options before it.
+fn parse_prefix_option(
+    value: &str,
+    prefix_lengths: &mut Vec<usize>,
+) -> std::result::Result<(), &'static str> {
+    const MAX_PREFIX_INDEXES: usize = 31;
+    let mut rest = value.trim_start_matches(' ');
+    let mut first = true;
+    loop {
+        match rest.strip_prefix(',') {
+            Some(after) if !first => rest = after.trim_start_matches(' '),
+            _ if rest.is_empty() => return Ok(()),
+            _ => {}
         }
-        prefix_lengths.push(prefix_length);
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return Err("malformed prefix=... directive");
+        }
+        if prefix_lengths.len() == MAX_PREFIX_INDEXES {
+            return Err("too many prefix indexes (max 31)");
+        }
+        let (number, after) = rest.split_at(digits);
+        let length = number
+            .parse()
+            .ok()
+            .filter(|length| (1..1000).contains(length))
+            .ok_or("prefix length out of range (max 999)")?;
+        prefix_lengths.push(length);
+        rest = after.trim_start_matches(' ');
+        first = false;
     }
-    (!prefix_lengths.is_empty()).then_some(prefix_lengths)
 }
 
 fn parse_option_assignment(input: &str) -> Option<(&str, &str)> {
@@ -6451,743 +6209,761 @@ fn canonical_fts5_api_name(name: &str) -> String {
 // Query parsing
 // ---------------------------------------------------------------------------
 
-/// Token kinds in an FTS5 query.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Fts5QueryTokenKind {
-    Term,
-    Phrase,
-    And,
-    Or,
-    Not,
-    Near,
-    Plus,
-    LParen,
-    RParen,
-    ColumnFilter,
-    Prefix,
-    Caret,
-}
+/// The highest tree of operators SQLite accepts (`SQLITE_FTS5_MAX_EXPR_DEPTH`).
+const FTS5_MAX_EXPR_DEPTH: usize = 256;
 
-/// A token in an FTS5 query.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Fts5QueryToken {
-    pub kind: Fts5QueryTokenKind,
-    pub lexeme: String,
-}
+/// How many symbols SQLite's query parser can hold before it gives up.
+const FTS5_PARSER_STACK: usize = 99;
 
-/// FTS5 query validation errors.
+/// The tokens allowed between the phrases of a NEAR group that names no number.
+const FTS5_DEFAULT_NEAR_DISTANCE: u32 = 10;
+
+/// Why a MATCH query was refused, in SQLite's words.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fts5QueryError {
-    EmptyQuery,
-    UnclosedPhrase,
-    UnbalancedParentheses,
-    UnaryNotForbidden,
-    InvalidColumnFilter(String),
-    InvalidNearSyntax,
-    InvalidPhraseSyntax,
+    /// The query breaks the grammar at this token (empty at the query's end).
+    Syntax(String),
+    UnterminatedString,
+    NoSuchColumn(String),
+    /// The distance of a NEAR group is no number.
+    ExpectedInteger(String),
+    /// The operands are nested deeper than SQLite's parser can follow.
+    ParserStackOverflow,
+    /// The tree of operators is higher than SQLite accepts.
+    TreeTooLarge,
+    /// The table's `detail` option keeps too little for this kind of query.
+    UnsupportedByDetail(&'static str),
+    /// `MATCH '*name'` asks SQLite for one of its internal counters.
+    UnknownSpecialQuery(String),
     ShadowStorage(String),
-    UnsupportedByDetailMode {
-        detail: DetailMode,
-        feature: &'static str,
-    },
 }
 
 impl std::fmt::Display for Fts5QueryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::EmptyQuery => write!(f, "empty FTS5 query"),
-            Self::UnclosedPhrase => write!(f, "unclosed phrase literal"),
-            Self::UnbalancedParentheses => write!(f, "unbalanced parentheses"),
-            Self::UnaryNotForbidden => {
-                write!(f, "FTS5 NOT is binary-only; unary NOT is not allowed")
-            }
-            Self::InvalidColumnFilter(col) => write!(f, "invalid column filter: {col}"),
-            Self::InvalidNearSyntax => write!(f, "invalid NEAR syntax"),
-            Self::InvalidPhraseSyntax => write!(f, "invalid phrase syntax"),
+            Self::Syntax(token) => write!(f, "fts5: syntax error near \"{token}\""),
+            Self::UnterminatedString => f.write_str("unterminated string"),
+            Self::NoSuchColumn(column) => write!(f, "no such column: {column}"),
+            Self::ExpectedInteger(token) => write!(f, "expected integer, got \"{token}\""),
+            Self::ParserStackOverflow => f.write_str("fts5: parser stack overflow"),
+            Self::TreeTooLarge => write!(
+                f,
+                "fts5 expression tree is too large (maximum depth {FTS5_MAX_EXPR_DEPTH})"
+            ),
+            Self::UnsupportedByDetail(queries) => write!(f, "fts5: {queries}"),
+            Self::UnknownSpecialQuery(name) => write!(f, "unknown special query: {name}"),
             Self::ShadowStorage(detail) => write!(f, "FTS5 shadow storage error: {detail}"),
-            Self::UnsupportedByDetailMode { detail, feature } => {
-                write!(f, "detail={detail} does not support {feature}")
-            }
         }
     }
 }
 
-/// Parse an FTS5 query string into tokens.
-///
-/// FTS5 uses implicit AND (two adjacent terms are ANDed together).
-/// NOT is binary-only (requires a left operand).
-pub fn parse_fts5_query(query: &str) -> std::result::Result<Vec<Fts5QueryToken>, Fts5QueryError> {
-    let tokens = tokenize_fts5_query(query)?;
-    validate_fts5_parentheses(&tokens)?;
-    validate_fts5_not_binary(&tokens)?;
-    Ok(insert_implicit_and(&tokens))
+impl From<Fts5QueryError> for FrankenError {
+    fn from(error: Fts5QueryError) -> Self {
+        Self::function_error(error.to_string())
+    }
 }
 
-fn tokenize_fts5_query(query: &str) -> std::result::Result<Vec<Fts5QueryToken>, Fts5QueryError> {
-    let normalized_query = normalize_column_filter_syntax(query);
-    let mut chars = normalized_query.chars().peekable();
-    let mut tokens = Vec::new();
-
-    while let Some(ch) = chars.peek().copied() {
-        if ch.is_ascii_whitespace() {
-            let _ = chars.next();
-            continue;
-        }
-
-        if ch == '(' {
-            let _ = chars.next();
-            tokens.push(Fts5QueryToken {
-                kind: Fts5QueryTokenKind::LParen,
-                lexeme: "(".to_owned(),
-            });
-            continue;
-        }
-
-        if ch == ')' {
-            let _ = chars.next();
-            tokens.push(Fts5QueryToken {
-                kind: Fts5QueryTokenKind::RParen,
-                lexeme: ")".to_owned(),
-            });
-            continue;
-        }
-
-        if ch == '+' {
-            let _ = chars.next();
-            tokens.push(Fts5QueryToken {
-                kind: Fts5QueryTokenKind::Plus,
-                lexeme: "+".to_owned(),
-            });
-            continue;
-        }
-
-        if ch == '*' {
-            let _ = chars.next();
-            let Some(previous) = tokens.last_mut() else {
-                return Err(Fts5QueryError::InvalidPhraseSyntax);
-            };
-            if !matches!(
-                previous.kind,
-                Fts5QueryTokenKind::Term | Fts5QueryTokenKind::Phrase
-            ) {
-                return Err(Fts5QueryError::InvalidPhraseSyntax);
-            }
-            previous.kind = Fts5QueryTokenKind::Prefix;
-            continue;
-        }
-
-        if ch == '^' {
-            let _ = chars.next();
-            tokens.push(Fts5QueryToken {
-                kind: Fts5QueryTokenKind::Caret,
-                lexeme: "^".to_owned(),
-            });
-            continue;
-        }
-
-        if ch == '"' {
-            let _ = chars.next();
-            let mut phrase = String::new();
-            let mut closed = false;
-
-            while let Some(phrase_ch) = chars.next() {
-                if phrase_ch == '"' {
-                    if chars.peek() == Some(&'"') {
-                        // Escaped double-quote.
-                        let _ = chars.next();
-                        phrase.push('"');
-                    } else {
-                        closed = true;
-                        break;
-                    }
-                } else {
-                    phrase.push(phrase_ch);
-                }
-            }
-
-            if !closed {
-                return Err(Fts5QueryError::UnclosedPhrase);
-            }
-            tokens.push(Fts5QueryToken {
-                kind: Fts5QueryTokenKind::Phrase,
-                lexeme: phrase,
-            });
-            continue;
-        }
-
-        // Read a word.
-        let mut word = String::new();
-        while let Some(word_ch) = chars.peek().copied() {
-            if word_ch.is_ascii_whitespace() || matches!(word_ch, '(' | ')' | '"' | '+' | '^' | '*')
-            {
-                break;
-            }
-            let _ = chars.next();
-            word.push(word_ch);
-        }
-
-        if word.is_empty() {
-            continue;
-        }
-
-        push_query_word_tokens(&word, &mut tokens);
-    }
-
-    if tokens.is_empty() {
-        return Err(Fts5QueryError::EmptyQuery);
-    }
-    Ok(tokens)
+/// One operand of MATCH: the query, and the column it is confined to when one
+/// stood left of the operator (`t.title MATCH 'a OR b'`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Fts5MatchQuery<'a> {
+    pub text: &'a str,
+    pub column: Option<&'a str>,
 }
 
-fn normalize_column_filter_syntax(query: &str) -> Cow<'_, str> {
-    if !query.as_bytes().contains(&b':') {
-        return Cow::Borrowed(query);
+impl<'a> From<&'a str> for Fts5MatchQuery<'a> {
+    fn from(text: &'a str) -> Self {
+        Self { text, column: None }
     }
-
-    let chars: Vec<char> = query.chars().collect();
-    let mut normalized = String::with_capacity(query.len());
-    let mut idx = 0;
-
-    while idx < chars.len() {
-        if chars[idx] == '-' {
-            let filter_start = skip_query_whitespace(&chars, idx + 1);
-            if let Some((filter, next_idx)) = read_column_filter_at(&chars, filter_start) {
-                normalized.push('-');
-                normalized.push_str(&filter);
-                idx = next_idx;
-                continue;
-            }
-        }
-
-        if let Some((filter, next_idx)) = read_column_filter_at(&chars, idx) {
-            normalized.push_str(&filter);
-            idx = next_idx;
-            continue;
-        }
-
-        normalized.push(chars[idx]);
-        idx += 1;
-    }
-
-    Cow::Owned(normalized)
 }
 
-fn skip_query_whitespace(chars: &[char], mut idx: usize) -> usize {
-    while idx < chars.len() && chars[idx].is_ascii_whitespace() {
-        idx += 1;
-    }
-    idx
+/// What a query is read against.
+#[derive(Clone, Copy)]
+struct Fts5QueryContext<'a> {
+    /// The table's columns. Without a table every column filter is accepted
+    /// and has no effect.
+    columns: Option<&'a [String]>,
+    tokenizer: &'a dyn Fts5Tokenizer,
+    detail: DetailMode,
 }
 
-fn read_column_filter_at(chars: &[char], idx: usize) -> Option<(String, usize)> {
-    if chars.get(idx) == Some(&'{') {
-        return read_braced_column_filter_at(chars, idx);
-    }
-
-    read_single_column_filter_at(chars, idx)
-}
-
-fn read_braced_column_filter_at(chars: &[char], idx: usize) -> Option<(String, usize)> {
-    let mut end = idx + 1;
-    while end < chars.len() && chars[end] != '}' {
-        end += 1;
-    }
-    if end >= chars.len() {
-        return None;
-    }
-
-    let colon_idx = skip_query_whitespace(chars, end + 1);
-    if chars.get(colon_idx) != Some(&':') {
-        return None;
-    }
-
-    let inner: String = chars[idx + 1..end].iter().collect();
-    let columns = inner
-        .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
-        .filter(|column| !column.is_empty())
-        .collect::<Vec<_>>()
-        .join(",");
-    if columns.is_empty() {
-        return None;
-    }
-
-    Some((format!("{{{columns}}}:"), colon_idx + 1))
-}
-
-fn read_single_column_filter_at(chars: &[char], idx: usize) -> Option<(String, usize)> {
-    let mut end = idx;
-    while end < chars.len()
-        && !chars[end].is_ascii_whitespace()
-        && !matches!(chars[end], ':' | '(' | ')' | '"' | '^')
-    {
-        end += 1;
-    }
-    if end == idx {
-        return None;
-    }
-
-    let colon_idx = skip_query_whitespace(chars, end);
-    if chars.get(colon_idx) != Some(&':') {
-        return None;
-    }
-
-    let column: String = chars[idx..end].iter().collect();
-    Some((format!("{column}:"), colon_idx + 1))
-}
-
-fn push_query_word_tokens(word: &str, tokens: &mut Vec<Fts5QueryToken>) {
-    if word.ends_with(':') {
-        let col_name = word.trim_end_matches(':');
-        if !col_name.is_empty() {
-            tokens.push(Fts5QueryToken {
-                kind: Fts5QueryTokenKind::ColumnFilter,
-                lexeme: col_name.to_owned(),
-            });
-        }
-        return;
-    }
-
-    if let Some((column_name, remainder)) = word.split_once(':')
-        && !column_name.is_empty()
-        && !remainder.is_empty()
-    {
-        tokens.push(Fts5QueryToken {
-            kind: Fts5QueryTokenKind::ColumnFilter,
-            lexeme: column_name.to_owned(),
-        });
-        push_query_word_tokens(remainder, tokens);
-        return;
-    }
-
-    let upper = word.to_ascii_uppercase();
-    let kind = match upper.as_str() {
-        "AND" => Fts5QueryTokenKind::And,
-        "OR" => Fts5QueryTokenKind::Or,
-        "NOT" => Fts5QueryTokenKind::Not,
-        "NEAR" => Fts5QueryTokenKind::Near,
-        _ => Fts5QueryTokenKind::Term,
-    };
-
-    tokens.push(Fts5QueryToken {
-        kind,
-        lexeme: word.to_owned(),
-    });
-}
-
-fn validate_fts5_parentheses(tokens: &[Fts5QueryToken]) -> std::result::Result<(), Fts5QueryError> {
-    let mut depth = 0u32;
-    for token in tokens {
-        match token.kind {
-            Fts5QueryTokenKind::LParen => depth = depth.saturating_add(1),
-            Fts5QueryTokenKind::RParen => {
-                if depth == 0 {
-                    return Err(Fts5QueryError::UnbalancedParentheses);
-                }
-                depth -= 1;
-            }
-            _ => {}
-        }
-    }
-    if depth != 0 {
-        return Err(Fts5QueryError::UnbalancedParentheses);
-    }
-    Ok(())
-}
-
-fn validate_fts5_not_binary(tokens: &[Fts5QueryToken]) -> std::result::Result<(), Fts5QueryError> {
-    for (i, token) in tokens.iter().enumerate() {
-        if token.kind == Fts5QueryTokenKind::Not {
-            // In FTS5, NOT is binary-only. It must have a left operand.
-            if i == 0 {
-                return Err(Fts5QueryError::UnaryNotForbidden);
-            }
-            // Check the token to the left is an expression-ending token.
-            let left = &tokens[i - 1];
-            if !matches!(
-                left.kind,
-                Fts5QueryTokenKind::Term
-                    | Fts5QueryTokenKind::Phrase
-                    | Fts5QueryTokenKind::Prefix
-                    | Fts5QueryTokenKind::RParen
-            ) {
-                return Err(Fts5QueryError::UnaryNotForbidden);
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Insert implicit AND tokens between adjacent expressions in FTS5.
-fn insert_implicit_and(tokens: &[Fts5QueryToken]) -> Vec<Fts5QueryToken> {
-    let mut result = Vec::with_capacity(tokens.len() * 2);
-
-    for (i, token) in tokens.iter().enumerate() {
-        if i > 0 {
-            let prev = &tokens[i - 1];
-            let prev_ends = matches!(
-                prev.kind,
-                Fts5QueryTokenKind::Term
-                    | Fts5QueryTokenKind::Phrase
-                    | Fts5QueryTokenKind::Prefix
-                    | Fts5QueryTokenKind::RParen
-            );
-            let cur_starts = matches!(
-                token.kind,
-                Fts5QueryTokenKind::Term
-                    | Fts5QueryTokenKind::Phrase
-                    | Fts5QueryTokenKind::Prefix
-                    | Fts5QueryTokenKind::LParen
-                    | Fts5QueryTokenKind::Caret
-                    | Fts5QueryTokenKind::ColumnFilter
-                    | Fts5QueryTokenKind::Near
-            );
-
-            if prev_ends && cur_starts {
-                result.push(Fts5QueryToken {
-                    kind: Fts5QueryTokenKind::And,
-                    lexeme: "AND".to_owned(),
-                });
-            }
-        }
-        result.push(token.clone());
-    }
-
-    result
-}
-
-// ---------------------------------------------------------------------------
-// Query evaluation
-// ---------------------------------------------------------------------------
-
-/// A parsed FTS5 query expression tree.
-#[derive(Debug, Clone)]
-pub enum Fts5Expr {
-    Term(String),
-    Prefix(String),
-    Phrase(Vec<String>),
-    PhrasePrefix(Vec<String>, String),
-    And(Box<Self>, Box<Self>),
-    Or(Box<Self>, Box<Self>),
-    Not(Box<Self>, Box<Self>),
-    Near(Vec<Fts5NearOperand>, u32),
-    ColumnFilter(String, Box<Self>),
-    InitialToken(Box<Self>),
-}
-
-/// A phrase-like operand inside an FTS5 NEAR group.
+/// A token of a phrase. With a `*` it stands for every token it starts.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum Fts5NearOperand {
-    Term(String),
-    Prefix(String),
-    Phrase(Vec<String>),
-    PhrasePrefix(Vec<String>, String),
+struct Fts5PhraseTerm {
+    text: String,
+    prefix: bool,
 }
 
+impl Fts5PhraseTerm {
+    fn matches(&self, token: &str) -> bool {
+        if self.prefix {
+            token.starts_with(&self.text)
+        } else {
+            token == self.text
+        }
+    }
+}
+
+/// Tokens that follow each other. Ranking, `highlight()` and `snippet()` count
+/// a phrase as one unit, and a lone token is a phrase as well.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+struct Fts5Phrase {
+    terms: Vec<Fts5PhraseTerm>,
+}
+
+impl Fts5Phrase {
+    fn single(text: &str, prefix: bool) -> Self {
+        Self {
+            terms: vec![Fts5PhraseTerm {
+                text: text.to_owned(),
+                prefix,
+            }],
+        }
+    }
+
+    /// Where the phrase ends if it starts at `start`.
+    fn matches_at(&self, tokens: &[Fts5Token], start: usize) -> Option<usize> {
+        let end = start.checked_add(self.terms.len())?;
+        let candidates = tokens.get(start..end)?;
+        let matches = !self.terms.is_empty()
+            && candidates
+                .iter()
+                .zip(&self.terms)
+                .all(|(token, term)| term.matches(&token.term));
+        matches.then_some(end)
+    }
+}
+
+/// Phrases that must stand close together in one column, usually just one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Fts5ColumnFilterSpec {
-    exclude: bool,
-    columns: SmallVec<[String; 4]>,
+struct Fts5Nearset {
+    phrases: Vec<Fts5Phrase>,
+    /// The tokens allowed between the phrases of a NEAR group.
+    distance: u32,
+    /// The columns the phrases may stand in; every column without a filter.
+    columns: Option<Vec<u32>>,
+    /// `^`: the phrase must start its column.
+    initial: bool,
 }
 
-fn parse_column_filter_spec(raw: &str) -> Option<Fts5ColumnFilterSpec> {
-    let trimmed = raw.trim();
-    let (exclude, body) = if let Some(rest) = trimmed.strip_prefix('-') {
-        (true, rest.trim())
-    } else {
-        (false, trimmed)
-    };
-
-    if body.is_empty() {
-        return None;
-    }
-
-    let mut columns = SmallVec::new();
-    if let Some(inner) = body
-        .strip_prefix('{')
-        .and_then(|rest| rest.strip_suffix('}'))
-    {
-        for column in inner.split(|ch: char| ch == ',' || ch.is_ascii_whitespace()) {
-            let column = unquote_fts_identifier(column);
-            if !column.is_empty() {
-                columns.push(column.to_owned());
-            }
+impl Fts5Nearset {
+    /// The token, if there is just one that may stand anywhere. It needs no
+    /// positions, which reduced detail lacks.
+    fn lone_term(&self) -> Option<&Fts5PhraseTerm> {
+        match self.phrases.as_slice() {
+            [Fts5Phrase { terms }] if !self.initial && terms.len() == 1 => terms.first(),
+            _ => None,
         }
-    } else {
-        let column = unquote_fts_identifier(body);
-        if !column.is_empty() {
-            columns.push(column.to_owned());
-        }
-    }
-
-    (!columns.is_empty()).then_some(Fts5ColumnFilterSpec { exclude, columns })
-}
-
-fn near_operand_from_token(token: &Fts5QueryToken) -> Option<Fts5NearOperand> {
-    match token.kind {
-        Fts5QueryTokenKind::Term if !token.lexeme.trim().is_empty() => {
-            Some(Fts5NearOperand::Term(token.lexeme.trim().to_owned()))
-        }
-        Fts5QueryTokenKind::Prefix => Some(Fts5NearOperand::Prefix(token.lexeme.trim().to_owned())),
-        Fts5QueryTokenKind::Phrase => {
-            let terms: Vec<String> = token.lexeme.split_whitespace().map(str::to_owned).collect();
-            Some(Fts5NearOperand::Phrase(terms))
-        }
-        _ => None,
     }
 }
 
-fn append_phrase_token(
-    token: &Fts5QueryToken,
-    words: &mut Vec<String>,
-    prefix: &mut Option<String>,
-) -> std::result::Result<(), Fts5QueryError> {
-    if prefix.is_some() {
-        return Err(Fts5QueryError::InvalidPhraseSyntax);
-    }
-
-    match token.kind {
-        Fts5QueryTokenKind::Term if !token.lexeme.trim().is_empty() => {
-            words.push(token.lexeme.trim().to_owned());
-            Ok(())
-        }
-        Fts5QueryTokenKind::Phrase => {
-            let phrase_words = token
-                .lexeme
-                .split_whitespace()
-                .map(str::to_owned)
-                .collect::<Vec<_>>();
-            words.extend(phrase_words);
-            Ok(())
-        }
-        Fts5QueryTokenKind::Prefix => {
-            *prefix = Some(token.lexeme.trim().to_owned());
-            Ok(())
-        }
-        _ => Err(Fts5QueryError::InvalidPhraseSyntax),
-    }
+/// A MATCH query as a tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Fts5Expr {
+    Near(Fts5Nearset),
+    And(Vec<Self>),
+    Or(Vec<Self>),
+    Not(Box<Self>, Box<Self>),
 }
 
-fn parse_phrase_expr(
-    tokens: &[Fts5QueryToken],
-) -> std::result::Result<(Fts5Expr, &[Fts5QueryToken]), Fts5QueryError> {
-    let Some(first) = tokens.first() else {
-        return Err(Fts5QueryError::EmptyQuery);
-    };
-
-    let mut words = Vec::new();
-    let mut prefix = None;
-    append_phrase_token(first, &mut words, &mut prefix)?;
-    let mut rest = &tokens[1..];
-    let mut saw_plus = false;
-
-    while rest
-        .first()
-        .is_some_and(|token| token.kind == Fts5QueryTokenKind::Plus)
-    {
-        saw_plus = true;
-        let Some(next) = rest.get(1) else {
-            return Err(Fts5QueryError::InvalidPhraseSyntax);
-        };
-        append_phrase_token(next, &mut words, &mut prefix)?;
-        rest = &rest[2..];
+impl Fts5Expr {
+    /// Whether this is a string without any token, like `""`. It matches no
+    /// row, but an implicit AND leaves it out.
+    fn is_empty_string(&self) -> bool {
+        matches!(self, Self::Near(nearset)
+            if nearset.phrases.iter().all(|phrase| phrase.terms.is_empty()))
     }
 
-    if let Some(prefix) = prefix {
-        if saw_plus {
-            return Ok((Fts5Expr::PhrasePrefix(words, prefix), rest));
-        }
-        return Ok((Fts5Expr::Prefix(prefix), rest));
-    }
-
-    if saw_plus || first.kind == Fts5QueryTokenKind::Phrase {
-        return Ok((Fts5Expr::Phrase(words), rest));
-    }
-
-    let Some(term) = words.into_iter().next() else {
-        return Err(Fts5QueryError::InvalidPhraseSyntax);
-    };
-    Ok((Fts5Expr::Term(term), rest))
-}
-
-/// Build an expression tree from parsed FTS5 query tokens.
-pub fn build_expr(tokens: &[Fts5QueryToken]) -> std::result::Result<Fts5Expr, Fts5QueryError> {
-    let (expr, rest) = parse_or(tokens)?;
-    if !rest.is_empty() {
-        return Err(Fts5QueryError::InvalidPhraseSyntax);
-    }
-    Ok(expr)
-}
-
-fn parse_or(
-    tokens: &[Fts5QueryToken],
-) -> std::result::Result<(Fts5Expr, &[Fts5QueryToken]), Fts5QueryError> {
-    let (mut left, mut rest) = parse_and(tokens)?;
-
-    while let Some(token) = rest.first() {
-        if token.kind == Fts5QueryTokenKind::Or {
-            let (right, r) = parse_and(&rest[1..])?;
-            left = Fts5Expr::Or(Box::new(left), Box::new(right));
-            rest = r;
-        } else {
-            break;
-        }
-    }
-
-    Ok((left, rest))
-}
-
-fn parse_and(
-    tokens: &[Fts5QueryToken],
-) -> std::result::Result<(Fts5Expr, &[Fts5QueryToken]), Fts5QueryError> {
-    let (mut left, mut rest) = parse_primary(tokens)?;
-
-    while let Some(token) = rest.first() {
-        if token.kind == Fts5QueryTokenKind::And {
-            let (right, r) = parse_primary(&rest[1..])?;
-            left = Fts5Expr::And(Box::new(left), Box::new(right));
-            rest = r;
-        } else if token.kind == Fts5QueryTokenKind::Not {
-            let (right, r) = parse_primary(&rest[1..])?;
-            left = Fts5Expr::Not(Box::new(left), Box::new(right));
-            rest = r;
-        } else {
-            break;
-        }
-    }
-
-    Ok((left, rest))
-}
-
-#[allow(clippy::too_many_lines)]
-fn parse_primary(
-    tokens: &[Fts5QueryToken],
-) -> std::result::Result<(Fts5Expr, &[Fts5QueryToken]), Fts5QueryError> {
-    let Some(token) = tokens.first() else {
-        return Err(Fts5QueryError::EmptyQuery);
-    };
-
-    match token.kind {
-        Fts5QueryTokenKind::Term | Fts5QueryTokenKind::Prefix | Fts5QueryTokenKind::Phrase => {
-            parse_phrase_expr(tokens)
-        }
-        Fts5QueryTokenKind::LParen => {
-            let (expr, rest) = parse_or(&tokens[1..])?;
-            if let Some(close) = rest.first()
-                && close.kind == Fts5QueryTokenKind::RParen
-            {
-                return Ok((expr, &rest[1..]));
-            }
-            Err(Fts5QueryError::UnbalancedParentheses)
-        }
-        Fts5QueryTokenKind::Caret => {
-            let (inner, rest) = parse_primary(&tokens[1..])?;
-            Ok((Fts5Expr::InitialToken(Box::new(inner)), rest))
-        }
-        Fts5QueryTokenKind::ColumnFilter => {
-            let col = token.lexeme.clone();
-            let (inner, rest) = parse_primary(&tokens[1..])?;
-            Ok((Fts5Expr::ColumnFilter(col, Box::new(inner)), rest))
-        }
-        Fts5QueryTokenKind::Near => {
-            let mut rest = &tokens[1..];
-            if !rest
-                .first()
-                .is_some_and(|t| t.kind == Fts5QueryTokenKind::LParen)
-            {
-                return Err(Fts5QueryError::InvalidNearSyntax);
-            }
-            rest = &rest[1..]; // skip (
-            let mut operands = Vec::new();
-            let mut distance = 10u32; // default NEAR distance
-            let mut expect_distance = false;
-
-            while let Some(t) = rest.first() {
-                if t.kind == Fts5QueryTokenKind::And {
-                    rest = &rest[1..];
-                    continue;
+    /// Confine every phrase to `columns`, on top of any filter of its own.
+    fn restrict_to(&mut self, columns: &[u32]) {
+        match self {
+            Self::Near(nearset) => match &mut nearset.columns {
+                Some(own) => own.retain(|column| columns.contains(column)),
+                unrestricted => *unrestricted = Some(columns.to_vec()),
+            },
+            Self::And(operands) | Self::Or(operands) => {
+                for operand in operands {
+                    operand.restrict_to(columns);
                 }
+            }
+            Self::Not(left, right) => {
+                left.restrict_to(columns);
+                right.restrict_to(columns);
+            }
+        }
+    }
 
-                if t.kind == Fts5QueryTokenKind::RParen {
-                    if expect_distance || operands.len() < 2 {
-                        return Err(Fts5QueryError::InvalidNearSyntax);
-                    }
-                    rest = &rest[1..];
+    /// The phrases that rank and mark a row, in the order of the query: all
+    /// but those a NOT excludes.
+    fn collect_score_terms(&self, score_terms: &mut Vec<Fts5ScoreTerm>) {
+        match self {
+            Self::Near(nearset) => {
+                score_terms.extend(nearset.phrases.iter().map(|phrase| Fts5ScoreTerm {
+                    phrase: phrase.clone(),
+                    columns: nearset.columns.clone(),
+                }));
+            }
+            Self::And(operands) | Self::Or(operands) => {
+                for operand in operands {
+                    operand.collect_score_terms(score_terms);
+                }
+            }
+            Self::Not(left, _) => left.collect_score_terms(score_terms),
+        }
+    }
+
+    /// Every token the query looks up in the index.
+    fn collect_terms(&self, terms: &mut Vec<Fts5PhraseTerm>) {
+        match self {
+            Self::Near(nearset) => {
+                for phrase in &nearset.phrases {
+                    terms.extend_from_slice(&phrase.terms);
+                }
+            }
+            Self::And(operands) | Self::Or(operands) => {
+                for operand in operands {
+                    operand.collect_terms(terms);
+                }
+            }
+            Self::Not(left, right) => {
+                left.collect_terms(terms);
+                right.collect_terms(terms);
+            }
+        }
+    }
+}
+
+fn score_terms_of(queries: &[Fts5Expr]) -> Vec<Fts5ScoreTerm> {
+    let mut score_terms = Vec::new();
+    for query in queries {
+        query.collect_score_terms(&mut score_terms);
+    }
+    score_terms
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fts5QueryTokenKind {
+    /// A bareword or a quoted string.
+    Text,
+    And,
+    Or,
+    Not,
+    Symbol(char),
+    End,
+}
+
+/// A token of the query language, with its text as written.
+#[derive(Debug, Clone, Copy)]
+struct Fts5QueryToken<'a> {
+    kind: Fts5QueryTokenKind,
+    text: &'a str,
+}
+
+const fn is_fts5_bareword_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | 0x1a) || !byte.is_ascii()
+}
+
+/// Take the next token off `rest`.
+fn next_fts5_query_token<'a>(
+    rest: &mut &'a str,
+) -> std::result::Result<Fts5QueryToken<'a>, Fts5QueryError> {
+    let text = rest.trim_start_matches([' ', '\t', '\n', '\r']);
+    let bytes = text.as_bytes();
+    let (kind, length) = match bytes.first().copied() {
+        None => (Fts5QueryTokenKind::End, 0),
+        Some(symbol @ (b'(' | b')' | b'{' | b'}' | b':' | b',' | b'+' | b'*' | b'-' | b'^')) => {
+            (Fts5QueryTokenKind::Symbol(char::from(symbol)), 1)
+        }
+        Some(b'"') => {
+            let mut end = 1;
+            loop {
+                match (bytes.get(end), bytes.get(end + 1)) {
+                    (None, _) => return Err(Fts5QueryError::UnterminatedString),
+                    (Some(b'"'), Some(b'"')) => end += 2,
+                    (Some(b'"'), _) => break,
+                    _ => end += 1,
+                }
+            }
+            (Fts5QueryTokenKind::Text, end + 1)
+        }
+        Some(first) if is_fts5_bareword_byte(first) => {
+            let length = bytes
+                .iter()
+                .position(|byte| !is_fts5_bareword_byte(*byte))
+                .unwrap_or(bytes.len());
+            let kind = match &text[..length] {
+                "AND" => Fts5QueryTokenKind::And,
+                "OR" => Fts5QueryTokenKind::Or,
+                "NOT" => Fts5QueryTokenKind::Not,
+                _ => Fts5QueryTokenKind::Text,
+            };
+            (kind, length)
+        }
+        Some(other) => return Err(Fts5QueryError::Syntax(char::from(other).to_string())),
+    };
+    let (token, after) = text.split_at(length);
+    *rest = after;
+    Ok(Fts5QueryToken { kind, text: token })
+}
+
+/// The text a bareword or quoted string of the query stands for.
+fn fts5_string_value(token: &str) -> Cow<'_, str> {
+    token
+        .strip_prefix('"')
+        .and_then(|quoted| quoted.strip_suffix('"'))
+        .map_or(Cow::Borrowed(token), |quoted| {
+            Cow::Owned(quoted.replace("\"\"", "\""))
+        })
+}
+
+/// A subtree and its height. Leaves have height 0.
+struct Fts5Node {
+    expr: Fts5Expr,
+    height: usize,
+}
+
+impl Fts5Node {
+    fn join(
+        operator: Fts5QueryTokenKind,
+        left: Self,
+        right: Self,
+    ) -> std::result::Result<Self, Fts5QueryError> {
+        // An AND below an AND, or an OR below an OR, hands its operands up.
+        // A long chain of them stays one level high.
+        let height_under = |node: &Self| {
+            let merges = match node.expr {
+                Fts5Expr::And(_) => operator == Fts5QueryTokenKind::And,
+                Fts5Expr::Or(_) => operator == Fts5QueryTokenKind::Or,
+                Fts5Expr::Near(_) | Fts5Expr::Not(..) => false,
+            };
+            node.height + usize::from(!merges)
+        };
+        let height = height_under(&left).max(height_under(&right));
+        if height > FTS5_MAX_EXPR_DEPTH {
+            return Err(Fts5QueryError::TreeTooLarge);
+        }
+        if operator == Fts5QueryTokenKind::Not {
+            let expr = Fts5Expr::Not(Box::new(left.expr), Box::new(right.expr));
+            return Ok(Self { expr, height });
+        }
+        let is_and = operator == Fts5QueryTokenKind::And;
+        let operands_of = |expr| match expr {
+            Fts5Expr::And(operands) if is_and => operands,
+            Fts5Expr::Or(operands) if !is_and => operands,
+            operand => vec![operand],
+        };
+        let mut operands = operands_of(left.expr);
+        operands.append(&mut operands_of(right.expr));
+        let expr = if is_and {
+            Fts5Expr::And(operands)
+        } else {
+            Fts5Expr::Or(operands)
+        };
+        Ok(Self { expr, height })
+    }
+
+    /// The AND between strings that stand side by side.
+    fn join_implicitly(left: Self, right: Self) -> std::result::Result<Self, Fts5QueryError> {
+        if right.expr.is_empty_string() {
+            Ok(left)
+        } else if left.expr.is_empty_string() {
+            Ok(right)
+        } else {
+            Self::join(Fts5QueryTokenKind::And, left, right)
+        }
+    }
+}
+
+/// How an operand of the query starts.
+enum Fts5OperandStart<'a> {
+    /// A column filter and its colon, with the columns it allows.
+    Filter(Option<Vec<u32>>),
+    /// A string that is no column: a phrase, or the word before a `(`.
+    Text(&'a str),
+    /// Neither; nothing was taken yet.
+    Other,
+}
+
+/// Reads a query by SQLite's grammar:
+///
+/// ```text
+/// expr     ::= expr AND expr | expr OR expr | expr NOT expr
+///            | ( expr ) | colset : ( expr ) | operand operand ...
+/// operand  ::= [colset :] nearset
+/// colset   ::= [-] string | [-] { string ... }
+/// nearset  ::= phrase | ^ phrase | NEAR ( phrase ... [, string] )
+/// phrase   ::= string [*] [+ string [*]] ...
+/// ```
+///
+/// NOT binds tighter than AND, and AND tighter than OR.
+///
+/// SQLite applies a rule only once it has read the token after it, so a query
+/// with two faults is refused for the one this parser meets first as well:
+/// [`Self::take`] reads ahead before its caller acts on what it took.
+///
+/// `held` counts the symbols SQLite's parser holds at each point. It refuses a
+/// query that needs more than [`FTS5_PARSER_STACK`], which also bounds the
+/// recursion here.
+struct Fts5QueryParser<'a> {
+    context: Fts5QueryContext<'a>,
+    /// The next token, and the query after it.
+    token: Fts5QueryToken<'a>,
+    rest: &'a str,
+}
+
+impl<'a> Fts5QueryParser<'a> {
+    fn hold(symbols: usize) -> std::result::Result<(), Fts5QueryError> {
+        if symbols > FTS5_PARSER_STACK {
+            return Err(Fts5QueryError::ParserStackOverflow);
+        }
+        Ok(())
+    }
+
+    /// Take the next token as the `symbols`-th that the parser holds.
+    fn take(&mut self, symbols: usize) -> std::result::Result<&'a str, Fts5QueryError> {
+        Self::hold(symbols)?;
+        let taken = self.token.text;
+        self.token = next_fts5_query_token(&mut self.rest)?;
+        Ok(taken)
+    }
+
+    fn expect(
+        &mut self,
+        kind: Fts5QueryTokenKind,
+        symbols: usize,
+    ) -> std::result::Result<&'a str, Fts5QueryError> {
+        if self.token.kind != kind {
+            return Err(self.unexpected());
+        }
+        self.take(symbols)
+    }
+
+    fn at(&self, symbol: char) -> bool {
+        self.token.kind == Fts5QueryTokenKind::Symbol(symbol)
+    }
+
+    fn unexpected(&self) -> Fts5QueryError {
+        Fts5QueryError::Syntax(self.token.text.to_owned())
+    }
+
+    fn parse_or(&mut self, held: usize) -> std::result::Result<Fts5Node, Fts5QueryError> {
+        let mut left = self.parse_and(held)?;
+        while self.token.kind == Fts5QueryTokenKind::Or {
+            self.take(held + 2)?;
+            let right = self.parse_and(held + 2)?;
+            left = Fts5Node::join(Fts5QueryTokenKind::Or, left, right)?;
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self, held: usize) -> std::result::Result<Fts5Node, Fts5QueryError> {
+        let mut left = self.parse_not(held)?;
+        while self.token.kind == Fts5QueryTokenKind::And {
+            self.take(held + 2)?;
+            let right = self.parse_not(held + 2)?;
+            left = Fts5Node::join(Fts5QueryTokenKind::And, left, right)?;
+        }
+        Ok(left)
+    }
+
+    fn parse_not(&mut self, held: usize) -> std::result::Result<Fts5Node, Fts5QueryError> {
+        let mut left = self.parse_operands(held)?;
+        while self.token.kind == Fts5QueryTokenKind::Not {
+            self.take(held + 2)?;
+            let right = self.parse_operands(held + 2)?;
+            left = Fts5Node::join(Fts5QueryTokenKind::Not, left, right)?;
+        }
+        Ok(left)
+    }
+
+    /// A group in parentheses, or strings side by side. Groups do not take
+    /// part in an implicit AND.
+    fn parse_operands(&mut self, held: usize) -> std::result::Result<Fts5Node, Fts5QueryError> {
+        if self.at('(') {
+            self.take(held + 1)?;
+            let group = self.parse_or(held + 1)?;
+            self.expect(Fts5QueryTokenKind::Symbol(')'), held + 3)?;
+            return Ok(group);
+        }
+        let mut operands = match self.parse_operand_start(held)? {
+            Fts5OperandStart::Filter(columns) if self.at('(') => {
+                self.take(held + 3)?;
+                let mut group = self.parse_or(held + 3)?;
+                self.expect(Fts5QueryTokenKind::Symbol(')'), held + 5)?;
+                self.restrict(&mut group.expr, columns)?;
+                return Ok(group);
+            }
+            start => self.parse_nearset(start, held)?,
+        };
+        while matches!(
+            self.token.kind,
+            Fts5QueryTokenKind::Text | Fts5QueryTokenKind::Symbol('^' | '-' | '{')
+        ) {
+            let start = self.parse_operand_start(held + 1)?;
+            let next = self.parse_nearset(start, held + 1)?;
+            operands = Fts5Node::join_implicitly(operands, next)?;
+        }
+        Ok(operands)
+    }
+
+    fn parse_operand_start(
+        &mut self,
+        held: usize,
+    ) -> std::result::Result<Fts5OperandStart<'a>, Fts5QueryError> {
+        let inverted = self.at('-');
+        let held_before = held + usize::from(inverted);
+        if inverted {
+            self.take(held_before)?;
+        }
+        let mut columns = Vec::new();
+        if self.at('{') {
+            self.take(held_before + 1)?;
+            let mut name = self.expect(Fts5QueryTokenKind::Text, held_before + 2)?;
+            loop {
+                columns.extend(self.column(&fts5_string_value(name))?);
+                if self.token.kind != Fts5QueryTokenKind::Text {
                     break;
                 }
-
-                if expect_distance {
-                    if t.kind != Fts5QueryTokenKind::Term {
-                        return Err(Fts5QueryError::InvalidNearSyntax);
-                    }
-                    let lexeme = t.lexeme.trim();
-                    if lexeme.is_empty() {
-                        return Err(Fts5QueryError::InvalidNearSyntax);
-                    }
-                    let raw_distance = lexeme.strip_prefix(',').unwrap_or(lexeme);
-                    distance = raw_distance
-                        .parse::<u32>()
-                        .map_err(|_| Fts5QueryError::InvalidNearSyntax)?;
-                    expect_distance = false;
-                    rest = &rest[1..];
-                    continue;
-                }
-
-                if t.kind == Fts5QueryTokenKind::Term {
-                    let lexeme = t.lexeme.trim();
-                    if lexeme.is_empty() {
-                        return Err(Fts5QueryError::InvalidNearSyntax);
-                    }
-
-                    if lexeme == "," {
-                        if operands.len() < 2 {
-                            return Err(Fts5QueryError::InvalidNearSyntax);
-                        }
-                        expect_distance = true;
-                        rest = &rest[1..];
-                        continue;
-                    }
-
-                    if let Some((raw_term, raw_distance)) = lexeme.split_once(',') {
-                        let term = raw_term.trim();
-                        let trailing = raw_distance.trim();
-
-                        if term.is_empty() {
-                            if operands.len() < 2 || trailing.is_empty() {
-                                return Err(Fts5QueryError::InvalidNearSyntax);
-                            }
-                            distance = trailing
-                                .parse::<u32>()
-                                .map_err(|_| Fts5QueryError::InvalidNearSyntax)?;
-                        } else {
-                            operands.push(Fts5NearOperand::Term(term.to_owned()));
-                            if trailing.is_empty() {
-                                expect_distance = true;
-                            } else {
-                                distance = trailing
-                                    .parse::<u32>()
-                                    .map_err(|_| Fts5QueryError::InvalidNearSyntax)?;
-                            }
-                        }
-                        rest = &rest[1..];
-                        continue;
-                    }
-                }
-
-                let Some(operand) = near_operand_from_token(t) else {
-                    return Err(Fts5QueryError::InvalidNearSyntax);
-                };
-                operands.push(operand);
-                rest = &rest[1..];
+                name = self.take(held_before + 3)?;
             }
-
-            if expect_distance || operands.len() < 2 {
-                return Err(Fts5QueryError::InvalidNearSyntax);
+            self.expect(Fts5QueryTokenKind::Symbol('}'), held_before + 3)?;
+        } else if inverted || self.token.kind == Fts5QueryTokenKind::Text {
+            let name = self.expect(Fts5QueryTokenKind::Text, held_before + 1)?;
+            if !inverted && !self.at(':') {
+                return Ok(Fts5OperandStart::Text(name));
             }
-
-            Ok((Fts5Expr::Near(operands, distance), rest))
+            columns.extend(self.column(&fts5_string_value(name))?);
+        } else {
+            return Ok(Fts5OperandStart::Other);
         }
-        _ => Err(Fts5QueryError::EmptyQuery),
+        self.expect(Fts5QueryTokenKind::Symbol(':'), held + 2)?;
+        Ok(Fts5OperandStart::Filter(self.context.columns.map(
+            |known| {
+                (0..u32::try_from(known.len()).unwrap_or(u32::MAX))
+                    .filter(|column| columns.contains(column) != inverted)
+                    .collect()
+            },
+        )))
     }
+
+    /// The column of this name, or none when the query has no table.
+    fn column(&self, name: &str) -> std::result::Result<Option<u32>, Fts5QueryError> {
+        let Some(known) = self.context.columns else {
+            return Ok(None);
+        };
+        known
+            .iter()
+            .position(|column| column.eq_ignore_ascii_case(name))
+            .map(|column| u32::try_from(column).ok())
+            .ok_or_else(|| Fts5QueryError::NoSuchColumn(name.to_owned()))
+    }
+
+    fn restrict(
+        &self,
+        expr: &mut Fts5Expr,
+        columns: Option<Vec<u32>>,
+    ) -> std::result::Result<(), Fts5QueryError> {
+        if self.context.detail == DetailMode::None {
+            return Err(Fts5QueryError::UnsupportedByDetail(
+                "column queries are not supported (detail=none)",
+            ));
+        }
+        if let Some(columns) = columns {
+            expr.restrict_to(&columns);
+        }
+        Ok(())
+    }
+
+    fn parse_nearset(
+        &mut self,
+        start: Fts5OperandStart<'a>,
+        held: usize,
+    ) -> std::result::Result<Fts5Node, Fts5QueryError> {
+        let (filter, text, held) = match start {
+            Fts5OperandStart::Filter(columns) => (Some(columns), None, held + 2),
+            Fts5OperandStart::Text(text) => (None, Some(text), held),
+            Fts5OperandStart::Other => (None, None, held),
+        };
+        let mut distance = FTS5_DEFAULT_NEAR_DISTANCE;
+        let mut initial = false;
+        let mut phrases = Vec::new();
+        if text.is_none() && self.at('^') {
+            self.take(held + 1)?;
+            let text = self.expect(Fts5QueryTokenKind::Text, held + 2)?;
+            let phrase = self.parse_phrase(text, held + 1)?;
+            initial = !phrase.terms.is_empty();
+            phrases.push(phrase);
+        } else {
+            let text = match text {
+                Some(text) => text,
+                None => self.expect(Fts5QueryTokenKind::Text, held + 1)?,
+            };
+            if self.at('(') {
+                distance = self.parse_near_group(text, held, &mut phrases)?;
+            } else {
+                phrases.push(self.parse_phrase(text, held)?);
+            }
+        }
+
+        if self.context.detail != DetailMode::Full {
+            if phrases.len() > 1 {
+                return Err(Fts5QueryError::UnsupportedByDetail(
+                    "NEAR queries are not supported (detail!=full)",
+                ));
+            }
+            if initial || phrases.iter().any(|phrase| phrase.terms.len() > 1) {
+                return Err(Fts5QueryError::UnsupportedByDetail(
+                    "phrase queries are not supported (detail!=full)",
+                ));
+            }
+        }
+        let mut expr = Fts5Expr::Near(Fts5Nearset {
+            phrases,
+            distance,
+            columns: None,
+            initial,
+        });
+        if let Some(columns) = filter {
+            self.restrict(&mut expr, columns)?;
+        }
+        Ok(Fts5Node { expr, height: 0 })
+    }
+
+    /// The rest of `NEAR(phrase ... [, distance])`, from the parenthesis on.
+    /// The answer is the distance.
+    fn parse_near_group(
+        &mut self,
+        name: &str,
+        held: usize,
+        phrases: &mut Vec<Fts5Phrase>,
+    ) -> std::result::Result<u32, Fts5QueryError> {
+        self.take(held + 2)?;
+        let text = self.expect(Fts5QueryTokenKind::Text, held + 3)?;
+        phrases.push(self.parse_phrase(text, held + 2)?);
+        while self.token.kind == Fts5QueryTokenKind::Text {
+            let text = self.take(held + 4)?;
+            let phrase = self.parse_phrase(text, held + 3)?;
+            // A string without tokens takes no part in the group.
+            match phrases.last_mut() {
+                Some(_) if phrase.terms.is_empty() => {}
+                Some(last) if last.terms.is_empty() => *last = phrase,
+                _ => phrases.push(phrase),
+            }
+        }
+        let distance = if self.at(',') {
+            self.take(held + 4)?;
+            Some(self.expect(Fts5QueryTokenKind::Text, held + 5)?)
+        } else {
+            Self::hold(held + 4)?;
+            None
+        };
+        self.expect(Fts5QueryTokenKind::Symbol(')'), held + 5)?;
+        if name != "NEAR" {
+            return Err(Fts5QueryError::Syntax(name.to_owned()));
+        }
+        distance.map_or(Ok(FTS5_DEFAULT_NEAR_DISTANCE), |digits| {
+            digits.bytes().try_fold(0_u32, |distance, digit| {
+                if !digit.is_ascii_digit() {
+                    return Err(Fts5QueryError::ExpectedInteger(digits.to_owned()));
+                }
+                // SQLite stops counting here rather than overflow.
+                if distance >= 214_748_363 {
+                    return Ok(distance);
+                }
+                Ok(distance * 10 + u32::from(digit - b'0'))
+            })
+        })
+    }
+
+    /// The phrase that starts with the string `text`, which was taken as the
+    /// first symbol after the `held` ones.
+    fn parse_phrase(
+        &mut self,
+        mut text: &'a str,
+        held: usize,
+    ) -> std::result::Result<Fts5Phrase, Fts5QueryError> {
+        let mut phrase = Fts5Phrase::default();
+        let mut string_at = held + 1;
+        loop {
+            let prefix = self.at('*');
+            if prefix {
+                self.take(string_at + 1)?;
+            } else {
+                Self::hold(string_at + 1)?;
+            }
+            // Where a tokenizer reports several tokens in one place, the index
+            // has them all there, and the first one finds them.
+            self.context.tokenizer.visit_tokens(
+                &fts5_string_value(text),
+                &mut |token, _, _, colocated| {
+                    if !colocated || phrase.terms.is_empty() {
+                        phrase.terms.push(Fts5PhraseTerm {
+                            text: token.to_owned(),
+                            prefix: false,
+                        });
+                    }
+                },
+            );
+            // The `*` belongs to the last token so far, even if this string
+            // had none.
+            if let Some(last) = phrase.terms.last_mut() {
+                last.prefix = prefix;
+            }
+            if !self.at('+') {
+                return Ok(phrase);
+            }
+            self.take(held + 2)?;
+            string_at = held + 3;
+            text = self.expect(Fts5QueryTokenKind::Text, string_at)?;
+        }
+    }
+}
+
+/// Read a MATCH query, its strings cut into tokens and its columns resolved.
+fn parse_fts5_query(
+    query: Fts5MatchQuery<'_>,
+    context: Fts5QueryContext<'_>,
+) -> std::result::Result<Fts5Expr, Fts5QueryError> {
+    // For SQLite the query ends at the first NUL.
+    let text = query.text.split('\0').next().unwrap_or_default();
+    if let Some(special) = text.strip_prefix('*') {
+        // SQLite answers `*reads` and `*id` with counters of its own, which
+        // have no counterpart here.
+        let name = special.trim_start_matches(' ').split(' ').next();
+        return Err(Fts5QueryError::UnknownSpecialQuery(
+            name.unwrap_or_default().to_owned(),
+        ));
+    }
+    let mut rest = text;
+    let token = next_fts5_query_token(&mut rest)?;
+    let mut parser = Fts5QueryParser {
+        context,
+        token,
+        rest,
+    };
+    let mut node = parser.parse_or(0)?;
+    if parser.token.kind != Fts5QueryTokenKind::End {
+        return Err(parser.unexpected());
+    }
+    if let Some(column) = query.column {
+        let columns = parser.column(column)?.map(|column| vec![column]);
+        parser.restrict(&mut node.expr, columns)?;
+    }
+    Ok(node.expr)
+}
+
+/// Read the queries of several MATCH constraints on one table.
+fn parse_fts5_queries<'q, Q>(
+    queries: &[Q],
+    context: Fts5QueryContext<'_>,
+) -> std::result::Result<Vec<Fts5Expr>, Fts5QueryError>
+where
+    Q: Copy + Into<Fts5MatchQuery<'q>>,
+{
+    queries
+        .iter()
+        .map(|query| parse_fts5_query((*query).into(), context))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -7885,21 +7661,13 @@ impl InvertedIndex {
     }
 
     pub fn build_pending_hash(&self, prefix_lengths: &[usize]) -> Result<Fts5PendingHash> {
-        let mut normalized_prefix_lengths = prefix_lengths.to_vec();
-        normalized_prefix_lengths.sort_unstable();
-        normalized_prefix_lengths.dedup();
-        let mut pending = Fts5PendingHash::new(
-            &normalized_prefix_lengths,
-            self.detail_mode(),
-            self.tokendata_enabled(),
-        );
+        let mut pending =
+            Fts5PendingHash::new(prefix_lengths, self.detail_mode(), self.tokendata_enabled());
 
         for (term, postings) in &self.index {
             for posting in postings {
                 pending.push_index_posting(Fts5PendingIndex::Main, term, posting);
-                for (ordinal, prefix_length) in
-                    normalized_prefix_lengths.iter().copied().enumerate()
-                {
+                for (ordinal, prefix_length) in prefix_lengths.iter().copied().enumerate() {
                     if let Some(prefix) = prefix_slice(term, prefix_length)
                         && let Ok(ordinal) = u8::try_from(ordinal)
                     {
@@ -7979,606 +7747,360 @@ const BM25_K1: f64 = 1.2;
 const BM25_B: f64 = 0.75;
 const BM25_IDF_FLOOR: f64 = 1.0e-6;
 
-/// Compute BM25 score for a document against a set of query terms.
-///
-/// Lower values mean better matches (following SQLite FTS5 convention where
-/// `rank` returns negative BM25 scores).
-// BM25 accumulates each weighted term frequency as a separate multiply and
-// add, exactly as stock SQLite's FTS5 does. Folding that into `mul_add`
-// fuses the two roundings into one, which drifts from the reference scores
-// the conformance keepers pin and from the sibling scoring paths in this
-// file that stay unfused. Accuracy here means "matches SQLite", not
-// "minimises error".
-#[must_use]
-#[allow(clippy::suboptimal_flops)]
-#[allow(clippy::similar_names)]
-pub fn bm25_score(
-    index: &InvertedIndex,
-    docid: i64,
-    query_terms: &[String],
-    weights: &[f64],
-) -> f64 {
-    let n = index.total_docs() as f64;
-    let avgdl = index.avg_doc_length();
-    let dl = f64::from(index.doc_length(docid));
-
-    let mut score = 0.0;
-
-    for term in query_terms {
-        let df_int = index.doc_frequency(term);
-        if df_int == 0 {
-            continue;
-        }
-        let df = df_int as f64;
-
-        let idf = ((n - df + 0.5) / (df + 0.5)).ln().max(BM25_IDF_FLOOR);
-
-        let mut weighted_tf = 0.0;
-        let postings = index.get_postings(term);
-        for posting in postings {
-            if posting.docid != docid {
-                continue;
-            }
-            let tf = posting.positions.len() as f64;
-            let col_weight = usize::try_from(posting.column)
-                .ok()
-                .and_then(|column| weights.get(column).copied())
-                .unwrap_or(1.0);
-            weighted_tf += col_weight * tf;
-        }
-
-        if weighted_tf == 0.0 {
-            continue;
-        }
-
-        let denom = if avgdl > 0.0 {
-            BM25_K1.mul_add(1.0 - BM25_B + BM25_B * dl / avgdl, weighted_tf)
-        } else {
-            weighted_tf + BM25_K1
-        };
-
-        score += idf * (weighted_tf * (BM25_K1 + 1.0)) / denom;
-    }
-
-    // Return negative score (lower = better, SQLite FTS5 convention).
-    -score
-}
-
-/// BM25 over score terms (exact or prefix) against an in-memory index.
-///
-/// Like [`bm25_score`], but a prefix operand is scored as ONE unit from its
-/// AGGREGATED matching postings (`get_prefix_postings`): its document frequency
-/// is the number of DISTINCT docs matching the prefix and its per-doc term
-/// frequency is the total position count across all prefix-matching terms —
-/// matching stock and the lazy [`Fts5PrecomputedScores`] path. (Plain
-/// [`bm25_score`] scores the literal prefix token, which no document contains,
-/// so a prefix contributes nothing there.)
-#[must_use]
-pub fn bm25_score_with_score_terms(
-    index: &InvertedIndex,
-    docid: i64,
-    score_terms: &[Fts5ScoreTerm],
-    weights: &[f64],
-) -> f64 {
-    let dl = f64::from(index.doc_length(docid));
-    bm25_score_with_length(index, docid, score_terms, weights, dl)
-}
-
-/// [`bm25_score_with_score_terms`] for a document of length `dl`.
-// BM25 accumulates each weighted term frequency as a separate multiply and
-// add, exactly as stock SQLite's FTS5 does. Folding that into `mul_add`
-// fuses the two roundings into one, which drifts from the reference scores
-// the conformance keepers pin and from the sibling scoring paths in this
-// file that stay unfused. Accuracy here means "matches SQLite", not
-// "minimises error".
-#[allow(clippy::suboptimal_flops)]
-fn bm25_score_with_length(
-    index: &InvertedIndex,
-    docid: i64,
-    score_terms: &[Fts5ScoreTerm],
-    weights: &[f64],
-    dl: f64,
-) -> f64 {
-    let n = index.total_docs() as f64;
-    let avgdl = index.avg_doc_length();
-
-    let mut score = 0.0;
-    for term in score_terms {
-        let mut weighted_tf = 0.0;
-        let mut add_hits = |column: u32, count: f64| {
-            let weight = usize::try_from(column)
-                .ok()
-                .and_then(|column| weights.get(column).copied())
-                .unwrap_or(1.0);
-            weighted_tf += weight * count;
-        };
-        let df_int = match term {
-            Fts5ScoreTerm::Exact(text) => {
-                for posting in index.get_postings(text).iter().filter(|p| p.docid == docid) {
-                    add_hits(posting.column, posting.positions.len() as f64);
-                }
-                index.doc_frequency(text)
-            }
-            Fts5ScoreTerm::Prefix(text) => {
-                let postings = index.get_prefix_postings(text);
-                let distinct_docs: HashSet<i64> = postings.iter().map(|p| p.docid).collect();
-                for posting in postings.iter().filter(|p| p.docid == docid) {
-                    add_hits(posting.column, posting.positions.len() as f64);
-                }
-                u64::try_from(distinct_docs.len()).unwrap_or(u64::MAX)
-            }
-            Fts5ScoreTerm::Phrase {
-                operand,
-                columns,
-                initial,
-            } => {
-                let hits = Fts5HitCounts::from_spans(
-                    near_operand_spans(index, operand, columns.as_deref()),
-                    *initial,
-                    |id| id == docid,
-                );
-                if let Some(counts) = hits.columns.get(&docid) {
-                    for (&column, &count) in counts {
-                        add_hits(column, f64::from(count));
-                    }
-                }
-                hits.frequency()
-            }
-        };
-        if df_int == 0 {
-            continue;
-        }
-        let df = df_int as f64;
-        let idf = ((n - df + 0.5) / (df + 0.5)).ln().max(BM25_IDF_FLOOR);
-
-        if weighted_tf == 0.0 {
-            continue;
-        }
-
-        let denom = if avgdl > 0.0 {
-            BM25_K1.mul_add(1.0 - BM25_B + BM25_B * dl / avgdl, weighted_tf)
-        } else {
-            weighted_tf + BM25_K1
-        };
-        score += idf * (weighted_tf * (BM25_K1 + 1.0)) / denom;
-    }
-
-    -score
-}
-
 // ---------------------------------------------------------------------------
 // Query evaluation against index
 // ---------------------------------------------------------------------------
 
-/// Evaluate an FTS5 expression against the inverted index, returning
-/// matching document IDs.
-#[must_use]
-#[allow(clippy::too_many_lines)]
-pub fn evaluate_expr(index: &InvertedIndex, expr: &Fts5Expr) -> Vec<i64> {
-    evaluate_expr_impl(index, expr, &[], None)
+/// Where a phrase starts in a document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Fts5Hit {
+    docid: i64,
+    column: u32,
+    position: u32,
 }
 
-fn evaluate_expr_for_columns(
-    index: &InvertedIndex,
-    expr: &Fts5Expr,
-    columns: &[String],
-) -> Vec<i64> {
-    evaluate_expr_impl(index, expr, columns, None)
-}
-
-fn tokenize_query_leaf(tokenizer: &dyn Fts5Tokenizer, text: &str) -> Vec<String> {
-    tokenizer
-        .tokenize(text)
-        .into_iter()
-        .map(|token| token.term)
-        .collect()
-}
-
-fn normalize_query_term_expr(term: String, tokenizer: &dyn Fts5Tokenizer) -> Fts5Expr {
-    let tokens = tokenizer.tokenize(&term);
-    let has_colocated_tokens = tokens.iter().any(|token| token.colocated);
-    let mut terms: Vec<_> = tokens.into_iter().map(|token| token.term).collect();
-    if has_colocated_tokens {
-        // Preserve the existing handling of custom tokenizer synonym groups.
-        let mut terms = terms.into_iter();
-        let first = terms.next().expect("a colocated token is present");
-        return terms.fold(Fts5Expr::Term(first), |left, right| {
-            Fts5Expr::And(Box::new(left), Box::new(Fts5Expr::Term(right)))
-        });
-    }
-    if terms.len() == 1 {
-        Fts5Expr::Term(terms.pop().unwrap_or_default())
-    } else {
-        Fts5Expr::Phrase(terms)
-    }
-}
-
-fn normalize_query_phrase_terms(phrase: &[String], tokenizer: &dyn Fts5Tokenizer) -> Vec<String> {
-    tokenize_query_leaf(tokenizer, &phrase.join(" "))
-}
-
-fn query_phrase(mut terms: Vec<String>) -> Fts5NearOperand {
-    if terms.len() == 1 {
-        Fts5NearOperand::Term(terms.pop().unwrap_or_default())
-    } else {
-        Fts5NearOperand::Phrase(terms)
-    }
-}
-
-fn normalize_query_prefix(
-    mut words: Vec<String>,
-    prefix: String,
-    tokenizer: &dyn Fts5Tokenizer,
-) -> Fts5NearOperand {
-    let tokens = tokenizer.tokenize(&prefix);
-    let has_colocated_tokens = tokens.iter().any(|token| token.colocated);
-    let mut terms: Vec<_> = tokens.into_iter().map(|token| token.term).collect();
-    // Preserve existing custom-tokenizer synonym handling.
-    if has_colocated_tokens {
-        terms.truncate(1);
-    }
-    // FTS5 applies '*' only to the last token from the preceding string.
-    let Some(last) = terms.pop() else {
-        return query_phrase(words);
-    };
-    words.extend(terms);
-    if words.is_empty() {
-        Fts5NearOperand::Prefix(last)
-    } else {
-        Fts5NearOperand::PhrasePrefix(words, last)
-    }
-}
-
-fn normalize_near_operand_with_tokenizer(
-    operand: Fts5NearOperand,
-    tokenizer: &dyn Fts5Tokenizer,
-) -> Fts5NearOperand {
-    match operand {
-        Fts5NearOperand::Term(term) => query_phrase(tokenize_query_leaf(tokenizer, &term)),
-        Fts5NearOperand::Prefix(prefix) => normalize_query_prefix(Vec::new(), prefix, tokenizer),
-        Fts5NearOperand::Phrase(words) => {
-            query_phrase(normalize_query_phrase_terms(&words, tokenizer))
+/// The hits of each phrase that belong to a NEAR group: a stretch of one
+/// column that holds every phrase, with at most `distance` tokens between the
+/// end of the first one and the start of the last one. `hits` has the ordered
+/// hits of each of the `phrases`.
+fn near_hits(phrases: &[Fts5Phrase], hits: &[Vec<Fts5Hit>], distance: u32) -> Vec<Vec<Fts5Hit>> {
+    // Let each hit in turn be the start of the last phrase of a group, in
+    // order. The hits that can stand before it move along with it.
+    let mut last_starts = hits.concat();
+    last_starts.sort_unstable();
+    last_starts.dedup();
+    let mut grouped = vec![Vec::new(); hits.len()];
+    let mut reach = vec![0..0; hits.len()];
+    let mut taken = vec![0; hits.len()];
+    for last in last_starts {
+        for ((phrase, hits), reach) in phrases.iter().zip(hits).zip(&mut reach) {
+            let length = u32::try_from(phrase.terms.len()).unwrap_or(u32::MAX);
+            let earliest = Fts5Hit {
+                position: last
+                    .position
+                    .saturating_sub(distance.saturating_add(length)),
+                ..last
+            };
+            while hits.get(reach.start).is_some_and(|hit| *hit < earliest) {
+                reach.start += 1;
+            }
+            while hits.get(reach.end).is_some_and(|hit| *hit <= last) {
+                reach.end += 1;
+            }
         }
-        Fts5NearOperand::PhrasePrefix(words, prefix) => normalize_query_prefix(
-            normalize_query_phrase_terms(&words, tokenizer),
-            prefix,
-            tokenizer,
-        ),
-    }
-}
-
-impl From<Fts5NearOperand> for Fts5Expr {
-    fn from(operand: Fts5NearOperand) -> Self {
-        match operand {
-            Fts5NearOperand::Term(term) => Self::Term(term),
-            Fts5NearOperand::Prefix(prefix) => Self::Prefix(prefix),
-            Fts5NearOperand::Phrase(words) => Self::Phrase(words),
-            Fts5NearOperand::PhrasePrefix(words, prefix) => Self::PhrasePrefix(words, prefix),
+        if reach.iter().any(|reach| reach.start >= reach.end) {
+            continue;
+        }
+        for (index, reach) in reach.iter().enumerate() {
+            let new = reach.start.max(taken[index])..reach.end;
+            grouped[index].extend_from_slice(&hits[index][new]);
+            taken[index] = reach.end;
         }
     }
+    grouped
 }
 
-fn normalize_query_expr_with_tokenizer(expr: Fts5Expr, tokenizer: &dyn Fts5Tokenizer) -> Fts5Expr {
-    match expr {
-        Fts5Expr::Term(term) => normalize_query_term_expr(term, tokenizer),
-        Fts5Expr::Prefix(prefix) => normalize_query_prefix(Vec::new(), prefix, tokenizer).into(),
-        Fts5Expr::Phrase(words) => {
-            query_phrase(normalize_query_phrase_terms(&words, tokenizer)).into()
-        }
-        Fts5Expr::PhrasePrefix(words, prefix) => normalize_query_prefix(
-            normalize_query_phrase_terms(&words, tokenizer),
-            prefix,
-            tokenizer,
-        )
-        .into(),
-        Fts5Expr::And(left, right) => Fts5Expr::And(
-            Box::new(normalize_query_expr_with_tokenizer(*left, tokenizer)),
-            Box::new(normalize_query_expr_with_tokenizer(*right, tokenizer)),
-        ),
-        Fts5Expr::Or(left, right) => Fts5Expr::Or(
-            Box::new(normalize_query_expr_with_tokenizer(*left, tokenizer)),
-            Box::new(normalize_query_expr_with_tokenizer(*right, tokenizer)),
-        ),
-        Fts5Expr::Not(left, right) => Fts5Expr::Not(
-            Box::new(normalize_query_expr_with_tokenizer(*left, tokenizer)),
-            Box::new(normalize_query_expr_with_tokenizer(*right, tokenizer)),
-        ),
-        Fts5Expr::Near(operands, distance) => {
-            let mut operands: Vec<_> = operands
-                .into_iter()
-                .map(|operand| normalize_near_operand_with_tokenizer(operand, tokenizer))
-                .filter(
-                    |operand| !matches!(operand, Fts5NearOperand::Phrase(words) if words.is_empty()),
-                )
-                .collect();
-            if operands.len() > 1 {
-                Fts5Expr::Near(operands, distance)
+/// Where the occurrences of indexed tokens are read from.
+///
+/// The sources differ only in the methods without a body. Phrases, NEAR
+/// groups, column filters, the boolean operators and the BM25 ranking are
+/// worked out here once, so the index in memory, the decoded shadow rows
+/// ([`Fts5ShadowQuery`]) and the segments on disk ([`Fts5LazyQuery`]) give the
+/// same rows, order and scores.
+trait Fts5TermSource {
+    /// Report the document, the column and the positions of every occurrence
+    /// of `term`, in any order. A prefix reports those of each token it
+    /// starts. With reduced detail the positions carry no meaning.
+    fn visit_term(
+        &self,
+        term: &Fts5PhraseTerm,
+        visit: &mut dyn FnMut(i64, u32, &[u32]),
+    ) -> std::result::Result<(), Fts5QueryError>;
+
+    /// The tokens a document has in its indexed columns, if that is stored.
+    fn stored_length(&self, rowid: i64) -> std::result::Result<Option<u32>, Fts5QueryError>;
+
+    fn corpus(&self) -> std::result::Result<Fts5Corpus, Fts5QueryError>;
+
+    /// The hits of a phrase in the allowed columns, in order.
+    fn phrase_hits(
+        &self,
+        phrase: &Fts5Phrase,
+        columns: Option<&[u32]>,
+        initial: bool,
+    ) -> std::result::Result<Vec<Fts5Hit>, Fts5QueryError> {
+        let mut hits: Vec<Fts5Hit> = Vec::new();
+        for (index, term) in phrase.terms.iter().enumerate() {
+            let offset = u32::try_from(index).unwrap_or(u32::MAX);
+            let mut starts = Vec::new();
+            self.visit_term(term, &mut |docid, column, positions| {
+                if posting_matches_allowed_columns(column, columns) {
+                    starts.extend(
+                        positions
+                            .iter()
+                            .filter_map(|position| position.checked_sub(offset))
+                            .filter(|position| !initial || *position == 0)
+                            .map(|position| Fts5Hit {
+                                docid,
+                                column,
+                                position,
+                            }),
+                    );
+                }
+            })?;
+            starts.sort_unstable();
+            starts.dedup();
+            if index == 0 {
+                hits = starts;
             } else {
-                operands
-                    .pop()
-                    .map_or_else(|| Fts5Expr::Phrase(Vec::new()), Fts5Expr::from)
+                let mut starts = starts.iter().peekable();
+                hits.retain(|hit| {
+                    while starts.next_if(|start| *start < hit).is_some() {}
+                    starts.peek() == Some(&hit)
+                });
+            }
+            if hits.is_empty() {
+                break;
             }
         }
-        Fts5Expr::ColumnFilter(column_name, inner) => Fts5Expr::ColumnFilter(
-            column_name,
-            Box::new(normalize_query_expr_with_tokenizer(*inner, tokenizer)),
-        ),
-        Fts5Expr::InitialToken(inner) => Fts5Expr::InitialToken(Box::new(
-            normalize_query_expr_with_tokenizer(*inner, tokenizer),
-        )),
+        Ok(hits)
     }
-}
 
-fn evaluate_query_string(
-    index: &InvertedIndex,
-    columns: &[String],
-    query: &str,
-    tokenizer: Option<&dyn Fts5Tokenizer>,
-) -> std::result::Result<(Vec<i64>, Vec<String>), Fts5QueryError> {
-    let tokens = parse_fts5_query(query)?;
-    let mut expr = build_expr(&tokens)?;
-    if let Some(tokenizer) = tokenizer {
-        expr = normalize_query_expr_with_tokenizer(expr, tokenizer);
+    fn nearset_rows(&self, nearset: &Fts5Nearset) -> std::result::Result<Vec<i64>, Fts5QueryError> {
+        let columns = nearset.columns.as_deref();
+        let mut rows: Vec<i64> = Vec::new();
+        if let Some(term) = nearset.lone_term() {
+            self.visit_term(term, &mut |docid, column, _| {
+                if posting_matches_allowed_columns(column, columns) {
+                    rows.push(docid);
+                }
+            })?;
+            rows.sort_unstable();
+        } else {
+            let mut hits = Vec::with_capacity(nearset.phrases.len());
+            for phrase in &nearset.phrases {
+                let found = self.phrase_hits(phrase, columns, nearset.initial)?;
+                if found.is_empty() {
+                    return Ok(Vec::new());
+                }
+                hits.push(found);
+            }
+            if hits.len() > 1 {
+                hits = near_hits(&nearset.phrases, &hits, nearset.distance);
+            }
+            rows.extend(hits.iter().take(1).flatten().map(|hit| hit.docid));
+        }
+        rows.dedup();
+        Ok(rows)
     }
-    validate_detail_mode(&expr, index.detail_mode())?;
-    validate_column_filters(&expr, columns)?;
-    let matching_docs = evaluate_expr_for_columns(index, &expr, columns);
-    let query_terms = extract_query_terms(&expr);
-    Ok((matching_docs, query_terms))
-}
 
-fn evaluate_query_strings(
-    index: &InvertedIndex,
-    columns: &[String],
-    queries: &[&str],
-    tokenizer: Option<&dyn Fts5Tokenizer>,
-) -> std::result::Result<(Vec<i64>, Vec<String>), Fts5QueryError> {
-    let mut combined_docs: Option<Vec<i64>> = None;
-    let mut query_terms = Vec::new();
+    /// The rows that match `expr`, in order.
+    fn matching_rows(&self, expr: &Fts5Expr) -> std::result::Result<Vec<i64>, Fts5QueryError> {
+        match expr {
+            Fts5Expr::Near(nearset) => self.nearset_rows(nearset),
+            Fts5Expr::And(operands) => self.rows_matching_all(operands),
+            Fts5Expr::Or(operands) => {
+                let mut rows = Vec::new();
+                for operand in operands {
+                    rows.append(&mut self.matching_rows(operand)?);
+                }
+                rows.sort_unstable();
+                rows.dedup();
+                Ok(rows)
+            }
+            Fts5Expr::Not(left, right) => {
+                let rows = self.matching_rows(left)?;
+                if rows.is_empty() {
+                    return Ok(rows);
+                }
+                Ok(difference_sorted(&rows, &self.matching_rows(right)?))
+            }
+        }
+    }
 
-    for query in queries {
-        let (matching_docs, match_terms) = evaluate_query_string(index, columns, query, tokenizer)?;
-        query_terms.extend(match_terms);
-        combined_docs = Some(match combined_docs {
-            Some(existing) => intersect_sorted(&existing, &matching_docs),
-            None => matching_docs,
+    /// The rows that match each of `exprs`, in order; none without any.
+    fn rows_matching_all(
+        &self,
+        exprs: &[Fts5Expr],
+    ) -> std::result::Result<Vec<i64>, Fts5QueryError> {
+        let Some((first, others)) = exprs.split_first() else {
+            return Ok(Vec::new());
+        };
+        let mut rows = self.matching_rows(first)?;
+        for expr in others {
+            if rows.is_empty() {
+                break;
+            }
+            rows = intersect_sorted(&rows, &self.matching_rows(expr)?);
+        }
+        Ok(rows)
+    }
+
+    /// Count the phrases of `expr` that rank, in the order of
+    /// [`Fts5Expr::collect_score_terms`]. `rows` are the rows to rank, in
+    /// order; `all_match` says that each of them matches `expr`.
+    ///
+    /// A phrase counts in a row only if the row matches the operands it stands
+    /// in: `b` does not rank a row for `a OR (b AND c)` that lacks `c`.
+    fn count_phrases(
+        &self,
+        expr: &Fts5Expr,
+        rows: &[i64],
+        all_match: bool,
+        counts: &mut Vec<Fts5PhraseCounts>,
+    ) -> std::result::Result<(), Fts5QueryError> {
+        let matching;
+        let rows = match expr {
+            Fts5Expr::And(_) | Fts5Expr::Not(..) if !all_match => {
+                matching = intersect_sorted(rows, &self.matching_rows(expr)?);
+                matching.as_slice()
+            }
+            _ => rows,
+        };
+        match expr {
+            Fts5Expr::Near(nearset) => self.count_nearset(nearset, rows, counts)?,
+            Fts5Expr::And(operands) => {
+                for operand in operands {
+                    self.count_phrases(operand, rows, true, counts)?;
+                }
+            }
+            Fts5Expr::Or(operands) => {
+                for operand in operands {
+                    self.count_phrases(operand, rows, false, counts)?;
+                }
+            }
+            Fts5Expr::Not(left, _) => self.count_phrases(left, rows, true, counts)?,
+        }
+        Ok(())
+    }
+
+    /// Of the phrases of a NEAR group only the occurrences count that are
+    /// close enough to the others.
+    fn count_nearset(
+        &self,
+        nearset: &Fts5Nearset,
+        rows: &[i64],
+        counts: &mut Vec<Fts5PhraseCounts>,
+    ) -> std::result::Result<(), Fts5QueryError> {
+        let columns = nearset.columns.as_deref();
+        let is_ranked = |docid: i64| rows.binary_search(&docid).is_ok();
+        if let Some(term) = nearset.lone_term() {
+            let mut docs = Vec::new();
+            let mut phrase = Fts5PhraseCounts::default();
+            self.visit_term(term, &mut |docid, column, positions| {
+                if posting_matches_allowed_columns(column, columns) {
+                    docs.push(docid);
+                    if is_ranked(docid) {
+                        let count = u32::try_from(positions.len()).unwrap_or(u32::MAX);
+                        phrase.record(docid, column, count);
+                    }
+                }
+            })?;
+            phrase.set_docs(docs);
+            counts.push(phrase);
+            return Ok(());
+        }
+        let first = counts.len();
+        let mut hits = Vec::with_capacity(nearset.phrases.len());
+        for phrase in &nearset.phrases {
+            let mut found = self.phrase_hits(phrase, columns, nearset.initial)?;
+            let mut phrase = Fts5PhraseCounts::default();
+            phrase.set_docs(found.iter().map(|hit| hit.docid).collect());
+            counts.push(phrase);
+            found.retain(|hit| is_ranked(hit.docid));
+            hits.push(found);
+        }
+        if hits.len() > 1 {
+            hits = near_hits(&nearset.phrases, &hits, nearset.distance);
+        }
+        for (phrase, hits) in counts[first..].iter_mut().zip(hits) {
+            for hit in hits {
+                phrase.record(hit.docid, hit.column, 1);
+            }
+        }
+        Ok(())
+    }
+
+    /// The phrases of all `queries` that rank, in order, counted in `rows`,
+    /// which match each of the queries and are in order.
+    fn count_queries(
+        &self,
+        queries: &[Fts5Expr],
+        rows: &[i64],
+    ) -> std::result::Result<Vec<Fts5PhraseCounts>, Fts5QueryError> {
+        let mut counts = Vec::new();
+        for query in queries {
+            self.count_phrases(query, rows, true, &mut counts)?;
+        }
+        Ok(counts)
+    }
+
+    /// Score the `rows` that match all of `queries`, and put the best first.
+    fn rank_rows(
+        &self,
+        rows: Vec<i64>,
+        queries: &[Fts5Expr],
+        weights: &[f64],
+    ) -> std::result::Result<Vec<(i64, f64)>, Fts5QueryError> {
+        let corpus = self.corpus()?;
+        let phrases = self.count_queries(queries, &rows)?;
+        let mut ranked = Vec::with_capacity(rows.len());
+        for rowid in rows {
+            let length = f64::from(self.stored_length(rowid)?.unwrap_or(0));
+            let found = phrases
+                .iter()
+                .filter_map(|phrase| Some((phrase.docs, phrase.rows.get(&rowid)?)));
+            ranked.push((rowid, corpus.bm25(found, weights, length)));
+        }
+        ranked.sort_by(|left, right| {
+            left.1
+                .total_cmp(&right.1)
+                .then_with(|| left.0.cmp(&right.0))
         });
+        Ok(ranked)
     }
 
-    Ok((combined_docs.unwrap_or_default(), query_terms))
-}
-
-fn query_terms_for_query_strings(
-    columns: &[String],
-    queries: &[&str],
-    tokenizer: &dyn Fts5Tokenizer,
-    detail: DetailMode,
-) -> std::result::Result<Vec<String>, Fts5QueryError> {
-    let mut query_terms = Vec::new();
-    for query in queries {
-        let tokens = parse_fts5_query(query)?;
-        let expr = normalize_query_expr_with_tokenizer(build_expr(&tokens)?, tokenizer);
-        validate_detail_mode(&expr, detail)?;
-        validate_column_filters(&expr, columns)?;
-        query_terms.extend(extract_query_terms(&expr));
+    /// The rows that match all of `queries` with their BM25 scores.
+    fn ranked_matches(
+        &self,
+        queries: &[Fts5Expr],
+        weights: &[f64],
+    ) -> std::result::Result<Vec<(i64, f64)>, Fts5QueryError> {
+        let rows = self.rows_matching_all(queries)?;
+        self.rank_rows(rows, queries, weights)
     }
-    Ok(query_terms)
 }
 
-/// Like [`query_terms_for_query_strings`] but preserves each scoring unit's kind
-/// (exact vs prefix) for BM25.
-fn score_terms_for_query_strings(
-    columns: &[String],
-    queries: &[&str],
-    tokenizer: &dyn Fts5Tokenizer,
-    detail: DetailMode,
-) -> std::result::Result<Vec<Fts5ScoreTerm>, Fts5QueryError> {
-    let mut score_terms = Vec::new();
-    for query in queries {
-        let tokens = parse_fts5_query(query)?;
-        let expr = normalize_query_expr_with_tokenizer(build_expr(&tokens)?, tokenizer);
-        validate_detail_mode(&expr, detail)?;
-        validate_column_filters(&expr, columns)?;
-        extract_score_terms(&expr, columns, None, false, &mut score_terms)?;
+impl Fts5TermSource for InvertedIndex {
+    fn visit_term(
+        &self,
+        term: &Fts5PhraseTerm,
+        visit: &mut dyn FnMut(i64, u32, &[u32]),
+    ) -> std::result::Result<(), Fts5QueryError> {
+        let mut report =
+            |posting: &Posting| visit(posting.docid, posting.column, &posting.positions);
+        if term.prefix {
+            self.get_prefix_postings(&term.text)
+                .into_iter()
+                .for_each(&mut report);
+        } else {
+            self.get_postings(&term.text).iter().for_each(&mut report);
+        }
+        Ok(())
     }
-    Ok(score_terms)
-}
 
-fn search_rows_with_weights_from_parts(
-    index: &InvertedIndex,
-    columns: &[String],
-    documents: &HashMap<i64, Vec<String>>,
-    queries: &[&str],
-    weights: &[f64],
-    tokenizer: Option<&dyn Fts5Tokenizer>,
-) -> std::result::Result<Vec<(i64, f64, Vec<String>)>, Fts5QueryError> {
-    let (matching_docs, query_terms) = evaluate_query_strings(index, columns, queries, tokenizer)?;
+    fn stored_length(&self, rowid: i64) -> std::result::Result<Option<u32>, Fts5QueryError> {
+        Ok(self.doc_lengths.as_ref().map_or_else(
+            || Some(self.doc_length(rowid)),
+            |lengths| lengths.get(&rowid).copied(),
+        ))
+    }
 
-    let mut results: Vec<(i64, f64, Vec<String>)> = matching_docs
-        .into_iter()
-        .map(|docid| {
-            let score = bm25_score(index, docid, &query_terms, weights);
-            let row = documents.get(&docid).cloned().unwrap_or_default();
-            (docid, score, row)
+    fn corpus(&self) -> std::result::Result<Fts5Corpus, Fts5QueryError> {
+        Ok(Fts5Corpus {
+            total_docs: self.total_docs(),
+            average_length: self.avg_doc_length(),
         })
-        .collect();
-
-    results.sort_by(|left, right| {
-        left.1
-            .partial_cmp(&right.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| left.0.cmp(&right.0))
-    });
-    Ok(results)
-}
-
-fn search_docids_with_weights_from_parts(
-    index: &InvertedIndex,
-    columns: &[String],
-    queries: &[&str],
-    weights: &[f64],
-    tokenizer: Option<&dyn Fts5Tokenizer>,
-) -> std::result::Result<Vec<(i64, f64)>, Fts5QueryError> {
-    let (matching_docs, query_terms) = evaluate_query_strings(index, columns, queries, tokenizer)?;
-
-    let mut results: Vec<(i64, f64)> = matching_docs
-        .into_iter()
-        .map(|docid| (docid, bm25_score(index, docid, &query_terms, weights)))
-        .collect();
-
-    results.sort_by(|left, right| {
-        left.1
-            .partial_cmp(&right.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| left.0.cmp(&right.0))
-    });
-    Ok(results)
-}
-
-fn evaluate_expr_impl(
-    index: &InvertedIndex,
-    expr: &Fts5Expr,
-    columns: &[String],
-    allowed_columns: Option<&[u32]>,
-) -> Vec<i64> {
-    match expr {
-        Fts5Expr::Term(term) => {
-            let mut docs: Vec<i64> = index
-                .get_postings(term)
-                .iter()
-                .filter(|posting| posting_matches_allowed_columns(posting.column, allowed_columns))
-                .map(|p| p.docid)
-                .collect();
-            docs.sort_unstable();
-            docs.dedup();
-            docs
-        }
-        Fts5Expr::Prefix(prefix) => {
-            let mut docs: Vec<i64> = index
-                .get_prefix_postings(prefix)
-                .iter()
-                .filter(|posting| posting_matches_allowed_columns(posting.column, allowed_columns))
-                .map(|p| p.docid)
-                .collect();
-            docs.sort_unstable();
-            docs.dedup();
-            docs
-        }
-        Fts5Expr::Phrase(words) => evaluate_phrase(index, words, allowed_columns),
-        Fts5Expr::And(left, right) => {
-            let left_docs = evaluate_expr_impl(index, left, columns, allowed_columns);
-            let right_docs = evaluate_expr_impl(index, right, columns, allowed_columns);
-            intersect_sorted(&left_docs, &right_docs)
-        }
-        Fts5Expr::Or(left, right) => {
-            let left_docs = evaluate_expr_impl(index, left, columns, allowed_columns);
-            let right_docs = evaluate_expr_impl(index, right, columns, allowed_columns);
-            union_sorted(&left_docs, &right_docs)
-        }
-        Fts5Expr::Not(left, right) => {
-            let left_docs = evaluate_expr_impl(index, left, columns, allowed_columns);
-            let right_docs = evaluate_expr_impl(index, right, columns, allowed_columns);
-            difference_sorted(&left_docs, &right_docs)
-        }
-        Fts5Expr::Near(terms, distance) => evaluate_near(index, terms, *distance, allowed_columns),
-        Fts5Expr::PhrasePrefix(words, prefix) => {
-            evaluate_phrase_prefix(index, words, prefix, allowed_columns)
-        }
-        Fts5Expr::ColumnFilter(column_filter, inner) => {
-            let Some(filter_spec) = parse_column_filter_spec(column_filter) else {
-                return Vec::new();
-            };
-            let Some(resolved_columns) = resolve_column_filter_columns(columns, &filter_spec)
-            else {
-                return Vec::new();
-            };
-            let combined_columns = combine_allowed_columns(allowed_columns, &resolved_columns);
-            evaluate_expr_impl(index, inner, columns, Some(combined_columns.as_slice()))
-        }
-        Fts5Expr::InitialToken(inner) => {
-            // For initial token (^), filter results to those where the term/phrase
-            // appears at position 0.
-            match inner.as_ref() {
-                Fts5Expr::Term(term) => {
-                    let mut docs: Vec<i64> = index
-                        .get_postings(term)
-                        .iter()
-                        .filter(|posting| {
-                            posting.positions.contains(&0)
-                                && posting_matches_allowed_columns(posting.column, allowed_columns)
-                        })
-                        .map(|p| p.docid)
-                        .collect();
-                    docs.sort_unstable();
-                    docs.dedup();
-                    docs
-                }
-                Fts5Expr::Prefix(prefix) => {
-                    let mut docs: Vec<i64> = index
-                        .get_prefix_postings(prefix)
-                        .iter()
-                        .filter(|posting| {
-                            posting.positions.contains(&0)
-                                && posting_matches_allowed_columns(posting.column, allowed_columns)
-                        })
-                        .map(|p| p.docid)
-                        .collect();
-                    docs.sort_unstable();
-                    docs.dedup();
-                    docs
-                }
-                Fts5Expr::Phrase(words) => {
-                    // Evaluate phrase but require the first word to be at position 0.
-                    if words.is_empty() {
-                        return Vec::new();
-                    }
-                    let first_postings = index.get_postings(&words[0]);
-                    let mut result = Vec::new();
-
-                    for first_p in first_postings {
-                        // Optimization: if first word isn't at 0, this doc can't match ^phrase.
-                        if !first_p.positions.contains(&0)
-                            || !posting_matches_allowed_columns(first_p.column, allowed_columns)
-                        {
-                            continue;
-                        }
-
-                        // Check subsequent words
-                        let mut match_found = true;
-                        for (offset, word) in words.iter().enumerate().skip(1) {
-                            #[allow(clippy::cast_possible_truncation)]
-                            let target_pos = offset as u32; // implied start_pos = 0
-                            let found = index.get_postings(word).iter().any(|p| {
-                                p.docid == first_p.docid
-                                    && p.column == first_p.column
-                                    && p.positions.contains(&target_pos)
-                            });
-                            if !found {
-                                match_found = false;
-                                break;
-                            }
-                        }
-                        if match_found && !result.contains(&first_p.docid) {
-                            result.push(first_p.docid);
-                        }
-                    }
-                    result.sort_unstable();
-                    result
-                }
-                Fts5Expr::PhrasePrefix(words, prefix) => {
-                    let mut docs: Vec<i64> =
-                        phrase_prefix_spans(index, words, prefix, allowed_columns)
-                            .into_iter()
-                            .filter(|span| span.start == 0)
-                            .map(|span| span.docid)
-                            .collect();
-                    docs.sort_unstable();
-                    docs.dedup();
-                    docs
-                }
-                _ => evaluate_expr_impl(index, inner, columns, allowed_columns),
-            }
-        }
     }
 }
 
@@ -8587,438 +8109,6 @@ fn posting_matches_allowed_columns(column: u32, allowed_columns: Option<&[u32]>)
         Some(allowed) => allowed.contains(&column),
         None => true,
     }
-}
-
-fn resolve_allowed_columns(columns: &[String], column_name: &str) -> Vec<u32> {
-    columns
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, candidate)| {
-            if candidate.eq_ignore_ascii_case(column_name) {
-                u32::try_from(idx).ok()
-            } else {
-                None
-            }
-        })
-        .collect()
-}
-
-fn resolve_column_filter_columns(
-    columns: &[String],
-    filter_spec: &Fts5ColumnFilterSpec,
-) -> Option<Vec<u32>> {
-    let mut selected = Vec::with_capacity(filter_spec.columns.len());
-    for column_name in &filter_spec.columns {
-        let resolved = resolve_allowed_columns(columns, column_name);
-        if resolved.is_empty() {
-            return None;
-        }
-        selected.extend(resolved);
-    }
-    selected.sort_unstable();
-    selected.dedup();
-
-    if !filter_spec.exclude {
-        return Some(selected);
-    }
-
-    let mut allowed = Vec::with_capacity(columns.len().saturating_sub(selected.len()));
-    for idx in 0..columns.len() {
-        let Ok(column_id) = u32::try_from(idx) else {
-            continue;
-        };
-        if !selected.contains(&column_id) {
-            allowed.push(column_id);
-        }
-    }
-    Some(allowed)
-}
-
-fn combine_allowed_columns(existing: Option<&[u32]>, resolved: &[u32]) -> Vec<u32> {
-    match existing {
-        Some(existing) => existing
-            .iter()
-            .copied()
-            .filter(|column| resolved.contains(column))
-            .collect(),
-        None => resolved.to_vec(),
-    }
-}
-
-fn validate_column_filters(
-    expr: &Fts5Expr,
-    columns: &[String],
-) -> std::result::Result<(), Fts5QueryError> {
-    match expr {
-        Fts5Expr::And(left, right) | Fts5Expr::Or(left, right) | Fts5Expr::Not(left, right) => {
-            validate_column_filters(left, columns)?;
-            validate_column_filters(right, columns)
-        }
-        Fts5Expr::ColumnFilter(column_filter, inner) => {
-            let Some(filter_spec) = parse_column_filter_spec(column_filter) else {
-                return Err(Fts5QueryError::InvalidColumnFilter(column_filter.clone()));
-            };
-            for column_name in &filter_spec.columns {
-                if resolve_allowed_columns(columns, column_name).is_empty() {
-                    return Err(Fts5QueryError::InvalidColumnFilter(column_name.clone()));
-                }
-            }
-            validate_column_filters(inner, columns)
-        }
-        Fts5Expr::InitialToken(inner) => validate_column_filters(inner, columns),
-        Fts5Expr::Term(_)
-        | Fts5Expr::Prefix(_)
-        | Fts5Expr::Phrase(_)
-        | Fts5Expr::PhrasePrefix(_, _)
-        | Fts5Expr::Near(_, _) => Ok(()),
-    }
-}
-
-fn validate_detail_mode(
-    expr: &Fts5Expr,
-    detail: DetailMode,
-) -> std::result::Result<(), Fts5QueryError> {
-    match expr {
-        Fts5Expr::And(left, right) | Fts5Expr::Or(left, right) | Fts5Expr::Not(left, right) => {
-            validate_detail_mode(left, detail)?;
-            validate_detail_mode(right, detail)
-        }
-        Fts5Expr::Phrase(words) if words.is_empty() => Ok(()),
-        Fts5Expr::Phrase(_) | Fts5Expr::PhrasePrefix(_, _) => {
-            if detail == DetailMode::Full {
-                Ok(())
-            } else {
-                Err(Fts5QueryError::UnsupportedByDetailMode {
-                    detail,
-                    feature: "phrase queries",
-                })
-            }
-        }
-        Fts5Expr::Near(_, _) => {
-            if detail == DetailMode::Full {
-                Ok(())
-            } else {
-                Err(Fts5QueryError::UnsupportedByDetailMode {
-                    detail,
-                    feature: "NEAR queries",
-                })
-            }
-        }
-        Fts5Expr::InitialToken(inner) => {
-            if detail == DetailMode::Full {
-                validate_detail_mode(inner, detail)
-            } else {
-                Err(Fts5QueryError::UnsupportedByDetailMode {
-                    detail,
-                    feature: "initial-token queries",
-                })
-            }
-        }
-        Fts5Expr::ColumnFilter(_, inner) => {
-            if detail == DetailMode::None {
-                Err(Fts5QueryError::UnsupportedByDetailMode {
-                    detail,
-                    feature: "column filters",
-                })
-            } else {
-                validate_detail_mode(inner, detail)
-            }
-        }
-        Fts5Expr::Term(_) | Fts5Expr::Prefix(_) => Ok(()),
-    }
-}
-
-fn evaluate_phrase(
-    index: &InvertedIndex,
-    words: &[String],
-    allowed_columns: Option<&[u32]>,
-) -> Vec<i64> {
-    if words.is_empty() {
-        return Vec::new();
-    }
-
-    // Get postings for first word.
-    let first_postings = index.get_postings(&words[0]);
-    if first_postings.is_empty() {
-        return Vec::new();
-    }
-
-    let mut result = Vec::new();
-
-    // For each document that has the first word, check if subsequent words
-    // appear in consecutive positions.
-    for first_p in first_postings {
-        if !posting_matches_allowed_columns(first_p.column, allowed_columns) {
-            continue;
-        }
-        'positions: for &start_pos in &first_p.positions {
-            for (offset, word) in words.iter().enumerate().skip(1) {
-                #[allow(clippy::cast_possible_truncation)]
-                let target_pos = start_pos + offset as u32; // implied start_pos = 0
-                let found = index.get_postings(word).iter().any(|p| {
-                    p.docid == first_p.docid
-                        && p.column == first_p.column
-                        && p.positions.contains(&target_pos)
-                });
-                if !found {
-                    continue 'positions;
-                }
-            }
-            // All words found in consecutive positions.
-            if !result.contains(&first_p.docid) {
-                result.push(first_p.docid);
-            }
-        }
-    }
-
-    result
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Fts5NearSpan {
-    docid: i64,
-    column: u32,
-    start: u32,
-    end: u32,
-}
-
-fn phrase_prefix_spans(
-    index: &InvertedIndex,
-    words: &[String],
-    prefix: &str,
-    allowed_columns: Option<&[u32]>,
-) -> Vec<Fts5NearSpan> {
-    if words.is_empty() {
-        return near_operand_spans(
-            index,
-            &Fts5NearOperand::Prefix(prefix.to_owned()),
-            allowed_columns,
-        );
-    }
-
-    let mut spans = Vec::new();
-    for first_p in index.get_postings(&words[0]) {
-        if !posting_matches_allowed_columns(first_p.column, allowed_columns) {
-            continue;
-        }
-
-        'positions: for &start_pos in &first_p.positions {
-            for (offset, word) in words.iter().enumerate().skip(1) {
-                #[allow(clippy::cast_possible_truncation)]
-                let target_pos = start_pos + offset as u32;
-                let found = index.get_postings(word).iter().any(|posting| {
-                    posting.docid == first_p.docid
-                        && posting.column == first_p.column
-                        && posting.positions.contains(&target_pos)
-                });
-                if !found {
-                    continue 'positions;
-                }
-            }
-
-            #[allow(clippy::cast_possible_truncation)]
-            let prefix_pos = start_pos + words.len() as u32;
-            let prefix_found = index
-                .get_prefix_postings(prefix)
-                .into_iter()
-                .any(|posting| {
-                    posting.docid == first_p.docid
-                        && posting.column == first_p.column
-                        && posting.positions.contains(&prefix_pos)
-                });
-            if prefix_found {
-                spans.push(Fts5NearSpan {
-                    docid: first_p.docid,
-                    column: first_p.column,
-                    start: start_pos,
-                    end: prefix_pos,
-                });
-            }
-        }
-    }
-    spans
-}
-
-fn evaluate_phrase_prefix(
-    index: &InvertedIndex,
-    words: &[String],
-    prefix: &str,
-    allowed_columns: Option<&[u32]>,
-) -> Vec<i64> {
-    let mut result: Vec<i64> = phrase_prefix_spans(index, words, prefix, allowed_columns)
-        .into_iter()
-        .map(|span| span.docid)
-        .collect();
-    result.sort_unstable();
-    result.dedup();
-    result
-}
-
-fn near_operand_spans(
-    index: &InvertedIndex,
-    operand: &Fts5NearOperand,
-    allowed_columns: Option<&[u32]>,
-) -> Vec<Fts5NearSpan> {
-    match operand {
-        Fts5NearOperand::Term(term) => index
-            .get_postings(term)
-            .iter()
-            .filter(|posting| posting_matches_allowed_columns(posting.column, allowed_columns))
-            .flat_map(|posting| {
-                posting.positions.iter().map(|position| Fts5NearSpan {
-                    docid: posting.docid,
-                    column: posting.column,
-                    start: *position,
-                    end: *position,
-                })
-            })
-            .collect(),
-        Fts5NearOperand::Prefix(prefix) => index
-            .get_prefix_postings(prefix)
-            .into_iter()
-            .filter(|posting| posting_matches_allowed_columns(posting.column, allowed_columns))
-            .flat_map(|posting| {
-                posting.positions.iter().map(|position| Fts5NearSpan {
-                    docid: posting.docid,
-                    column: posting.column,
-                    start: *position,
-                    end: *position,
-                })
-            })
-            .collect(),
-        Fts5NearOperand::Phrase(words) => phrase_near_spans(index, words, allowed_columns),
-        Fts5NearOperand::PhrasePrefix(words, prefix) => {
-            phrase_prefix_spans(index, words, prefix, allowed_columns)
-        }
-    }
-}
-
-fn phrase_near_spans(
-    index: &InvertedIndex,
-    words: &[String],
-    allowed_columns: Option<&[u32]>,
-) -> Vec<Fts5NearSpan> {
-    if words.is_empty() {
-        return Vec::new();
-    }
-
-    let mut spans = Vec::new();
-    for first_p in index.get_postings(&words[0]) {
-        if !posting_matches_allowed_columns(first_p.column, allowed_columns) {
-            continue;
-        }
-
-        'positions: for &start_pos in &first_p.positions {
-            for (offset, word) in words.iter().enumerate().skip(1) {
-                #[allow(clippy::cast_possible_truncation)]
-                let target_pos = start_pos + offset as u32;
-                let found = index.get_postings(word).iter().any(|posting| {
-                    posting.docid == first_p.docid
-                        && posting.column == first_p.column
-                        && posting.positions.contains(&target_pos)
-                });
-                if !found {
-                    continue 'positions;
-                }
-            }
-
-            #[allow(clippy::cast_possible_truncation)]
-            spans.push(Fts5NearSpan {
-                docid: first_p.docid,
-                column: first_p.column,
-                start: start_pos,
-                end: start_pos + (words.len() - 1) as u32,
-            });
-        }
-    }
-    spans
-}
-
-fn near_clump_distance(spans: &[Fts5NearSpan]) -> u32 {
-    let (Some(min_end), Some(max_start)) = (
-        spans.iter().map(|span| span.end).min(),
-        spans.iter().map(|span| span.start).max(),
-    ) else {
-        return 0;
-    };
-    max_start.saturating_sub(min_end).saturating_sub(1)
-}
-
-fn find_near_clump(
-    operand_spans: &[Vec<Fts5NearSpan>],
-    operand_order: &[usize],
-    next_order_index: usize,
-    selected: &mut SmallVec<[Fts5NearSpan; 8]>,
-    distance: u32,
-) -> bool {
-    if next_order_index == operand_order.len() {
-        return near_clump_distance(selected) <= distance;
-    }
-
-    let Some(anchor_span) = selected.first() else {
-        return false;
-    };
-    let docid = anchor_span.docid;
-    let column = anchor_span.column;
-    let next_operand = operand_order[next_order_index];
-
-    for span in operand_spans[next_operand]
-        .iter()
-        .filter(|span| span.docid == docid && span.column == column)
-    {
-        selected.push(*span);
-        let matches = near_clump_distance(selected) <= distance
-            && find_near_clump(
-                operand_spans,
-                operand_order,
-                next_order_index + 1,
-                selected,
-                distance,
-            );
-        selected.pop();
-        if matches {
-            return true;
-        }
-    }
-
-    false
-}
-
-fn evaluate_near(
-    index: &InvertedIndex,
-    operands: &[Fts5NearOperand],
-    distance: u32,
-    allowed_columns: Option<&[u32]>,
-) -> Vec<i64> {
-    if operands.len() < 2 {
-        return Vec::new();
-    }
-
-    let operand_spans: Vec<Vec<Fts5NearSpan>> = operands
-        .iter()
-        .map(|operand| near_operand_spans(index, operand, allowed_columns))
-        .collect();
-    if operand_spans.iter().any(Vec::is_empty) {
-        return Vec::new();
-    }
-
-    let mut operand_order: Vec<usize> = (0..operand_spans.len()).collect();
-    operand_order.sort_by_key(|&operand_index| operand_spans[operand_index].len());
-    let anchor_operand = operand_order[0];
-    let mut result = Vec::new();
-
-    for anchor_span in &operand_spans[anchor_operand] {
-        let mut selected = SmallVec::new();
-        selected.push(*anchor_span);
-        if find_near_clump(&operand_spans, &operand_order, 1, &mut selected, distance)
-            && !result.contains(&anchor_span.docid)
-        {
-            result.push(anchor_span.docid);
-        }
-    }
-
-    result.sort_unstable();
-    result
 }
 
 fn intersect_sorted(a: &[i64], b: &[i64]) -> Vec<i64> {
@@ -9035,31 +8125,6 @@ fn intersect_sorted(a: &[i64], b: &[i64]) -> Vec<i64> {
             }
         }
     }
-    result
-}
-
-fn union_sorted(a: &[i64], b: &[i64]) -> Vec<i64> {
-    let mut result = Vec::new();
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        match a[i].cmp(&b[j]) {
-            std::cmp::Ordering::Less => {
-                result.push(a[i]);
-                i += 1;
-            }
-            std::cmp::Ordering::Greater => {
-                result.push(b[j]);
-                j += 1;
-            }
-            std::cmp::Ordering::Equal => {
-                result.push(a[i]);
-                i += 1;
-                j += 1;
-            }
-        }
-    }
-    result.extend_from_slice(&a[i..]);
-    result.extend_from_slice(&b[j..]);
     result
 }
 
@@ -9093,64 +8158,13 @@ fn shadow_query_storage_error(error: FrankenError) -> Fts5QueryError {
     Fts5QueryError::ShadowStorage(error.to_string())
 }
 
-fn shadow_entry_matches_allowed_columns(
-    entry: &Fts5DoclistEntry,
-    allowed_columns: Option<&[u32]>,
-) -> bool {
-    !entry.poslist.delete
-        && entry
-            .poslist
-            .columns
-            .iter()
-            .any(|column| posting_matches_allowed_columns(column.column, allowed_columns))
-}
-
-fn shadow_rowids_from_entries(
-    entries: &[Fts5DoclistEntry],
-    allowed_columns: Option<&[u32]>,
-) -> Vec<i64> {
-    let mut rowids: Vec<i64> = entries
-        .iter()
-        .filter(|entry| shadow_entry_matches_allowed_columns(entry, allowed_columns))
-        .map(Fts5DoclistEntry::signed_rowid)
-        .collect();
-    rowids.sort_unstable();
-    rowids.dedup();
-    rowids
-}
-
-fn shadow_spans_from_entries(
-    entries: &[Fts5DoclistEntry],
-    allowed_columns: Option<&[u32]>,
-) -> Vec<Fts5NearSpan> {
-    let mut spans = Vec::new();
-    for entry in entries {
-        if entry.poslist.delete {
-            continue;
-        }
-        let rowid = entry.signed_rowid();
+/// Report the occurrences that decoded doclist entries hold.
+fn visit_doclist_entries(entries: &[Fts5DoclistEntry], visit: &mut dyn FnMut(i64, u32, &[u32])) {
+    for entry in entries.iter().filter(|entry| !entry.poslist.delete) {
         for column in &entry.poslist.columns {
-            if !posting_matches_allowed_columns(column.column, allowed_columns) {
-                continue;
-            }
-            spans.extend(column.offsets.iter().copied().map(|offset| Fts5NearSpan {
-                docid: rowid,
-                column: column.column,
-                start: offset,
-                end: offset,
-            }));
+            visit(entry.signed_rowid(), column.column, &column.offsets);
         }
     }
-    spans.sort_unstable_by_key(|span| (span.docid, span.column, span.start, span.end));
-    spans.dedup_by_key(|span| (span.docid, span.column, span.start, span.end));
-    spans
-}
-
-fn shadow_rowids_from_spans(spans: Vec<Fts5NearSpan>) -> Vec<i64> {
-    let mut rowids: Vec<i64> = spans.into_iter().map(|span| span.docid).collect();
-    rowids.sort_unstable();
-    rowids.dedup();
-    rowids
 }
 
 fn shadow_content_for_rowid(rows: &Fts5ShadowRows, rowid: i64) -> Option<&[String]> {
@@ -9168,531 +8182,6 @@ fn segment_lookup_keys(term: &[u8]) -> SmallVec<[Vec<u8>; 2]> {
     keys.push(main_key);
     keys.push(term.to_vec());
     keys
-}
-
-/// The data-access primitives an FTS5 ranked search needs from a doclist
-/// source, plus the full query engine built on top of them as default methods.
-///
-/// The boolean/phrase/NEAR evaluation, column filtering, and BM25 ranking are
-/// IDENTICAL across implementations because they live here once. The in-memory
-/// [`Fts5ShadowQuery`] (reads decoded shadow rows) and the lazy on-disk
-/// [`Fts5LazyQuery`] (point-reads persisted segments via an
-/// [`Fts5OnDiskReader`]) differ ONLY in the primitive implementations, so the
-/// two paths produce identical rowids, ordering, and scores — parity by
-/// construction, which is what the lazy rework must not break.
-pub(crate) trait Fts5DoclistProvider {
-    /// Declared column names (length = column count).
-    fn columns(&self) -> &[String];
-
-    /// Tokenizer used to normalize query terms.
-    fn tokenizer(&self) -> &dyn Fts5Tokenizer;
-
-    /// Detail mode (full/column/none) — governs phrase/NEAR availability.
-    fn detail(&self) -> DetailMode;
-
-    /// Doclist entries for an EXACT `term`, FTS5 delete markers removed.
-    fn exact_entries(
-        &self,
-        term: &str,
-    ) -> std::result::Result<Vec<Fts5DoclistEntry>, Fts5QueryError>;
-
-    /// Doclist entries for every indexed term that has `prefix`, delete markers
-    /// removed.
-    fn prefix_entries(
-        &self,
-        prefix: &str,
-    ) -> std::result::Result<Vec<Fts5DoclistEntry>, Fts5QueryError>;
-
-    /// Token count for `rowid` across indexed columns (0 if unknown). BM25 `dl`.
-    fn doc_length(&self, rowid: i64) -> std::result::Result<u32, Fts5QueryError>;
-
-    /// Total indexed documents (BM25 `N`).
-    fn total_docs(&self) -> std::result::Result<u64, Fts5QueryError>;
-
-    /// Average document length in tokens (BM25 `avgdl`).
-    fn avg_doc_length(&self) -> std::result::Result<f64, Fts5QueryError>;
-
-    // --- shared query engine (default methods; do not override) ------------
-
-    /// Run one or more MATCH queries (combined with AND) and return matching
-    /// `(rowid, bm25)` pairs sorted by ascending score then rowid.
-    fn search_with_weights(
-        &self,
-        queries: &[&str],
-        weights: &[f64],
-    ) -> std::result::Result<Vec<(i64, f64)>, Fts5QueryError> {
-        let (matching_docs, query_terms) = self.evaluate_queries(queries)?;
-        self.rank_matching_docs(matching_docs, &query_terms, weights)
-    }
-
-    /// Parse, validate, and evaluate `queries`, but do not rank the matching
-    /// rowids yet. The lazy on-disk provider uses this phase boundary to fetch
-    /// `_docsize` only for actual matches before invoking the same ranking
-    /// implementation as the in-memory provider.
-    fn evaluate_queries(
-        &self,
-        queries: &[&str],
-    ) -> std::result::Result<(Vec<i64>, Vec<String>), Fts5QueryError> {
-        let mut combined_docs: Option<Vec<i64>> = None;
-        let mut query_terms = Vec::new();
-
-        for query in queries {
-            let tokens = parse_fts5_query(query)?;
-            let mut expr = build_expr(&tokens)?;
-            expr = normalize_query_expr_with_tokenizer(expr, self.tokenizer());
-            validate_detail_mode(&expr, self.detail())?;
-            validate_column_filters(&expr, self.columns())?;
-            let matching_docs = self.evaluate_expr(&expr, None)?;
-            query_terms.extend(extract_query_terms(&expr));
-            combined_docs = Some(match combined_docs {
-                Some(existing) => intersect_sorted(&existing, &matching_docs),
-                None => matching_docs,
-            });
-        }
-
-        Ok((combined_docs.unwrap_or_default(), query_terms))
-    }
-
-    /// Rank already-matched rowids using the provider's BM25 primitives.
-    fn rank_matching_docs(
-        &self,
-        matching_docs: Vec<i64>,
-        query_terms: &[String],
-        weights: &[f64],
-    ) -> std::result::Result<Vec<(i64, f64)>, Fts5QueryError> {
-        let mut results = Vec::new();
-        for rowid in matching_docs {
-            results.push((rowid, self.bm25_score(rowid, query_terms, weights)?));
-        }
-        results.sort_by(|left, right| {
-            left.1
-                .partial_cmp(&right.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| left.0.cmp(&right.0))
-        });
-        Ok(results)
-    }
-
-    fn term_rowids(
-        &self,
-        term: &str,
-        allowed_columns: Option<&[u32]>,
-    ) -> std::result::Result<Vec<i64>, Fts5QueryError> {
-        Ok(shadow_rowids_from_entries(
-            &self.exact_entries(term)?,
-            allowed_columns,
-        ))
-    }
-
-    fn prefix_rowids(
-        &self,
-        prefix: &str,
-        allowed_columns: Option<&[u32]>,
-    ) -> std::result::Result<Vec<i64>, Fts5QueryError> {
-        Ok(shadow_rowids_from_entries(
-            &self.prefix_entries(prefix)?,
-            allowed_columns,
-        ))
-    }
-
-    fn term_spans(
-        &self,
-        term: &str,
-        allowed_columns: Option<&[u32]>,
-    ) -> std::result::Result<Vec<Fts5NearSpan>, Fts5QueryError> {
-        Ok(shadow_spans_from_entries(
-            &self.exact_entries(term)?,
-            allowed_columns,
-        ))
-    }
-
-    fn prefix_spans(
-        &self,
-        prefix: &str,
-        allowed_columns: Option<&[u32]>,
-    ) -> std::result::Result<Vec<Fts5NearSpan>, Fts5QueryError> {
-        Ok(shadow_spans_from_entries(
-            &self.prefix_entries(prefix)?,
-            allowed_columns,
-        ))
-    }
-
-    fn phrase_spans(
-        &self,
-        words: &[String],
-        allowed_columns: Option<&[u32]>,
-    ) -> std::result::Result<Vec<Fts5NearSpan>, Fts5QueryError> {
-        let Some(first) = words.first() else {
-            return Ok(Vec::new());
-        };
-
-        let mut spans = self.term_spans(first, allowed_columns)?;
-        for word in &words[1..] {
-            let next_spans = self.term_spans(word, allowed_columns)?;
-            let mut combined = Vec::new();
-            for left in &spans {
-                combined.extend(
-                    next_spans
-                        .iter()
-                        .filter(|right| {
-                            left.docid == right.docid
-                                && left.column == right.column
-                                && right.start == left.end.saturating_add(1)
-                        })
-                        .map(|right| Fts5NearSpan {
-                            docid: left.docid,
-                            column: left.column,
-                            start: left.start,
-                            end: right.end,
-                        }),
-                );
-            }
-            combined.sort_unstable_by_key(|span| (span.docid, span.column, span.start, span.end));
-            combined.dedup_by_key(|span| (span.docid, span.column, span.start, span.end));
-            spans = combined;
-            if spans.is_empty() {
-                break;
-            }
-        }
-        Ok(spans)
-    }
-
-    fn phrase_prefix_spans(
-        &self,
-        words: &[String],
-        prefix: &str,
-        allowed_columns: Option<&[u32]>,
-    ) -> std::result::Result<Vec<Fts5NearSpan>, Fts5QueryError> {
-        if words.is_empty() {
-            return self.prefix_spans(prefix, allowed_columns);
-        }
-
-        let phrase_spans = self.phrase_spans(words, allowed_columns)?;
-        let prefix_spans = self.prefix_spans(prefix, allowed_columns)?;
-        let mut combined = Vec::new();
-        for left in &phrase_spans {
-            combined.extend(
-                prefix_spans
-                    .iter()
-                    .filter(|right| {
-                        left.docid == right.docid
-                            && left.column == right.column
-                            && right.start == left.end.saturating_add(1)
-                    })
-                    .map(|right| Fts5NearSpan {
-                        docid: left.docid,
-                        column: left.column,
-                        start: left.start,
-                        end: right.end,
-                    }),
-            );
-        }
-        combined.sort_unstable_by_key(|span| (span.docid, span.column, span.start, span.end));
-        combined.dedup_by_key(|span| (span.docid, span.column, span.start, span.end));
-        Ok(combined)
-    }
-
-    fn near_operand_spans(
-        &self,
-        operand: &Fts5NearOperand,
-        allowed_columns: Option<&[u32]>,
-    ) -> std::result::Result<Vec<Fts5NearSpan>, Fts5QueryError> {
-        match operand {
-            Fts5NearOperand::Term(term) => self.term_spans(term, allowed_columns),
-            Fts5NearOperand::Prefix(prefix) => self.prefix_spans(prefix, allowed_columns),
-            Fts5NearOperand::Phrase(words) => self.phrase_spans(words, allowed_columns),
-            Fts5NearOperand::PhrasePrefix(words, prefix) => {
-                self.phrase_prefix_spans(words, prefix, allowed_columns)
-            }
-        }
-    }
-
-    fn near_rowids(
-        &self,
-        operands: &[Fts5NearOperand],
-        distance: u32,
-        allowed_columns: Option<&[u32]>,
-    ) -> std::result::Result<Vec<i64>, Fts5QueryError> {
-        if operands.len() < 2 {
-            return Ok(Vec::new());
-        }
-
-        let operand_spans: Vec<Vec<Fts5NearSpan>> = operands
-            .iter()
-            .map(|operand| self.near_operand_spans(operand, allowed_columns))
-            .collect::<std::result::Result<_, _>>()?;
-        if operand_spans.iter().any(Vec::is_empty) {
-            return Ok(Vec::new());
-        }
-
-        let mut operand_order: Vec<usize> = (0..operand_spans.len()).collect();
-        operand_order.sort_by_key(|&operand_index| operand_spans[operand_index].len());
-        let anchor_operand = operand_order[0];
-        let mut result = Vec::new();
-
-        for anchor_span in &operand_spans[anchor_operand] {
-            let mut selected = SmallVec::new();
-            selected.push(*anchor_span);
-            if find_near_clump(&operand_spans, &operand_order, 1, &mut selected, distance)
-                && !result.contains(&anchor_span.docid)
-            {
-                result.push(anchor_span.docid);
-            }
-        }
-
-        result.sort_unstable();
-        Ok(result)
-    }
-
-    fn evaluate_initial_expr(
-        &self,
-        expr: &Fts5Expr,
-        allowed_columns: Option<&[u32]>,
-    ) -> std::result::Result<Vec<i64>, Fts5QueryError> {
-        let spans = match expr {
-            Fts5Expr::Term(term) => self.term_spans(term, allowed_columns)?,
-            Fts5Expr::Prefix(prefix) => self.prefix_spans(prefix, allowed_columns)?,
-            Fts5Expr::Phrase(words) => self.phrase_spans(words, allowed_columns)?,
-            Fts5Expr::PhrasePrefix(words, prefix) => {
-                self.phrase_prefix_spans(words, prefix, allowed_columns)?
-            }
-            _ => return self.evaluate_expr(expr, allowed_columns),
-        };
-        Ok(shadow_rowids_from_spans(
-            spans.into_iter().filter(|span| span.start == 0).collect(),
-        ))
-    }
-
-    fn evaluate_expr(
-        &self,
-        expr: &Fts5Expr,
-        allowed_columns: Option<&[u32]>,
-    ) -> std::result::Result<Vec<i64>, Fts5QueryError> {
-        match expr {
-            Fts5Expr::Term(term) => self.term_rowids(term, allowed_columns),
-            Fts5Expr::Prefix(prefix) => self.prefix_rowids(prefix, allowed_columns),
-            Fts5Expr::Phrase(words) => Ok(shadow_rowids_from_spans(
-                self.phrase_spans(words, allowed_columns)?,
-            )),
-            Fts5Expr::PhrasePrefix(words, prefix) => Ok(shadow_rowids_from_spans(
-                self.phrase_prefix_spans(words, prefix, allowed_columns)?,
-            )),
-            Fts5Expr::And(left, right) => {
-                let left_docs = self.evaluate_expr(left, allowed_columns)?;
-                let right_docs = self.evaluate_expr(right, allowed_columns)?;
-                Ok(intersect_sorted(&left_docs, &right_docs))
-            }
-            Fts5Expr::Or(left, right) => {
-                let left_docs = self.evaluate_expr(left, allowed_columns)?;
-                let right_docs = self.evaluate_expr(right, allowed_columns)?;
-                Ok(union_sorted(&left_docs, &right_docs))
-            }
-            Fts5Expr::Not(left, right) => {
-                let left_docs = self.evaluate_expr(left, allowed_columns)?;
-                let right_docs = self.evaluate_expr(right, allowed_columns)?;
-                Ok(difference_sorted(&left_docs, &right_docs))
-            }
-            Fts5Expr::Near(operands, distance) => {
-                self.near_rowids(operands, *distance, allowed_columns)
-            }
-            Fts5Expr::ColumnFilter(column_filter, inner) => {
-                let Some(filter_spec) = parse_column_filter_spec(column_filter) else {
-                    return Ok(Vec::new());
-                };
-                let Some(resolved_columns) =
-                    resolve_column_filter_columns(self.columns(), &filter_spec)
-                else {
-                    return Ok(Vec::new());
-                };
-                let combined_columns = combine_allowed_columns(allowed_columns, &resolved_columns);
-                self.evaluate_expr(inner, Some(combined_columns.as_slice()))
-            }
-            Fts5Expr::InitialToken(inner) => self.evaluate_initial_expr(inner, allowed_columns),
-        }
-    }
-
-    fn doc_frequency(&self, term: &str) -> std::result::Result<u64, Fts5QueryError> {
-        Ok(self
-            .exact_entries(term)?
-            .into_iter()
-            .filter(|entry| !entry.poslist.delete)
-            .map(|entry| entry.signed_rowid())
-            .collect::<BTreeSet<_>>()
-            .len()
-            .try_into()
-            .unwrap_or(u64::MAX))
-    }
-
-    fn term_column_frequencies(
-        &self,
-        term: &str,
-        rowid: i64,
-    ) -> std::result::Result<Vec<(u32, u32)>, Fts5QueryError> {
-        let mut frequencies = BTreeMap::new();
-        for entry in self.exact_entries(term)? {
-            if entry.signed_rowid() != rowid || entry.poslist.delete {
-                continue;
-            }
-            for column in entry.poslist.columns {
-                let count = u32::try_from(column.offsets.len()).unwrap_or(u32::MAX);
-                *frequencies.entry(column.column).or_insert(0_u32) = frequencies
-                    .get(&column.column)
-                    .copied()
-                    .unwrap_or(0)
-                    .saturating_add(count);
-            }
-        }
-        Ok(frequencies.into_iter().collect())
-    }
-
-    // BM25 accumulates each weighted term frequency as a separate multiply and
-    // add, exactly as stock SQLite's FTS5 does. Folding that into `mul_add`
-    // fuses the two roundings into one, which drifts from the reference scores
-    // the conformance keepers pin and from the sibling scoring paths in this
-    // file that stay unfused. Accuracy here means "matches SQLite", not
-    // "minimises error".
-    #[allow(clippy::suboptimal_flops)]
-    fn bm25_score(
-        &self,
-        rowid: i64,
-        query_terms: &[String],
-        weights: &[f64],
-    ) -> std::result::Result<f64, Fts5QueryError> {
-        let n = self.total_docs()? as f64;
-        let avgdl = self.avg_doc_length()?;
-        let dl = f64::from(self.doc_length(rowid)?);
-        let mut score = 0.0;
-
-        for term in query_terms {
-            let df_int = self.doc_frequency(term)?;
-            if df_int == 0 {
-                continue;
-            }
-            let df = df_int as f64;
-            let idf = ((n - df + 0.5) / (df + 0.5)).ln().max(BM25_IDF_FLOOR);
-
-            let mut weighted_tf = 0.0;
-            for (column, tf_u32) in self.term_column_frequencies(term, rowid)? {
-                let tf = f64::from(tf_u32);
-                let column_weight = usize::try_from(column)
-                    .ok()
-                    .and_then(|index| weights.get(index).copied())
-                    .unwrap_or(1.0);
-                weighted_tf += column_weight * tf;
-            }
-
-            if weighted_tf == 0.0 {
-                continue;
-            }
-
-            let denom = if avgdl > 0.0 {
-                BM25_K1.mul_add(1.0 - BM25_B + BM25_B * dl / avgdl, weighted_tf)
-            } else {
-                weighted_tf + BM25_K1
-            };
-            score += idf * (weighted_tf * (BM25_K1 + 1.0)) / denom;
-        }
-
-        Ok(-score)
-    }
-
-    /// BM25 over score terms (exact or prefix). Like [`Self::bm25_score`], but a
-    /// prefix operand is scored as ONE unit from its AGGREGATED prefix doclist
-    /// (`prefix_entries`): document frequency is the number of DISTINCT docs
-    /// matching the prefix and per-doc term frequency is the total position count
-    /// across all prefix-matching terms — matching stock and the lazy
-    /// `Fts5PrecomputedScores` path. For exact terms it is identical to
-    /// `bm25_score` (one entry per doc, df = distinct docs). Scoring a prefix by
-    /// its literal token (as string-flattened `bm25_score` did) misses every
-    /// other expanded term, understating the score.
-    // BM25 accumulates each weighted term frequency as a separate multiply and
-    // add, exactly as stock SQLite's FTS5 does. Folding that into `mul_add`
-    // fuses the two roundings into one, which drifts from the reference scores
-    // the conformance keepers pin and from the sibling scoring paths in this
-    // file that stay unfused. Accuracy here means "matches SQLite", not
-    // "minimises error".
-    #[allow(clippy::suboptimal_flops)]
-    fn bm25_for_score_terms(
-        &self,
-        rowid: i64,
-        score_terms: &[Fts5ScoreTerm],
-        weights: &[f64],
-        unknown_length: Option<f64>,
-    ) -> std::result::Result<f64, Fts5QueryError> {
-        let n = self.total_docs()? as f64;
-        let avgdl = self.avg_doc_length()?;
-        let dl = match unknown_length {
-            Some(length) => length,
-            None => f64::from(self.doc_length(rowid)?),
-        };
-        let mut score = 0.0;
-
-        for term in score_terms {
-            let mut hits = self.score_hits(term, |id| id == rowid)?;
-            let Some(by_col) = hits.columns.remove(&rowid) else {
-                continue;
-            };
-            let df = hits.frequency() as f64;
-            let idf = ((n - df + 0.5) / (df + 0.5)).ln().max(BM25_IDF_FLOOR);
-
-            let mut weighted_tf = 0.0;
-            for (column, tf_u32) in by_col {
-                let tf = f64::from(tf_u32);
-                let column_weight = usize::try_from(column)
-                    .ok()
-                    .and_then(|index| weights.get(index).copied())
-                    .unwrap_or(1.0);
-                weighted_tf += column_weight * tf;
-            }
-            if weighted_tf == 0.0 {
-                continue;
-            }
-
-            let denom = if avgdl > 0.0 {
-                BM25_K1.mul_add(1.0 - BM25_B + BM25_B * dl / avgdl, weighted_tf)
-            } else {
-                weighted_tf + BM25_K1
-            };
-            score += idf * (weighted_tf * (BM25_K1 + 1.0)) / denom;
-        }
-
-        Ok(-score)
-    }
-
-    fn score_hits(
-        &self,
-        term: &Fts5ScoreTerm,
-        keep: impl Fn(i64) -> bool,
-    ) -> std::result::Result<Fts5HitCounts, Fts5QueryError> {
-        let entries = match term {
-            Fts5ScoreTerm::Exact(text) => self.exact_entries(text)?,
-            Fts5ScoreTerm::Prefix(text) => self.prefix_entries(text)?,
-            Fts5ScoreTerm::Phrase {
-                operand,
-                columns,
-                initial,
-            } => {
-                return Ok(Fts5HitCounts::from_spans(
-                    self.near_operand_spans(operand, columns.as_deref())?,
-                    *initial,
-                    keep,
-                ));
-            }
-        };
-        let mut hits = Fts5HitCounts::default();
-        for entry in entries {
-            if entry.poslist.delete {
-                continue;
-            }
-            let rowid = entry.signed_rowid();
-            let retain = keep(rowid);
-            for column in entry.poslist.columns {
-                let count = u32::try_from(column.offsets.len()).unwrap_or(u32::MAX);
-                hits.record(rowid, column.column, count, retain);
-            }
-        }
-        Ok(hits)
-    }
 }
 
 /// Reader-native MATCH evaluator for shadow-backed FTS5 tables.
@@ -9732,30 +8221,24 @@ impl<'a> Fts5ShadowQuery<'a> {
         self.search_queries_with_weights(&[query], weights)
     }
 
-    /// Public entry point preserved for callers; the actual ranked-search
-    /// engine lives once on `Fts5DoclistProvider::search_with_weights`.
-    pub fn search_queries_with_weights(
+    /// The rows that match all of `queries`, best first, with their scores.
+    pub fn search_queries_with_weights<'q, Q>(
         &self,
-        queries: &[&str],
+        queries: &[Q],
         weights: &[f64],
-    ) -> std::result::Result<Vec<(i64, f64)>, Fts5QueryError> {
-        self.search_with_weights(queries, weights)
-    }
-}
-
-impl Fts5DoclistProvider for Fts5ShadowQuery<'_> {
-    fn columns(&self) -> &[String] {
-        self.columns
-    }
-
-    fn tokenizer(&self) -> &dyn Fts5Tokenizer {
-        self.tokenizer
+    ) -> std::result::Result<Vec<(i64, f64)>, Fts5QueryError>
+    where
+        Q: Copy + Into<Fts5MatchQuery<'q>>,
+    {
+        let context = Fts5QueryContext {
+            columns: Some(self.columns),
+            tokenizer: self.tokenizer,
+            detail: self.detail,
+        };
+        self.ranked_matches(&parse_fts5_queries(queries, context)?, weights)
     }
 
-    fn detail(&self) -> DetailMode {
-        self.detail
-    }
-
+    /// The doclist entries of `term`, without FTS5's delete markers.
     fn exact_entries(
         &self,
         term: &str,
@@ -9790,6 +8273,8 @@ impl Fts5DoclistProvider for Fts5ShadowQuery<'_> {
         Ok(entries)
     }
 
+    /// The doclist entries of every indexed term that starts with `prefix`,
+    /// without FTS5's delete markers.
     fn prefix_entries(
         &self,
         prefix: &str,
@@ -9825,53 +8310,54 @@ impl Fts5DoclistProvider for Fts5ShadowQuery<'_> {
         }
         Ok(entries)
     }
+}
 
-    fn total_docs(&self) -> std::result::Result<u64, Fts5QueryError> {
+impl Fts5TermSource for Fts5ShadowQuery<'_> {
+    fn visit_term(
+        &self,
+        term: &Fts5PhraseTerm,
+        visit: &mut dyn FnMut(i64, u32, &[u32]),
+    ) -> std::result::Result<(), Fts5QueryError> {
+        let entries = if term.prefix {
+            self.prefix_entries(&term.text)?
+        } else {
+            self.exact_entries(&term.text)?
+        };
+        visit_doclist_entries(&entries, visit);
+        Ok(())
+    }
+
+    fn stored_length(&self, rowid: i64) -> std::result::Result<Option<u32>, Fts5QueryError> {
+        let mut sizes = self.rows.docsize.iter();
+        Ok(sizes
+            .find(|row| row.rowid == rowid)
+            .map(Fts5DocsizeRow::total_tokens))
+    }
+
+    fn corpus(&self) -> std::result::Result<Fts5Corpus, Fts5QueryError> {
         if let Some(averages) = self.averages.as_ref()
             && averages.total_rows > 0
         {
-            return Ok(averages.total_rows);
+            return Ok(averages.corpus());
         }
 
-        Ok(self
+        let rowids: BTreeSet<i64> = self
             .rows
             .content
             .iter()
             .map(|row| row.rowid)
             .chain(self.rows.docsize.iter().map(|row| row.rowid))
-            .collect::<BTreeSet<_>>()
-            .len()
-            .try_into()
-            .unwrap_or(u64::MAX))
-    }
-
-    fn avg_doc_length(&self) -> std::result::Result<f64, Fts5QueryError> {
-        if let Some(averages) = self.averages.as_ref()
-            && averages.total_rows > 0
-        {
-            let total_tokens: u64 = averages.column_token_totals.iter().sum();
-            return Ok(total_tokens as f64 / averages.total_rows as f64);
-        }
-
-        if self.rows.docsize.is_empty() {
-            return Ok(0.0);
-        }
-        let total_tokens: u64 = self
-            .rows
-            .docsize
-            .iter()
-            .map(|row| u64::from(row.total_tokens()))
-            .sum();
-        Ok(total_tokens as f64 / self.rows.docsize.len() as f64)
-    }
-
-    fn doc_length(&self, rowid: i64) -> std::result::Result<u32, Fts5QueryError> {
-        Ok(self
-            .rows
-            .docsize
-            .iter()
-            .find(|row| row.rowid == rowid)
-            .map_or(0, Fts5DocsizeRow::total_tokens))
+            .collect();
+        let sizes = &self.rows.docsize;
+        let total_tokens: u64 = sizes.iter().map(|row| u64::from(row.total_tokens())).sum();
+        Ok(Fts5Corpus {
+            total_docs: u64::try_from(rowids.len()).unwrap_or(u64::MAX),
+            average_length: if sizes.is_empty() {
+                0.0
+            } else {
+                total_tokens as f64 / sizes.len() as f64
+            },
+        })
     }
 }
 
@@ -9882,10 +8368,10 @@ impl Fts5DoclistProvider for Fts5ShadowQuery<'_> {
 /// whole in-memory inverted index on every connection.
 ///
 /// It shares the entire ranked-search engine (boolean/phrase/NEAR evaluation,
-/// column filters, BM25) with [`Fts5ShadowQuery`] via `Fts5DoclistProvider`,
-/// so a reopened on-disk index returns IDENTICAL rowids, ordering, and scores to
-/// the in-memory path — only the doclist primitives differ (on-demand segment
-/// reads vs. an in-memory row set).
+/// column filters, BM25) with [`Fts5ShadowQuery`] via `Fts5TermSource`, so a
+/// reopened on-disk index returns IDENTICAL rowids, ordering, and scores to
+/// the in-memory path — only the way to a term's postings differs (on-demand
+/// segment reads vs. an in-memory row set).
 ///
 /// Per-query caches collapse the several consultations a single MATCH makes of
 /// each term's postings (expression evaluation, then BM25 `df`/`tf`) and each
@@ -9899,8 +8385,7 @@ pub struct Fts5LazyQuery<'a, R: Fts5OnDiskReader> {
     structure: Fts5StructureRecord,
     averages: Option<Fts5AveragesRecord>,
     column_count: usize,
-    exact_cache: HashMap<String, Vec<Fts5DoclistEntry>>,
-    prefix_cache: HashMap<String, Vec<Fts5DoclistEntry>>,
+    doclist_cache: HashMap<Fts5PhraseTerm, Vec<Fts5DoclistEntry>>,
     /// None for a row that has no `%_docsize` row.
     docsize_cache: HashMap<i64, Option<u32>>,
 }
@@ -9977,10 +8462,24 @@ impl<'a, R: Fts5OnDiskReader> Fts5LazyQuery<'a, R> {
             structure,
             averages,
             column_count,
-            exact_cache: HashMap::new(),
-            prefix_cache: HashMap::new(),
+            doclist_cache: HashMap::new(),
             docsize_cache: HashMap::new(),
         })
+    }
+
+    fn parse_queries<'q, Q>(
+        &self,
+        queries: &[Q],
+    ) -> std::result::Result<Vec<Fts5Expr>, Fts5QueryError>
+    where
+        Q: Copy + Into<Fts5MatchQuery<'q>>,
+    {
+        let context = Fts5QueryContext {
+            columns: Some(self.columns),
+            tokenizer: self.tokenizer,
+            detail: self.detail,
+        };
+        parse_fts5_queries(queries, context)
     }
 
     /// Run a single MATCH query, returning `(rowid, bm25)` pairs sorted by score.
@@ -9994,20 +8493,24 @@ impl<'a, R: Fts5OnDiskReader> Fts5LazyQuery<'a, R> {
 
     /// Run one or more MATCH queries (AND-combined), mirroring
     /// [`Fts5ShadowQuery::search_queries_with_weights`].
-    pub async fn search_queries_with_weights(
+    pub async fn search_queries_with_weights<'q, Q>(
         &mut self,
-        queries: &[&str],
+        queries: &[Q],
         weights: &[f64],
-    ) -> std::result::Result<Vec<(i64, f64)>, Fts5QueryError> {
+    ) -> std::result::Result<Vec<(i64, f64)>, Fts5QueryError>
+    where
+        Q: Copy + Into<Fts5MatchQuery<'q>>,
+    {
+        let queries = self.parse_queries(queries)?;
         let t0 = self.reader.diagnostic_time();
-        self.prefetch_query_doclists(queries).await?;
+        self.prefetch_query_doclists(&queries).await?;
         let t1 = self.reader.diagnostic_time();
-        let (matching_docs, query_terms) = self.evaluate_queries(queries)?;
+        let matching_docs = self.rows_matching_all(&queries)?;
         let t2 = self.reader.diagnostic_time();
         let n_docs = matching_docs.len();
         self.prefetch_doc_lengths(&matching_docs).await?;
         let t3 = self.reader.diagnostic_time();
-        let ranked = self.rank_matching_docs(matching_docs, &query_terms, weights);
+        let ranked = self.rank_rows(matching_docs, &queries, weights);
         let t4 = self.reader.diagnostic_time();
         if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4)) = (t0, t1, t2, t3, t4) {
             eprintln!(
@@ -10025,96 +8528,36 @@ impl<'a, R: Fts5OnDiskReader> Fts5LazyQuery<'a, R> {
     ///
     /// Plain `WHERE t MATCH ?` (no `ORDER BY rank`, no `bm25()`/`snippet()`)
     /// only needs the matching rowids; ranking is a separate aux-context path.
-    /// `search_queries_with_weights` scores every match, and BM25 scoring is
-    /// O(hits) per doc (each `bm25_score` rescans the term's full doclist to
-    /// find one doc), i.e. O(hits^2) overall — pure waste when the caller
-    /// discards the score. This skips ranking and the per-doc `_docsize`
-    /// prefetch, so a plain MATCH costs one doclist walk (`evaluate_queries`)
-    /// instead of the quadratic rank (bd-fts5-lazy perf). Results are returned
+    /// This skips scoring and the per-doc `_docsize` prefetch, so a plain MATCH
+    /// costs one doclist walk (bd-fts5-lazy perf). Results are returned
     /// in ascending rowid order, matching stock FTS5's unordered-MATCH order.
-    pub async fn matched_rowids(
+    pub async fn matched_rowids<'q, Q>(
         &mut self,
-        queries: &[&str],
-    ) -> std::result::Result<Vec<i64>, Fts5QueryError> {
+        queries: &[Q],
+    ) -> std::result::Result<Vec<i64>, Fts5QueryError>
+    where
+        Q: Copy + Into<Fts5MatchQuery<'q>>,
+    {
+        let queries = self.parse_queries(queries)?;
         if std::env::var("FSQLITE_FTS5_SCANDBG").is_ok() {
             eprintln!("FTS5_SCANDBG matched_rowids start -> prefetch_query_doclists");
         }
         let t0 = self.reader.diagnostic_time();
-        self.prefetch_query_doclists(queries).await?;
+        self.prefetch_query_doclists(&queries).await?;
         if std::env::var("FSQLITE_FTS5_SCANDBG").is_ok() {
             eprintln!("FTS5_SCANDBG matched_rowids: prefetch DONE -> evaluate");
         }
         let t1 = self.reader.diagnostic_time();
-        let (mut matching_docs, _query_terms) = self.evaluate_queries(queries)?;
-        matching_docs.sort_unstable();
-        matching_docs.dedup();
+        let matching_docs = self.rows_matching_all(&queries)?;
         if let (Some(t0), Some(t1), Some(t2)) = (t0, t1, self.reader.diagnostic_time()) {
             eprintln!(
-                "FTS5_TIMING matched_rowids (unranked): prefetch_doclists={:?} evaluate+sort={:?} ({} docs)",
+                "FTS5_TIMING matched_rowids (unranked): prefetch_doclists={:?} evaluate={:?} ({} docs)",
                 t1.saturating_sub(t0),
                 t2.saturating_sub(t1),
                 matching_docs.len(),
             );
         }
         Ok(matching_docs)
-    }
-
-    /// Extract the BM25 inputs for exactly the rows a MATCH query selects, so a
-    /// ranked query can score them WITHOUT promoting the corpus into memory.
-    ///
-    /// Resolves the matched rowids (like [`Self::matched_rowids`]) then, for each
-    /// query term, walks its recency-merged doclist ONCE and records the
-    /// per-column term frequency for every matched rowid — plus each term's
-    /// document frequency, each matched doc's length, and the corpus size /
-    /// average doc length. The result scores identically to the promote path
-    /// (same BM25 math) but is O(total hits), not O(hits^2).
-    pub async fn precompute_scores(
-        &mut self,
-        queries: &[&str],
-        score_terms: &[Fts5ScoreTerm],
-    ) -> std::result::Result<Fts5PrecomputedScores, Fts5QueryError> {
-        self.prefetch_query_doclists(queries).await?;
-        let (matching_docs, _query_terms) = self.evaluate_queries(queries)?;
-        self.prefetch_doc_lengths(&matching_docs).await?;
-
-        let matched: HashSet<i64> = matching_docs.iter().copied().collect();
-        let total_docs = self.total_docs()?;
-        let avgdl = self.avg_doc_length()?;
-
-        let mut term_df: HashMap<Fts5ScoreTerm, u64> = HashMap::new();
-        let mut term_rowid_cols: HashMap<(Fts5ScoreTerm, i64), Vec<(u32, u32)>> = HashMap::new();
-        for term in score_terms {
-            if term_df.contains_key(term) {
-                continue;
-            }
-            // An exact term scores from its own doclist; a prefix scores as ONE
-            // unit from its AGGREGATED prefix doclist. That doclist carries one
-            // entry per (expanded-term, doc), so a doc matching several expanded
-            // terms (e.g. `word5*` -> word50 AND word55 in one doc) appears
-            // multiple times: its per-column term frequencies must be SUMMED
-            // across those entries, and its document frequency counts the doc
-            // ONCE. Accumulating per rowid handles both exact (one entry/doc) and
-            // prefix (many) uniformly.
-            let hits = self.score_hits(term, |id| matched.contains(&id))?;
-            term_df.insert(term.clone(), hits.frequency());
-            for (rowid, by_col) in hits.columns {
-                term_rowid_cols.insert((term.clone(), rowid), by_col.into_iter().collect());
-            }
-        }
-
-        let doc_len = matching_docs
-            .iter()
-            .filter_map(|rowid| Some((*rowid, (*self.docsize_cache.get(rowid)?)?)))
-            .collect();
-
-        Ok(Fts5PrecomputedScores {
-            total_docs,
-            avgdl,
-            term_df,
-            doc_len,
-            needs_sizes: false,
-            term_rowid_cols,
-        })
     }
 
     /// Point-read the `_content` row for a (result) `rowid`, so projection reads
@@ -10129,100 +8572,30 @@ impl<'a, R: Fts5OnDiskReader> Fts5LazyQuery<'a, R> {
             .map_err(shadow_query_storage_error)
     }
 
+    /// Read the postings of every term of `queries`: evaluation itself cannot
+    /// wait for the disk.
     async fn prefetch_query_doclists(
         &mut self,
-        queries: &[&str],
+        queries: &[Fts5Expr],
     ) -> std::result::Result<(), Fts5QueryError> {
-        fn collect_lookups(
-            expr: &Fts5Expr,
-            exact: &mut BTreeSet<String>,
-            prefixes: &mut BTreeSet<String>,
-        ) {
-            match expr {
-                Fts5Expr::Term(term) => {
-                    exact.insert(term.clone());
-                }
-                Fts5Expr::Prefix(prefix) => {
-                    prefixes.insert(prefix.clone());
-                }
-                Fts5Expr::Phrase(words) => {
-                    exact.extend(words.iter().cloned());
-                }
-                Fts5Expr::PhrasePrefix(words, prefix) => {
-                    exact.extend(words.iter().cloned());
-                    prefixes.insert(prefix.clone());
-                }
-                Fts5Expr::And(left, right)
-                | Fts5Expr::Or(left, right)
-                | Fts5Expr::Not(left, right) => {
-                    collect_lookups(left, exact, prefixes);
-                    collect_lookups(right, exact, prefixes);
-                }
-                Fts5Expr::Near(operands, _) => {
-                    for operand in operands {
-                        match operand {
-                            Fts5NearOperand::Term(term) => {
-                                exact.insert(term.clone());
-                            }
-                            Fts5NearOperand::Prefix(prefix) => {
-                                prefixes.insert(prefix.clone());
-                            }
-                            Fts5NearOperand::Phrase(words) => {
-                                exact.extend(words.iter().cloned());
-                            }
-                            Fts5NearOperand::PhrasePrefix(words, prefix) => {
-                                exact.extend(words.iter().cloned());
-                                prefixes.insert(prefix.clone());
-                            }
-                        }
-                    }
-                }
-                Fts5Expr::ColumnFilter(_, inner) | Fts5Expr::InitialToken(inner) => {
-                    collect_lookups(inner, exact, prefixes);
-                }
-            }
-        }
-
-        let mut exact = BTreeSet::new();
-        let mut prefixes = BTreeSet::new();
+        let mut terms = Vec::new();
         for query in queries {
-            let tokens = parse_fts5_query(query)?;
-            let expr = normalize_query_expr_with_tokenizer(build_expr(&tokens)?, self.tokenizer);
-            validate_detail_mode(&expr, self.detail)?;
-            validate_column_filters(&expr, self.columns)?;
-            collect_lookups(&expr, &mut exact, &mut prefixes);
-            // BM25 consults an exact doclist for every scoring term, including
-            // a prefix operand's literal prefix.
-            exact.extend(extract_query_terms(&expr));
+            query.collect_terms(&mut terms);
         }
-
-        for term in exact {
-            if self.exact_cache.contains_key(&term) {
+        for term in terms {
+            if self.doclist_cache.contains_key(&term) {
                 continue;
             }
-            let entries = lazy_exact_doclist_entries_for_detail(
-                &mut *self.reader,
-                &self.structure,
-                term.as_bytes(),
-                self.detail,
-            )
-            .await
-            .map_err(shadow_query_storage_error)?;
-            self.exact_cache.insert(term, entries);
-        }
-        for prefix in prefixes {
-            if self.prefix_cache.contains_key(&prefix) {
-                continue;
+            let (reader, key) = (&mut *self.reader, term.text.as_bytes());
+            let entries = if term.prefix {
+                lazy_prefix_doclist_entries_for_detail(reader, &self.structure, key, self.detail)
+                    .await
+            } else {
+                lazy_exact_doclist_entries_for_detail(reader, &self.structure, key, self.detail)
+                    .await
             }
-            let entries = lazy_prefix_doclist_entries_for_detail(
-                &mut *self.reader,
-                &self.structure,
-                prefix.as_bytes(),
-                self.detail,
-            )
-            .await
             .map_err(shadow_query_storage_error)?;
-            self.prefix_cache.insert(prefix, entries);
+            self.doclist_cache.insert(term, entries);
         }
         Ok(())
     }
@@ -10248,62 +8621,28 @@ impl<'a, R: Fts5OnDiskReader> Fts5LazyQuery<'a, R> {
     }
 }
 
-impl<R: Fts5OnDiskReader> Fts5DoclistProvider for Fts5LazyQuery<'_, R> {
-    fn columns(&self) -> &[String] {
-        self.columns
-    }
-
-    fn tokenizer(&self) -> &dyn Fts5Tokenizer {
-        self.tokenizer
-    }
-
-    fn detail(&self) -> DetailMode {
-        self.detail
-    }
-
-    fn exact_entries(
+impl<R: Fts5OnDiskReader> Fts5TermSource for Fts5LazyQuery<'_, R> {
+    fn visit_term(
         &self,
-        term: &str,
-    ) -> std::result::Result<Vec<Fts5DoclistEntry>, Fts5QueryError> {
-        self.exact_cache.get(term).cloned().ok_or_else(|| {
-            Fts5QueryError::ShadowStorage(format!("exact doclist `{term}` was not prefetched"))
+        term: &Fts5PhraseTerm,
+        visit: &mut dyn FnMut(i64, u32, &[u32]),
+    ) -> std::result::Result<(), Fts5QueryError> {
+        let entries = self.doclist_cache.get(term).ok_or_else(|| {
+            Fts5QueryError::ShadowStorage(format!("doclist `{}` was not prefetched", term.text))
+        })?;
+        visit_doclist_entries(entries, visit);
+        Ok(())
+    }
+
+    fn stored_length(&self, rowid: i64) -> std::result::Result<Option<u32>, Fts5QueryError> {
+        self.docsize_cache.get(&rowid).copied().ok_or_else(|| {
+            Fts5QueryError::ShadowStorage(format!("docsize row {rowid} was not prefetched"))
         })
     }
 
-    fn prefix_entries(
-        &self,
-        prefix: &str,
-    ) -> std::result::Result<Vec<Fts5DoclistEntry>, Fts5QueryError> {
-        self.prefix_cache.get(prefix).cloned().ok_or_else(|| {
-            Fts5QueryError::ShadowStorage(format!("prefix doclist `{prefix}` was not prefetched"))
-        })
-    }
-
-    fn doc_length(&self, rowid: i64) -> std::result::Result<u32, Fts5QueryError> {
-        self.docsize_cache
-            .get(&rowid)
-            .map(|length| length.unwrap_or(0))
-            .ok_or_else(|| {
-                Fts5QueryError::ShadowStorage(format!("docsize row {rowid} was not prefetched"))
-            })
-    }
-
-    fn total_docs(&self) -> std::result::Result<u64, Fts5QueryError> {
-        Ok(self
-            .averages
-            .as_ref()
-            .map_or(0, |averages| averages.total_rows))
-    }
-
-    fn avg_doc_length(&self) -> std::result::Result<f64, Fts5QueryError> {
-        let Some(averages) = self.averages.as_ref() else {
-            return Ok(0.0);
-        };
-        if averages.total_rows == 0 {
-            return Ok(0.0);
-        }
-        let total_tokens: u64 = averages.column_token_totals.iter().sum();
-        Ok(total_tokens as f64 / averages.total_rows as f64)
+    fn corpus(&self) -> std::result::Result<Fts5Corpus, Fts5QueryError> {
+        let averages = self.averages.as_ref();
+        Ok(averages.map_or_else(Fts5Corpus::default, Fts5AveragesRecord::corpus))
     }
 }
 
@@ -10842,44 +9181,37 @@ impl Fts5Table {
         create_capped_tokenizer(&self.tokenizer_name)
     }
 
+    /// Read MATCH queries on this table.
+    fn parse_queries<'q, Q>(
+        &self,
+        queries: &[Q],
+    ) -> std::result::Result<Vec<Fts5Expr>, Fts5QueryError>
+    where
+        Q: Copy + Into<Fts5MatchQuery<'q>>,
+    {
+        let tokenizer = self.create_tokenizer_instance();
+        let context = Fts5QueryContext {
+            columns: Some(&self.columns),
+            tokenizer: tokenizer.as_ref(),
+            detail: self.config.detail_mode(),
+        };
+        parse_fts5_queries(queries, context)
+    }
+
     /// Compile the MATCH expressions used by text auxiliary functions. This
     /// retains the table's tokenizer and column restrictions without copying
     /// its index, including when the table is backed by lazy shadow readers.
-    pub fn auxiliary_text_query(
+    pub fn auxiliary_text_query<'q, Q>(
         &self,
-        queries: &[&str],
-    ) -> std::result::Result<Fts5AuxiliaryQuery, Fts5QueryError> {
-        let tokenizer = self.create_tokenizer_instance();
-        let queries = queries
-            .iter()
-            .map(|query| {
-                let tokens = parse_fts5_query(query)?;
-                let expr =
-                    normalize_query_expr_with_tokenizer(build_expr(&tokens)?, tokenizer.as_ref());
-                validate_detail_mode(&expr, self.config.detail_mode())?;
-                validate_column_filters(&expr, &self.columns)?;
-                Ok(expr)
-            })
-            .collect::<std::result::Result<Vec<_>, Fts5QueryError>>()?;
-        let mut score_terms = Vec::new();
-        for expr in &queries {
-            extract_score_terms(expr, &self.columns, None, false, &mut score_terms)?;
-        }
-        let filter_scoring_instances = self.owns_content_rows()
-            && self.config.detail_mode() == DetailMode::Full
-            && queries
-                .iter()
-                .any(|expr| needs_instance_filter(expr, false));
+        queries: &[Q],
+    ) -> std::result::Result<Fts5AuxiliaryQuery, Fts5QueryError>
+    where
+        Q: Copy + Into<Fts5MatchQuery<'q>>,
+    {
         Ok(Fts5AuxiliaryQuery {
-            score_terms,
-            filter_scoring_instances,
-            needs_score_values: filter_scoring_instances
-                || self.config.detail_mode() != DetailMode::Full
-                || !self.config.columnsize_enabled(),
-            columns: self.columns.clone(),
             indexed_columns: self.indexed_columns.clone(),
             tokenizer_name: self.tokenizer_name.clone(),
-            queries,
+            queries: self.parse_queries(queries)?,
         })
     }
 
@@ -11235,61 +9567,49 @@ impl Fts5Table {
         self.search_queries_with_weights(&[query], &weights)
     }
 
-    pub fn search_queries_with_weights(
+    /// The rows that match all of `queries`, best first, with their scores.
+    pub fn search_queries_with_weights<'q, Q>(
         &self,
-        queries: &[&str],
+        queries: &[Q],
         weights: &[f64],
-    ) -> std::result::Result<Vec<(i64, f64)>, Fts5QueryError> {
-        let tokenizer = self.create_tokenizer_instance();
-        if let Some(rows) = self.shadow_rows.as_ref() {
-            return Fts5ShadowQuery::new(
-                rows,
-                &self.columns,
-                tokenizer.as_ref(),
-                self.config.detail_mode(),
-            )?
-            .search_queries_with_weights(queries, weights);
-        }
-        search_docids_with_weights_from_parts(
-            &self.index,
-            &self.columns,
-            queries,
-            weights,
-            Some(tokenizer.as_ref()),
-        )
+    ) -> std::result::Result<Vec<(i64, f64)>, Fts5QueryError>
+    where
+        Q: Copy + Into<Fts5MatchQuery<'q>>,
+    {
+        let queries = self.parse_queries(queries)?;
+        self.with_term_source(|index| index.ranked_matches(&queries, weights))
     }
 
     /// Select matching rowids from a live index or a bound shadow without
     /// ranking or projecting source text. Lazy tables need an on-disk reader.
-    pub fn matched_rowids_for_queries(
+    pub fn matched_rowids_for_queries<'q, Q>(
         &self,
-        queries: &[&str],
-    ) -> std::result::Result<Vec<i64>, Fts5QueryError> {
+        queries: &[Q],
+    ) -> std::result::Result<Vec<i64>, Fts5QueryError>
+    where
+        Q: Copy + Into<Fts5MatchQuery<'q>>,
+    {
         if self.is_lazy_on_disk() {
             return Err(Fts5QueryError::ShadowStorage(
                 "lazy FTS5 match requires an on-disk reader".to_owned(),
             ));
         }
-        let tokenizer = self.create_tokenizer_instance();
-        let (mut rowids, _) = if let Some(rows) = self.shadow_rows.as_ref() {
-            Fts5ShadowQuery::new(
-                rows,
-                &self.columns,
-                tokenizer.as_ref(),
-                self.config.detail_mode(),
-            )?
-            .evaluate_queries(queries)?
-        } else {
-            evaluate_query_strings(
-                &self.index,
-                &self.columns,
-                queries,
-                Some(tokenizer.as_ref()),
-            )?
+        let queries = self.parse_queries(queries)?;
+        self.with_term_source(|index| index.rows_matching_all(&queries))
+    }
+
+    /// Call `evaluate` with wherever this table has its postings in memory.
+    fn with_term_source<T>(
+        &self,
+        evaluate: impl FnOnce(&dyn Fts5TermSource) -> std::result::Result<T, Fts5QueryError>,
+    ) -> std::result::Result<T, Fts5QueryError> {
+        let Some(rows) = self.shadow_rows.as_ref() else {
+            return evaluate(&self.index);
         };
-        rowids.sort_unstable();
-        rowids.dedup();
-        Ok(rowids)
+        let tokenizer = self.create_tokenizer_instance();
+        let detail = self.config.detail_mode();
+        let shadow = Fts5ShadowQuery::new(rows, &self.columns, tokenizer.as_ref(), detail)?;
+        evaluate(&shadow)
     }
 
     pub fn search_rows(
@@ -11300,39 +9620,25 @@ impl Fts5Table {
         self.search_rows_for_queries_with_weights(&[query], &weights)
     }
 
-    pub fn search_rows_for_queries_with_weights(
+    pub fn search_rows_for_queries_with_weights<'q, Q>(
         &self,
-        queries: &[&str],
+        queries: &[Q],
         weights: &[f64],
-    ) -> std::result::Result<Vec<(i64, f64, Vec<String>)>, Fts5QueryError> {
-        let tokenizer = self.create_tokenizer_instance();
-        if let Some(rows) = self.shadow_rows.as_ref() {
-            return Fts5ShadowQuery::new(
-                rows,
-                &self.columns,
-                tokenizer.as_ref(),
-                self.config.detail_mode(),
-            )?
-            .search_queries_with_weights(queries, weights)
-            .map(|results| {
-                results
-                    .into_iter()
-                    .map(|(rowid, score)| {
-                        let columns = shadow_content_for_rowid(rows, rowid)
-                            .map_or_else(Vec::new, <[String]>::to_vec);
-                        (rowid, score, columns)
-                    })
-                    .collect()
-            });
-        }
-        search_rows_with_weights_from_parts(
-            &self.index,
-            &self.columns,
-            &self.documents,
-            queries,
-            weights,
-            Some(tokenizer.as_ref()),
-        )
+    ) -> std::result::Result<Vec<(i64, f64, Vec<String>)>, Fts5QueryError>
+    where
+        Q: Copy + Into<Fts5MatchQuery<'q>>,
+    {
+        let ranked = self.search_queries_with_weights(queries, weights)?;
+        Ok(ranked
+            .into_iter()
+            .map(|(rowid, score)| {
+                let columns = match self.shadow_rows.as_ref() {
+                    Some(rows) => shadow_content_for_rowid(rows, rowid),
+                    None => self.documents.get(&rowid).map(Vec::as_slice),
+                };
+                (rowid, score, columns.unwrap_or_default().to_vec())
+            })
+            .collect())
     }
 
     /// Enter lazy on-disk mode: the table is answered by point-reading the
@@ -11496,12 +9802,16 @@ impl Fts5Table {
 
     /// Answer MATCH queries in lazy mode by point-reading persisted on-disk
     /// segments through `reader`, projecting `_content` only for result rows.
-    pub async fn search_rows_lazy<R: Fts5OnDiskReader>(
+    pub async fn search_rows_lazy<'q, R, Q>(
         &self,
         reader: &mut R,
-        queries: &[&str],
+        queries: &[Q],
         weights: &[f64],
-    ) -> std::result::Result<Vec<(i64, f64, Vec<String>)>, Fts5QueryError> {
+    ) -> std::result::Result<Vec<(i64, f64, Vec<String>)>, Fts5QueryError>
+    where
+        R: Fts5OnDiskReader,
+        Q: Copy + Into<Fts5MatchQuery<'q>>,
+    {
         let tokenizer = self.create_tokenizer_instance();
         let mut query = Fts5LazyQuery::new(
             reader,
@@ -11530,13 +9840,17 @@ impl Fts5Table {
     /// Answer a plain (unranked) MATCH in lazy mode: resolve matching rowids
     /// without BM25 scoring, then point-read `_content` for projection. Used by
     /// the `idx_num == 1` scan path, which discards scores (ranked queries score
-    /// via a separate aux context). Avoids the O(hits^2) BM25 rank that
+    /// via a separate aux context). Avoids the BM25 rank that
     /// `search_rows_lazy` pays and throws away (bd-fts5-lazy perf).
-    pub async fn matched_rows_lazy<R: Fts5OnDiskReader>(
+    pub async fn matched_rows_lazy<'q, R, Q>(
         &self,
         reader: &mut R,
-        queries: &[&str],
-    ) -> std::result::Result<Vec<(i64, Vec<String>)>, Fts5QueryError> {
+        queries: &[Q],
+    ) -> std::result::Result<Vec<(i64, Vec<String>)>, Fts5QueryError>
+    where
+        R: Fts5OnDiskReader,
+        Q: Copy + Into<Fts5MatchQuery<'q>>,
+    {
         let tokenizer = self.create_tokenizer_instance();
         let mut query = Fts5LazyQuery::new(
             reader,
@@ -11562,19 +9876,6 @@ impl Fts5Table {
         Ok(out)
     }
 
-    pub fn query_terms_for_queries(
-        &self,
-        queries: &[&str],
-    ) -> std::result::Result<Vec<String>, Fts5QueryError> {
-        let tokenizer = self.create_tokenizer_instance();
-        query_terms_for_query_strings(
-            &self.columns,
-            queries,
-            tokenizer.as_ref(),
-            self.config.detail_mode(),
-        )
-    }
-
     /// A contentless table with `columnsize=0` can neither read nor recompute
     /// a document's length. Stock's `xColumnSize` answers -1 for each indexed
     /// column, and `bm25()` adds those up like any other sizes.
@@ -11589,55 +9890,73 @@ impl Fts5Table {
         })
     }
 
-    #[must_use]
-    pub fn auxiliary_score_snapshot(&self) -> Fts5ScoreSnapshot {
-        let source = self.shadow_rows.as_ref().map_or_else(
-            || Fts5ScoreSource::InMemory(self.index.clone()),
-            |rows| Fts5ScoreSource::Shadow(rows.clone()),
-        );
-        Fts5ScoreSnapshot {
-            columns: self.columns.clone(),
-            tokenizer_name: self.tokenizer_name.clone(),
-            detail: self.config.detail_mode(),
-            source,
+    /// Read from `index` what ranks the `rows` that match all of `queries`.
+    fn score_snapshot(
+        &self,
+        index: &dyn Fts5TermSource,
+        queries: &[Fts5Expr],
+        rows: &[i64],
+    ) -> std::result::Result<Fts5ScoreSnapshot, Fts5QueryError> {
+        let lengths = if self.config.columnsize_enabled() {
+            let mut lengths = HashMap::with_capacity(rows.len());
+            for &rowid in rows {
+                if let Some(length) = index.stored_length(rowid)? {
+                    lengths.insert(rowid, length);
+                }
+            }
+            Some(lengths)
+        } else {
+            None
+        };
+        let counts = index.count_queries(queries, rows)?;
+        Ok(Fts5ScoreSnapshot {
+            corpus: index.corpus()?,
+            phrases: score_terms_of(queries).into_iter().zip(counts).collect(),
+            lengths,
             unknown_length: self.unknown_document_length(),
-        }
+            detail: self.config.detail_mode(),
+            indexed_columns: self.indexed_columns.clone(),
+            tokenizer_name: self.tokenizer_name.clone(),
+        })
     }
 
-    /// Build a lazy (no-promote) auxiliary score snapshot for `queries` by
-    /// precomputing BM25 inputs for the matched rows through `reader`. Used for
-    /// ranked queries on a lazily-bound on-disk table so `ORDER BY rank` /
-    /// `bm25()` does not hydrate the corpus. Scores identically to
-    /// [`Self::auxiliary_score_snapshot`]'s promote path.
-    pub async fn lazy_auxiliary_score_snapshot<R: Fts5OnDiskReader>(
+    /// What `rank` and `bm25()` need for the rows that match all of `queries`.
+    pub fn auxiliary_score_snapshot<'q, Q>(
+        &self,
+        queries: &[Q],
+    ) -> std::result::Result<Fts5ScoreSnapshot, Fts5QueryError>
+    where
+        Q: Copy + Into<Fts5MatchQuery<'q>>,
+    {
+        let queries = self.parse_queries(queries)?;
+        self.with_term_source(|index| {
+            let rows = index.rows_matching_all(&queries)?;
+            self.score_snapshot(index, &queries, &rows)
+        })
+    }
+
+    /// Like [`Self::auxiliary_score_snapshot`] for a table whose index is
+    /// still on disk: `reader` fetches only the postings and sizes in question.
+    pub async fn lazy_auxiliary_score_snapshot<'q, R, Q>(
         &self,
         reader: &mut R,
-        queries: &[&str],
-    ) -> std::result::Result<Fts5ScoreSnapshot, Fts5QueryError> {
+        queries: &[Q],
+    ) -> std::result::Result<Fts5ScoreSnapshot, Fts5QueryError>
+    where
+        R: Fts5OnDiskReader,
+        Q: Copy + Into<Fts5MatchQuery<'q>>,
+    {
+        let queries = self.parse_queries(queries)?;
         let tokenizer = self.create_tokenizer_instance();
-        let score_terms = score_terms_for_query_strings(
-            &self.columns,
-            queries,
-            tokenizer.as_ref(),
-            self.config.detail_mode(),
-        )?;
-        let mut query = Fts5LazyQuery::new(
-            reader,
-            &self.columns,
-            tokenizer.as_ref(),
-            self.config.detail_mode(),
-        )
-        .await?;
-        let mut scores = query.precompute_scores(queries, &score_terms).await?;
-        scores.needs_sizes = self.config.columnsize_enabled();
-        let mut snapshot = Fts5ScoreSnapshot::from_precomputed(
-            self.columns.clone(),
-            self.tokenizer_name.clone(),
-            self.config.detail_mode(),
-            scores,
-        );
-        snapshot.unknown_length = self.unknown_document_length();
-        Ok(snapshot)
+        let detail = self.config.detail_mode();
+        let mut index =
+            Fts5LazyQuery::new(reader, &self.columns, tokenizer.as_ref(), detail).await?;
+        index.prefetch_query_doclists(&queries).await?;
+        let rows = index.rows_matching_all(&queries)?;
+        if self.config.columnsize_enabled() {
+            index.prefetch_doc_lengths(&rows).await?;
+        }
+        self.score_snapshot(&index, &queries, &rows)
     }
 
     #[must_use]
@@ -12230,11 +10549,10 @@ impl Fts5Table {
         let tokenizer = self.create_tokenizer_instance();
         let detail = self.config.detail_mode();
         let tokendata = self.config.tokendata_enabled();
-        let mut prefix_lengths = self.prefix_lengths.clone();
-        prefix_lengths.sort_unstable();
-        prefix_lengths.dedup();
-        let prefixes: Vec<(u8, usize)> = prefix_lengths
-            .into_iter()
+        let prefixes: Vec<(u8, usize)> = self
+            .prefix_lengths
+            .iter()
+            .copied()
             .enumerate()
             .filter_map(|(ordinal, length)| Some((u8::try_from(ordinal).ok()?, length)))
             .collect();
@@ -12371,263 +10689,6 @@ impl Fts5Table {
     #[must_use]
     pub fn index(&self) -> &InvertedIndex {
         &self.index
-    }
-}
-
-/// Extract all leaf-level terms from an expression tree for BM25 scoring.
-fn extract_query_terms(expr: &Fts5Expr) -> Vec<String> {
-    fn near_operand_terms(operand: &Fts5NearOperand) -> Vec<String> {
-        match operand {
-            Fts5NearOperand::Term(term) | Fts5NearOperand::Prefix(term) => vec![term.clone()],
-            Fts5NearOperand::Phrase(terms) => terms.clone(),
-            Fts5NearOperand::PhrasePrefix(words, prefix) => words
-                .iter()
-                .chain(std::iter::once(prefix))
-                .cloned()
-                .collect(),
-        }
-    }
-
-    match expr {
-        Fts5Expr::Term(t) => vec![t.clone()],
-        Fts5Expr::Prefix(p) => vec![p.clone()],
-        Fts5Expr::Phrase(words) => words.clone(),
-        Fts5Expr::PhrasePrefix(words, prefix) => {
-            let mut terms = words.clone();
-            terms.push(prefix.clone());
-            terms
-        }
-        Fts5Expr::And(l, r) | Fts5Expr::Or(l, r) => {
-            let mut terms = extract_query_terms(l);
-            terms.extend(extract_query_terms(r));
-            terms
-        }
-        Fts5Expr::Not(left, _) => extract_query_terms(left),
-        Fts5Expr::Near(operands, _) => operands.iter().flat_map(near_operand_terms).collect(),
-        Fts5Expr::ColumnFilter(_, inner) | Fts5Expr::InitialToken(inner) => {
-            extract_query_terms(inner)
-        }
-    }
-}
-
-/// Resolve each phrase's effective columns once. An empty intersection
-/// matches nothing, which is distinct from an unrestricted operand.
-fn extract_score_terms(
-    expr: &Fts5Expr,
-    columns: &[String],
-    allowed: Option<&[u32]>,
-    initial: bool,
-    terms: &mut Vec<Fts5ScoreTerm>,
-) -> std::result::Result<(), Fts5QueryError> {
-    let mut push = |operand| {
-        let unit = match operand {
-            Fts5NearOperand::Term(t) if allowed.is_none() && !initial => Fts5ScoreTerm::Exact(t),
-            Fts5NearOperand::Prefix(p) if allowed.is_none() && !initial => Fts5ScoreTerm::Prefix(p),
-            operand => Fts5ScoreTerm::Phrase {
-                operand,
-                columns: allowed.map(<[u32]>::to_vec),
-                initial,
-            },
-        };
-        terms.push(unit);
-    };
-    match expr {
-        Fts5Expr::Term(t) => push(Fts5NearOperand::Term(t.clone())),
-        Fts5Expr::Prefix(p) => push(Fts5NearOperand::Prefix(p.clone())),
-        Fts5Expr::Phrase(words) => push(Fts5NearOperand::Phrase(words.clone())),
-        Fts5Expr::PhrasePrefix(words, prefix) => {
-            push(Fts5NearOperand::PhrasePrefix(words.clone(), prefix.clone()));
-        }
-        Fts5Expr::And(l, r) | Fts5Expr::Or(l, r) => {
-            extract_score_terms(l, columns, allowed, initial, terms)?;
-            extract_score_terms(r, columns, allowed, initial, terms)?;
-        }
-        Fts5Expr::Not(left, _) => extract_score_terms(left, columns, allowed, initial, terms)?,
-        Fts5Expr::Near(operands, _) => operands.iter().cloned().for_each(push),
-        Fts5Expr::ColumnFilter(filter, inner) => {
-            let resolved = parse_column_filter_spec(filter)
-                .and_then(|spec| resolve_column_filter_columns(columns, &spec))
-                .ok_or_else(|| Fts5QueryError::InvalidColumnFilter(filter.clone()))?;
-            let effective = combine_allowed_columns(allowed, &resolved);
-            extract_score_terms(inner, columns, Some(&effective), initial, terms)?;
-        }
-        Fts5Expr::InitialToken(inner) => extract_score_terms(inner, columns, allowed, true, terms)?,
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Fts5HighlightTerm {
-    term: String,
-    prefix: bool,
-}
-
-impl Fts5HighlightTerm {
-    fn exact(term: &str) -> Self {
-        Self {
-            term: term.to_lowercase(),
-            prefix: false,
-        }
-    }
-
-    fn prefix(term: &str) -> Self {
-        Self {
-            term: term.to_lowercase(),
-            prefix: true,
-        }
-    }
-
-    fn matches_token(&self, token: &str) -> bool {
-        if self.prefix {
-            token.starts_with(&self.term)
-        } else {
-            token.eq(self.term.as_str())
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Fts5HighlightPattern {
-    parts: Vec<Fts5HighlightTerm>,
-}
-
-impl Fts5HighlightPattern {
-    fn singleton(term: Fts5HighlightTerm) -> Self {
-        Self { parts: vec![term] }
-    }
-
-    fn exact_phrase(words: &[String]) -> Self {
-        Self {
-            parts: words
-                .iter()
-                .map(|word| Fts5HighlightTerm::exact(word))
-                .collect(),
-        }
-    }
-
-    fn phrase_prefix(words: &[String], prefix: &str) -> Self {
-        let mut parts = Vec::with_capacity(words.len() + 1);
-        parts.extend(words.iter().map(|word| Fts5HighlightTerm::exact(word)));
-        parts.push(Fts5HighlightTerm::prefix(prefix));
-        Self { parts }
-    }
-
-    fn token_count(&self) -> usize {
-        self.parts.len()
-    }
-
-    fn matches_at(&self, tokens: &[Fts5Token], start: usize) -> Option<usize> {
-        let end = start.checked_add(self.parts.len())?;
-        if self.parts.is_empty() || end > tokens.len() {
-            return None;
-        }
-
-        tokens
-            .get(start..end)?
-            .iter()
-            .zip(&self.parts)
-            .all(|(token, part)| part.matches_token(&token.term))
-            .then_some(end)
-    }
-}
-
-fn highlight_patterns_from_terms(terms: &[Fts5HighlightTerm]) -> Vec<Fts5HighlightPattern> {
-    let mut patterns = Vec::with_capacity(terms.len());
-    patterns.extend(terms.iter().cloned().map(Fts5HighlightPattern::singleton));
-    patterns
-}
-
-#[cfg(test)]
-fn extract_highlight_terms(expr: &Fts5Expr) -> Vec<Fts5HighlightTerm> {
-    fn near_operand_terms(operand: &Fts5NearOperand) -> Vec<Fts5HighlightTerm> {
-        match operand {
-            Fts5NearOperand::Term(term) => vec![Fts5HighlightTerm::exact(term)],
-            Fts5NearOperand::Prefix(prefix) => vec![Fts5HighlightTerm::prefix(prefix)],
-            Fts5NearOperand::Phrase(terms) => terms
-                .iter()
-                .map(|term| Fts5HighlightTerm::exact(term))
-                .collect(),
-            Fts5NearOperand::PhrasePrefix(words, prefix) => words
-                .iter()
-                .map(|term| Fts5HighlightTerm::exact(term))
-                .chain(std::iter::once(Fts5HighlightTerm::prefix(prefix)))
-                .collect(),
-        }
-    }
-
-    match expr {
-        Fts5Expr::Term(term) => vec![Fts5HighlightTerm::exact(term)],
-        Fts5Expr::Prefix(prefix) => vec![Fts5HighlightTerm::prefix(prefix)],
-        Fts5Expr::Phrase(words) => words
-            .iter()
-            .map(|term| Fts5HighlightTerm::exact(term))
-            .collect(),
-        Fts5Expr::PhrasePrefix(words, prefix) => {
-            let mut terms: Vec<Fts5HighlightTerm> = words
-                .iter()
-                .map(|term| Fts5HighlightTerm::exact(term))
-                .collect();
-            terms.push(Fts5HighlightTerm::prefix(prefix));
-            terms
-        }
-        Fts5Expr::And(left, right) | Fts5Expr::Or(left, right) => {
-            let mut terms = extract_highlight_terms(left);
-            terms.extend(extract_highlight_terms(right));
-            terms
-        }
-        Fts5Expr::Not(left, _) => extract_highlight_terms(left),
-        Fts5Expr::Near(operands, _) => operands.iter().flat_map(near_operand_terms).collect(),
-        Fts5Expr::ColumnFilter(_, inner) | Fts5Expr::InitialToken(inner) => {
-            extract_highlight_terms(inner)
-        }
-    }
-}
-
-fn extract_highlight_patterns(expr: &Fts5Expr) -> Vec<Fts5HighlightPattern> {
-    fn near_operand_patterns(operand: &Fts5NearOperand) -> Vec<Fts5HighlightPattern> {
-        match operand {
-            Fts5NearOperand::Term(term) => {
-                vec![Fts5HighlightPattern::singleton(Fts5HighlightTerm::exact(
-                    term,
-                ))]
-            }
-            Fts5NearOperand::Prefix(prefix) => {
-                vec![Fts5HighlightPattern::singleton(Fts5HighlightTerm::prefix(
-                    prefix,
-                ))]
-            }
-            Fts5NearOperand::Phrase(terms) => {
-                vec![Fts5HighlightPattern::exact_phrase(terms)]
-            }
-            Fts5NearOperand::PhrasePrefix(words, prefix) => {
-                vec![Fts5HighlightPattern::phrase_prefix(words, prefix)]
-            }
-        }
-    }
-
-    match expr {
-        Fts5Expr::Term(term) => vec![Fts5HighlightPattern::singleton(Fts5HighlightTerm::exact(
-            term,
-        ))],
-        Fts5Expr::Prefix(prefix) => {
-            vec![Fts5HighlightPattern::singleton(Fts5HighlightTerm::prefix(
-                prefix,
-            ))]
-        }
-        Fts5Expr::Phrase(words) => vec![Fts5HighlightPattern::exact_phrase(words)],
-        Fts5Expr::PhrasePrefix(words, prefix) => {
-            vec![Fts5HighlightPattern::phrase_prefix(words, prefix)]
-        }
-        Fts5Expr::And(left, right) | Fts5Expr::Or(left, right) => {
-            let mut patterns = extract_highlight_patterns(left);
-            patterns.extend(extract_highlight_patterns(right));
-            patterns
-        }
-        Fts5Expr::Not(left, _) => extract_highlight_patterns(left),
-        Fts5Expr::Near(operands, _) => operands.iter().flat_map(near_operand_patterns).collect(),
-        Fts5Expr::ColumnFilter(_, inner) | Fts5Expr::InitialToken(inner) => {
-            extract_highlight_patterns(inner)
-        }
     }
 }
 
@@ -12768,13 +10829,8 @@ impl VirtualTable for Fts5Table {
                                 })?;
                         }
                         "prefix" => {
-                            prefix_lengths.extend(
-                                parse_prefix_option(value_unquoted.as_str()).ok_or_else(|| {
-                                    FrankenError::function_error(
-                                        "fts5: prefix must be a whitespace separated list of positive integers",
-                                    )
-                                })?,
-                            );
+                            parse_prefix_option(value_unquoted.as_str(), &mut prefix_lengths)
+                                .map_err(FrankenError::function_error)?;
                         }
                         "insttoken" => {
                             config.insttoken = parse_bool_like(value_unquoted.as_str())
@@ -12819,8 +10875,6 @@ impl VirtualTable for Fts5Table {
             indexed_columns.push(true);
         }
         validate_column_names(args.get(2).copied().unwrap_or_default(), &columns)?;
-        prefix_lengths.sort_unstable();
-        prefix_lengths.dedup();
 
         debug!(
             columns = ?columns,
@@ -13236,19 +11290,18 @@ impl VirtualTableCursor for Fts5Cursor {
                 let queries: Vec<String> = args.iter().map(SqliteValue::to_text).collect();
                 let query_refs: Vec<&str> = queries.iter().map(String::as_str).collect();
                 let tokenizer = create_capped_tokenizer(&self.tokenizer_name);
+                let context = Fts5QueryContext {
+                    columns: Some(&self.columns),
+                    tokenizer: tokenizer.as_ref(),
+                    detail: self.detail,
+                };
+                let queries = parse_fts5_queries(&query_refs, context)?;
                 self.results = if let Some(rows) = self.shadow_rows.as_ref() {
-                    Fts5ShadowQuery::new(rows, &self.columns, tokenizer.as_ref(), self.detail)
-                        .and_then(|query| query.search_queries_with_weights(&query_refs, &weights))
+                    Fts5ShadowQuery::new(rows, &self.columns, tokenizer.as_ref(), self.detail)?
+                        .ranked_matches(&queries, &weights)?
                 } else {
-                    search_docids_with_weights_from_parts(
-                        &self.index,
-                        &self.columns,
-                        &query_refs,
-                        &weights,
-                        Some(tokenizer.as_ref()),
-                    )
-                }
-                .map_err(|e| FrankenError::function_error(format!("fts5 query error: {e}")))?;
+                    self.index.ranked_matches(&queries, &weights)?
+                };
             }
         } else {
             // Full table scan (idx_num == 0): return all documents.
@@ -13770,31 +11823,9 @@ pub fn fts5vocab_module_factory() -> impl VtabModuleFactory {
 /// column (for example, repeated `alphabet` substrings instead of `alpha`).
 #[derive(Debug, Clone)]
 pub struct Fts5AuxiliaryQuery {
-    score_terms: Vec<Fts5ScoreTerm>,
-    filter_scoring_instances: bool,
-    needs_score_values: bool,
-    columns: Vec<String>,
     indexed_columns: Vec<bool>,
     tokenizer_name: String,
     queries: Vec<Fts5Expr>,
-}
-
-// Plain terms, phrases and top-level conjunctions already have the exact
-// frequencies in the postings. Only NEAR or an optional conjunction or
-// exclusion can discard an otherwise matching positive instance.
-fn needs_instance_filter(expr: &Fts5Expr, optional: bool) -> bool {
-    match expr {
-        Fts5Expr::Near(..) => true,
-        Fts5Expr::Or(l, r) => needs_instance_filter(l, true) || needs_instance_filter(r, true),
-        Fts5Expr::And(l, r) => {
-            optional || needs_instance_filter(l, false) || needs_instance_filter(r, false)
-        }
-        Fts5Expr::Not(l, _) => optional || needs_instance_filter(l, false),
-        Fts5Expr::ColumnFilter(_, inner) | Fts5Expr::InitialToken(inner) => {
-            needs_instance_filter(inner, optional)
-        }
-        _ => false,
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -13866,171 +11897,91 @@ impl Fts5AuxiliaryWindow {
 }
 
 impl Fts5AuxiliaryQuery {
-    /// Whether rank needs projected values in addition to posting statistics.
-    #[must_use]
-    pub const fn needs_score_values(&self) -> bool {
-        self.needs_score_values
-    }
-
-    fn pattern_matches(
+    /// Where the phrases of a nearset stand in a row. Those of a NEAR group
+    /// count only where all of them are close enough.
+    fn nearset_matches(
         &self,
-        pattern: &Fts5HighlightPattern,
+        nearset: &Fts5Nearset,
         tokens: &[Vec<Fts5Token>],
-        allowed: Option<&[u32]>,
-        initial: bool,
         next_phrase: &mut usize,
     ) -> Vec<Fts5AuxiliaryMatch> {
-        let phrase = *next_phrase;
-        *next_phrase += 1;
-        let mut matches = Vec::new();
-        for (column, column_tokens) in tokens.iter().enumerate() {
-            if !self.indexed_columns.get(column).copied().unwrap_or(false)
-                || !u32::try_from(column)
-                    .is_ok_and(|column| posting_matches_allowed_columns(column, allowed))
+        let phrase_hits = |phrase: &Fts5Phrase| {
+            let mut hits = Vec::new();
+            for (column, (tokens, indexed)) in
+                (0_u32..).zip(tokens.iter().zip(&self.indexed_columns))
             {
-                continue;
-            }
-            let starts = if initial {
-                column_tokens.len().min(1)
-            } else {
-                column_tokens.len()
-            };
-            for first in 0..starts {
-                if let Some(last_exclusive) = pattern.matches_at(column_tokens, first) {
-                    matches.push(Fts5AuxiliaryMatch {
-                        phrase,
-                        column,
-                        first,
-                        last_exclusive,
-                    });
+                if *indexed && posting_matches_allowed_columns(column, nearset.columns.as_deref()) {
+                    let starts = if nearset.initial { 1 } else { tokens.len() };
+                    hits.extend(
+                        (0_u32..)
+                            .zip(0..starts)
+                            .filter(|(_, start)| phrase.matches_at(tokens, *start).is_some())
+                            .map(|(position, _)| Fts5Hit {
+                                docid: 0,
+                                column,
+                                position,
+                            }),
+                    );
                 }
             }
+            hits
+        };
+        let mut hits: Vec<Vec<Fts5Hit>> = nearset.phrases.iter().map(phrase_hits).collect();
+        if hits.len() > 1 {
+            hits = near_hits(&nearset.phrases, &hits, nearset.distance);
+        }
+        let mut matches = Vec::new();
+        for (phrase, hits) in nearset.phrases.iter().zip(hits) {
+            matches.extend(hits.into_iter().filter_map(|hit| {
+                let first = usize::try_from(hit.position).ok()?;
+                Some(Fts5AuxiliaryMatch {
+                    phrase: *next_phrase,
+                    column: usize::try_from(hit.column).ok()?,
+                    first,
+                    last_exclusive: first + phrase.terms.len(),
+                })
+            }));
+            *next_phrase += 1;
         }
         matches
     }
 
+    /// The phrase instances for which a row matches `expr`; none if it does
+    /// not match. `next_phrase` numbers the phrases like
+    /// [`Fts5Expr::collect_score_terms`].
     fn expression_matches(
         &self,
         expr: &Fts5Expr,
         tokens: &[Vec<Fts5Token>],
-        allowed: Option<&[u32]>,
-        initial: bool,
         next_phrase: &mut usize,
     ) -> Vec<Fts5AuxiliaryMatch> {
-        // These terms have already been normalized by the table tokenizer.
-        // Do not lowercase them again: a case-sensitive trigram tokenizer
-        // deliberately preserves case.
-        let term = |text: &String, prefix| Fts5HighlightTerm {
-            term: text.clone(),
-            prefix,
-        };
-        let pattern = match expr {
-            Fts5Expr::Term(text) => Some(Fts5HighlightPattern::singleton(term(text, false))),
-            Fts5Expr::Prefix(text) => Some(Fts5HighlightPattern::singleton(term(text, true))),
-            Fts5Expr::Phrase(words) => Some(Fts5HighlightPattern {
-                parts: words.iter().map(|word| term(word, false)).collect(),
-            }),
-            Fts5Expr::PhrasePrefix(words, prefix) => Some(Fts5HighlightPattern {
-                parts: words
-                    .iter()
-                    .map(|word| term(word, false))
-                    .chain(std::iter::once(term(prefix, true)))
-                    .collect(),
-            }),
-            _ => None,
-        };
-        if let Some(pattern) = pattern {
-            return self.pattern_matches(&pattern, tokens, allowed, initial, next_phrase);
-        }
-
         match expr {
-            Fts5Expr::And(left, right) | Fts5Expr::Or(left, right) | Fts5Expr::Not(left, right) => {
-                let mut left_matches =
-                    self.expression_matches(left, tokens, allowed, initial, next_phrase);
-                // Negative phrases participate in row admission but have no
-                // score slot. Keep the positive ordinals in extract_score_terms
-                // order, even when a NOT appears before another OR branch.
-                let after_left = *next_phrase;
-                let right_matches =
-                    self.expression_matches(right, tokens, allowed, initial, next_phrase);
-                if matches!(expr, Fts5Expr::Not(_, _)) {
-                    *next_phrase = after_left;
+            Fts5Expr::Near(nearset) => self.nearset_matches(nearset, tokens, next_phrase),
+            Fts5Expr::And(operands) => {
+                let mut matches = Vec::new();
+                let mut all = true;
+                for operand in operands {
+                    let found = self.expression_matches(operand, tokens, next_phrase);
+                    all &= !found.is_empty();
+                    matches.extend(found);
                 }
-                match expr {
-                    Fts5Expr::And(_, _) if left_matches.is_empty() || right_matches.is_empty() => {
-                        Vec::new()
-                    }
-                    Fts5Expr::Not(_, _) if !right_matches.is_empty() => Vec::new(),
-                    Fts5Expr::Not(_, _) => left_matches,
-                    _ => {
-                        left_matches.extend(right_matches);
-                        left_matches
-                    }
+                if all { matches } else { Vec::new() }
+            }
+            Fts5Expr::Or(operands) => operands
+                .iter()
+                .flat_map(|operand| self.expression_matches(operand, tokens, next_phrase))
+                .collect(),
+            Fts5Expr::Not(left, right) => {
+                let matches = self.expression_matches(left, tokens, next_phrase);
+                // What a NOT excludes decides about the row, but has no
+                // number: it neither ranks nor marks anything.
+                let excluded = self.expression_matches(right, tokens, &mut 0);
+                if excluded.is_empty() {
+                    matches
+                } else {
+                    Vec::new()
                 }
             }
-            Fts5Expr::ColumnFilter(filter, inner) => {
-                let Some(resolved) = parse_column_filter_spec(filter)
-                    .and_then(|spec| resolve_column_filter_columns(&self.columns, &spec))
-                else {
-                    return Vec::new();
-                };
-                let allowed = combine_allowed_columns(allowed, &resolved);
-                self.expression_matches(inner, tokens, Some(&allowed), initial, next_phrase)
-            }
-            Fts5Expr::InitialToken(inner) => {
-                self.expression_matches(inner, tokens, allowed, true, next_phrase)
-            }
-            Fts5Expr::Near(operands, distance) => {
-                let matches: Vec<Vec<Fts5AuxiliaryMatch>> = operands
-                    .iter()
-                    .map(|operand| {
-                        let expr = match operand {
-                            Fts5NearOperand::Term(text) => Fts5Expr::Term(text.clone()),
-                            Fts5NearOperand::Prefix(text) => Fts5Expr::Prefix(text.clone()),
-                            Fts5NearOperand::Phrase(words) => Fts5Expr::Phrase(words.clone()),
-                            Fts5NearOperand::PhrasePrefix(words, prefix) => {
-                                Fts5Expr::PhrasePrefix(words.clone(), prefix.clone())
-                            }
-                        };
-                        self.expression_matches(&expr, tokens, allowed, initial, next_phrase)
-                    })
-                    .collect();
-                let spans: Vec<Vec<Fts5NearSpan>> = matches
-                    .iter()
-                    .map(|matches| {
-                        matches
-                            .iter()
-                            .filter_map(|matched| {
-                                Some(Fts5NearSpan {
-                                    docid: 0,
-                                    column: u32::try_from(matched.column).ok()?,
-                                    start: u32::try_from(matched.first).ok()?,
-                                    end: u32::try_from(matched.last_exclusive.checked_sub(1)?)
-                                        .ok()?,
-                                })
-                            })
-                            .collect()
-                    })
-                    .collect();
-                let mut result = Vec::new();
-                for (operand, matches) in matches.iter().enumerate() {
-                    let mut order: Vec<usize> =
-                        (0..spans.len()).filter(|index| *index != operand).collect();
-                    order.sort_by_key(|index| spans[*index].len());
-                    for (matched, span) in matches.iter().zip(&spans[operand]) {
-                        let mut selected = SmallVec::new();
-                        selected.push(*span);
-                        if find_near_clump(&spans, &order, 0, &mut selected, *distance) {
-                            result.push(*matched);
-                        }
-                    }
-                }
-                result
-            }
-            Fts5Expr::Term(_)
-            | Fts5Expr::Prefix(_)
-            | Fts5Expr::Phrase(_)
-            | Fts5Expr::PhrasePrefix(_, _) => unreachable!("handled above"),
         }
     }
 
@@ -14046,8 +11997,7 @@ impl Fts5AuxiliaryQuery {
         let mut matches = Vec::new();
         let mut next_phrase = 0;
         for query in &self.queries {
-            let query_matches =
-                self.expression_matches(query, &tokens, None, false, &mut next_phrase);
+            let query_matches = self.expression_matches(query, &tokens, &mut next_phrase);
             if query_matches.is_empty() {
                 return (tokens, Vec::new());
             }
@@ -14253,41 +12203,29 @@ fn render_auxiliary_matches(
 /// markers.
 #[must_use]
 pub fn highlight(text: &str, terms: &[String], open_tag: &str, close_tag: &str) -> String {
-    let highlight_terms: Vec<Fts5HighlightTerm> = terms
+    highlight_phrases(text, &lowercase_phrases(terms), open_tag, close_tag)
+}
+
+/// Each of `terms` as a phrase, in the lower case of the tokens they are
+/// compared with.
+fn lowercase_phrases(terms: &[String]) -> Vec<Fts5Phrase> {
+    terms
         .iter()
-        .map(|term| Fts5HighlightTerm::exact(term))
-        .collect();
-    let patterns = highlight_patterns_from_terms(&highlight_terms);
-    highlight_with_patterns(text, &patterns, open_tag, close_tag)
+        .map(|term| Fts5Phrase::single(&term.to_lowercase(), false))
+        .collect()
 }
 
-#[cfg(test)]
-fn highlight_with_terms(
-    text: &str,
-    terms: &[Fts5HighlightTerm],
-    open_tag: &str,
-    close_tag: &str,
-) -> String {
-    let patterns = highlight_patterns_from_terms(terms);
-    highlight_with_patterns(text, &patterns, open_tag, close_tag)
-}
-
-fn highlight_spans(tokens: &[Fts5Token], patterns: &[Fts5HighlightPattern]) -> Vec<(usize, usize)> {
+fn highlight_spans(tokens: &[Fts5Token], phrases: &[Fts5Phrase]) -> Vec<(usize, usize)> {
     let mut spans = Vec::new();
     let mut token_index = 0;
 
     while token_index < tokens.len() {
-        let best_match = patterns
+        let longest_match = phrases
             .iter()
-            .filter(|pattern| pattern.token_count() > 0)
-            .filter_map(|pattern| {
-                pattern
-                    .matches_at(tokens, token_index)
-                    .map(|end_index| (end_index, pattern.token_count()))
-            })
-            .max_by_key(|(end_index, token_count)| (*end_index, *token_count));
+            .filter_map(|phrase| phrase.matches_at(tokens, token_index))
+            .max();
 
-        if let Some((end_index, _)) = best_match {
+        if let Some(end_index) = longest_match {
             if let (Some(first), Some(last)) = (
                 tokens.get(token_index),
                 tokens.get(end_index.saturating_sub(1)),
@@ -14308,19 +12246,19 @@ fn highlight_spans(tokens: &[Fts5Token], patterns: &[Fts5HighlightPattern]) -> V
     spans
 }
 
-fn highlight_with_patterns(
+fn highlight_phrases(
     text: &str,
-    patterns: &[Fts5HighlightPattern],
+    phrases: &[Fts5Phrase],
     open_tag: &str,
     close_tag: &str,
 ) -> String {
-    if patterns.is_empty() {
+    if phrases.is_empty() {
         return text.to_owned();
     }
 
     let tokenizer = Unicode61Tokenizer::new();
     let tokens = tokenizer.tokenize(text);
-    let spans = highlight_spans(&tokens, patterns);
+    let spans = highlight_spans(&tokens, phrases);
 
     let mut result =
         String::with_capacity(text.len() + spans.len() * (open_tag.len() + close_tag.len()));
@@ -14349,25 +12287,8 @@ pub fn snippet(
     ellipsis: &str,
     max_tokens: usize,
 ) -> String {
-    let highlight_terms: Vec<Fts5HighlightTerm> = terms
-        .iter()
-        .map(|term| Fts5HighlightTerm::exact(term))
-        .collect();
-    let patterns = highlight_patterns_from_terms(&highlight_terms);
-    snippet_with_patterns(text, &patterns, open_tag, close_tag, ellipsis, max_tokens)
-}
-
-#[cfg(test)]
-fn snippet_with_terms(
-    text: &str,
-    terms: &[Fts5HighlightTerm],
-    open_tag: &str,
-    close_tag: &str,
-    ellipsis: &str,
-    max_tokens: usize,
-) -> String {
-    let patterns = highlight_patterns_from_terms(terms);
-    snippet_with_patterns(text, &patterns, open_tag, close_tag, ellipsis, max_tokens)
+    let phrases = lowercase_phrases(terms);
+    snippet_of_phrases(text, &phrases, open_tag, close_tag, ellipsis, max_tokens)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -14380,27 +12301,27 @@ struct Fts5SnippetWindow {
 
 fn score_snippet_window(
     tokens: &[Fts5Token],
-    patterns: &[Fts5HighlightPattern],
+    phrases: &[Fts5Phrase],
     first: usize,
     last_exclusive: usize,
 ) -> Fts5SnippetWindow {
-    const MAX_PATTERN_BITS: usize = 128;
+    const MAX_PHRASE_BITS: usize = 128;
 
     let mut seen = 0_u128;
     let mut overflow_seen = SmallVec::<[usize; 4]>::new();
     let mut total = 0_u32;
 
     for token_index in first..last_exclusive {
-        for (pattern_index, pattern) in patterns.iter().enumerate() {
-            if pattern
+        for (phrase_index, phrase) in phrases.iter().enumerate() {
+            if phrase
                 .matches_at(tokens, token_index)
                 .is_some_and(|match_end| match_end <= last_exclusive)
             {
                 total = total.saturating_add(1);
-                if pattern_index < MAX_PATTERN_BITS {
-                    seen |= 1_u128 << pattern_index;
-                } else if !overflow_seen.contains(&pattern_index) {
-                    overflow_seen.push(pattern_index);
+                if phrase_index < MAX_PHRASE_BITS {
+                    seen |= 1_u128 << phrase_index;
+                } else if !overflow_seen.contains(&phrase_index) {
+                    overflow_seen.push(phrase_index);
                 }
             }
         }
@@ -14424,7 +12345,7 @@ fn snippet_window_is_better(candidate: Fts5SnippetWindow, best: Fts5SnippetWindo
 
 fn select_snippet_window(
     tokens: &[Fts5Token],
-    patterns: &[Fts5HighlightPattern],
+    phrases: &[Fts5Phrase],
     max_tokens: usize,
 ) -> Fts5SnippetWindow {
     let token_count = max_tokens.min(tokens.len());
@@ -14437,9 +12358,9 @@ fn select_snippet_window(
         };
     }
 
-    let mut best = score_snippet_window(tokens, patterns, 0, token_count);
+    let mut best = score_snippet_window(tokens, phrases, 0, token_count);
     for first in 1..=tokens.len() - token_count {
-        let candidate = score_snippet_window(tokens, patterns, first, first + token_count);
+        let candidate = score_snippet_window(tokens, phrases, first, first + token_count);
         if snippet_window_is_better(candidate, best) {
             best = candidate;
         }
@@ -14449,9 +12370,9 @@ fn select_snippet_window(
 }
 
 #[allow(clippy::similar_names)]
-fn snippet_with_patterns(
+fn snippet_of_phrases(
     text: &str,
-    patterns: &[Fts5HighlightPattern],
+    phrases: &[Fts5Phrase],
     open_tag: &str,
     close_tag: &str,
     ellipsis: &str,
@@ -14464,7 +12385,7 @@ fn snippet_with_patterns(
     let tokenizer = Unicode61Tokenizer::new();
     let tokens = tokenizer.tokenize(text);
 
-    let window = select_snippet_window(&tokens, patterns, max_tokens);
+    let window = select_snippet_window(&tokens, phrases, max_tokens);
 
     let mut result = String::new();
     if window.first > 0 {
@@ -14476,9 +12397,7 @@ fn snippet_with_patterns(
         let slice = &text[first.start..last.end];
 
         // Highlight matching terms within the snippet.
-        result.push_str(&highlight_with_patterns(
-            slice, patterns, open_tag, close_tag,
-        ));
+        result.push_str(&highlight_phrases(slice, phrases, open_tag, close_tag));
     }
 
     if window.last_exclusive < tokens.len() {
@@ -14492,8 +12411,9 @@ fn snippet_with_patterns(
 // Scalar functions for FTS5
 // ---------------------------------------------------------------------------
 
-fn fallback_highlight_terms(query: &str) -> Vec<Fts5HighlightTerm> {
-    let mut terms = Vec::new();
+/// The words of a text that is no MATCH query.
+fn fallback_highlight_phrases(query: &str) -> Vec<Fts5Phrase> {
+    let mut phrases = Vec::new();
     let mut skip_next_leaf = false;
 
     for raw in query.split_whitespace() {
@@ -14514,37 +12434,30 @@ fn fallback_highlight_terms(query: &str) -> Vec<Fts5HighlightTerm> {
             skip_next_leaf = false;
             continue;
         }
-        if prefix {
-            terms.push(Fts5HighlightTerm::prefix(term));
-        } else {
-            terms.push(Fts5HighlightTerm::exact(term));
-        }
+        phrases.push(Fts5Phrase::single(&term.to_lowercase(), prefix));
     }
 
-    terms
+    phrases
 }
 
-fn fallback_highlight_patterns(query: &str) -> Vec<Fts5HighlightPattern> {
-    highlight_patterns_from_terms(&fallback_highlight_terms(query))
-}
-
-fn highlight_patterns_from_query_text(query: &str) -> Vec<Fts5HighlightPattern> {
-    parse_fts5_query(query)
-        .and_then(|tokens| build_expr(&tokens))
-        .map_or_else(
-            |_| fallback_highlight_patterns(query),
-            |expr| extract_highlight_patterns(&expr),
-        )
-}
-
-#[cfg(test)]
-fn highlight_terms_from_query_text(query: &str) -> Vec<Fts5HighlightTerm> {
-    parse_fts5_query(query)
-        .and_then(|tokens| build_expr(&tokens))
-        .map_or_else(
-            |_| fallback_highlight_terms(query),
-            |expr| extract_highlight_terms(&expr),
-        )
+/// The phrases that `highlight()` and `snippet()` mark for a query without a
+/// table.
+fn phrases_of_query_text(query: &str) -> Vec<Fts5Phrase> {
+    let tokenizer = Unicode61Tokenizer::new();
+    let context = Fts5QueryContext {
+        columns: None,
+        tokenizer: &tokenizer,
+        detail: DetailMode::Full,
+    };
+    parse_fts5_queries(&[query], context).map_or_else(
+        |_| fallback_highlight_phrases(query),
+        |queries| {
+            score_terms_of(&queries)
+                .into_iter()
+                .map(|term| term.phrase)
+                .collect()
+        },
+    )
 }
 
 /// highlight(text, query, open, close) — highlight FTS5 query terms in text.
@@ -14560,10 +12473,10 @@ impl ScalarFunction for Fts5HighlightFunc {
         let query = args[1].to_text();
         let open_tag = args[2].to_text();
         let close_tag = args[3].to_text();
-        let patterns = highlight_patterns_from_query_text(&query);
+        let phrases = phrases_of_query_text(&query);
 
         Ok(SqliteValue::Text(SmallText::from_string(
-            highlight_with_patterns(&text, &patterns, &open_tag, &close_tag),
+            highlight_phrases(&text, &phrases, &open_tag, &close_tag),
         )))
     }
 
@@ -14592,11 +12505,11 @@ impl ScalarFunction for Fts5SnippetFunc {
         let close_tag = args[3].to_text();
         let ellipsis = args[4].to_text();
         let max_tokens = usize::try_from(args[5].to_integer()).unwrap_or(0);
-        let patterns = highlight_patterns_from_query_text(&query);
+        let phrases = phrases_of_query_text(&query);
 
         Ok(SqliteValue::Text(SmallText::from_string(
-            snippet_with_patterns(
-                &text, &patterns, &open_tag, &close_tag, &ellipsis, max_tokens,
+            snippet_of_phrases(
+                &text, &phrases, &open_tag, &close_tag, &ellipsis, max_tokens,
             ),
         )))
     }
@@ -15080,7 +12993,6 @@ mod tests {
     #[allow(dead_code)]
     #[derive(Debug)]
     struct Fts5ColumnFilterSetStructure {
-        tokens: Vec<(Fts5QueryTokenKind, String)>,
         braced_matches: Vec<i64>,
         negative_matches: Vec<i64>,
         complement_matches: Vec<i64>,
@@ -15090,11 +13002,8 @@ mod tests {
     #[allow(dead_code)]
     #[derive(Debug)]
     struct Fts5NearPhraseStructure {
-        operands: Vec<Fts5NearOperand>,
-        distance: u32,
         phrase_matches: Vec<i64>,
         prefix_matches: Vec<i64>,
-        query_terms: Vec<String>,
     }
 
     #[allow(dead_code)]
@@ -15112,22 +13021,9 @@ mod tests {
     #[allow(dead_code)]
     #[derive(Debug)]
     struct Fts5PhraseConcatStructure {
-        tokens: Vec<(Fts5QueryTokenKind, String)>,
-        exact_expr: Fts5Expr,
-        prefix_expr: Fts5Expr,
         exact_matches: Vec<i64>,
         prefix_matches: Vec<i64>,
         malformed_error: String,
-    }
-
-    #[allow(dead_code)]
-    #[derive(Debug)]
-    struct Fts5TightPhraseConcatStructure {
-        tokens: Vec<(Fts5QueryTokenKind, String)>,
-        expr: Fts5Expr,
-        adjacent_matches: Vec<i64>,
-        separated_matches: Vec<i64>,
-        column_filtered_matches: Vec<i64>,
     }
 
     #[allow(dead_code)]
@@ -15275,18 +13171,7 @@ mod tests {
 
     #[allow(dead_code)]
     #[derive(Debug)]
-    struct Fts5HighlightPrefixStructure {
-        parsed_terms: Vec<Fts5HighlightTerm>,
-        prefix_highlight: String,
-        phrase_prefix_snippet: String,
-        fallback_prefix_highlight: String,
-        exact_highlight: String,
-    }
-
-    #[allow(dead_code)]
-    #[derive(Debug)]
     struct Fts5PhraseSpanStructure {
-        phrase_patterns: Vec<Fts5HighlightPattern>,
         rendered_phrase: String,
         rendered_prefix_snippet: String,
         negated_rhs_rendering: String,
@@ -15348,11 +13233,8 @@ mod tests {
     #[allow(dead_code)]
     #[derive(Debug)]
     struct Fts5NotTermStructure {
-        query_terms: Vec<String>,
-        highlight_terms: Vec<Fts5HighlightTerm>,
         search_matches: Vec<i64>,
         positive_highlight: String,
-        fallback_highlight_terms: Vec<Fts5HighlightTerm>,
     }
 
     #[allow(dead_code)]
@@ -15506,16 +13388,66 @@ mod tests {
         }
     }
 
-    fn near_term(term: &str) -> Fts5NearOperand {
-        Fts5NearOperand::Term(term.to_owned())
+    const QUERY_COLUMNS: [&str; 3] = ["title", "body", "tag"];
+
+    /// Read `query` for a table with the columns [`QUERY_COLUMNS`].
+    fn parse(query: &str) -> std::result::Result<Fts5Expr, Fts5QueryError> {
+        parse_fts5_query(
+            query.into(),
+            Fts5QueryContext {
+                columns: Some(&QUERY_COLUMNS.map(str::to_owned)),
+                tokenizer: &Unicode61Tokenizer::new(),
+                detail: DetailMode::Full,
+            },
+        )
     }
 
-    fn near_phrase(terms: &[&str]) -> Fts5NearOperand {
-        Fts5NearOperand::Phrase(terms.iter().map(ToString::to_string).collect())
+    /// Phrases written as words, where `*` ends a prefix.
+    fn phrases(written: &[&str]) -> Vec<Fts5Phrase> {
+        let term = |word: &str| Fts5PhraseTerm {
+            text: word.trim_end_matches('*').to_owned(),
+            prefix: word.ends_with('*'),
+        };
+        written
+            .iter()
+            .map(|words| Fts5Phrase {
+                terms: words.split_whitespace().map(term).collect(),
+            })
+            .collect()
     }
 
-    fn near_prefix(prefix: &str) -> Fts5NearOperand {
-        Fts5NearOperand::Prefix(prefix.to_owned())
+    fn near(written: &[&str], distance: u32) -> Fts5Expr {
+        Fts5Expr::Near(Fts5Nearset {
+            phrases: phrases(written),
+            distance,
+            columns: None,
+            initial: false,
+        })
+    }
+
+    /// The tree of a query that is a single phrase.
+    fn string(words: &str) -> Fts5Expr {
+        near(&[words], FTS5_DEFAULT_NEAR_DISTANCE)
+    }
+
+    fn string_in(columns: &[u32], words: &str) -> Fts5Expr {
+        let mut expr = string(words);
+        expr.restrict_to(columns);
+        expr
+    }
+
+    fn syntax_error(token: &str) -> std::result::Result<Fts5Expr, Fts5QueryError> {
+        Err(Fts5QueryError::Syntax(token.to_owned()))
+    }
+
+    /// The rows of `index` that `query` matches.
+    fn rows_of(index: &InvertedIndex, query: &str) -> Vec<i64> {
+        index.matching_rows(&parse(query).unwrap()).unwrap()
+    }
+
+    fn bm25_of(index: &InvertedIndex, rowid: i64, query: &str, weights: &[f64]) -> f64 {
+        let queries = [parse(query).unwrap()];
+        index.rank_rows(vec![rowid], &queries, weights).unwrap()[0].1
     }
 
     fn search_rowids(table: &Fts5Table, query: &str) -> std::result::Result<Vec<i64>, String> {
@@ -16941,11 +14873,10 @@ mod tests {
         let query =
             Fts5ShadowQuery::new(&rows, base.columns(), tokenizer.as_ref(), DetailMode::Full)
                 .unwrap();
-        let rowids = shadow_rowids_from_entries(&query.exact_entries("brown").unwrap(), None);
-        assert_eq!(rowids, vec![1, 4, 30]);
-
-        let prefix_rowids = shadow_rowids_from_entries(&query.prefix_entries("br").unwrap(), None);
-        assert_eq!(prefix_rowids, vec![1, 4, 30]);
+        for text in ["brown", "br*"] {
+            let rowids = query.matching_rows(&parse(text).unwrap()).unwrap();
+            assert_eq!(rowids, vec![1, 4, 30], "{text}");
+        }
     }
 
     #[test]
@@ -17102,7 +15033,8 @@ mod tests {
                 let docs = Fts5Doclist::new(ids.iter().copied().map(posting).collect());
                 let bytes = docs.encode_for_detail(mode).unwrap();
                 assert_eq!(decode_stitched_doclist(&bytes, &[0], mode).unwrap(), docs);
-                assert_eq!(shadow_rowids_from_entries(&docs.entries, None), ids);
+                let decoded = docs.entries.iter().map(Fts5DoclistEntry::signed_rowid);
+                assert_eq!(decoded.collect::<Vec<_>>(), ids);
             }
             assert!(
                 Fts5Doclist::new(vec![posting(1), posting(-1)])
@@ -19123,13 +17055,10 @@ mod tests {
         );
     }
 
-    // bd-fts5-contentless-promote-bm25-value + bd-fts5-prefix-bm25-unranked
-    // (Shadow residuals): the Shadow score source (reached when a contentless
-    // table is promoted -> bind_shadow_rows) must score ranked BM25 — exact AND
-    // prefix — identically to the in-memory index (which matches stock). This
-    // compares the InMemory and Shadow `Fts5ScoreSnapshot`s the auxiliary ranking
-    // path uses. Before the fix: prefix scored 0 on Shadow, and exact values
-    // could drift; after: bit-identical.
+    // bd-fts5-contentless-promote-bm25-value + bd-fts5-prefix-bm25-unranked:
+    // decoded shadow rows (reached when a contentless table is promoted ->
+    // bind_shadow_rows) must give `rank` the same scores as the in-memory index
+    // (which matches stock), and `search` the same as either.
     #[test]
     fn test_fts5_shadow_score_snapshot_matches_inmemory_bm25() {
         let cx = Cx::new();
@@ -19146,7 +17075,6 @@ mod tests {
             t
         };
         let inmem = build();
-        let inmem_snap = inmem.auxiliary_score_snapshot();
 
         // Promote-equivalent: encode this table's shadow rows and bind them into a
         // fresh table, so its snapshot is Shadow-backed (as after a contentless
@@ -19154,39 +17082,73 @@ mod tests {
         let rows = inmem.encode_shadow_rows().unwrap();
         let mut shadowed = Fts5Table::connect(&cx, &["fts5", "main", "docs", "body"]).unwrap();
         shadowed.bind_shadow_rows(rows).unwrap();
-        let shadow_snap = shadowed.auxiliary_score_snapshot();
 
-        let weights = vec![1.0_f64];
-        // (query MATCH string, its score terms) covering exact, boolean, and
-        // prefix (single- and multi-expansion) units.
-        let cases: &[(&str, &[Fts5ScoreTerm])] = &[
-            ("beta", &[Fts5ScoreTerm::Exact("beta".to_owned())]),
-            ("gamma", &[Fts5ScoreTerm::Exact("gamma".to_owned())]),
-            ("delta", &[Fts5ScoreTerm::Exact("delta".to_owned())]),
-            ("shard*", &[Fts5ScoreTerm::Prefix("shard".to_owned())]),
-            ("shardx*", &[Fts5ScoreTerm::Prefix("shardx".to_owned())]),
-        ];
-        for (query, score_terms) in cases {
+        for query in [
+            "beta",
+            "gamma",
+            "delta",
+            // Prefixes that start one token and several.
+            "shard*",
+            "shardx*",
+            "NEAR(beta shard, 0)",
+            "beta OR (gamma NOT shard)",
+            "delta OR (beta AND gamma)",
+        ] {
             // Rows the query matches (from the in-memory index; == stock).
             let matched = inmem.search(query).unwrap();
             assert!(
                 !matched.is_empty(),
                 "case {query:?} matched nothing — corpus/query mismatch"
             );
-            for (rowid, _) in matched {
-                let want = inmem_snap
-                    .bm25_score_for_terms_with_weights(rowid, score_terms, &weights)
-                    .unwrap();
-                let got = shadow_snap
-                    .bm25_score_for_terms_with_weights(rowid, score_terms, &weights)
-                    .unwrap();
-                assert!(
-                    (want - got).abs() < 1e-9,
-                    "Shadow BM25 diverged from in-memory for {query:?} rowid {rowid}: \
-                     in-memory={want} shadow={got}"
-                );
+            assert_eq!(shadowed.search(query).unwrap(), matched, "{query}");
+            for table in [&inmem, &shadowed] {
+                let snapshot = table.auxiliary_score_snapshot(&[query]).unwrap();
+                assert!(!snapshot.needs_row_values());
+                for (rowid, want) in &matched {
+                    let got = snapshot.bm25(*rowid, &[1.0], &[]).unwrap();
+                    assert!((want - got).abs() < 1e-9, "{query} {rowid}: {want} {got}");
+                }
             }
         }
+    }
+
+    #[test]
+    fn test_bm25_counts_a_phrase_only_where_its_operand_matches() {
+        let mut index = InvertedIndex::new();
+        let tok = Unicode61Tokenizer::new();
+        for (rowid, text) in [
+            (1, "one two two"),
+            (2, "one two three"),
+            (3, "one xx xx two one two"),
+            (4, "three xx"),
+        ] {
+            index.add_document(rowid, 0, &tok.tokenize(text));
+        }
+        for rowid in 5..15 {
+            index.add_document(rowid, 0, &tok.tokenize("xx xx xx"));
+        }
+        let assert_same = |rowid: i64, query: &str, counted: &str| {
+            let score = bm25_of(&index, rowid, query, &[]);
+            let expected = bm25_of(&index, rowid, counted, &[]);
+            assert!(expected < 0.0, "{query}");
+            assert!(
+                (score - expected).abs() < 1e-9,
+                "{query}: {score} {expected}"
+            );
+        };
+        // Row 1 lacks `three`, so `two` stands in an operand that fails.
+        assert_same(1, "one OR (two AND three)", "one");
+        assert_same(2, "one OR (two AND three)", "one two three");
+        // Row 2 is excluded from the right operand.
+        assert_same(2, "one OR (two NOT three)", "one");
+        assert_same(1, "one OR (two NOT three)", "one two");
+        assert_same(1, "one OR (three OR (two AND nowhere))", "one");
+        // A group that is nowhere close enough does not count.
+        assert_same(3, "xx OR NEAR(three two, 9)", "xx");
+        // Of three hits in row 3, the first `one` is too far from any `two`.
+        let near = bm25_of(&index, 3, "NEAR(one two, 0)", &[]);
+        let all = bm25_of(&index, 3, "one two", &[]);
+        assert!(all < near && near < 0.0, "{all} {near}");
     }
 
     #[test]
@@ -20628,7 +18590,7 @@ mod tests {
     matches: [
         1,
     ],
-    phrase_error: "detail=column does not support phrase queries",
+    phrase_error: "fts5: phrase queries are not supported (detail!=full)",
 }"#
         );
         Ok(())
@@ -21144,173 +19106,185 @@ mod tests {
     // -- Query parsing tests --
 
     #[test]
-    fn test_fts5_query_implicit_and() {
-        let tokens = parse_fts5_query("hello world").unwrap();
-        let kinds: Vec<Fts5QueryTokenKind> = tokens.iter().map(|t| t.kind).collect();
+    fn test_fts5_query_operators() {
+        let s = string;
+        let not = |left, right| Fts5Expr::Not(Box::new(left), Box::new(right));
+        for (query, expected) in [
+            ("a b", Fts5Expr::And(vec![s("a"), s("b")])),
+            ("a AND b", Fts5Expr::And(vec![s("a"), s("b")])),
+            ("a OR b", Fts5Expr::Or(vec![s("a"), s("b")])),
+            ("a NOT b", not(s("a"), s("b"))),
+            // Only the upper-case words are operators.
+            ("a and b", Fts5Expr::And(vec![s("a"), s("and"), s("b")])),
+            // OR binds loosest, then AND, then NOT, then writing side by side.
+            (
+                "a OR b AND c",
+                Fts5Expr::Or(vec![s("a"), Fts5Expr::And(vec![s("b"), s("c")])]),
+            ),
+            (
+                "a OR b c",
+                Fts5Expr::Or(vec![s("a"), Fts5Expr::And(vec![s("b"), s("c")])]),
+            ),
+            (
+                "a AND b NOT c",
+                Fts5Expr::And(vec![s("a"), not(s("b"), s("c"))]),
+            ),
+            (
+                "a NOT b c",
+                not(s("a"), Fts5Expr::And(vec![s("b"), s("c")])),
+            ),
+            ("a NOT b NOT c", not(not(s("a"), s("b")), s("c"))),
+            (
+                "(a OR b) NOT c",
+                not(Fts5Expr::Or(vec![s("a"), s("b")]), s("c")),
+            ),
+            ("((a))", s("a")),
+            // A string without tokens drops out of an implicit AND only.
+            (r#"a "" b"#, Fts5Expr::And(vec![s("a"), s("b")])),
+            (r#""" a"#, s("a")),
+            (r#"a AND """#, Fts5Expr::And(vec![s("a"), s("")])),
+        ] {
+            assert_eq!(parse(query), Ok(expected), "{query}");
+        }
+    }
+
+    #[test]
+    fn test_fts5_query_phrases() {
+        for (query, expected) in [
+            (r#""exact phrase""#, string("exact phrase")),
+            (r#""say ""hi"" now""#, string("say hi now")),
+            ("Hel*", string("hel*")),
+            ("hel *", string("hel*")),
+            (r#""one two" + three"#, string("one two three")),
+            ("one+two", string("one two")),
+            ("one + two + thr*", string("one two thr*")),
+            ("one* + two", string("one* two")),
+            // The star belongs to the last token so far.
+            (r#"one + ""*"#, string("one*")),
+            (r#"one* + """#, string("one")),
+            // One bareword, but the tokenizer makes two tokens of it.
+            ("one\u{b7}two", string("one two")),
+            (r#""""#, string("")),
+        ] {
+            assert_eq!(parse(query), Ok(expected), "{query}");
+        }
+    }
+
+    #[test]
+    fn test_fts5_query_column_filters() {
+        for (query, columns) in [
+            ("title: rust", vec![0]),
+            ("title:rust", vec![0]),
+            (r#""Title" : rust"#, vec![0]),
+            ("{title body}: rust", vec![0, 1]),
+            ("- tag : rust", vec![0, 1]),
+            ("- {title body}: rust", vec![2]),
+            ("{title body} : (tag : (rust))", vec![]),
+            ("{title body} : (- title : rust)", vec![1]),
+        ] {
+            assert_eq!(parse(query), Ok(string_in(&columns, "rust")), "{query}");
+        }
+        assert_eq!(parse("title:hel*"), Ok(string_in(&[0], "hel*")));
+        // Without parentheses the filter reaches one string only.
         assert_eq!(
-            kinds,
-            vec![
-                Fts5QueryTokenKind::Term,
-                Fts5QueryTokenKind::And,
-                Fts5QueryTokenKind::Term,
-            ]
+            parse("title:one two"),
+            Ok(Fts5Expr::And(vec![string_in(&[0], "one"), string("two")]))
         );
-    }
-
-    #[test]
-    fn test_fts5_query_or() {
-        let tokens = parse_fts5_query("hello OR world").unwrap();
-        let kinds: Vec<Fts5QueryTokenKind> = tokens.iter().map(|t| t.kind).collect();
         assert_eq!(
-            kinds,
-            vec![
-                Fts5QueryTokenKind::Term,
-                Fts5QueryTokenKind::Or,
-                Fts5QueryTokenKind::Term,
-            ]
+            parse("body : (one NOT two)"),
+            Ok(Fts5Expr::Not(
+                Box::new(string_in(&[1], "one")),
+                Box::new(string_in(&[1], "two")),
+            ))
         );
-    }
-
-    #[test]
-    fn test_fts5_query_not_binary_only() {
-        // Unary NOT is forbidden in FTS5.
-        let err = parse_fts5_query("NOT hello").unwrap_err();
-        assert_eq!(err, Fts5QueryError::UnaryNotForbidden);
-    }
-
-    #[test]
-    fn test_fts5_query_binary_not() {
-        let tokens = parse_fts5_query("hello NOT world").unwrap();
-        let kinds: Vec<Fts5QueryTokenKind> = tokens.iter().map(|t| t.kind).collect();
+        // `column MATCH query` confines the whole query.
+        let context = Fts5QueryContext {
+            columns: Some(&QUERY_COLUMNS.map(str::to_owned)),
+            tokenizer: &Unicode61Tokenizer::new(),
+            detail: DetailMode::Full,
+        };
+        let column_query = |text, column| {
+            let column = Some(column);
+            parse_fts5_query(Fts5MatchQuery { text, column }, context)
+        };
         assert_eq!(
-            kinds,
-            vec![
-                Fts5QueryTokenKind::Term,
-                Fts5QueryTokenKind::Not,
-                Fts5QueryTokenKind::Term,
-            ]
+            column_query("one OR two", "body"),
+            Ok(Fts5Expr::Or(vec![
+                string_in(&[1], "one"),
+                string_in(&[1], "two"),
+            ]))
         );
+        assert_eq!(column_query("one) OR (two", "body"), syntax_error(")"));
     }
 
     #[test]
-    fn test_fts5_query_phrase() {
-        let tokens = parse_fts5_query(r#""exact phrase""#).unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].kind, Fts5QueryTokenKind::Phrase);
-        assert_eq!(tokens[0].lexeme, "exact phrase");
+    fn test_fts5_query_initial_token() {
+        let initial = |words| {
+            Fts5Expr::Near(Fts5Nearset {
+                phrases: phrases(&[words]),
+                distance: FTS5_DEFAULT_NEAR_DISTANCE,
+                columns: None,
+                initial: true,
+            })
+        };
+        assert_eq!(parse("^hello"), Ok(initial("hello")));
+        assert_eq!(parse("^ one + two*"), Ok(initial("one two*")));
+        assert_eq!(parse(r#"^"""#), Ok(string("")));
     }
 
+    /// SQLite's answers, all taken from 3.54.1.
     #[test]
-    fn test_fts5_query_prefix() {
-        let tokens = parse_fts5_query("hel*").unwrap();
-        assert_eq!(tokens.len(), 1);
-        assert_eq!(tokens[0].kind, Fts5QueryTokenKind::Prefix);
-        assert_eq!(tokens[0].lexeme, "hel");
+    fn test_fts5_query_errors() {
+        for (query, message) in [
+            ("", r#"fts5: syntax error near """#),
+            ("   ", r#"fts5: syntax error near """#),
+            ("NOT hello", r#"fts5: syntax error near "NOT""#),
+            ("hello OR NOT world", r#"fts5: syntax error near "NOT""#),
+            ("(hello", r#"fts5: syntax error near """#),
+            (")hello", r#"fts5: syntax error near ")""#),
+            ("one +", r#"fts5: syntax error near """#),
+            ("hello @", r#"fts5: syntax error near "@""#),
+            (r#""unclosed"#, "unterminated string"),
+            ("NEAR(hello OR world)", r#"fts5: syntax error near "OR""#),
+            ("near(hello world)", r#"fts5: syntax error near "near""#),
+            ("NEAR(one two, five)", r#"expected integer, got "five""#),
+            ("summary : rust", "no such column: summary"),
+            ("{title summary}: rust", "no such column: summary"),
+            ("nosuch : (rust)", "no such column: nosuch"),
+            ("*nothing", "unknown special query: nothing"),
+        ] {
+            let error = parse(query).map_err(|error| error.to_string());
+            assert_eq!(error, Err(message.to_owned()), "{query}");
+        }
     }
 
+    /// The smallest queries that SQLite 3.54.1 finds too deep.
     #[test]
-    fn test_fts5_query_phrase_concatenation_tokens() -> std::result::Result<(), String> {
-        let tokens = parse_fts5_query(r#""one two" + three"#).map_err(|err| err.to_string())?;
-        let kinds: Vec<Fts5QueryTokenKind> = tokens.iter().map(|token| token.kind).collect();
-        assert_eq!(
-            kinds,
-            vec![
-                Fts5QueryTokenKind::Phrase,
-                Fts5QueryTokenKind::Plus,
-                Fts5QueryTokenKind::Term,
-            ]
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn test_fts5_query_column_filter() {
-        let tokens = parse_fts5_query("title: hello").unwrap();
-        assert_eq!(tokens[0].kind, Fts5QueryTokenKind::ColumnFilter);
-        assert_eq!(tokens[0].lexeme, "title");
-    }
-
-    #[test]
-    fn test_fts5_query_inline_column_filter() {
-        let tokens = parse_fts5_query("title:hello").unwrap();
-        assert_eq!(tokens.len(), 2);
-        assert_eq!(tokens[0].kind, Fts5QueryTokenKind::ColumnFilter);
-        assert_eq!(tokens[0].lexeme, "title");
-        assert_eq!(tokens[1].kind, Fts5QueryTokenKind::Term);
-        assert_eq!(tokens[1].lexeme, "hello");
-    }
-
-    #[test]
-    fn test_fts5_query_inline_column_filter_prefix() {
-        let tokens = parse_fts5_query("title:hel*").unwrap();
-        assert_eq!(tokens.len(), 2);
-        assert_eq!(tokens[0].kind, Fts5QueryTokenKind::ColumnFilter);
-        assert_eq!(tokens[0].lexeme, "title");
-        assert_eq!(tokens[1].kind, Fts5QueryTokenKind::Prefix);
-        assert_eq!(tokens[1].lexeme, "hel");
-    }
-
-    #[test]
-    fn test_fts5_query_braced_column_filter_set() -> std::result::Result<(), String> {
-        let tokens = parse_fts5_query("{title body}: rust").map_err(|err| err.to_string())?;
-        assert_eq!(tokens.len(), 2);
-        assert_eq!(tokens[0].kind, Fts5QueryTokenKind::ColumnFilter);
-        assert_eq!(tokens[0].lexeme, "{title,body}");
-        assert_eq!(tokens[1].kind, Fts5QueryTokenKind::Term);
-        assert_eq!(tokens[1].lexeme, "rust");
-        Ok(())
-    }
-
-    #[test]
-    fn test_fts5_query_negative_column_filter() -> std::result::Result<(), String> {
-        let tokens = parse_fts5_query("- tag : rust").map_err(|err| err.to_string())?;
-        assert_eq!(tokens.len(), 2);
-        assert_eq!(tokens[0].kind, Fts5QueryTokenKind::ColumnFilter);
-        assert_eq!(tokens[0].lexeme, "-tag");
-        assert_eq!(tokens[1].kind, Fts5QueryTokenKind::Term);
-        assert_eq!(tokens[1].lexeme, "rust");
-        Ok(())
-    }
-
-    #[test]
-    fn test_fts5_query_negative_braced_column_filter_set() -> std::result::Result<(), String> {
-        let tokens = parse_fts5_query("- {title body}: rust").map_err(|err| err.to_string())?;
-        assert_eq!(tokens.len(), 2);
-        assert_eq!(tokens[0].kind, Fts5QueryTokenKind::ColumnFilter);
-        assert_eq!(tokens[0].lexeme, "-{title,body}");
-        assert_eq!(tokens[1].kind, Fts5QueryTokenKind::Term);
-        assert_eq!(tokens[1].lexeme, "rust");
-        Ok(())
-    }
-
-    #[test]
-    fn test_fts5_query_unbalanced_parens() {
-        let err = parse_fts5_query("(hello").unwrap_err();
-        assert_eq!(err, Fts5QueryError::UnbalancedParentheses);
-    }
-
-    #[test]
-    fn test_fts5_query_unclosed_phrase() {
-        let err = parse_fts5_query(r#""unclosed"#).unwrap_err();
-        assert_eq!(err, Fts5QueryError::UnclosedPhrase);
-    }
-
-    #[test]
-    fn test_fts5_query_complex() {
-        let tokens = parse_fts5_query("(hello OR world) NOT goodbye").unwrap();
-        let kinds: Vec<Fts5QueryTokenKind> = tokens.iter().map(|t| t.kind).collect();
-        assert_eq!(
-            kinds,
-            vec![
-                Fts5QueryTokenKind::LParen,
-                Fts5QueryTokenKind::Term,
-                Fts5QueryTokenKind::Or,
-                Fts5QueryTokenKind::Term,
-                Fts5QueryTokenKind::RParen,
-                Fts5QueryTokenKind::Not,
-                Fts5QueryTokenKind::Term,
-            ]
-        );
+    fn test_fts5_query_depth_limits() {
+        let nested = |open: &str, count: usize, inner: &str| {
+            let close = ")".repeat(count);
+            parse(&format!("{}{inner}{close}", open.repeat(count)))
+        };
+        for (open, fits, inner) in [
+            ("(", 97, "aa"),
+            ("aa AND (", 32, "aa"),
+            ("title:(", 32, "aa"),
+            ("aa OR aa AND aa NOT (", 13, "aa"),
+            ("(", 95, "aa+aa"),
+            ("(", 94, "NEAR(aa bb,2)"),
+        ] {
+            assert!(nested(open, fits, inner).is_ok(), "{open} {fits}");
+            assert_eq!(
+                nested(open, fits + 1, inner),
+                Err(Fts5QueryError::ParserStackOverflow),
+                "{open} {}",
+                fits + 1
+            );
+        }
+        let chain = |count: usize| parse(&format!("aa{}", " NOT aa".repeat(count)));
+        assert!(chain(256).is_ok());
+        assert_eq!(chain(257), Err(Fts5QueryError::TreeTooLarge));
+        assert!(parse(&format!("{}aa", "aa OR ".repeat(5000))).is_ok());
     }
 
     // -- Inverted index tests --
@@ -21989,12 +19963,9 @@ mod tests {
         // Doc 3: no "rust"
         index.add_document(3, 0, &tok.tokenize("python programming language"));
 
-        let query_terms = vec!["rust".to_owned()];
-        let weights = vec![1.0];
-
-        let score1 = bm25_score(&index, 1, &query_terms, &weights);
-        let score2 = bm25_score(&index, 2, &query_terms, &weights);
-        let score3 = bm25_score(&index, 3, &query_terms, &weights);
+        let score1 = bm25_of(&index, 1, "rust", &[1.0]);
+        let score2 = bm25_of(&index, 2, "rust", &[1.0]);
+        let score3 = bm25_of(&index, 3, "rust", &[1.0]);
 
         // Lower score = better match (negative BM25).
         assert!(score1 < score2, "doc1 should rank higher (more rust)");
@@ -22016,9 +19987,7 @@ mod tests {
         index.add_document(2, 0, &tok.tokenize("hello rust"));
         index.add_document(3, 0, &tok.tokenize("goodbye world"));
 
-        let expr = Fts5Expr::Term("hello".to_owned());
-        let docs = evaluate_expr(&index, &expr);
-        assert_eq!(docs, vec![1, 2]);
+        assert_eq!(rows_of(&index, "hello"), vec![1, 2]);
     }
 
     #[test]
@@ -22030,12 +19999,7 @@ mod tests {
         index.add_document(2, 0, &tok.tokenize("hello rust"));
         index.add_document(3, 0, &tok.tokenize("goodbye world"));
 
-        let expr = Fts5Expr::And(
-            Box::new(Fts5Expr::Term("hello".to_owned())),
-            Box::new(Fts5Expr::Term("world".to_owned())),
-        );
-        let docs = evaluate_expr(&index, &expr);
-        assert_eq!(docs, vec![1]);
+        assert_eq!(rows_of(&index, "hello AND world"), vec![1]);
     }
 
     #[test]
@@ -22047,12 +20011,7 @@ mod tests {
         index.add_document(2, 0, &tok.tokenize("rust lang"));
         index.add_document(3, 0, &tok.tokenize("goodbye world"));
 
-        let expr = Fts5Expr::Or(
-            Box::new(Fts5Expr::Term("hello".to_owned())),
-            Box::new(Fts5Expr::Term("rust".to_owned())),
-        );
-        let docs = evaluate_expr(&index, &expr);
-        assert_eq!(docs, vec![1, 2]);
+        assert_eq!(rows_of(&index, "hello OR rust"), vec![1, 2]);
     }
 
     #[test]
@@ -22064,12 +20023,7 @@ mod tests {
         index.add_document(2, 0, &tok.tokenize("hello rust"));
         index.add_document(3, 0, &tok.tokenize("goodbye world"));
 
-        let expr = Fts5Expr::Not(
-            Box::new(Fts5Expr::Term("hello".to_owned())),
-            Box::new(Fts5Expr::Term("world".to_owned())),
-        );
-        let docs = evaluate_expr(&index, &expr);
-        assert_eq!(docs, vec![2]);
+        assert_eq!(rows_of(&index, "hello NOT world"), vec![2]);
     }
 
     #[test]
@@ -22080,9 +20034,10 @@ mod tests {
         index.add_document(1, 0, &tok.tokenize("the quick brown fox"));
         index.add_document(2, 0, &tok.tokenize("brown the quick fox"));
 
-        let expr = Fts5Expr::Phrase(vec!["quick".to_owned(), "brown".to_owned()]);
-        let docs = evaluate_expr(&index, &expr);
-        assert_eq!(docs, vec![1]);
+        assert_eq!(rows_of(&index, r#""quick brown""#), vec![1]);
+        // A prefix may stand anywhere in a phrase.
+        assert_eq!(rows_of(&index, "qui* + brown"), vec![1]);
+        assert_eq!(rows_of(&index, "bro* + the + qui*"), vec![2]);
     }
 
     #[test]
@@ -22093,9 +20048,7 @@ mod tests {
         index.add_document(1, 0, &tok.tokenize("hello help heap"));
         index.add_document(2, 0, &tok.tokenize("world wide web"));
 
-        let expr = Fts5Expr::Prefix("hel".to_owned());
-        let docs = evaluate_expr(&index, &expr);
-        assert_eq!(docs, vec![1]);
+        assert_eq!(rows_of(&index, "hel*"), vec![1]);
     }
 
     #[test]
@@ -22106,9 +20059,7 @@ mod tests {
         index.add_document(1, 0, &tok.tokenize("hello world"));
         index.add_document(2, 0, &tok.tokenize("world hello"));
 
-        let expr = Fts5Expr::InitialToken(Box::new(Fts5Expr::Term("hello".to_owned())));
-        let docs = evaluate_expr(&index, &expr);
-        assert_eq!(docs, vec![1]);
+        assert_eq!(rows_of(&index, "^hello"), vec![1]);
     }
 
     // -- FTS5 Table integration tests --
@@ -22216,10 +20167,7 @@ mod tests {
         let error = table
             .search("summary:rust")
             .expect_err("unknown column filters should fail");
-        assert_eq!(
-            error,
-            Fts5QueryError::InvalidColumnFilter("summary".to_owned())
-        );
+        assert_eq!(error, Fts5QueryError::NoSuchColumn("summary".to_owned()));
     }
 
     #[test]
@@ -22291,10 +20239,7 @@ mod tests {
         let Err(error) = table.search("{title summary}:rust") else {
             return Err("unknown column inside a set should fail".to_owned());
         };
-        assert_eq!(
-            error,
-            Fts5QueryError::InvalidColumnFilter("summary".to_owned())
-        );
+        assert_eq!(error, Fts5QueryError::NoSuchColumn("summary".to_owned()));
         Ok(())
     }
 
@@ -22338,20 +20283,6 @@ mod tests {
 
     #[test]
     fn test_fts5_query_tight_phrase_concatenation() -> std::result::Result<(), String> {
-        let tokens = parse_fts5_query("one+two").map_err(|err| err.to_string())?;
-        assert_eq!(
-            tokens.iter().map(|token| token.kind).collect::<Vec<_>>(),
-            vec![
-                Fts5QueryTokenKind::Term,
-                Fts5QueryTokenKind::Plus,
-                Fts5QueryTokenKind::Term,
-            ]
-        );
-        assert!(matches!(
-            build_expr(&tokens).map_err(|err| err.to_string())?,
-            Fts5Expr::Phrase(_)
-        ));
-
         let mut table = Fts5Table::with_columns(vec!["body".to_owned()]);
         table.insert_document(1, &["one two".to_owned()]);
         table.insert_document(2, &["one gap two".to_owned()]);
@@ -22368,66 +20299,15 @@ mod tests {
         table.insert_document(2, &["one gap two".to_owned(), "one two".to_owned()]);
         table.insert_document(3, &["plain title".to_owned(), "one gap two".to_owned()]);
 
-        let query = "one+two";
-        let tokens = parse_fts5_query(query)
-            .map_err(|err| err.to_string())?
-            .into_iter()
-            .map(|token| (token.kind, token.lexeme))
-            .collect::<Vec<_>>();
-        let expr = build_expr(&parse_fts5_query(query).map_err(|err| err.to_string())?)
-            .map_err(|err| err.to_string())?;
-        let mut adjacent_matches = search_rowids(&table, query)?;
-        adjacent_matches.sort_unstable();
-        let mut separated_matches = search_rowids(&table, r#""one gap two""#)?;
-        separated_matches.sort_unstable();
-        let mut column_filtered_matches = search_rowids(&table, "title:one+two")?;
-        column_filtered_matches.sort_unstable();
-
-        assert_eq!(
-            format!(
-                "{:#?}",
-                Fts5TightPhraseConcatStructure {
-                    tokens,
-                    expr,
-                    adjacent_matches,
-                    separated_matches,
-                    column_filtered_matches,
-                }
-            ),
-            r#"Fts5TightPhraseConcatStructure {
-    tokens: [
-        (
-            Term,
-            "one",
-        ),
-        (
-            Plus,
-            "+",
-        ),
-        (
-            Term,
-            "two",
-        ),
-    ],
-    expr: Phrase(
-        [
-            "one",
-            "two",
-        ],
-    ),
-    adjacent_matches: [
-        1,
-        2,
-    ],
-    separated_matches: [
-        2,
-        3,
-    ],
-    column_filtered_matches: [
-        1,
-    ],
-}"#
-        );
+        for (query, expected) in [
+            ("one+two", &[1, 2][..]),
+            (r#""one gap two""#, &[2, 3]),
+            ("title:one+two", &[1]),
+        ] {
+            let mut matches = search_rowids(&table, query)?;
+            matches.sort_unstable();
+            assert_eq!(matches, expected, "{query}");
+        }
         Ok(())
     }
 
@@ -22440,16 +20320,6 @@ mod tests {
 
         let exact_query = r#""one two" + three"#;
         let prefix_query = "one + two + thr*";
-        let tokens = parse_fts5_query(exact_query)
-            .map_err(|err| err.to_string())?
-            .into_iter()
-            .map(|token| (token.kind, token.lexeme))
-            .collect();
-        let exact_expr = build_expr(&parse_fts5_query(exact_query).map_err(|err| err.to_string())?)
-            .map_err(|err| err.to_string())?;
-        let prefix_expr =
-            build_expr(&parse_fts5_query(prefix_query).map_err(|err| err.to_string())?)
-                .map_err(|err| err.to_string())?;
         let exact_matches = table
             .search(exact_query)
             .map_err(|err| err.to_string())?
@@ -22463,9 +20333,7 @@ mod tests {
             .map(|(rowid, _score)| rowid)
             .collect::<Vec<_>>();
         prefix_matches.sort_unstable();
-        let Err(malformed_error) =
-            build_expr(&parse_fts5_query("one +").map_err(|err| err.to_string())?)
-        else {
+        let Err(malformed_error) = table.search("one +") else {
             return Err("dangling phrase concatenation should fail".to_owned());
         };
         let malformed_error = malformed_error.to_string();
@@ -22474,43 +20342,12 @@ mod tests {
             format!(
                 "{:#?}",
                 Fts5PhraseConcatStructure {
-                    tokens,
-                    exact_expr,
-                    prefix_expr,
                     exact_matches,
                     prefix_matches,
                     malformed_error,
                 }
             ),
             r#"Fts5PhraseConcatStructure {
-    tokens: [
-        (
-            Phrase,
-            "one two",
-        ),
-        (
-            Plus,
-            "+",
-        ),
-        (
-            Term,
-            "three",
-        ),
-    ],
-    exact_expr: Phrase(
-        [
-            "one",
-            "two",
-            "three",
-        ],
-    ),
-    prefix_expr: PhrasePrefix(
-        [
-            "one",
-            "two",
-        ],
-        "thr",
-    ),
     exact_matches: [
         1,
     ],
@@ -22518,7 +20355,7 @@ mod tests {
         1,
         3,
     ],
-    malformed_error: "invalid phrase syntax",
+    malformed_error: "fts5: syntax error near \"\"",
 }"#
         );
         Ok(())
@@ -22556,11 +20393,6 @@ mod tests {
             ],
         );
 
-        let tokens = parse_fts5_query("- {title body}: rust")
-            .map_err(|err| err.to_string())?
-            .into_iter()
-            .map(|token| (token.kind, token.lexeme))
-            .collect();
         let mut braced_matches: Vec<i64> = table
             .search("{title body}:rust")
             .map_err(|err| err.to_string())?
@@ -22591,7 +20423,6 @@ mod tests {
             format!(
                 "{:#?}",
                 Fts5ColumnFilterSetStructure {
-                    tokens,
                     braced_matches,
                     negative_matches,
                     complement_matches,
@@ -22599,16 +20430,6 @@ mod tests {
                 }
             ),
             r#"Fts5ColumnFilterSetStructure {
-    tokens: [
-        (
-            ColumnFilter,
-            "-{title,body}",
-        ),
-        (
-            Term,
-            "rust",
-        ),
-    ],
     braced_matches: [
         1,
         2,
@@ -22620,7 +20441,7 @@ mod tests {
     complement_matches: [
         3,
     ],
-    invalid_error: "invalid column filter: missing",
+    invalid_error: "no such column: missing",
 }"#
         );
         Ok(())
@@ -22640,27 +20461,22 @@ mod tests {
         assert_eq!(term_results.len(), 1);
         assert_eq!(term_results[0].0, 1);
 
-        assert_eq!(
-            table.search(r#""rust title""#).unwrap_err(),
-            Fts5QueryError::UnsupportedByDetailMode {
-                detail: DetailMode::Column,
-                feature: "phrase queries",
-            }
-        );
-        assert_eq!(
-            table.search("NEAR(rust title, 5)").unwrap_err(),
-            Fts5QueryError::UnsupportedByDetailMode {
-                detail: DetailMode::Column,
-                feature: "NEAR queries",
-            }
-        );
-        assert_eq!(
-            table.search("^rust").unwrap_err(),
-            Fts5QueryError::UnsupportedByDetailMode {
-                detail: DetailMode::Column,
-                feature: "initial-token queries",
-            }
-        );
+        for (query, message) in [
+            (
+                r#""rust title""#,
+                "fts5: phrase queries are not supported (detail!=full)",
+            ),
+            (
+                "NEAR(rust title, 5)",
+                "fts5: NEAR queries are not supported (detail!=full)",
+            ),
+            (
+                "^rust",
+                "fts5: phrase queries are not supported (detail!=full)",
+            ),
+        ] {
+            assert_eq!(table.search(query).unwrap_err().to_string(), message);
+        }
     }
 
     #[test]
@@ -22677,11 +20493,8 @@ mod tests {
         let results = table.search("rust").unwrap();
         assert_eq!(results.len(), 2);
         assert_eq!(
-            table.search("title:rust").unwrap_err(),
-            Fts5QueryError::UnsupportedByDetailMode {
-                detail: DetailMode::None,
-                feature: "column filters",
-            }
+            table.search("title:rust").unwrap_err().to_string(),
+            "fts5: column queries are not supported (detail=none)"
         );
     }
 
@@ -23012,21 +20825,44 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(vtab.prefix_lengths, vec![2, 3, 4]);
+        // The file numbers its prefix indexes in the order of the options, so
+        // neither sorting nor dropping repeated lengths leaves it readable.
+        assert_eq!(vtab.prefix_lengths, vec![3, 2, 4, 3]);
         assert!(vtab.index().tracks_prefix_length(2));
         assert!(vtab.index().tracks_prefix_length(3));
         assert!(vtab.index().tracks_prefix_length(4));
     }
 
     #[test]
-    fn test_fts5_vtab_connect_rejects_invalid_prefix_option() {
+    fn test_fts5_vtab_connect_reads_prefix_options_like_stock() {
         let cx = Cx::new();
-        let err = Fts5Table::connect(&cx, &["fts5", "main", "docs", "title", "prefix='2 0'"])
-            .expect_err("invalid prefix should fail");
-        assert!(
-            err.to_string()
-                .contains("prefix must be a whitespace separated list of positive integers")
-        );
+        let lengths = |option: &str| {
+            Fts5Table::connect(&cx, &["fts5", "main", "docs", "title", option])
+                .map(|table| table.prefix_lengths)
+                .map_err(|error| error.to_string())
+        };
+        for (option, expected) in [
+            ("prefix='2,3'", vec![2, 3]),
+            ("prefix=' 2 , 3 4,5 '", vec![2, 3, 4, 5]),
+            ("prefix='999'", vec![999]),
+            ("prefix=2", vec![2]),
+            ("prefix=''", vec![]),
+        ] {
+            assert_eq!(lengths(option), Ok(expected), "{option}");
+        }
+        let too_many = format!("prefix='{}'", "1 ".repeat(32));
+        for (option, expected) in [
+            ("prefix='2 0'", "prefix length out of range (max 999)"),
+            ("prefix='1000'", "prefix length out of range (max 999)"),
+            ("prefix='2,'", "malformed prefix=... directive"),
+            ("prefix='2,,3'", "malformed prefix=... directive"),
+            ("prefix=',2'", "malformed prefix=... directive"),
+            ("prefix='-2'", "malformed prefix=... directive"),
+            ("prefix='two'", "malformed prefix=... directive"),
+            (too_many.as_str(), "too many prefix indexes (max 31)"),
+        ] {
+            assert_eq!(lengths(option), Err(expected.to_owned()), "{option}");
+        }
     }
 
     #[test]
@@ -24477,59 +22313,24 @@ mod tests {
 
     #[test]
     fn test_fts5_structural_snapshot_highlight_prefix_terms() {
-        assert_eq!(
-            format!(
-                "{:#?}",
-                Fts5HighlightPrefixStructure {
-                    parsed_terms: highlight_terms_from_query_text("one + two + thr*"),
-                    prefix_highlight: highlight_with_terms(
-                        "pre prefix prevent post",
-                        &highlight_terms_from_query_text("pre*"),
-                        "<b>",
-                        "</b>",
-                    ),
-                    phrase_prefix_snippet: snippet_with_terms(
-                        "alpha one two threefold omega",
-                        &highlight_terms_from_query_text("one + two + thr*"),
-                        "[",
-                        "]",
-                        "...",
-                        4,
-                    ),
-                    fallback_prefix_highlight: highlight_with_terms(
-                        "prelude prefix other",
-                        &highlight_terms_from_query_text("(pre*"),
-                        "<i>",
-                        "</i>",
-                    ),
-                    exact_highlight: highlight(
-                        "prefix prevent pre",
-                        &["pre".to_owned()],
-                        "<b>",
-                        "</b>",
-                    ),
-                }
+        for (text, query, expected) in [
+            (
+                "pre prefix prevent post",
+                "pre*",
+                "<b>pre</b> <b>prefix</b> <b>prevent</b> post",
             ),
-            r#"Fts5HighlightPrefixStructure {
-    parsed_terms: [
-        Fts5HighlightTerm {
-            term: "one",
-            prefix: false,
-        },
-        Fts5HighlightTerm {
-            term: "two",
-            prefix: false,
-        },
-        Fts5HighlightTerm {
-            term: "thr",
-            prefix: true,
-        },
-    ],
-    prefix_highlight: "<b>pre</b> <b>prefix</b> <b>prevent</b> post",
-    phrase_prefix_snippet: "alpha [one] [two] [threefold]...",
-    fallback_prefix_highlight: "<i>prelude</i> <i>prefix</i> other",
-    exact_highlight: "prefix prevent <b>pre</b>",
-}"#
+            (
+                "prelude prefix other",
+                "(pre*",
+                "<b>prelude</b> <b>prefix</b> other",
+            ),
+        ] {
+            let highlighted = highlight_phrases(text, &phrases_of_query_text(query), "<b>", "</b>");
+            assert_eq!(highlighted, expected);
+        }
+        assert_eq!(
+            highlight("prefix prevent pre", &["pre".to_owned()], "<b>", "</b>"),
+            "prefix prevent <b>pre</b>"
         );
     }
 
@@ -24539,63 +22340,44 @@ mod tests {
             format!(
                 "{:#?}",
                 Fts5PhraseSpanStructure {
-                    phrase_patterns: highlight_patterns_from_query_text(r#""alpha beta" OR gam*"#),
-                    rendered_phrase: highlight_with_patterns(
+                    rendered_phrase: highlight_phrases(
                         "alpha beta gamma",
-                        &highlight_patterns_from_query_text(r#""alpha beta""#),
+                        &phrases_of_query_text(r#""alpha beta""#),
                         "<b>",
                         "</b>",
                     ),
-                    rendered_prefix_snippet: snippet_with_patterns(
+                    rendered_prefix_snippet: snippet_of_phrases(
                         "alpha one two threefold omega",
-                        &highlight_patterns_from_query_text("one + two + thr*"),
+                        &phrases_of_query_text("one + two + thr*"),
                         "[",
                         "]",
                         "...",
                         4,
                     ),
-                    negated_rhs_rendering: highlight_with_patterns(
+                    negated_rhs_rendering: highlight_phrases(
                         "alpha beta gamma",
-                        &highlight_patterns_from_query_text(r#""alpha beta" NOT gamma"#),
+                        &phrases_of_query_text(r#""alpha beta" NOT gamma"#),
                         "<b>",
                         "</b>",
                     ),
                 }
             ),
             r#"Fts5PhraseSpanStructure {
-    phrase_patterns: [
-        Fts5HighlightPattern {
-            parts: [
-                Fts5HighlightTerm {
-                    term: "alpha",
-                    prefix: false,
-                },
-                Fts5HighlightTerm {
-                    term: "beta",
-                    prefix: false,
-                },
-            ],
-        },
-        Fts5HighlightPattern {
-            parts: [
-                Fts5HighlightTerm {
-                    term: "gam",
-                    prefix: true,
-                },
-            ],
-        },
-    ],
     rendered_phrase: "<b>alpha beta</b> gamma",
     rendered_prefix_snippet: "alpha [one two threefold]...",
     negated_rhs_rendering: "<b>alpha beta</b> gamma",
 }"#
+        );
+        assert_eq!(
+            phrases_of_query_text(r#""alpha beta" OR gam*"#),
+            phrases(&["alpha beta", "gam*"])
         );
     }
 
     #[test]
     fn test_fts5_structural_snapshot_snippet_window_scoring() {
         let text = "alpha one gap gap two three omega";
-        let patterns = highlight_patterns_from_query_text("one OR two OR three");
+        let phrases = phrases_of_query_text("one OR two OR three");
         let tokenizer = Unicode61Tokenizer::new();
         let tokens = tokenizer.tokenize(text);
 
@@ -24603,11 +22385,11 @@ mod tests {
             format!(
                 "{:#?}",
                 Fts5SnippetWindowStructure {
-                    scored_window: select_snippet_window(&tokens, &patterns, 3),
-                    rendered_snippet: snippet_with_patterns(text, &patterns, "[", "]", "...", 3,),
+                    scored_window: select_snippet_window(&tokens, &phrases, 3),
+                    rendered_snippet: snippet_of_phrases(text, &phrases, "[", "]", "...", 3),
                     no_match_window: select_snippet_window(
                         &tokens,
-                        &highlight_patterns_from_query_text("absent"),
+                        &phrases_of_query_text("absent"),
                         3,
                     ),
                 }
@@ -25162,16 +22944,13 @@ mod tests {
     }
 
     #[test]
-    fn test_fts5_not_terms_are_not_auxiliary_match_terms() -> std::result::Result<(), String> {
-        let expr = build_expr(&parse_fts5_query("rust NOT web").map_err(|err| err.to_string())?)
-            .map_err(|err| err.to_string())?;
-
-        assert_eq!(extract_query_terms(&expr), vec!["rust"]);
-        assert_eq!(
-            extract_highlight_terms(&expr),
-            vec![Fts5HighlightTerm::exact("rust")]
-        );
-        Ok(())
+    fn test_fts5_not_terms_are_not_auxiliary_match_terms() {
+        let score_terms = score_terms_of(&[parse("rust NOT web").unwrap()]);
+        let scored: Vec<Fts5Phrase> = score_terms.into_iter().map(|term| term.phrase).collect();
+        assert_eq!(scored, phrases(&["rust"]));
+        assert_eq!(phrases_of_query_text("rust NOT web"), phrases(&["rust"]));
+        // Not a valid query, so its words are taken as they stand.
+        assert_eq!(phrases_of_query_text("(rust NOT web"), phrases(&["rust"]));
     }
 
     #[test]
@@ -25202,40 +22981,20 @@ mod tests {
             format!(
                 "{:#?}",
                 Fts5NotTermStructure {
-                    query_terms: table
-                        .query_terms_for_queries(&["rust NOT web"])
-                        .map_err(|err| err.to_string())?,
-                    highlight_terms: highlight_terms_from_query_text("rust NOT web"),
                     search_matches: search_rowids(&table, "rust NOT web")?,
-                    positive_highlight: highlight_with_terms(
+                    positive_highlight: highlight_phrases(
                         "rust web sqlite",
-                        &highlight_terms_from_query_text("rust NOT web"),
+                        &phrases_of_query_text("rust NOT web"),
                         "<b>",
                         "</b>",
                     ),
-                    fallback_highlight_terms: highlight_terms_from_query_text("(rust NOT web"),
                 }
             ),
             r#"Fts5NotTermStructure {
-    query_terms: [
-        "rust",
-    ],
-    highlight_terms: [
-        Fts5HighlightTerm {
-            term: "rust",
-            prefix: false,
-        },
-    ],
     search_matches: [
         1,
     ],
     positive_highlight: "<b>rust</b> web sqlite",
-    fallback_highlight_terms: [
-        Fts5HighlightTerm {
-            term: "rust",
-            prefix: false,
-        },
-    ],
 }"#
         );
         Ok(())
@@ -25462,11 +23221,7 @@ mod tests {
         // "hello" at pos 0, "world" at pos 7 -> NOT within distance 5
         index.add_document(3, 0, &tok.tokenize("hello a b c d e f world"));
 
-        let expr = Fts5Expr::Near(vec![near_term("hello"), near_term("world")], 5);
-        let docs = evaluate_expr(&index, &expr);
-        assert!(docs.contains(&1));
-        assert!(docs.contains(&2));
-        assert!(!docs.contains(&3));
+        assert_eq!(rows_of(&index, "NEAR(hello world, 5)"), vec![1, 2]);
     }
 
     #[test]
@@ -25540,15 +23295,8 @@ mod tests {
         table.insert_document(2, &["hello world gap gap rust language".to_owned()]);
         table.insert_document(3, &["hello world near rustacean".to_owned()]);
 
-        let phrase_query = r#"NEAR("hello world" "rust language", 2)"#;
-        let expr = build_expr(&parse_fts5_query(phrase_query).map_err(|err| err.to_string())?)
-            .map_err(|err| err.to_string())?;
-        let (operands, distance) = match expr {
-            Fts5Expr::Near(operands, distance) => (operands, distance),
-            other => return Err(format!("expected NEAR expression, got {other:?}")),
-        };
         let phrase_matches = table
-            .search(phrase_query)
+            .search(r#"NEAR("hello world" "rust language", 2)"#)
             .map_err(|err| err.to_string())?
             .into_iter()
             .map(|(rowid, _score)| rowid)
@@ -25559,37 +23307,16 @@ mod tests {
             .into_iter()
             .map(|(rowid, _score)| rowid)
             .collect();
-        let query_terms = table
-            .query_terms_for_queries(&[phrase_query])
-            .map_err(|err| err.to_string())?;
 
         assert_eq!(
             format!(
                 "{:#?}",
                 Fts5NearPhraseStructure {
-                    operands,
-                    distance,
                     phrase_matches,
                     prefix_matches,
-                    query_terms,
                 }
             ),
-            r#"Fts5NearPhraseStructure {
-    operands: [
-        Phrase(
-            [
-                "hello",
-                "world",
-            ],
-        ),
-        Phrase(
-            [
-                "rust",
-                "language",
-            ],
-        ),
-    ],
-    distance: 2,
+            "Fts5NearPhraseStructure {
     phrase_matches: [
         1,
         2,
@@ -25597,13 +23324,7 @@ mod tests {
     prefix_matches: [
         3,
     ],
-    query_terms: [
-        "hello",
-        "world",
-        "rust",
-        "language",
-    ],
-}"#
+}"
         );
         Ok(())
     }
@@ -25673,18 +23394,6 @@ mod tests {
     // -- Edge case tests --
 
     #[test]
-    fn test_empty_query_error() {
-        let err = parse_fts5_query("").unwrap_err();
-        assert_eq!(err, Fts5QueryError::EmptyQuery);
-    }
-
-    #[test]
-    fn test_whitespace_only_query_error() {
-        let err = parse_fts5_query("   ").unwrap_err();
-        assert_eq!(err, Fts5QueryError::EmptyQuery);
-    }
-
-    #[test]
     fn test_doc_length_tracking() {
         let mut index = InvertedIndex::new();
         let tok = Unicode61Tokenizer::new();
@@ -25731,53 +23440,7 @@ mod tests {
         assert!(!config.tokendata_enabled());
     }
 
-    #[test]
-    fn test_query_error_display() {
-        assert_eq!(
-            format!("{}", Fts5QueryError::EmptyQuery),
-            "empty FTS5 query"
-        );
-        assert_eq!(
-            format!("{}", Fts5QueryError::UnaryNotForbidden),
-            "FTS5 NOT is binary-only; unary NOT is not allowed"
-        );
-    }
-
     // -- Additional edge case tests --
-
-    #[test]
-    fn test_query_error_display_all_variants() {
-        assert_eq!(
-            format!("{}", Fts5QueryError::UnclosedPhrase),
-            "unclosed phrase literal"
-        );
-        assert_eq!(
-            format!("{}", Fts5QueryError::UnbalancedParentheses),
-            "unbalanced parentheses"
-        );
-        assert_eq!(
-            format!("{}", Fts5QueryError::InvalidColumnFilter("foo".to_owned())),
-            "invalid column filter: foo"
-        );
-        assert_eq!(
-            format!("{}", Fts5QueryError::InvalidNearSyntax),
-            "invalid NEAR syntax"
-        );
-        assert_eq!(
-            format!("{}", Fts5QueryError::InvalidPhraseSyntax),
-            "invalid phrase syntax"
-        );
-        assert_eq!(
-            format!(
-                "{}",
-                Fts5QueryError::UnsupportedByDetailMode {
-                    detail: DetailMode::Column,
-                    feature: "phrase queries",
-                }
-            ),
-            "detail=column does not support phrase queries"
-        );
-    }
 
     #[test]
     fn test_parse_bool_like_all_values() {
@@ -26359,157 +24022,41 @@ mod tests {
     }
 
     #[test]
-    fn test_query_caret_token() {
-        let tokens = parse_fts5_query("^hello").unwrap();
-        assert_eq!(tokens[0].kind, Fts5QueryTokenKind::Caret);
-        assert_eq!(tokens[1].kind, Fts5QueryTokenKind::Term);
-    }
-
-    #[test]
-    fn test_query_nested_parens() {
-        let tokens = parse_fts5_query("((hello))").unwrap();
-        let kinds: Vec<Fts5QueryTokenKind> = tokens.iter().map(|t| t.kind).collect();
-        assert_eq!(kinds[0], Fts5QueryTokenKind::LParen);
-        assert_eq!(kinds[1], Fts5QueryTokenKind::LParen);
-    }
-
-    #[test]
-    fn test_query_extra_close_paren() {
-        let err = parse_fts5_query(")hello").unwrap_err();
-        assert_eq!(err, Fts5QueryError::UnbalancedParentheses);
-    }
-
-    #[test]
     fn test_query_empty_phrase_matches_no_documents() {
-        let tokens = parse_fts5_query(r#""""#).unwrap();
-        let expr = build_expr(&tokens).unwrap();
-        assert!(matches!(&expr, Fts5Expr::Phrase(words) if words.is_empty()));
         let mut table = Fts5Table::with_columns(vec!["body".to_owned()]);
         table.insert_document(1, &["hello world".to_owned()]);
-        assert!(table.search(r#""""#).unwrap().is_empty());
-    }
-
-    #[test]
-    fn test_query_not_after_or_is_unary() {
-        let err = parse_fts5_query("hello OR NOT world").unwrap_err();
-        assert_eq!(err, Fts5QueryError::UnaryNotForbidden);
-    }
-
-    #[test]
-    fn test_build_expr_term() {
-        let tokens = parse_fts5_query("hello").unwrap();
-        let expr = build_expr(&tokens).unwrap();
-        assert!(matches!(expr, Fts5Expr::Term(_)));
-    }
-
-    #[test]
-    fn test_build_expr_and_or_precedence() {
-        // "a OR b c" should parse as "a OR (b AND c)" due to AND having higher precedence.
-        let tokens = parse_fts5_query("a OR b c").unwrap();
-        let expr = build_expr(&tokens).unwrap();
-        assert!(matches!(expr, Fts5Expr::Or(_, _)));
-    }
-
-    #[test]
-    fn test_build_expr_phrase_concatenation() -> std::result::Result<(), String> {
-        let tokens = parse_fts5_query(r#""one two" + three"#).map_err(|err| err.to_string())?;
-        let expr = build_expr(&tokens).map_err(|err| err.to_string())?;
-        match expr {
-            Fts5Expr::Phrase(words) => {
-                assert_eq!(
-                    words,
-                    vec!["one".to_owned(), "two".to_owned(), "three".to_owned()]
-                );
-            }
-            other => return Err(format!("expected phrase expression, got {other:?}")),
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_build_expr_phrase_concatenation_final_prefix() -> std::result::Result<(), String> {
-        let tokens = parse_fts5_query("one + two + thr*").map_err(|err| err.to_string())?;
-        let expr = build_expr(&tokens).map_err(|err| err.to_string())?;
-        match expr {
-            Fts5Expr::PhrasePrefix(words, prefix) => {
-                assert_eq!(words, vec!["one".to_owned(), "two".to_owned()]);
-                assert_eq!(prefix, "thr");
-            }
-            other => return Err(format!("expected phrase-prefix expression, got {other:?}")),
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_build_expr_near_default_distance() {
-        let tokens = parse_fts5_query("NEAR(hello world)").unwrap();
-        let expr = build_expr(&tokens).unwrap();
-        match expr {
-            Fts5Expr::Near(operands, distance) => {
-                assert_eq!(operands, vec![near_term("hello"), near_term("world")]);
-                assert_eq!(distance, 10);
-            }
-            other => panic!("expected NEAR expression, got {other:?}"),
+        for (query, rows) in [
+            (r#""""#, vec![]),
+            (r#"hello AND """#, vec![]),
+            (r#"hello "" world"#, vec![1]),
+            (r#"hello OR """#, vec![1]),
+            (r#"hello NOT """#, vec![1]),
+        ] {
+            assert_eq!(search_rowids(&table, query), Ok(rows), "{query}");
         }
     }
 
     #[test]
-    fn test_build_expr_near_explicit_distance() {
-        let tokens = parse_fts5_query("NEAR(hello world, 5)").unwrap();
-        let expr = build_expr(&tokens).unwrap();
-        match expr {
-            Fts5Expr::Near(operands, distance) => {
-                assert_eq!(operands, vec![near_term("hello"), near_term("world")]);
-                assert_eq!(distance, 5);
-            }
-            other => panic!("expected NEAR expression, got {other:?}"),
+    fn test_fts5_query_near_groups() {
+        for (query, expected) in [
+            ("NEAR(hello world)", near(&["hello", "world"], 10)),
+            ("NEAR(hello world, 5)", near(&["hello", "world"], 5)),
+            ("NEAR(hello world,5)", near(&["hello", "world"], 5)),
+            (
+                r#"NEAR("hello world" rust* one + two)"#,
+                near(&["hello world", "rust*", "one two"], 10),
+            ),
+            ("NEAR(only, 5)", near(&["only"], 5)),
+            // Strings without tokens take no part.
+            (r#"NEAR("" hello "" world)"#, near(&["hello", "world"], 10)),
+            // Without a parenthesis NEAR is a word like any other.
+            (
+                "NEAR hello",
+                Fts5Expr::And(vec![string("near"), string("hello")]),
+            ),
+        ] {
+            assert_eq!(parse(query), Ok(expected), "{query}");
         }
-    }
-
-    #[test]
-    fn test_build_expr_near_inline_distance_token() {
-        let tokens = parse_fts5_query("NEAR(hello world,5)").unwrap();
-        let expr = build_expr(&tokens).unwrap();
-        match expr {
-            Fts5Expr::Near(operands, distance) => {
-                assert_eq!(operands, vec![near_term("hello"), near_term("world")]);
-                assert_eq!(distance, 5);
-            }
-            other => panic!("expected NEAR expression, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn test_build_expr_near_phrase_and_prefix_operands() -> std::result::Result<(), String> {
-        let tokens =
-            parse_fts5_query(r#"NEAR("hello world" rust*)"#).map_err(|err| err.to_string())?;
-        let expr = build_expr(&tokens).map_err(|err| err.to_string())?;
-        match expr {
-            Fts5Expr::Near(operands, distance) => {
-                assert_eq!(
-                    operands,
-                    vec![near_phrase(&["hello", "world"]), near_prefix("rust")]
-                );
-                assert_eq!(distance, 10);
-            }
-            other => return Err(format!("expected NEAR expression, got {other:?}")),
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_build_expr_near_rejects_boolean_operator() {
-        let tokens = parse_fts5_query("NEAR(hello OR world)").unwrap();
-        let err = build_expr(&tokens).unwrap_err();
-        assert_eq!(err, Fts5QueryError::InvalidNearSyntax);
-    }
-
-    #[test]
-    fn test_build_expr_near_invalid() {
-        // NEAR without parens is invalid.
-        let tokens = parse_fts5_query("NEAR hello").unwrap();
-        let err = build_expr(&tokens);
-        assert!(err.is_err());
     }
 
     #[test]
@@ -26545,14 +24092,6 @@ mod tests {
     }
 
     #[test]
-    fn test_evaluate_phrase_empty() {
-        let index = InvertedIndex::new();
-        let expr = Fts5Expr::Phrase(vec![]);
-        let docs = evaluate_expr(&index, &expr);
-        assert!(docs.is_empty());
-    }
-
-    #[test]
     fn test_initial_token_prefix() {
         let mut index = InvertedIndex::new();
         let tok = Unicode61Tokenizer::new();
@@ -26562,9 +24101,7 @@ mod tests {
         // Doc 2: "world hello" (contains 'hel' but not at start)
         index.add_document(2, 0, &tok.tokenize("world hello"));
 
-        let expr = build_expr(&parse_fts5_query("^ hel*").unwrap()).unwrap();
-        let docs = evaluate_expr(&index, &expr);
-        assert_eq!(docs, vec![1]);
+        assert_eq!(rows_of(&index, "^ hel*"), vec![1]);
     }
 
     #[test]
@@ -26577,35 +24114,30 @@ mod tests {
         // Doc 2: "say hello world" (contains phrase but not at start)
         index.add_document(2, 0, &tok.tokenize("say hello world"));
 
-        let expr = build_expr(&parse_fts5_query("^ \"hello world\"").unwrap()).unwrap();
-        let docs = evaluate_expr(&index, &expr);
-        assert_eq!(docs, vec![1]);
+        assert_eq!(rows_of(&index, r#"^ "hello world""#), vec![1]);
     }
 
     #[test]
     fn test_evaluate_near_single_term() {
-        let index = InvertedIndex::new();
-        let expr = Fts5Expr::Near(vec![near_term("only")], 5);
-        let docs = evaluate_expr(&index, &expr);
-        assert!(docs.is_empty());
+        let mut index = InvertedIndex::new();
+        assert_eq!(rows_of(&index, "NEAR(only, 5)"), Vec::<i64>::new());
+        index.add_document(1, 0, &Unicode61Tokenizer::new().tokenize("the only one"));
+        assert_eq!(rows_of(&index, "NEAR(only, 5)"), vec![1]);
     }
 
     #[test]
     fn test_evaluate_column_filter() {
         let mut index = InvertedIndex::new();
         let tok = Unicode61Tokenizer::new();
-        let columns = vec!["title".to_owned(), "body".to_owned()];
         index.add_document(1, 0, &tok.tokenize("hello title"));
         index.add_document(1, 1, &tok.tokenize("plain body"));
         index.add_document(2, 0, &tok.tokenize("plain title"));
         index.add_document(2, 1, &tok.tokenize("hello body"));
 
-        let expr = Fts5Expr::ColumnFilter(
-            "title".to_owned(),
-            Box::new(Fts5Expr::Term("hello".to_owned())),
-        );
-        let docs = evaluate_expr_for_columns(&index, &expr, &columns);
-        assert_eq!(docs, vec![1]);
+        assert_eq!(rows_of(&index, "title : hello"), vec![1]);
+        assert_eq!(rows_of(&index, "{title body} : hello"), vec![1, 2]);
+        let disjoint = "{title body} : (tag : hello)";
+        assert_eq!(rows_of(&index, disjoint), Vec::<i64>::new());
     }
 
     #[test]
@@ -26618,18 +24150,6 @@ mod tests {
     fn test_intersect_sorted_empty() {
         assert!(intersect_sorted(&[], &[1, 2, 3]).is_empty());
         assert!(intersect_sorted(&[1, 2, 3], &[]).is_empty());
-    }
-
-    #[test]
-    fn test_union_sorted_no_overlap() {
-        let result = union_sorted(&[1, 3], &[2, 4]);
-        assert_eq!(result, vec![1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn test_union_sorted_empty() {
-        assert_eq!(union_sorted(&[], &[1, 2]), vec![1, 2]);
-        assert_eq!(union_sorted(&[1, 2], &[]), vec![1, 2]);
     }
 
     #[test]
@@ -26650,7 +24170,7 @@ mod tests {
         let tok = Unicode61Tokenizer::new();
         index.add_document(1, 0, &tok.tokenize("hello world"));
 
-        let score = bm25_score(&index, 1, &["nonexistent".to_owned()], &[1.0]);
+        let score = bm25_of(&index, 1, "nonexistent", &[1.0]);
         assert!(score.abs() < f64::EPSILON);
     }
 
@@ -26661,8 +24181,8 @@ mod tests {
         index.add_document(1, 0, &tok.tokenize("rust"));
         index.add_document(1, 1, &tok.tokenize("other stuff"));
 
-        let low_weight = bm25_score(&index, 1, &["rust".to_owned()], &[0.1, 1.0]);
-        let high_weight = bm25_score(&index, 1, &["rust".to_owned()], &[10.0, 1.0]);
+        let low_weight = bm25_of(&index, 1, "rust", &[0.1, 1.0]);
+        let high_weight = bm25_of(&index, 1, "rust", &[10.0, 1.0]);
 
         // Higher column weight should produce a more negative (better) score.
         assert!(high_weight < low_weight);
@@ -27088,19 +24608,17 @@ mod tests {
     }
 
     #[test]
-    fn test_extract_query_terms() {
-        let expr = Fts5Expr::And(
-            Box::new(Fts5Expr::Term("Hello".to_owned())),
-            Box::new(Fts5Expr::Or(
-                Box::new(Fts5Expr::Prefix("Wor".to_owned())),
-                Box::new(Fts5Expr::Phrase(vec![
-                    "exact".to_owned(),
-                    "match".to_owned(),
-                ])),
-            )),
-        );
-        let terms = extract_query_terms(&expr);
-        assert_eq!(terms, vec!["Hello", "Wor", "exact", "match"]);
+    fn test_fts5_score_terms_and_index_terms() {
+        let expr = parse(r#"hello AND (wor* OR title : "exact match") NOT gone"#).unwrap();
+        let score_terms = score_terms_of(std::slice::from_ref(&expr));
+        let scored: Vec<Fts5Phrase> = score_terms.iter().map(|term| term.phrase.clone()).collect();
+        assert_eq!(scored, phrases(&["hello", "wor*", "exact match"]));
+        assert_eq!(score_terms[2].columns, Some(vec![0]));
+
+        // The index is asked for the tokens after NOT as well.
+        let mut terms = Vec::new();
+        expr.collect_terms(&mut terms);
+        assert_eq!(terms, phrases(&["hello wor* exact match gone"])[0].terms);
     }
 
     #[test]

@@ -89,6 +89,9 @@ const STATEMENTS: &[&str] = &[
     "SELECT d.id, highlight(@T@, 0, '[', ']') FROM docs d JOIN @T@ ON @T@.rowid = d.id WHERE @T@ MATCH '\"hello world\"' ORDER BY 1",
     "SELECT d.id, rank < 0, bm25(@T@) < 0 FROM docs d JOIN @T@ ON @T@.rowid = d.id WHERE @T@ MATCH 'hello' ORDER BY 1",
     "SELECT d.id FROM docs d JOIN @T@ ON @T@.rowid = d.id WHERE @T@ MATCH 'title:hello OR body:hello' ORDER BY rank, 1",
+    // There is no rank in a row that the outer join filled up.
+    "SELECT d.id, @T@.rowid, @T@.rank < 0 FROM docs d LEFT JOIN @T@ ON @T@.rowid = d.id AND @T@ MATCH 'running' ORDER BY 1",
+    "SELECT d.id, typeof(rank) FROM docs d LEFT JOIN @T@ ON @T@.rowid = d.id AND @T@ MATCH 'hello' ORDER BY rank IS NULL, 1",
     // The MATCH is in ON.
     "SELECT d.id FROM docs d JOIN @T@ ON @T@.rowid = d.id AND @T@ MATCH 'running' ORDER BY 1",
     "SELECT d.id FROM @T@ JOIN docs d ON @T@.rowid = d.id AND @T@ MATCH 'running' ORDER BY 1",
@@ -117,38 +120,32 @@ const STATEMENTS: &[&str] = &[
     "SELECT q.id, @T@.rowid FROM q JOIN none ON none.id = q.id LEFT JOIN @T@ ON @T@ MATCH '('",
 ];
 
-/// Both engines must refuse these; the text is compared where it is not the
-/// FTS5 query parser's (bd-f5qgr).
-const REFUSED: &[(&str, Option<&str>)] = &[
+const NO_MATCH: &str = "unable to use function MATCH in the requested context";
+const UNFINISHED: &str = "fts5: syntax error near \"\"";
+
+/// Both engines must refuse these, with this text.
+const REFUSED: &[(&str, &str)] = &[
     (
         "SELECT a.rowid FROM @T@ a JOIN @T@ b ON a.rowid = b.rowid WHERE @T@ MATCH 'hello'",
-        Some("ambiguous column name: @T@"),
+        "ambiguous column name: @T@",
     ),
+    ("SELECT rowid FROM @T@ WHERE @T@ MATCH title", NO_MATCH),
+    ("SELECT * FROM docs a, docs b WHERE a.title MATCH b.title", NO_MATCH),
+    ("SELECT id FROM docs WHERE title MATCH 'hello'", NO_MATCH),
+    ("SELECT match('a', 'b')", NO_MATCH),
+    ("SELECT match('a')", "wrong number of arguments to function match()"),
+    ("SELECT d.id FROM docs d JOIN @T@ a ON a.rowid = d.id WHERE a MATCH 'hello'", "no such column: a"),
+    ("SELECT bad.id, @T@.rowid FROM bad JOIN @T@ ON @T@ MATCH bad.term ORDER BY 1", UNFINISHED),
+    ("SELECT bad.id, a.rowid FROM bad LEFT JOIN @T@ a ON @T@ MATCH bad.term WHERE bad.id = 4", UNFINISHED),
+    ("SELECT d.id FROM docs d JOIN @T@ ON @T@.rowid = d.id WHERE @T@ MATCH 'hello AND'", UNFINISHED),
+    ("SELECT q.id, a.rowid FROM q LEFT JOIN @T@ a ON @T@ MATCH '('", UNFINISHED),
+    ("SELECT q.id, @T@.rank FROM q LEFT JOIN @T@ ON @T@ MATCH '('", UNFINISHED),
+    ("SELECT q.id, @T@.rowid FROM q CROSS JOIN @T@ WHERE @T@ MATCH '('", UNFINISHED),
+    ("SELECT none.id, @T@.rowid FROM none JOIN @T@ ON @T@ MATCH '('", UNFINISHED),
     (
-        "SELECT rowid FROM @T@ WHERE @T@ MATCH title",
-        Some("unable to use function MATCH in the requested context"),
+        "SELECT d.id, bm25(@T@) FROM docs d LEFT JOIN @T@ ON @T@.rowid = d.id AND @T@ MATCH 'running'",
+        "no such cursor: 0",
     ),
-    (
-        "SELECT * FROM docs a, docs b WHERE a.title MATCH b.title",
-        Some("unable to use function MATCH in the requested context"),
-    ),
-    (
-        "SELECT id FROM docs WHERE title MATCH 'hello'",
-        Some("unable to use function MATCH in the requested context"),
-    ),
-    (
-        "SELECT match('a', 'b')",
-        Some("unable to use function MATCH in the requested context"),
-    ),
-    ("SELECT match('a')", Some("wrong number of arguments to function match()")),
-    ("SELECT d.id FROM docs d JOIN @T@ a ON a.rowid = d.id WHERE a MATCH 'hello'", Some("no such column: a")),
-    ("SELECT bad.id, @T@.rowid FROM bad JOIN @T@ ON @T@ MATCH bad.term ORDER BY 1", None),
-    ("SELECT bad.id, a.rowid FROM bad LEFT JOIN @T@ a ON @T@ MATCH bad.term WHERE bad.id = 4", None),
-    ("SELECT d.id FROM docs d JOIN @T@ ON @T@.rowid = d.id WHERE @T@ MATCH 'hello AND'", None),
-    ("SELECT q.id, a.rowid FROM q LEFT JOIN @T@ a ON @T@ MATCH '('", None),
-    ("SELECT q.id, @T@.rank FROM q LEFT JOIN @T@ ON @T@ MATCH '('", None),
-    ("SELECT q.id, @T@.rowid FROM q CROSS JOIN @T@ WHERE @T@ MATCH '('", None),
-    ("SELECT none.id, @T@.rowid FROM none JOIN @T@ ON @T@ MATCH '('", None),
 ];
 
 /// Statements whose pattern is a parameter, with its values.
@@ -297,7 +294,7 @@ async fn compare(label: &str, frank: &Connection, reference: &rusqlite::Connecti
         }
         for (template, text) in REFUSED {
             let sql = template.replace("@T@", table);
-            let text = text.map_or_else(String::new, |text| text.replace("@T@", table));
+            let text = text.replace("@T@", table);
             let expected = stock(reference, &sql, &[]);
             assert!(
                 expected.as_ref().is_err_and(|error| error.contains(&text)),

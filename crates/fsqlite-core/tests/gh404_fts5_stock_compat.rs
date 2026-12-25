@@ -170,6 +170,69 @@ fn rowid_only_postings_survive_two_way_edits_and_automatic_merge() {
     });
 }
 
+/// SQLite numbers the prefix indexes of a file in the order in which the
+/// `prefix` options name the lengths, repeated ones included. With another
+/// numbering one engine finds no rows for a prefix the other one indexed, and
+/// takes the file for corrupt.
+#[test]
+fn prefix_indexes_are_numbered_in_the_order_of_the_options() {
+    const CHECK: &str = "INSERT INTO d(d) VALUES('integrity-check')";
+    // The rows a prefix finds, as a sum of 1 << rowid.
+    type Rows<'a> = [(&'a str, i64); 5];
+    let steps: [(&str, Rows<'_>); 2] = [
+        (
+            "INSERT INTO d(rowid,body) VALUES(1,'abcdef hello'),(2,'abxyz'),(3,'zzz');
+             INSERT INTO d(rowid,body) VALUES(4,'abc')",
+            [("a*", 22), ("ab*", 22), ("abc*", 18), ("abcd*", 2), ("z*", 8)],
+        ),
+        (
+            "UPDATE d SET body='abcd' WHERE rowid=3;
+             DELETE FROM d WHERE rowid=2",
+            [("a*", 26), ("ab*", 26), ("abc*", 26), ("abcd*", 10), ("z*", 0)],
+        ),
+    ];
+    asupersync::test_utils::run_test(|| async {
+        for option in ["prefix='3 2'", "prefix='2', prefix='2 3'", "prefix='4 1 4 2'"] {
+            for stock_writes_first in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("prefix.db");
+                let path = path.to_str().unwrap();
+                let create = format!("CREATE VIRTUAL TABLE d USING fts5(body, {option});");
+                let mut before = create.as_str();
+                let mut stock_writes = stock_writes_first;
+                for (writes, expected) in &steps {
+                    let context = format!("{option}, SQLite wrote last: {stock_writes}");
+                    let script = format!("{before}{writes}");
+                    if stock_writes {
+                        let stock = rusqlite::Connection::open(path).unwrap();
+                        stock.execute_batch(&script).expect(&context);
+                    } else {
+                        let conn = Connection::open(path).await.unwrap();
+                        for sql in script.split(';') {
+                            conn.execute(sql).await.expect(&context);
+                        }
+                        conn.close().await.unwrap();
+                    }
+                    let conn = Connection::open(path).await.unwrap();
+                    conn.execute(CHECK).await.expect(&context);
+                    let stock = rusqlite::Connection::open(path).unwrap();
+                    stock.execute_batch(CHECK).expect(&context);
+                    for (query, rows) in expected {
+                        let sql = format!(
+                            "SELECT coalesce(sum(1 << rowid), 0) FROM d WHERE d MATCH '{query}'"
+                        );
+                        assert_eq!(stock_count(&stock, &sql), *rows, "SQLite, {context}: {sql}");
+                        assert_eq!(franken_count(&conn, &sql).await, *rows, "{context}: {sql}");
+                    }
+                    conn.close().await.unwrap();
+                    before = "";
+                    stock_writes = !stock_writes;
+                }
+            }
+        }
+    });
+}
+
 #[test]
 fn fts5_signed_rowids_survive_stock_reopen_and_compaction() {
     asupersync::test_utils::run_test(|| async {

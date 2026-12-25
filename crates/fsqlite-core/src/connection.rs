@@ -147,8 +147,8 @@ use fsqlite_error::{
 use fsqlite_ext_fts5::{
     FTS5_AVERAGES_ROWID, FTS5_STRUCTURE_ROWID, Fts5AuxiliaryQuery, Fts5AveragesRecord,
     Fts5ConfigMetadata, Fts5ConfigRecord, Fts5DataRowid, Fts5DeletedDoc, Fts5DocsizeRow,
-    Fts5HighlightFunc, Fts5IdxRow, Fts5IncrementalInsertFlush, Fts5MergeScheduler, Fts5OnDiskReader,
-    Fts5ScoreSnapshot, Fts5ShadowRows, Fts5SnippetFunc, Fts5StructureLevel,
+    Fts5HighlightFunc, Fts5IdxRow, Fts5IncrementalInsertFlush, Fts5MatchQuery, Fts5MergeScheduler,
+    Fts5OnDiskReader, Fts5ScoreSnapshot, Fts5ShadowRows, Fts5SnippetFunc, Fts5StructureLevel,
     Fts5StructureRecord,
     Fts5StructureSegment, Fts5Table, Fts5TombstonePage, Fts5VocabTable, Fts5VocabType,
     build_fts5vocab_rows, collect_merged_term_groups_for_detail, decode_docsize_blob,
@@ -31672,27 +31672,11 @@ impl Connection {
         // `omit`, which is the module's guarantee that xFilter fully enforces
         // it. A non-positive argv_index supplies no argument (matching SQLite's
         // observable handling) and is always residual, even if `omit` was set.
-        // A live FTS5 column-restricted `<col> MATCH <q>` reaches xFilter as a
-        // bare query string that searches every column, because
-        // scan_live_fts5_rows consumes only the query text. Rewrite such a query
-        // to the column-filter form `<col> : (<q>)` — the same syntax that
-        // `<table> MATCH '<col>: <q>'` already honors — so the restriction is
-        // enforced. Whole-table matches carry no column_name and are untouched.
-        // (GH #249)
-        #[cfg(feature = "ext-fts5")]
-        let is_fts5 = self.is_live_fts5_instance(&src.table_name);
-        #[cfg(not(feature = "ext-fts5"))]
-        let is_fts5 = false;
-
-        let mut indexed_args: Vec<(i32, SqliteValue)> = Vec::new();
+        let mut indexed_args: Vec<(i32, &LiveVtabConstraintCandidate)> = Vec::new();
         let mut matched = Vec::new();
         for ((index, candidate), usage) in candidates.iter().zip(&info.constraint_usage) {
             if usage.argv_index > 0 {
-                let arg = match candidate.column_name.as_deref() {
-                    Some(col) if is_fts5 => fts5_column_match_query(col, &candidate.value),
-                    _ => candidate.value.clone(),
-                };
-                indexed_args.push((usage.argv_index, arg));
+                indexed_args.push((usage.argv_index, candidate));
                 if usage.omit {
                     if let Expr::Like {
                         expr: operand,
@@ -31727,7 +31711,23 @@ impl Connection {
                 )));
             }
         }
-        let args = indexed_args.into_iter().map(|(_, v)| v).collect();
+        // An xFilter argument says nothing about the column of the MATCH it
+        // comes from. FTS5 is asked without xFilter and is told (GH #249).
+        #[cfg(feature = "ext-fts5")]
+        let fts5_queries = if self.is_live_fts5_instance(&src.table_name) {
+            indexed_args
+                .iter()
+                .map(|(_, candidate)| {
+                    Fts5ScanQuery::new(&candidate.value, candidate.column_name.as_deref())
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let args = indexed_args
+            .into_iter()
+            .map(|(_, candidate)| candidate.value.clone())
+            .collect();
 
         let residual_where = rebuild_and_terms(residual_terms.into_iter().flatten().cloned().collect());
 
@@ -31735,6 +31735,8 @@ impl Connection {
             idx_num: info.idx_num,
             idx_str: info.idx_str,
             args,
+            #[cfg(feature = "ext-fts5")]
+            fts5_queries,
             residual_where,
             matched,
         })
@@ -31771,12 +31773,7 @@ impl Connection {
                 continue;
             };
             let table_name = &sources[source_index].table_name;
-            let query_for = |value: &SqliteValue| {
-                column
-                    .as_deref()
-                    .map_or_else(|| value.clone(), |column| fts5_column_match_query(column, value))
-                    .to_text()
-            };
+            let query_for = |value: &SqliteValue| Fts5ScanQuery::new(value, column.as_deref());
             let constant =
                 self.with_fallback_function_registry(|| constant_match_pattern(pattern));
             let rows = if let Some(value) = constant {
@@ -31850,7 +31847,11 @@ impl Connection {
     /// which FTS5 refuses `query`. SQLite reports that one when a row reaches
     /// the MATCH, and the join may have dropped every row before that.
     #[cfg(feature = "ext-fts5")]
-    async fn fts5_match_rowids(&self, table_name: &str, query: &str) -> Result<MatchedRowids> {
+    async fn fts5_match_rowids(
+        &self,
+        table_name: &str,
+        query: &Fts5ScanQuery,
+    ) -> Result<MatchedRowids> {
         match self.fts5_query_rowids(table_name, query).await {
             Ok(rowids) => Ok(Ok(rowids)),
             Err(FrankenError::FunctionError(message)) => Ok(Err(message)),
@@ -31859,9 +31860,12 @@ impl Connection {
     }
 
     #[cfg(feature = "ext-fts5")]
-    async fn fts5_query_rowids(&self, table_name: &str, query: &str) -> Result<HashSet<i64>> {
-        let query_error =
-            |error| FrankenError::function_error(format!("fts5 query failed: {error}"));
+    async fn fts5_query_rowids(
+        &self,
+        table_name: &str,
+        query: &Fts5ScanQuery,
+    ) -> Result<HashSet<i64>> {
+        let queries = [query.as_match_query()];
         let lazy = {
             let instances = self.vtab_instances.borrow();
             let fts5 = instances
@@ -31871,27 +31875,22 @@ impl Connection {
                     FrankenError::Internal(format!("virtual table not found: {table_name}"))
                 })?;
             if !fts5.is_lazy_on_disk() {
-                return fts5
-                    .matched_rowids_for_queries(&[query])
-                    .map(|rowids| rowids.into_iter().collect())
-                    .map_err(query_error);
+                return Ok(fts5.matched_rowids_for_queries(&queries)?.into_iter().collect());
             }
             fts5.clone()
         };
         self.with_lazy_fts5_reader(table_name, async |reader| {
             let tokenizer = lazy.create_tokenizer_instance();
-            fsqlite_ext_fts5::Fts5LazyQuery::new(
+            let rowids = fsqlite_ext_fts5::Fts5LazyQuery::new(
                 reader,
                 lazy.columns(),
                 tokenizer.as_ref(),
                 lazy.config().detail_mode(),
             )
-            .await
-            .map_err(query_error)?
-            .matched_rowids(&[query])
-            .await
-            .map(|rowids| rowids.into_iter().collect())
-            .map_err(query_error)
+            .await?
+            .matched_rowids(&queries)
+            .await?;
+            Ok(rowids.into_iter().collect())
         })
         .await
     }
@@ -32561,14 +32560,11 @@ impl Connection {
                 "fts5 MATCH scan missing query argument".to_owned(),
             ));
         }
-        let queries: Vec<String> = plan.args.iter().map(SqliteValue::to_text).collect();
-        let query_refs: Vec<&str> = queries.iter().map(String::as_str).collect();
         // As on lazy reopen, walk matching rowids. Ranking here would both
         // discard the scores and change which rows an unordered LIMIT sees.
         // Explicit rank and bm25 use the query's auxiliary context.
         Ok(fts5
-            .matched_rowids_for_queries(&query_refs)
-            .map_err(|error| FrankenError::function_error(format!("fts5 query failed: {error}")))?
+            .matched_rowids_for_queries(&plan.match_queries())?
             .into_iter()
             .map(|rowid| (rowid, fts5.get_document(rowid).unwrap_or_default().to_vec()))
             .collect())
@@ -32971,8 +32967,7 @@ impl Connection {
             ));
         }
         let key = table_name.to_ascii_uppercase();
-        let queries: Vec<String> = plan.args.iter().map(SqliteValue::to_text).collect();
-        let query_refs: Vec<&str> = queries.iter().map(String::as_str).collect();
+        let queries = plan.match_queries();
 
         let fts5 = {
             let instances = self.vtab_instances.borrow();
@@ -32990,10 +32985,9 @@ impl Connection {
         // a plain MATCH does not pay (and discard) the O(hits^2) BM25 rank.
         self.with_lazy_fts5_reader(table_name, async |reader| {
             let tokenizer = fts5.create_tokenizer_instance();
-            let query_error = |error| FrankenError::function_error(format!("fts5 query failed: {error}"));
             let rowids = fsqlite_ext_fts5::Fts5LazyQuery::new(
                 reader, fts5.columns(), tokenizer.as_ref(), fts5.config().detail_mode(),
-            ).await.map_err(query_error)?.matched_rowids(&query_refs).await.map_err(query_error)?;
+            ).await?.matched_rowids(&queries).await?;
             let mut rows = Vec::with_capacity(rowids.len());
             for rowid in rowids {
                 let values = reader.content_values(rowid, fts5.columns().len()).await?;
@@ -33345,12 +33339,7 @@ impl Connection {
                             "fts5 MATCH scan missing query argument".to_owned(),
                         ));
                     }
-                    let queries: Vec<String> =
-                        plan.args.iter().map(SqliteValue::to_text).collect();
-                    let refs: Vec<&str> = queries.iter().map(String::as_str).collect();
-                    fts5.matched_rowids_for_queries(&refs).map_err(|error| {
-                        FrankenError::function_error(format!("fts5 query failed: {error}"))
-                    })?
+                    fts5.matched_rowids_for_queries(&plan.match_queries())?
                 };
                 rowids.retain(|&rowid| wanted.contains(rowid));
                 // A MATCH whose residual, projection and sort need only
@@ -33564,7 +33553,7 @@ impl Connection {
     async fn build_fts5_aux_context_for_source(
         &self,
         src: &JoinTableSource,
-        queries: &[String],
+        queries: &[Fts5MatchQuery<'_>],
         rank_weights: Option<Vec<f64>>,
     ) -> Result<Option<Fts5AuxTableContext>> {
         if queries.is_empty() {
@@ -33572,36 +33561,27 @@ impl Connection {
         }
 
         let key = src.table_name.to_ascii_uppercase();
-        let query_refs: Vec<&str> = queries.iter().map(String::as_str).collect();
 
-        let (is_lazy, text_query, saved_rank, ranks_by_content) = {
+        let (is_lazy, text_query, saved_rank) = {
             let instances = self.vtab_instances.borrow();
             match instances
                 .get(&key)
                 .and_then(|instance| instance.as_any().downcast_ref::<Fts5Table>())
             {
-                Some(fts5) => {
-                    let text_query = fts5.auxiliary_text_query(&query_refs).map_err(|error| {
-                        FrankenError::function_error(format!("fts5 query failed: {error}"))
-                    })?;
-                    let ranks_by_content = !fts5.config().columnsize_enabled()
-                        || fts5.config().detail_mode() != fsqlite_ext_fts5::DetailMode::Full;
-                    (
-                        fts5.is_lazy_on_disk(),
-                        text_query,
-                        fts5.config_metadata().rank,
-                        ranks_by_content,
-                    )
-                }
+                Some(fts5) => (
+                    fts5.is_lazy_on_disk(),
+                    fts5.auxiliary_text_query(queries)?,
+                    fts5.config_metadata().rank,
+                ),
                 None => return Ok(None),
             }
         };
 
-        // bd-fts5-lazy Fix C: for a lazily-bound on-disk table, score ranked
-        // queries (`ORDER BY rank` / `bm25()`) from a PRECOMPUTED snapshot built
-        // by point-reading only the matched rows' BM25 inputs — instead of
-        // promoting (rebuilding the whole corpus in memory). Text auxiliaries
-        // evaluate the same parsed restrictions against just the projected row.
+        // Rank (`ORDER BY rank` / `bm25()`) from a snapshot of what BM25 needs
+        // for the matched rows. For a table whose index is still on disk
+        // (bd-fts5-lazy) that is point-read, instead of rebuilding the whole
+        // corpus in memory. Text auxiliaries evaluate the same parsed
+        // restrictions against just the projected row.
         let (score_snapshot, column_count) = if is_lazy {
             // Clone the (empty-index) lazy instance so no vtab borrow is held
             // across the reader await; the clone is cheap for a lazy table.
@@ -33617,12 +33597,7 @@ impl Connection {
             };
             let snapshot = self
                 .with_lazy_fts5_reader(&src.table_name, async |reader| {
-                    fts5_clone
-                        .lazy_auxiliary_score_snapshot(reader, &query_refs)
-                        .await
-                        .map_err(|error| {
-                            FrankenError::function_error(format!("fts5 query failed: {error}"))
-                        })
+                    Ok(fts5_clone.lazy_auxiliary_score_snapshot(reader, queries).await?)
                 })
                 .await?;
             (snapshot, column_count)
@@ -33634,7 +33609,7 @@ impl Connection {
             else {
                 return Ok(None);
             };
-            (fts5.auxiliary_score_snapshot(), fts5.columns().len())
+            (fts5.auxiliary_score_snapshot(queries)?, fts5.columns().len())
         };
 
         // A query that does not set `rank` uses the table's saved mapping.
@@ -33647,7 +33622,6 @@ impl Connection {
             column_count,
             row_table_label: src.alias.clone().unwrap_or_else(|| src.table_name.clone()),
             rank_weights,
-            ranks_by_content,
         }))
     }
 
@@ -147504,11 +147478,9 @@ impl Connection {
                     {
                         continue;
                     }
-                    // xBestIndex already bound and rewrote column MATCH as
-                    // "column : (query)". Use exactly those arguments for
-                    // scoring and markup, including multiple AND constraints.
-                    let queries: Vec<String> =
-                        plan.args.iter().map(SqliteValue::to_text).collect();
+                    // Scoring and markup use exactly the queries of the scan,
+                    // including multiple AND constraints.
+                    let queries = plan.match_queries();
                     // bd-pulz6: capture any `rank MATCH '<bm25(...)>'` directive's
                     // column weights so `rank` (in SELECT / ORDER BY) re-ranks with
                     // them instead of the default all-ones weighting.
@@ -223463,10 +223435,9 @@ fn build_join_scan_sql(source: &JoinTableSource) -> String {
 struct LiveVtabConstraintCandidate {
     constraint: IndexConstraint,
     value: SqliteValue,
-    /// For a live FTS5 column-restricted `<col> MATCH <q>`, the restricted
-    /// column's name, so the pushed query can be rewritten to the
-    /// `<col> : (<q>)` column-filter form the tokenizer already honors. `None`
-    /// for whole-table `<table> MATCH` and for non-MATCH constraints. (GH #249)
+    /// The column of a `<col> MATCH <q>`, which an FTS5 table searches alone.
+    /// `None` for `<table> MATCH` and for non-MATCH constraints. (GH #249)
+    #[cfg_attr(not(feature = "ext-fts5"), allow(dead_code))]
     column_name: Option<String>,
 }
 
@@ -223475,9 +223446,38 @@ struct LiveVtabScanPlan {
     idx_num: i32,
     idx_str: Option<String>,
     args: Vec<SqliteValue>,
+    /// `args` of an FTS5 table, all of which are MATCH queries.
+    #[cfg(feature = "ext-fts5")]
+    fts5_queries: Vec<Fts5ScanQuery>,
     residual_where: Option<Expr>,
     /// Operand and pattern of each MATCH the scan enforces.
     matched: Vec<(Expr, Expr)>,
+}
+
+#[cfg(feature = "ext-fts5")]
+impl LiveVtabScanPlan {
+    fn match_queries(&self) -> Vec<Fts5MatchQuery<'_>> {
+        self.fts5_queries.iter().map(Fts5ScanQuery::as_match_query).collect()
+    }
+}
+
+/// What a MATCH asks an FTS5 table, and the column it confines the query to.
+#[cfg(feature = "ext-fts5")]
+#[derive(Debug, Clone)]
+struct Fts5ScanQuery {
+    text: String,
+    column: Option<String>,
+}
+
+#[cfg(feature = "ext-fts5")]
+impl Fts5ScanQuery {
+    fn new(pattern: &SqliteValue, column: Option<&str>) -> Self {
+        Self { text: pattern.to_text(), column: column.map(str::to_owned) }
+    }
+
+    fn as_match_query(&self) -> Fts5MatchQuery<'_> {
+        Fts5MatchQuery { text: &self.text, column: self.column.as_deref() }
+    }
 }
 
 /// Fold only fixed operands. A bound can be evaluated again as a residual,
@@ -223630,8 +223630,9 @@ fn check_fts5_content_row(row: &[SqliteValue], col_map: &[(String, String, bool)
     with_current_fts5_aux_context(|ctx| {
         if let Some(missing) = ctx.and_then(|ctx| ctx.missing.as_deref())
             && let Some(rowid) = current_fts5_rowid(&missing.label, row, col_map)
+            && !rowid.is_null()
         {
-            return missing.check(rowid, false);
+            return missing.check(rowid.to_integer(), false);
         }
         Ok(())
     })
@@ -223708,8 +223709,9 @@ fn live_vtab_honors_conflict_replace(instance: &dyn ErasedVtabInstance) -> bool 
 #[cfg(feature = "ext-fts5")]
 #[derive(Debug, Clone)]
 struct Fts5AuxTableContext {
+    /// Drives bm25 and rank.
     score_snapshot: Fts5ScoreSnapshot,
-    /// The same parsed MATCH expressions drive markup, bm25 and rank.
+    /// The same MATCH queries, for markup.
     text_query: Fts5AuxiliaryQuery,
     column_count: usize,
     row_table_label: String,
@@ -223718,9 +223720,6 @@ struct Fts5AuxTableContext {
     /// weights than columns leaves the trailing columns at weight 1.0 (matching
     /// stock FTS5, since `bm25_score` defaults missing entries). bd-pulz6.
     rank_weights: Option<std::result::Result<Vec<f64>, String>>,
-    /// The index alone cannot rank a row: its size or the places of its hits
-    /// come from the content row.
-    ranks_by_content: bool,
 }
 
 #[cfg(feature = "ext-fts5")]
@@ -224038,12 +224037,6 @@ fn match_pattern_texts(
     let mut texts = HashSet::new();
     visit(pattern, col_map, &reads, &mut row, &mut texts);
     Some(texts)
-}
-
-/// The FTS5 query that restricts `query` to `column`, for `column MATCH query`.
-#[cfg_attr(not(feature = "ext-fts5"), allow(dead_code))]
-fn fts5_column_match_query(column: &str, query: &SqliteValue) -> SqliteValue {
-    SqliteValue::Text(format!("{column} : ({})", query.to_text()).into())
 }
 
 /// The value of a MATCH pattern that reads no table, or `None` when it does.
@@ -227132,9 +227125,8 @@ fn extract_live_vtab_constraint_candidate(
             let value = constant_match_pattern(pattern)?.ok()?;
             // Whole-table `<table> MATCH` and first-column `<col0> MATCH` both
             // map to constraint column 0, so the column index alone cannot
-            // distinguish them. Carry the column *name* separately for the
-            // column-restricted case so the fts5 planner can rewrite the query
-            // to `<col> : (<q>)` without that ambiguity. (GH #249)
+            // distinguish them. The column's *name* tells the FTS5 query which
+            // of the two it is. (GH #249)
             let (column, column_name) = if is_vtab_table_match_operand(inner, source) {
                 (0, None)
             } else if let Expr::Column(col_ref, _) = inner.as_ref() {
@@ -227572,16 +227564,17 @@ fn fts5_aux_function_targets_current_source(
     })
 }
 
+/// The rowid of the table's part of a row, NULL where an outer join found none.
 #[cfg(feature = "ext-fts5")]
-fn current_fts5_rowid(
+fn current_fts5_rowid<'a>(
     table_label: &str,
-    row: &[SqliteValue],
+    row: &'a [SqliteValue],
     col_map: &[(String, String, bool)],
-) -> Option<i64> {
+) -> Option<&'a SqliteValue> {
     let idx = col_map.iter().position(|(table, column, hidden)| {
         *hidden && table.eq_ignore_ascii_case(table_label) && is_rowid_alias(column)
     })?;
-    row.get(idx).map(SqliteValue::to_integer)
+    row.get(idx)
 }
 
 #[cfg(feature = "ext-fts5")]
@@ -227596,21 +227589,6 @@ fn current_fts5_visible_columns<'a>(
         .filter(|(_, (table, _, hidden))| table.eq_ignore_ascii_case(table_label) && !*hidden)
         .filter_map(|(idx, _)| row.get(idx))
         .collect()
-}
-
-#[cfg(feature = "ext-fts5")]
-fn fts5_aux_bm25_score(
-    table_ctx: &Fts5AuxTableContext,
-    rowid: i64,
-    weights: &[f64],
-    values: &[&SqliteValue],
-) -> Result<f64> {
-    table_ctx.score_snapshot.bm25_for_projected_row(
-        rowid,
-        weights,
-        &table_ctx.text_query,
-        values,
-    ).map_err(|error| FrankenError::function_error(format!("fts5 query failed: {error}")))
 }
 
 #[cfg(feature = "ext-fts5")]
@@ -227653,6 +227631,10 @@ fn try_eval_fts5_rank_column(
         let Some(rowid) = current_fts5_rowid(&table_ctx.row_table_label, row, col_map) else {
             return Ok(None);
         };
+        if rowid.is_null() {
+            return Ok(Some(SqliteValue::Null));
+        }
+        let rowid = rowid.to_integer();
 
         // bd-pulz6: honor a `rank MATCH '<bm25(...)>'` directive's weights, or
         // the table's saved ones, when present; otherwise fall back to the
@@ -227662,17 +227644,16 @@ fn try_eval_fts5_rank_column(
             Some(Ok(weights)) => weights.clone(),
             Some(Err(error)) => return Err(FrankenError::function_error(error.clone())),
         };
-        if table_ctx.ranks_by_content
-            && let Some(missing) = &ctx.missing
-        {
-            missing.check(rowid, true)?;
-        }
-        let values = table_ctx.text_query.needs_score_values().then(|| {
+        let values = if table_ctx.score_snapshot.needs_row_values() {
+            if let Some(missing) = &ctx.missing {
+                missing.check(rowid, true)?;
+            }
             current_fts5_visible_columns(&table_ctx.row_table_label, row, col_map)
-        });
-        Ok(Some(SqliteValue::Float(fts5_aux_bm25_score(
-            table_ctx, rowid, &weights, values.as_deref().unwrap_or_default(),
-        )?)))
+        } else {
+            Vec::new()
+        };
+        let score = table_ctx.score_snapshot.bm25(rowid, &weights, &values)?;
+        Ok(Some(SqliteValue::Float(score)))
     })
 }
 
@@ -227735,8 +227716,14 @@ fn eval_fts5_aux_function(
                     "unable to use function {name} in the requested context"
                 ))
             })?;
+        if rowid.is_null() {
+            // Stock finds the cursor by an id in a hidden column, which is
+            // NULL as well in a row that an outer join filled up.
+            return Err(FrankenError::function_error("no such cursor: 0"));
+        }
+        let rowid = rowid.to_integer();
         if (matches!(name, "highlight" | "snippet")
-            || (name == "bm25" && table_ctx.ranks_by_content))
+            || (name == "bm25" && table_ctx.score_snapshot.needs_row_values()))
             && let Some(missing) = &ctx.missing
         {
             missing.check(rowid, true)?;
@@ -227759,9 +227746,8 @@ fn eval_fts5_aux_function(
                     };
                     weights.push(weight);
                 }
-                Ok(SqliteValue::Float(fts5_aux_bm25_score(
-                    table_ctx, rowid, &weights, &visible_columns,
-                )?))
+                let score = table_ctx.score_snapshot.bm25(rowid, &weights, &visible_columns)?;
+                Ok(SqliteValue::Float(score))
             }
             "highlight" => {
                 if arguments.len() != 4 {

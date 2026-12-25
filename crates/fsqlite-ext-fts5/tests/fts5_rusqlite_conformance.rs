@@ -2190,20 +2190,54 @@ impl Fts5ConformanceHarness {
         .expect("read rusqlite FTS5 full scan rows")
     }
 
-    fn franken_match_is_error(&self, query: &str) -> bool {
-        self.franken.search(query).is_err()
+    /// The matching rows with their BM25 scores, or the text of the error.
+    fn franken_answer(&self, query: &str) -> std::result::Result<Vec<(i64, f64)>, String> {
+        let mut rows = self
+            .franken
+            .search(query)
+            .map_err(|error| error.to_string())?;
+        rows.sort_by_key(|(rowid, _score)| *rowid);
+        Ok(rows)
     }
 
-    fn sqlite_match_is_error(&self, query: &str) -> bool {
+    /// Like [`Self::franken_answer`], with the scores that `bm25()` and `rank`
+    /// compute for the projected rows. `docs` are the table's rows.
+    fn franken_projected_answer(
+        &self,
+        query: &str,
+        docs: &[Doc],
+    ) -> std::result::Result<Vec<(i64, f64)>, String> {
+        let mut rows = self.franken_answer(query)?;
+        let snapshot = self
+            .franken
+            .auxiliary_score_snapshot(&[query])
+            .map_err(|error| error.to_string())?;
+        for (rowid, score) in &mut rows {
+            let doc = docs
+                .iter()
+                .find(|doc| doc.rowid == *rowid)
+                .expect("a matching row is one of the documents");
+            let [title, body] = [doc.title, doc.body]
+                .map(|text| SqliteValue::Text(SmallText::from_string(text.to_owned())));
+            *score = snapshot
+                .bm25(*rowid, &[], &[&title, &body])
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(rows)
+    }
+
+    fn sqlite_answer(&self, query: &str) -> std::result::Result<Vec<(i64, f64)>, String> {
         let mut stmt = self
             .sqlite
-            .prepare("SELECT rowid FROM docs WHERE docs MATCH ?1 ORDER BY rowid")
-            .expect("prepare rusqlite FTS5 MATCH error query");
-        let mapped = stmt.query_map([query], |row| row.get::<_, i64>(0));
-        match mapped {
-            Ok(rows) => rows.collect::<std::result::Result<Vec<_>, _>>().is_err(),
-            Err(_) => true,
-        }
+            .prepare_cached("SELECT rowid, bm25(docs) FROM docs WHERE docs MATCH ?1 ORDER BY rowid")
+            .expect("prepare rusqlite FTS5 MATCH query");
+        let rows = stmt
+            .query_map([query], |row| Ok((row.get(0)?, row.get(1)?)))
+            .and_then(Iterator::collect);
+        rows.map_err(|error| match error {
+            rusqlite::Error::SqliteFailure(_, Some(message)) => message,
+            other => panic!("rusqlite failed for another reason: {other}"),
+        })
     }
 
     fn franken_ranked_rowids(&self, query: &str) -> Vec<i64> {
@@ -3642,9 +3676,11 @@ fn invalid_match_queries_error_like_rusqlite_reference() {
     let harness = Fts5ConformanceHarness::new(&[]);
 
     for case in INVALID_QUERY_CASES {
+        let answer = harness.franken_answer(case.query);
+        assert!(answer.is_err(), "answered: {} ({})", case.name, case.query);
         assert_eq!(
-            harness.franken_match_is_error(case.query),
-            harness.sqlite_match_is_error(case.query),
+            answer,
+            harness.sqlite_answer(case.query),
             "invalid MATCH query conformance failed: {} ({})",
             case.name,
             case.query
@@ -3657,12 +3693,186 @@ fn invalid_match_syntax_errors_like_rusqlite_reference() {
     let harness = Fts5ConformanceHarness::new(&[]);
 
     for case in INVALID_SYNTAX_CASES {
+        let answer = harness.franken_answer(case.query);
+        assert!(answer.is_err(), "answered: {} ({})", case.name, case.query);
         assert_eq!(
-            harness.franken_match_is_error(case.query),
-            harness.sqlite_match_is_error(case.query),
+            answer,
+            harness.sqlite_answer(case.query),
             "invalid MATCH syntax conformance failed: {} ({})",
             case.name,
             case.query
+        );
+    }
+}
+
+/// Makes queries after the grammar of FTS5, a third of them with a piece in
+/// the wrong place. The same seed always makes the same queries.
+struct QueryMaker(u64);
+
+impl QueryMaker {
+    const STRINGS: [&str; 11] = [
+        "aa",
+        "bb",
+        "cc",
+        "a*",
+        "b *",
+        "Dd",
+        r#""aa bb""#,
+        r#""bb cc" *"#,
+        r#""""#,
+        "nowhere",
+        "NEAR",
+    ];
+    const FILTERS: [&str; 7] = [
+        "title:",
+        "Body : ",
+        "- title : ",
+        "{title body} : ",
+        "- {title body}:",
+        r#""body" :"#,
+        "nosuch : ",
+    ];
+    const PIECES: [&str; 21] = [
+        "(", ")", "{", "}", ":", "+", "*", "^", "-", ",", "@", "\"", "aa", "2", " AND ", " OR ",
+        " NOT ", " and ", "NEAR(", "title : ", " ",
+    ];
+
+    fn below(&mut self, bound: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 >> 33).expect("31 bits fit") % bound
+    }
+
+    fn pick(&mut self, choices: &[&'static str]) -> &'static str {
+        choices[self.below(choices.len())]
+    }
+
+    fn phrase(&mut self) -> String {
+        let mut phrase = self.pick(&Self::STRINGS).to_owned();
+        while self.below(5) == 0 {
+            phrase.push_str(" + ");
+            phrase.push_str(self.pick(&Self::STRINGS));
+        }
+        phrase
+    }
+
+    fn nearset(&mut self) -> String {
+        match self.below(8) {
+            0 => format!("^{}", self.phrase()),
+            1 => format!("NEAR({} {})", self.phrase(), self.phrase()),
+            2 => {
+                let distance = self.below(4);
+                format!("NEAR({} {}, {distance})", self.phrase(), self.phrase())
+            }
+            _ => self.phrase(),
+        }
+    }
+
+    fn expression(&mut self, depth: usize) -> String {
+        let filter = if self.below(5) == 0 {
+            self.pick(&Self::FILTERS)
+        } else {
+            ""
+        };
+        if depth == 0 || self.below(3) == 0 {
+            return format!("{filter}{}", self.nearset());
+        }
+        let left = self.expression(depth - 1);
+        let operator = self.pick(&[" ", " AND ", " OR ", " NOT "]);
+        let right = self.expression(depth - 1);
+        if !filter.is_empty() || self.below(2) == 0 {
+            format!("{filter}({left}{operator}{right})")
+        } else {
+            format!("{left}{operator}{right}")
+        }
+    }
+
+    fn query(&mut self) -> String {
+        let mut query = self.expression(3);
+        if self.below(3) == 0 {
+            let place = self.below(query.len() + 1);
+            query.insert_str(place, self.pick(&Self::PIECES));
+        }
+        query
+    }
+}
+
+#[test]
+fn made_up_queries_match_rusqlite_reference() {
+    const TEXTS: [(&str, &str); 14] = [
+        ("aa bb cc", ""),
+        ("aa", "bb cc"),
+        ("bb aa", "aa bb"),
+        ("cc dd", "aa xx bb"),
+        ("", "aa xx xx bb xx cc"),
+        ("bb cc aa", "dd"),
+        ("ab ba", "bb bb aa aa"),
+        ("dd aa", "cc"),
+        ("aa xx xx xx xx xx xx xx xx xx xx bb", "ab"),
+        ("bb", "near aa"),
+        ("cc cc cc", "bb bb"),
+        ("xx", "aa bb aa bb aa"),
+        ("aabb", "bbcc aa bb"),
+        ("dd", "dd bb"),
+    ];
+    // Phrases that most rows have would hardly count for the score.
+    let docs: Vec<Doc> = TEXTS
+        .into_iter()
+        .chain([("xx", "yy"); 40])
+        .zip(1..)
+        .map(|((title, body), rowid)| Doc { rowid, title, body })
+        .collect();
+
+    for options in [&[], DETAIL_COLUMN_OPTIONS, DETAIL_NONE_OPTIONS] {
+        let harness = Fts5ConformanceHarness::with_docs(options, &docs);
+        let mut maker = QueryMaker(0x2545_F491_4F6C_DD1D);
+        let mut differences = Vec::new();
+        let (mut answered, mut scored, mut refused) = (0, 0, 0);
+        for _ in 0..4000 {
+            let query = maker.query();
+            let franken = harness.franken_projected_answer(&query, &docs);
+            let sqlite = harness.sqlite_answer(&query);
+            let has = |pieces: &[&str]| pieces.iter().any(|piece| query.contains(piece));
+            // SQLite tests the phrases of a NEAR group one by one and stops at
+            // the first that is not in the row, be it for a missing word or
+            // the wrong column. An optional group then leaves behind what the
+            // others had found, some of it in the row before, and bm25()
+            // counts that.
+            let has_leftovers =
+                has(&["NEAR("]) && has(&[" OR ", " NOT "]) && has(&[":", "+", "aa bb", "bb cc"]);
+            let same = match (&franken, &sqlite) {
+                (Ok(franken), Ok(sqlite)) => {
+                    answered += usize::from(!sqlite.is_empty());
+                    scored += usize::from(!sqlite.is_empty() && !has_leftovers);
+                    franken.len() == sqlite.len()
+                        && franken.iter().zip(sqlite).all(|(franken, sqlite)| {
+                            franken.0 == sqlite.0
+                                && (has_leftovers
+                                    || (franken.1 - sqlite.1).abs() <= BM25_SCORE_EPSILON)
+                        })
+                }
+                (Err(franken), Err(sqlite)) => {
+                    refused += 1;
+                    franken == sqlite
+                }
+                _ => false,
+            };
+            if !same {
+                differences.push(format!(
+                    "{query}\n  ours: {franken:?}\n  SQLite: {sqlite:?}"
+                ));
+            }
+        }
+        assert!(
+            answered > 500 && scored > 400 && refused > 500,
+            "{answered} {scored} {refused}"
+        );
+        assert!(
+            differences.is_empty(),
+            "{options:?}: {} differences\n{}",
+            differences.len(),
+            differences[..differences.len().min(60)].join("\n")
         );
     }
 }
