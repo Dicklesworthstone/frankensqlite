@@ -793,8 +793,7 @@ impl Connection {
         }
         let scalar_fallback_affinity = (expected == 1)
             .then(|| {
-                let schemas = self.schema.borrow().clone();
-                self.scalar_subquery_result_affinity_for_connection(subquery, &schemas)
+                self.scalar_subquery_result_affinity_for_connection(subquery, &self.schema.share())
             })
             .flatten();
         let affinities = (0..expected)
@@ -2142,9 +2141,9 @@ impl Connection {
                             let in_set_donor_metadata = self.resolve_in_rhs_donor_metadata(&subquery);
                             let subquery_collation = {
                                 let right_explicit = if is_subquery_set {
-                                    let schema = self.schema.borrow().clone();
                                     self.in_rhs_donor_explicit_collations_for_connection(
-                                        &subquery, &schema,
+                                        &subquery,
+                                        &self.schema.share(),
                                     )
                                     .into_iter()
                                     .next()
@@ -3860,9 +3859,10 @@ impl Connection {
                     )));
                 }
                 let donor_metadata = self.resolve_in_rhs_donor_metadata(&donor_select);
-                let schemas = self.schema.borrow().clone();
-                let explicit_collations =
-                    self.in_rhs_donor_explicit_collations_for_connection(&donor_select, &schemas);
+                let explicit_collations = self.in_rhs_donor_explicit_collations_for_connection(
+                    &donor_select,
+                    &self.schema.share(),
+                );
                 let lhs_exprs = lhs
                     .iter()
                     .enumerate()

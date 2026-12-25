@@ -303,7 +303,7 @@ use fsqlite_types::value::{
 use fsqlite_types::{
     BTreePageHeader, ComparisonAffinity, DatabaseHeader, EProcessConfig, EProcessOracle,
     ExprAffinity, PageData, PageNumber, PageSize, Region, StrictColumnType, TextEncoding,
-    TypeAffinity,
+    TypeAffinity, WitnessKey,
 };
 use fsqlite_vdbe::codegen::{
     CheckConstraint, CodegenContext, CodegenError, ColumnInfo, FkActionType, FkDef, IndexSchema,
@@ -17233,7 +17233,7 @@ fn select_indexed_numeric_probe_spec_for_column(
 /// transaction). Instead BEGIN arms each cell, and the first mutable access
 /// while armed keeps a copy of the value as it was. ROLLBACK writes the kept
 /// copies back; the end of the transaction drops them. Every mutation goes
-/// through [`Self::borrow_mut`], [`Self::replace`] or
+/// through [`Self::borrow_mut`], [`Self::replace_shared`] or
 /// [`Self::restore_before_txn`], so none escapes the copy, and each of them
 /// advances [`Self::version`].
 ///
@@ -17282,12 +17282,6 @@ impl<T: Clone> TxnRestorableCell<T> {
         std::cell::RefMut::map(self.value.borrow_mut(), Arc::make_mut)
     }
 
-    fn replace(&self, value: T) -> T {
-        self.keep_value_before_first_change();
-        self.note_change();
-        Arc::unwrap_or_clone(self.value.replace(Arc::new(value)))
-    }
-
     /// The value as it is now, for a snapshot. Later changes do not reach it.
     fn share(&self) -> Arc<T> {
         Arc::clone(&self.value.borrow())
@@ -17295,9 +17289,14 @@ impl<T: Clone> TxnRestorableCell<T> {
 
     /// Put back a value [`Self::share`] gave out.
     fn restore_shared(&self, value: &Arc<T>) {
+        self.replace_shared(Arc::clone(value));
+    }
+
+    /// Put `value` in place of the present one, which is returned.
+    fn replace_shared(&self, value: Arc<T>) -> Arc<T> {
         self.keep_value_before_first_change();
         self.note_change();
-        *self.value.borrow_mut() = Arc::clone(value);
+        self.value.replace(value)
     }
 
     /// How many times the value may have changed (see `version`).
@@ -18758,7 +18757,7 @@ struct TimeTravelImage {
     /// every non-TEMP table with a root page, including `main` tables a
     /// same-named TEMP table shadows. Decoding with the current schema instead
     /// would mis-shape rows after a later ALTER TABLE.
-    pager_tables: Vec<TableSchema>,
+    pager_tables: Arc<Vec<TableSchema>>,
     /// `(root page, IPK column)` of each TEMP rowid table in `base`. The
     /// mirror keeps a TEMP row's INTEGER PRIMARY KEY in its rowid and leaves
     /// the column slot empty, while historical reads take every column from
@@ -18776,10 +18775,10 @@ struct TimeTravelImage {
 /// shadows, and failed on TEMP tables the snapshot never held.
 #[derive(Debug, Clone)]
 struct TimeTravelCatalog {
-    schema: Vec<TableSchema>,
-    temp_table_names: HashSet<String>,
-    temp_table_sql: HashMap<i32, String>,
-    shadowed_main_tables: HashMap<String, TableSchema>,
+    schema: Arc<Vec<TableSchema>>,
+    temp_table_names: Arc<HashSet<String>>,
+    temp_table_sql: Arc<HashMap<i32, String>>,
+    shadowed_main_tables: Arc<HashMap<String, TableSchema>>,
 }
 
 /// Installs a snapshot's catalog on the connection and restores the live one
@@ -25255,7 +25254,7 @@ impl Connection {
         let master_entries = self.sqlite_master_entries_for_rebuild();
         let schema = self.tables_for_vacuum();
         let db = self.db.borrow().clone();
-        let ddl = self.original_ddl_sql.borrow().clone();
+        let ddl = self.original_ddl_sql.share();
 
         let cipher = rekeyed.encryption.as_ref().map(|(cipher, _)| cipher.clone());
         let mut target_header = source_header;
@@ -27912,15 +27911,15 @@ impl Connection {
     /// shape.
     #[cfg(not(target_arch = "wasm32"))]
     fn validate_bounded_schema_support(&self) -> Result<()> {
-        let schema = self.schema.borrow().clone();
+        let schema = self.schema.share();
         if schema.len() > BOUNDED_VALIDATION_MAX_SCHEMA_TABLES {
             return Err(Self::bounded_validation_refusal(format!(
                 "schema contains {} tables, above the fixed limit {BOUNDED_VALIDATION_MAX_SCHEMA_TABLES}",
                 schema.len()
             )));
         }
-        let original_ddl = self.original_ddl_sql.borrow().clone();
-        for table in &schema {
+        let original_ddl = self.original_ddl_sql.share();
+        for table in schema.iter() {
             // WITHOUT ROWID tables are fully bounded-validatable: their rows
             // (bounded_validate_table_rows WR branch), secondary-index
             // concordance (bounded_validate_without_rowid_index_concordance,
@@ -34395,7 +34394,7 @@ impl Connection {
             fts5_stores_full_content(fts5)
         };
 
-        let schema_snapshot: Vec<TableSchema> = self.schema.borrow().clone();
+        let schema_snapshot = self.schema.share();
 
         // A contentless or external-content table keeps no `_content` rows: its
         // `_data` postings are the ONLY record of what was indexed. Hydrate the
@@ -35357,41 +35356,31 @@ impl Connection {
         is_delete: bool,
         visited_triggers: &mut HashSet<String>,
     ) -> bool {
-        let refers = |child: &&TableSchema| {
-            child
-                .foreign_keys
-                .iter()
-                .any(|fk| fk.parent_table.eq_ignore_ascii_case(&parent.name))
+        let touches = |parent_cols: &[String], modified: &[usize]| {
+            parent_cols.iter().any(|col_name| {
+                parent
+                    .column_index(col_name)
+                    .is_some_and(|idx| modified.contains(&idx))
+            })
         };
-        let mut children: Vec<TableSchema> =
-            self.schema.borrow().iter().filter(refers).cloned().collect();
-        children.extend(
-            self.shadowed_main_tables
-                .borrow()
-                .values()
-                .filter(refers)
-                .cloned(),
-        );
-        if children.is_empty() {
-            return false;
-        }
-        let implicit_parent_cols = Self::fk_implicit_parent_key_columns(Some(parent));
-        for child in &children {
+        // The keys that name no parent columns all mean the same ones.
+        let mut touches_implicit_key = None;
+        // Many tables may refer to this one: they are read where they are.
+        let schema = self.schema.share();
+        let shadowed = self.shadowed_main_tables.share();
+        for child in schema.iter().chain(shadowed.values()) {
             for (fk_idx, fk) in child.foreign_keys.iter().enumerate() {
                 if !fk.parent_table.eq_ignore_ascii_case(&parent.name) {
                     continue;
                 }
                 if let Some(modified) = modified_parent_cols {
-                    let parent_cols = if fk.parent_columns.is_empty() {
-                        &implicit_parent_cols
+                    let touches_parent_key = if fk.parent_columns.is_empty() {
+                        *touches_implicit_key.get_or_insert_with(|| {
+                            touches(&Self::fk_implicit_parent_key_columns(Some(parent)), modified)
+                        })
                     } else {
-                        &fk.parent_columns
+                        touches(&fk.parent_columns, modified)
                     };
-                    let touches_parent_key = parent_cols.iter().any(|col_name| {
-                        parent
-                            .column_index(col_name)
-                            .is_some_and(|idx| modified.contains(&idx))
-                    });
                     if !touches_parent_key {
                         continue;
                     }
@@ -39447,24 +39436,12 @@ impl Connection {
         let _ = txn.rollback(&cx).await;
         let (pages, pages_read) = pages?;
 
-        let pager_tables: Vec<TableSchema> = {
-            let temp_table_names = self.temp_table_names.borrow();
-            self.schema
-                .borrow()
-                .iter()
-                .filter(|table| {
-                    table.root_page > 0
-                        && !temp_table_names.contains(&table.name.to_ascii_lowercase())
-                })
-                .chain(
-                    self.shadowed_main_tables
-                        .borrow()
-                        .values()
-                        .filter(|table| table.root_page > 0),
-                )
-                .cloned()
-                .collect()
-        };
+        // The tables of MAIN, those that a TEMP table shadows among them, less
+        // the ones without a root page.
+        let mut pager_tables = self.pragma_table_schemas_for_scope(PragmaSchemaScope::Main);
+        if pager_tables.iter().any(|table| table.root_page <= 0) {
+            Arc::make_mut(&mut pager_tables).retain(|table| table.root_page > 0);
+        }
         let mirror_ipk_columns: Vec<(i32, usize)> = {
             let temp_table_names = self.temp_table_names.borrow();
             self.schema
@@ -39484,10 +39461,10 @@ impl Connection {
             }
         }
         let catalog = TimeTravelCatalog {
-            schema: self.schema.borrow().clone(),
-            temp_table_names: self.temp_table_names.borrow().clone(),
-            temp_table_sql: self.temp_table_sql.borrow().clone(),
-            shadowed_main_tables: self.shadowed_main_tables.borrow().clone(),
+            schema: self.schema.share(),
+            temp_table_names: self.temp_table_names.share(),
+            temp_table_sql: self.temp_table_sql.share(),
+            shadowed_main_tables: self.shadowed_main_tables.share(),
         };
         Ok(TimeTravelImage {
             pages,
@@ -39508,12 +39485,12 @@ impl Connection {
     /// held (bd-zjocc). Only [`TimeTravelCatalogGuard`] calls this.
     fn swap_time_travel_catalog(&self, catalog: TimeTravelCatalog) -> TimeTravelCatalog {
         let previous = TimeTravelCatalog {
-            schema: self.schema.replace(catalog.schema),
-            temp_table_names: self.temp_table_names.replace(catalog.temp_table_names),
-            temp_table_sql: self.temp_table_sql.replace(catalog.temp_table_sql),
+            schema: self.schema.replace_shared(catalog.schema),
+            temp_table_names: self.temp_table_names.replace_shared(catalog.temp_table_names),
+            temp_table_sql: self.temp_table_sql.replace_shared(catalog.temp_table_sql),
             shadowed_main_tables: self
                 .shadowed_main_tables
-                .replace(catalog.shadowed_main_tables),
+                .replace_shared(catalog.shadowed_main_tables),
         };
         self.rebuild_schema_indices();
         self.clear_compilation_reuse_caches();
@@ -39659,7 +39636,7 @@ impl Connection {
         image: &TimeTravelImage,
         db: &mut MemDatabase,
     ) -> Result<()> {
-        for table in &image.pager_tables {
+        for table in image.pager_tables.iter() {
             let rows = Self::read_storage_table_rows_with_encoding(
                 cx,
                 txn,
@@ -61315,8 +61292,7 @@ impl Connection {
                     self.take_compound_arm_offset_request(select)
                 };
                 let distinct_collations = if distinct {
-                    let schema_snap = self.schema.borrow().clone();
-                    self.select_result_collations_for_connection(select, &schema_snap)
+                    self.select_result_collations_for_connection(select, &self.schema.share())
                 } else {
                     Vec::new()
                 };
@@ -65301,10 +65277,8 @@ impl Connection {
         // (via the AST), matching C SQLite CTAS. Sniffing the first materialized
         // value instead coerced mixed storage classes to one affinity, e.g.
         // ('1'),(2) all became TEXT (bd-gh-ctas-decltype-affinity).
-        let select_affinities = {
-            let schema = self.schema.borrow().clone();
-            self.select_result_affinities_for_connection(select_stmt, &schema)
-        };
+        let select_affinities =
+            self.select_result_affinities_for_connection(select_stmt, &self.schema.share());
         let width = rows.first().map_or(
             if col_names.is_empty() {
                 1
@@ -69227,13 +69201,12 @@ impl Connection {
         for src in &table_sources {
             src.append_col_map(&mut col_map);
         }
-        let schema_snapshot = self.schema.borrow().clone();
         let (col_collations, col_affinities, source_declared_blob_columns) = self
             .join_source_collations_and_affinities(
                 &all_sources,
                 &table_sources,
                 &[],
-                &schema_snapshot,
+                &self.schema.share(),
             );
         let using_column_projections = build_join_using_column_projections_from_sources(
             &table_sources,
@@ -69334,7 +69307,7 @@ impl Connection {
         let is_distinct = *distinct == Distinctness::Distinct;
         let distinct_meta = is_distinct.then(|| {
             let distinct_collations =
-                self.select_result_collations_for_connection(&bound_select, &schema_snapshot);
+                self.select_result_collations_for_connection(&bound_select, &self.schema.share());
             let distinct_coll_snapshot =
                 lock_unpoisoned(self.collation_registry.as_ref()).clone();
             (distinct_collations, distinct_coll_snapshot)
@@ -70259,9 +70232,9 @@ impl Connection {
             projection_indices.push(index);
         }
 
-        let schema_snapshot = self.schema.borrow().clone();
+        let schema = self.schema.share();
         let (col_collations, col_affinities, source_declared_blob_columns) =
-            self.join_source_collations_and_affinities(&all_sources, &table_sources, &[], &schema_snapshot);
+            self.join_source_collations_and_affinities(&all_sources, &table_sources, &[], &schema);
         let (mut declared_blob_columns, json_value_type_columns) =
             self.builtin_json_columns(&all_sources, &col_map);
         declared_blob_columns.extend(source_declared_blob_columns);
@@ -74323,7 +74296,7 @@ impl Connection {
         }
         // As `compile_table_select` prepares them.
         let mut select = select.clone();
-        let mut schema = self.schema.borrow().clone();
+        let mut schema = self.schema.share();
         self.apply_shadowed_main_substitution(&mut schema, &mut select);
         Self::suppress_temp_indexes_for_codegen(&mut schema, &temp_roots);
         self.with_codegen_function_context(|| grouped_join_count_sum_is_compiled(&select, &schema))
@@ -74589,9 +74562,12 @@ impl Connection {
             let col_names = Self::deduplicate_relation_column_names(
                 self.select_result_column_names(&query, &[], &mut Vec::new()),
             );
-            let metadata_schema = self.schema.borrow().clone();
-            let mut metadata_resolver = CteResultMetadataResolver::new(self, &metadata_schema);
-            let result_metadata = metadata_resolver.resolve_select(&query, None);
+            // Shared no longer than this: the table registered below would copy
+            // the schema.
+            let result_metadata = {
+                let schema = self.schema.share();
+                CteResultMetadataResolver::new(self, &schema).resolve_select(&query, None)
+            };
             let stmt = Statement::Select(query);
             let rows = boxed_future(|| self.execute_statement(&stmt, None)).await?;
             let width = if col_names.is_empty() {
@@ -75138,8 +75114,8 @@ impl Connection {
     /// The grouping and window executors leave DISTINCT to their caller
     /// (bd-fu7q8), and apply a LIMIT they are given before it.
     fn dedup_distinct_select_rows(&self, select: &SelectStatement, rows: &mut Vec<Row>) {
-        let schema_snap = self.schema.borrow().clone();
-        let collations = self.select_result_collations_for_connection(select, &schema_snap);
+        let collations =
+            self.select_result_collations_for_connection(select, &self.schema.share());
         let registry = lock_unpoisoned(self.collation_registry.as_ref()).clone();
         dedup_rows_collated(rows, &collations, &registry);
     }
@@ -80618,9 +80594,8 @@ impl Connection {
     ) -> Result<Vec<Expr>> {
         let expected = self.in_lhs_column_count(lhs);
         let donor_metadata = self.resolve_in_rhs_donor_metadata(subquery);
-        let schemas = self.schema.borrow().clone();
         let explicit_collations =
-            self.in_rhs_donor_explicit_collations_for_connection(subquery, &schemas);
+            self.in_rhs_donor_explicit_collations_for_connection(subquery, &self.schema.share());
 
         rows.into_iter()
             .map(|row| {
@@ -80697,7 +80672,7 @@ impl Connection {
             )));
         }
 
-        let schemas = self.schema.borrow().clone();
+        let schemas = self.schema.share();
         // bd-2fong red 2: the IN-RHS donor metadata models table-backed
         // donors only; the scalar comparison shapes (no-FROM CAST
         // projections, star projections, compound final cores, VALUES
@@ -103233,12 +103208,13 @@ impl Connection {
         }
 
         let targets = main_tables
-            .into_iter()
+            .iter()
             .filter(|table| {
                 !has_sqlite_prefix(&table.name)
                     && table.root_page > 0
                     && !self.table_name_is_virtual(&table.name)
             })
+            .cloned()
             .map(Self::analyze_target_for_table)
             .collect();
 
@@ -103971,7 +103947,7 @@ impl Connection {
         let persistence_result: Result<Option<(Vec<u8>, DatabaseHeader)>> = {
             let schema = self.tables_for_vacuum();
             let db = self.db.borrow().clone();
-            let ddl = self.original_ddl_sql.borrow().clone();
+            let ddl = self.original_ddl_sql.share();
 
             if let Some(target) = target_reservation.as_ref() {
                 let mut into_header = source_header.clone();
@@ -104465,13 +104441,14 @@ impl Connection {
     async fn optimize_beneficial_tables(&self, mask: i64) -> Result<Vec<String>> {
         let candidates: Vec<TableSchema> = self
             .pragma_table_schemas_for_scope(PragmaSchemaScope::Main)
-            .into_iter()
+            .iter()
             .filter(|table| {
                 // Stock does not scan system tables: any `sqlite_` table.
                 !has_sqlite_prefix(&table.name)
                     && table.root_page > 0
                     && !self.table_name_is_virtual(&table.name)
             })
+            .cloned()
             .collect();
         if candidates.is_empty() {
             return Ok(Vec::new());
@@ -113015,7 +112992,7 @@ impl Connection {
         let Some(view_index) = self.view_index_for_scope(&target.name, scope) else {
             return Vec::new();
         };
-        let schema = self.schema.borrow().clone();
+        let schema = self.schema.share();
         CteResultMetadataResolver::new(self, &schema)
             .resolve_view(view_index)
             .columns
@@ -113769,8 +113746,8 @@ impl Connection {
             .and_then(|index| {
                 let view = self.views.borrow().get(index)?.clone();
                 let query = self.view_metadata_query(&view);
-                let schemas = self.schema.borrow().clone();
-                let collations = self.select_result_collations_for_connection(&query, &schemas);
+                let collations =
+                    self.select_result_collations_for_connection(&query, &self.schema.share());
                 (collations.len() == column_names.len()
                     && collations.iter().any(Option::is_some))
                 .then_some(collations)
@@ -114679,14 +114656,10 @@ impl Connection {
                     Some(s) if s.eq_ignore_ascii_case("temp") => PragmaSchemaScope::Temp,
                     Some(_) => return None,
                 };
-                if let Some(table) = self
-                    .pragma_table_schemas_for_scope(scope)
-                    .into_iter()
+                self.pragma_table_schemas_for_scope(scope)
+                    .iter()
                     .find(|t| t.name.eq_ignore_ascii_case(&name.name))
-                {
-                    return Some(table.columns.into_iter().map(|c| c.name).collect());
-                }
-                None
+                    .map(|table| table.columns.iter().map(|c| c.name.clone()).collect())
             }
             TableOrSubquery::Subquery { query, .. } => {
                 let cols = self.select_result_column_names(query, &[], &mut Vec::new());
@@ -115824,13 +115797,21 @@ impl Connection {
         let _mem_fallback_guard = self
             .disable_mem_fallback_rejection_for_internal_scope("select", "view_materialization")?;
         let result = {
-            let view_defs: Vec<ViewDef> = self.views.borrow().clone();
+            let view_defs = self.views.share();
             let mut materialized = MaterializedTablesCleanupGuard::new(self);
-            let metadata_schema = self.schema.borrow().clone();
-            let metadata_resolver = CteResultMetadataResolver::new(self, &metadata_schema);
 
             let mut executable_select = select.clone();
             let plan = self.plan_view_materialization(&mut executable_select, &view_defs)?;
+            // Dependencies come first, so each view is one level above metadata
+            // resolved already. The schema is shared no longer than this: the
+            // tables registered below would copy it.
+            let view_metadata: Vec<_> = {
+                let schema = self.schema.share();
+                let resolver = CteResultMetadataResolver::new(self, &schema);
+                plan.iter()
+                    .map(|planned| resolver.resolve_view(planned.view_index))
+                    .collect()
+            };
 
             let exec_result = async {
                 // Materialize each planned view as a temp table, dependencies
@@ -115838,12 +115819,15 @@ impl Connection {
                 // views materialized before it.
                 for (
                     step,
-                    PlannedViewMaterialization {
-                        view_index,
-                        materialized_name,
-                        query: executable_view_query,
-                    },
-                ) in plan.into_iter().enumerate()
+                    (
+                        PlannedViewMaterialization {
+                            view_index,
+                            materialized_name,
+                            query: executable_view_query,
+                        },
+                        view_result_metadata,
+                    ),
+                ) in plan.into_iter().zip(view_metadata).enumerate()
                 {
                     self.checkpoint_now()?;
                     let view = view_defs.get(view_index).ok_or_else(|| {
@@ -115856,9 +115840,6 @@ impl Connection {
                     if step > 0 {
                         self.clear_compilation_reuse_caches();
                     }
-                    // Dependencies resolved first, so their metadata is
-                    // already cached and this resolves only one level.
-                    let view_result_metadata = metadata_resolver.resolve_view(view_index);
                     if !view.columns.is_empty() {
                         let actual_width = self.select_result_column_count(
                             &executable_view_query,
@@ -120837,6 +120818,64 @@ impl Connection {
         result
     }
 
+    /// Those of `tables` (the root page of a rowid table, and whether it is in
+    /// TEMP) that are empty. A table of MAIN whose tree has more than its root
+    /// page counts as having rows.
+    ///
+    /// A concurrent transaction has read the empty root pages by this, as if it
+    /// had scanned the tables: a peer's first row in one is a conflict. None
+    /// counts as empty if a peer has changed the schema since it was read: the
+    /// page may belong to another table now.
+    async fn empty_rowid_tables(
+        &self,
+        tables: BTreeSet<(i32, bool)>,
+    ) -> Result<BTreeSet<(i32, bool)>> {
+        let mut empty = BTreeSet::new();
+        let mut root_pages = Vec::new();
+        for (root, in_temp) in tables {
+            if in_temp {
+                let db = self.db.borrow();
+                let table = db.get_table(root);
+                if table.is_some_and(|table| table.row_count() == 0) {
+                    empty.insert((root, true));
+                }
+            } else if let Some(page_no) = u32::try_from(root).ok().and_then(PageNumber::new) {
+                root_pages.push((root, page_no));
+            }
+        }
+        if root_pages.is_empty() {
+            return Ok(empty);
+        }
+        self.flush_pending_direct_write_runs(&self.op_cx()?).await?;
+        root_pages = self
+            .with_integrity_txn(async |cx, txn| {
+                let mut without_rows = Vec::new();
+                let page_one = txn.get_page(cx, PageNumber::ONE).await?;
+                if parse_database_header(page_one.as_ref())
+                    .is_none_or(|header| header.schema_cookie != self.schema_cookie())
+                {
+                    return Ok(without_rows);
+                }
+                for &(root, page_no) in &root_pages {
+                    let page = txn.get_page(cx, page_no).await?;
+                    if fsqlite_btree::cell::parse_page_header(page.as_ref(), page_no)
+                        .is_ok_and(|header| header.page_type.is_leaf() && header.cell_count == 0)
+                    {
+                        without_rows.push((root, page_no));
+                    }
+                }
+                Ok(without_rows)
+            })
+            .await?;
+        if let Some((_, handle)) = self.concurrent_session_handle()? {
+            for &(_, page_no) in &root_pages {
+                handle.lock().record_read_witness(WitnessKey::Page(page_no));
+            }
+        }
+        empty.extend(root_pages.into_iter().map(|(root, _)| (root, false)));
+        Ok(empty)
+    }
+
     /// The live freelist and db size of the active write transaction, which an
     /// integrity walk must use in place of the committed on-disk image.
     ///
@@ -123533,7 +123572,7 @@ impl Connection {
             });
         }
 
-        let schema = self.schema.borrow().clone();
+        let schema = self.schema.share();
         if schema.len() > BOUNDED_VALIDATION_MAX_SCHEMA_TABLES {
             return Err(Self::bounded_validation_refusal(format!(
                 "schema contains {} tables, above the fixed limit \
@@ -124604,27 +124643,27 @@ impl Connection {
         }).await
     }
 
-    fn pragma_table_schemas_for_scope(&self, scope: PragmaSchemaScope) -> Vec<TableSchema> {
+    /// The tables of a database of this connection. Without TEMP tables that is
+    /// the whole parsed schema or nothing, and no table is copied (bd-shrsc).
+    fn pragma_table_schemas_for_scope(&self, scope: PragmaSchemaScope) -> Arc<Vec<TableSchema>> {
         let temp_names = self.temp_table_names.borrow();
-        let schema = self.schema.borrow();
+        let shadowed = self.shadowed_main_tables.borrow();
+        let is_temp = |table: &&TableSchema| temp_names.contains(&table.name.to_ascii_lowercase());
         match scope {
-            PragmaSchemaScope::Unqualified => schema.clone(),
-            PragmaSchemaScope::Main => {
-                let mut tables = schema
-                    .iter()
-                    .filter(|table| !temp_names.contains(&table.name.to_ascii_lowercase()))
-                    .cloned()
-                    .collect::<Vec<_>>();
-                drop(schema);
-                drop(temp_names);
-                tables.extend(self.shadowed_main_tables.borrow().values().cloned());
-                tables
+            PragmaSchemaScope::Unqualified => self.schema.share(),
+            PragmaSchemaScope::Main if temp_names.is_empty() && shadowed.is_empty() => {
+                self.schema.share()
             }
-            PragmaSchemaScope::Temp => schema
-                .iter()
-                .filter(|table| temp_names.contains(&table.name.to_ascii_lowercase()))
-                .cloned()
-                .collect(),
+            PragmaSchemaScope::Main => {
+                let schema = self.schema.borrow();
+                let of_main = schema.iter().filter(|table| !is_temp(table));
+                Arc::new(of_main.chain(shadowed.values()).cloned().collect())
+            }
+            PragmaSchemaScope::Temp if temp_names.is_empty() => Arc::default(),
+            PragmaSchemaScope::Temp => {
+                let schema = self.schema.borrow();
+                Arc::new(schema.iter().filter(is_temp).cloned().collect())
+            }
         }
     }
 
@@ -124635,18 +124674,18 @@ impl Connection {
         match scope {
             PragmaSchemaScope::Unqualified => self
                 .pragma_table_schemas_for_scope(PragmaSchemaScope::Main)
-                .into_iter()
-                .map(|table| (PragmaSchemaScope::Main, table))
+                .iter()
+                .map(|table| (PragmaSchemaScope::Main, table.clone()))
                 .chain(
                     self.pragma_table_schemas_for_scope(PragmaSchemaScope::Temp)
-                        .into_iter()
-                        .map(|table| (PragmaSchemaScope::Temp, table)),
+                        .iter()
+                        .map(|table| (PragmaSchemaScope::Temp, table.clone())),
                 )
                 .collect(),
             PragmaSchemaScope::Main | PragmaSchemaScope::Temp => self
                 .pragma_table_schemas_for_scope(scope)
-                .into_iter()
-                .map(|table| (scope, table))
+                .iter()
+                .map(|table| (scope, table.clone()))
                 .collect(),
         }
     }
@@ -127545,7 +127584,7 @@ impl Connection {
                 // non-duplicated WITHOUT ROWID PRIMARY KEY fields.
                 let is_xinfo = full_name == "index_xinfo";
                 let tables = self.pragma_table_schemas_for_scope(pragma_schema_scope(pragma));
-                for table in &tables {
+                for table in tables.iter() {
                     let stand_in = table.stand_in_primary_key_index();
                     for idx in &table.indexes {
                         if stand_in.is_some_and(|key| key.name == idx.name) {
@@ -127654,7 +127693,7 @@ impl Connection {
                 // comes from the without_rowid_pk_desc registry (bd-w9r11) so a
                 // `PRIMARY KEY(x DESC)` key term reports desc=1; collation comes
                 // from each column's declared COLLATE. bd-ttof2-adjacent.
-                for table in &tables {
+                for table in tables.iter() {
                     if !table.declared_without_rowid() {
                         continue;
                     }
@@ -127791,8 +127830,12 @@ impl Connection {
                     /// bd-fy65d: the child's database has no parent table, so
                     /// stock reports every child row with a non-NULL key.
                     parent_missing: bool,
+                    /// The child's root page and whether it is in TEMP, unless
+                    /// the query may be refused for a collation that is not
+                    /// registered, which stock reports for an empty child too.
+                    child_storage: Option<(i32, bool)>,
                 }
-                let checks: Vec<FkCheck> = {
+                let mut checks: Vec<FkCheck> = {
                     let mut checks = Vec::new();
                     for t in schema.iter() {
                         if t.foreign_keys.is_empty() {
@@ -127814,6 +127857,8 @@ impl Connection {
                                 .borrow()
                                 .contains(&t.name.to_ascii_lowercase()),
                         };
+                        let child_storage =
+                            (!t.declared_without_rowid()).then_some((t.root_page, child_in_temp));
                         let n_fks = t.foreign_keys.len();
                         for (decl_idx, fk) in t.foreign_keys.iter().enumerate() {
                             // FK numbering mirrors foreign_key_list: the
@@ -127851,21 +127896,30 @@ impl Connection {
                                     child_cols,
                                     parent_cols: Vec::new(),
                                     parent_missing,
+                                    child_storage,
                                 });
                                 continue;
                             }
                             // Parent match columns (empty => declared parent PK).
-                            let parent_cols: Vec<String> = if fk.parent_columns.is_empty() {
-                                schema
-                                    .iter()
-                                    .find(|p| p.name.eq_ignore_ascii_case(&fk.parent_table))
-                                    .map(|parent| {
-                                        Self::fk_implicit_parent_key_columns(Some(parent))
-                                    })
-                                    .unwrap_or_default()
-                            } else {
-                                fk.parent_columns.clone()
-                            };
+                            let (parent_cols, may_lack_a_collation) = self.with_table_in_database(
+                                child_in_temp,
+                                &fk.parent_table,
+                                |parent| {
+                                    let parent_cols = if fk.parent_columns.is_empty() {
+                                        Self::fk_implicit_parent_key_columns(parent)
+                                    } else {
+                                        fk.parent_columns.clone()
+                                    };
+                                    let may_lack_a_collation = parent.is_some_and(|parent| {
+                                        parent.columns.iter().any(|column| {
+                                            column.collation.as_deref().is_some_and(|collation| {
+                                                !is_bounded_builtin_collation(collation)
+                                            })
+                                        })
+                                    });
+                                    (parent_cols, may_lack_a_collation)
+                                },
+                            );
                             if parent_cols.is_empty() || parent_cols.len() != child_cols.len() {
                                 continue;
                             }
@@ -127877,11 +127931,24 @@ impl Connection {
                                 child_cols,
                                 parent_cols,
                                 parent_missing,
+                                child_storage: child_storage.filter(|_| !may_lack_a_collation),
                             });
                         }
                     }
                     checks
                 };
+                // bd-shrsc: an empty child table violates nothing, and to compile
+                // a query for each of its keys costs many times as much as to see
+                // that it is empty.
+                let children = checks
+                    .iter()
+                    .filter_map(|check| check.child_storage)
+                    .collect();
+                let empty = boxed_future(|| self.empty_rowid_tables(children)).await?;
+                checks.retain(|check| {
+                    let storage = check.child_storage;
+                    storage.is_none_or(|storage| !empty.contains(&storage))
+                });
 
                 // One set-difference (anti-join) query per FK: report every child
                 // row whose fully-non-NULL foreign key has no matching parent.
@@ -128130,7 +128197,7 @@ impl Connection {
                     let attached_rows = self.with_attached_connection(attached_schema, |conn| {
                         let mut rows = conn
                             .pragma_table_schemas_for_scope(PragmaSchemaScope::Main)
-                            .into_iter()
+                            .iter()
                             .filter(|table| include_name(&table.name))
                             .map(|table| {
                                 let kind =
@@ -128141,10 +128208,10 @@ impl Connection {
                                     } else {
                                         "table"
                                     };
-                                let ncol = conn.pragma_table_list_column_count(&table);
+                                let ncol = conn.pragma_table_list_column_count(table);
                                 row(
                                     attached_schema,
-                                    table.name,
+                                    table.name.clone(),
                                     kind,
                                     ncol,
                                     table.without_rowid,
@@ -128247,7 +128314,7 @@ impl Connection {
                     let attached_rows = self.with_attached_connection(attached_schema, |conn| {
                         let mut rows = conn
                             .pragma_table_schemas_for_scope(PragmaSchemaScope::Main)
-                            .into_iter()
+                            .iter()
                             .filter(|table| include_name(&table.name))
                             .map(|table| {
                                 let kind =
@@ -128258,10 +128325,10 @@ impl Connection {
                                     } else {
                                         "table"
                                     };
-                                let ncol = conn.pragma_table_list_column_count(&table);
+                                let ncol = conn.pragma_table_list_column_count(table);
                                 row(
                                     attached_schema,
-                                    table.name,
+                                    table.name.clone(),
                                     kind,
                                     ncol,
                                     table.without_rowid,
@@ -130471,11 +130538,11 @@ impl Connection {
     /// entry in `self.schema` is the `TEMP` one (so unqualified references
     /// resolve to it). A `main.<name>` reference must still reach the parked
     /// main table, so this replaces the snapshot's entry for any `main.`
-    /// qualified table that is currently shadowed. No-op (and effectively free)
-    /// when nothing is shadowed.
+    /// qualified table that is currently shadowed. The shared schema is copied
+    /// only then (bd-shrsc).
     fn apply_shadowed_main_substitution(
         &self,
-        schema: &mut Vec<TableSchema>,
+        schema: &mut Arc<Vec<TableSchema>>,
         select: &mut SelectStatement,
     ) {
         if self.shadowed_main_tables.borrow().is_empty() {
@@ -130517,6 +130584,7 @@ impl Connection {
             let Some(main_table) = shadowed.get(name_lc) else {
                 continue;
             };
+            let schema = Arc::make_mut(schema);
             if other_refs.contains(name_lc) {
                 let synthetic = format!("\u{0}main\u{0}{name_lc}");
                 let mut main_entry = main_table.clone();
@@ -130637,7 +130705,7 @@ impl Connection {
     /// statement; it is called once to collect and once to rename.
     fn apply_shadowed_main_dml_substitution(
         &self,
-        schema: &mut Vec<TableSchema>,
+        schema: &mut Arc<Vec<TableSchema>>,
         mut visit: impl FnMut(&mut dyn FnMut(&mut QualifiedName, QualifiedNameSite<'_>)),
     ) {
         let shadowed = self.shadowed_main_tables.borrow();
@@ -130683,6 +130751,7 @@ impl Connection {
             else {
                 continue;
             };
+            let schema = Arc::make_mut(schema);
             if !temp_names.contains(&name_lc) {
                 schema[slot] = main_table.clone();
             } else if main_target.as_deref() == Some(name_lc.as_str()) {
@@ -130855,11 +130924,21 @@ impl Connection {
     /// TEMP UNIQUE indexes use `MemDatabase` secondary-index entries without
     /// ordered B-tree scan cursors. Emitting an index access plan in SELECT
     /// would therefore create an unsupported scan path. The connection's schema
-    /// remains unchanged; only this disposable clone is simplified to table scans.
-    fn suppress_temp_indexes_for_codegen(schema: &mut [TableSchema], temp_roots: &HashSet<i32>) {
-        for table in schema {
-            if temp_roots.contains(&table.root_page) {
-                table.indexes.clear();
+    /// remains unchanged: a TEMP table with an index has it copied first, and
+    /// only the statement's copy is simplified to table scans.
+    fn suppress_temp_indexes_for_codegen(
+        schema: &mut Arc<Vec<TableSchema>>,
+        temp_roots: &HashSet<i32>,
+    ) {
+        if !temp_roots.is_empty()
+            && schema
+                .iter()
+                .any(|table| temp_roots.contains(&table.root_page) && !table.indexes.is_empty())
+        {
+            for table in Arc::make_mut(schema) {
+                if temp_roots.contains(&table.root_page) {
+                    table.indexes.clear();
+                }
             }
         }
     }
@@ -130867,9 +130946,23 @@ impl Connection {
     /// Retain only `MemDatabase`-backed TEMP indexes in a statement-local DML
     /// codegen snapshot so INSERT/UPDATE/DELETE maintain and enforce TEMP
     /// UNIQUE expression and partial indexes while plain UNIQUE column
-    /// constraints remain handled directly by `MemTable`.
-    fn retain_temp_dml_indexes_for_codegen(schema: &mut [TableSchema], temp_roots: &HashSet<i32>) {
-        for table in schema {
+    /// constraints remain handled directly by `MemTable`. The shared schema is
+    /// copied only if there is an index to leave out.
+    fn retain_temp_dml_indexes_for_codegen(
+        schema: &mut Arc<Vec<TableSchema>>,
+        temp_roots: &HashSet<i32>,
+    ) {
+        let leaves_out = |table: &TableSchema| {
+            temp_roots.contains(&table.root_page)
+                && !table
+                    .indexes
+                    .iter()
+                    .all(|index| Self::temp_index_uses_mem_index_in(table, index))
+        };
+        if !schema.iter().any(leaves_out) {
+            return;
+        }
+        for table in Arc::make_mut(schema) {
             if temp_roots.contains(&table.root_page) {
                 let rowid_key_declares_conflict =
                     Self::temp_table_rowid_key_declares_conflict(&table.columns);
@@ -130952,53 +131045,33 @@ impl Connection {
         fsqlite_ast::row_value::lower_row_values_in_select(&mut canonical_select);
         record_hot_path_duration(&FSQLITE_COMPILE_CANONICAL_NS, t);
 
-        // bd-5310l: the whole schema is deep-cloned per compile ONLY as a defensive snapshot,
-        // because the planner may consult `sqlite_stat1` through a reentrant `self.query()` that can
-        // mutate `self.schema` while we hold a reference to it. That reentrancy happens iff
-        // `sqlite_stat1` actually exists (ANALYZE was run); `sqlite_stat1_hints()` early-returns
-        // without any `self.query()` otherwise. And the per-statement shadowed-main substitution
-        // needs an owned, mutable schema. So when neither applies — the common case (no ANALYZE, no
-        // TEMP shadowing) — borrow `self.schema` directly and skip the O(total-schema) deep clone.
-        // The schema data fed to the planner + codegen is identical either way, so the emitted
-        // program is byte-for-byte unchanged.
+        // The statement keeps the schema as it is now: reading `sqlite_stat1` for the planner runs
+        // a query of its own, which can change `self.schema`. Sharing it copies nothing; the
+        // substitutions below copy it only if they change something (bd-5310l, bd-shrsc).
         let temp_roots = self.temp_storage_roots();
-        let needs_owned_schema = FSQLITE_FORCE_SCHEMA_CLONE_BENCH.with(std::cell::Cell::get)
-            || self.sqlite_stat1_root_page().is_some()
-            || !self.shadowed_main_tables.borrow().is_empty()
-            || !temp_roots.is_empty();
-        let program = if needs_owned_schema {
-            let t = prof.then(Instant::now);
-            let mut schema = self.schema.borrow().clone();
-            // bd-wjrs0: when a TEMP table shadows a same-named main table, the visible `schema`
-            // entry is the TEMP one. An explicit `main.<name>` reference must still reach the
-            // shadowed main table, so swap it back into this per-statement snapshot.
-            self.apply_shadowed_main_substitution(&mut schema, &mut canonical_select);
-            Self::suppress_temp_indexes_for_codegen(&mut schema, &temp_roots);
-            record_hot_path_duration(&FSQLITE_COMPILE_SCHEMA_CLONE_NS, t);
-            elide_redundant_comparison_collations(&mut canonical_select, &schema);
-            self.compile_canonical_select_with_schema(&canonical_select, &schema)
-                .await
-        } else {
-            let t = prof.then(Instant::now);
-            // NOTE: this `Ref` is held across the await below. That is sound only
-            // because this branch is selected exactly when no reentrant
-            // `self.query()` can run (no `sqlite_stat1`, no shadowed-main
-            // substitution) — see the comment above `needs_owned_schema`.
-            let schema = self.schema.borrow();
-            record_hot_path_duration(&FSQLITE_COMPILE_SCHEMA_CLONE_NS, t);
-            elide_redundant_comparison_collations(&mut canonical_select, &schema);
-            self.compile_canonical_select_with_schema(&canonical_select, &schema)
-                .await
-        }?;
+        let t = prof.then(Instant::now);
+        let mut schema = self.schema.share();
+        if FSQLITE_FORCE_SCHEMA_CLONE_BENCH.with(std::cell::Cell::get) {
+            // Shared with the connection, so this copies.
+            Arc::make_mut(&mut schema);
+        }
+        // bd-wjrs0: when a TEMP table shadows a same-named main table, the visible `schema`
+        // entry is the TEMP one. An explicit `main.<name>` reference must still reach the
+        // shadowed main table, so swap it back into this per-statement snapshot.
+        self.apply_shadowed_main_substitution(&mut schema, &mut canonical_select);
+        Self::suppress_temp_indexes_for_codegen(&mut schema, &temp_roots);
+        record_hot_path_duration(&FSQLITE_COMPILE_SCHEMA_CLONE_NS, t);
+        elide_redundant_comparison_collations(&mut canonical_select, &schema);
+        let program = self
+            .compile_canonical_select_with_schema(&canonical_select, &schema)
+            .await?;
         self.route_temp_roots_in_program(program, &temp_roots)
     }
 
     /// Shared tail of `compile_table_select`: plan the directive and emit the program.
     ///
-    /// Runs against an already-resolved schema slice (borrowed on the fast path, owned when a
-    /// defensive clone / shadowed-main substitution was required); byte-identical regardless of how
-    /// `schema` was obtained. Must not itself mutate `self.schema` (the fast path passes a live
-    /// `Ref`); the planner reaches `self.query()` only via `sqlite_stat1`, which is absent there.
+    /// `schema` is the statement's own view of the schema, with the tables that its names mean; a
+    /// query that the planner runs meanwhile does not change it.
     async fn compile_canonical_select_with_schema(
         &self,
         canonical_select: &SelectStatement,
@@ -131112,9 +131185,9 @@ impl Connection {
         // bd-9uf3l / bd-prkvt: a lookup join chooses which table drives from
         // row estimates: sqlite_stat1's, else a b-tree estimate of the written
         // outer table. The reentrant read of sqlite_stat1 happens only when it
-        // exists, which is also when the caller passes an owned schema (see
-        // `needs_owned_schema`); the b-tree estimate reads pages, never
-        // `self.schema`.
+        // exists. It may replace the connection's schema, but not `schema`,
+        // which the caller shares or owns; the b-tree estimate reads pages,
+        // never `self.schema`.
         let stat1_row_estimates = self.join_row_estimates(canonical_select, schema).await;
         let mut builder = ProgramBuilder::new();
         builder.set_trigger_program(self.in_trigger_program());
@@ -134468,7 +134541,7 @@ impl Connection {
             .with
             .as_ref()
             .map_or_else(Vec::new, |with| with.ctes.clone());
-        let schema = self.schema.borrow().clone();
+        let schema = self.schema.share();
         let table_sources = self.build_join_table_sources_for_layout(from, &visible_ctes, &schema);
         collect_join_hidden_column_indices(&table_sources)
     }
@@ -134492,7 +134565,7 @@ impl Connection {
         else {
             return HashSet::new();
         };
-        let schema = self.schema.borrow().clone();
+        let schema = self.schema.share();
         let table_sources = self.build_join_table_sources_for_layout(from, &visible_ctes, &schema);
         collect_join_using_skip_indices(&table_sources, &from.joins)
     }
@@ -134535,7 +134608,7 @@ impl Connection {
             .with
             .as_ref()
             .map_or_else(Vec::new, |with| with.ctes.clone());
-        let schema = self.schema.borrow().clone();
+        let schema = self.schema.share();
         let table_sources = self.build_join_table_sources_for_layout(from, &visible_ctes, &schema);
         let col_map = self.build_join_col_map(select);
         let projections = build_join_using_column_projections_from_sources(
@@ -134552,7 +134625,7 @@ impl Connection {
 
     fn build_join_col_collations(&self, select: &SelectStatement) -> Vec<Option<String>> {
         let mut collations = Vec::new();
-        let schema = self.schema.borrow().clone();
+        let schema = self.schema.share();
         let mut visible_ctes = Vec::new();
         if let Some(with) = &select.with {
             visible_ctes.extend(with.ctes.clone());
@@ -134581,7 +134654,7 @@ impl Connection {
 
     fn build_join_col_affinities(&self, select: &SelectStatement) -> Vec<TypeAffinity> {
         let mut affinities = Vec::new();
-        let schema = self.schema.borrow().clone();
+        let schema = self.schema.share();
         let mut visible_ctes = Vec::new();
         if let Some(with) = &select.with {
             visible_ctes.extend(with.ctes.clone());
@@ -134622,7 +134695,7 @@ impl Connection {
         else {
             return declared;
         };
-        let schema = self.schema.borrow().clone();
+        let schema = self.schema.share();
         let mut visible_ctes = Vec::new();
         if let Some(with) = &select.with {
             visible_ctes.extend(with.ctes.clone());
@@ -134749,8 +134822,8 @@ impl Connection {
         if !is_distinct_select(select) {
             return Ok(Vec::new());
         }
-        let schemas = self.schema.borrow().clone();
-        let collations = self.select_result_collations_for_connection(select, &schemas);
+        let collations =
+            self.select_result_collations_for_connection(select, &self.schema.share());
         let registry = lock_unpoisoned(self.collation_registry.as_ref());
         collations
             .iter()
@@ -134785,7 +134858,7 @@ impl Connection {
         if !compound {
             return None;
         }
-        let schema = self.schema.borrow().clone();
+        let schema = self.schema.share();
         let real: Vec<bool> = self
             .select_result_affinities_for_connection(query, &schema)
             .into_iter()
@@ -135060,7 +135133,7 @@ impl Connection {
             if unwrapped.joins.is_empty() {
                 self.col_map_for_source(&unwrapped.source, visible_ctes, col_map);
             } else {
-                let schema = self.schema.borrow().clone();
+                let schema = self.schema.share();
                 let meta = self.build_paren_join_source_meta(unwrapped, visible_ctes, &schema);
                 col_map.extend(meta.col_map);
             }
@@ -141537,7 +141610,7 @@ impl Connection {
         // Compute window function values over grouped rows.
         let mut window_results: Vec<Vec<SqliteValue>> =
             vec![vec![SqliteValue::Null; total_rows]; win_infos.len()];
-        let collation_schema_snap = self.schema.borrow().clone();
+        let collation_schema_snap = self.schema.share();
         let collation_from_lookup = from
             .as_ref()
             .map(|f| build_from_clause_collation_lookup(f, &collation_schema_snap));
@@ -141889,9 +141962,8 @@ impl Connection {
         // Apply ORDER BY from the original select.
         if !select.order_by.is_empty() {
             let mut result_columns: Vec<ResultColumn> = sort_columns.clone();
-            let schema_snapshot = self.schema.borrow().clone();
             let mut result_col_collations =
-                self.select_result_collations_for_connection(select, &schema_snapshot);
+                self.select_result_collations_for_connection(select, &self.schema.share());
             // Each row holds the visible values, then the hidden ORDER BY
             // window values, then the hidden ORDER BY expression values.
             result_col_collations.resize(visible_column_count, None);
@@ -142537,7 +142609,7 @@ impl Connection {
         // PARTITION BY / ORDER BY so a column declared `COLLATE NOCASE` is
         // honored. Snapshot the registry once and the FROM-clause lookup
         // once, then resolve per-expression collations for each window.
-        let collation_schema_snap = self.schema.borrow().clone();
+        let collation_schema_snap = self.schema.share();
         let collation_from_lookup = from
             .as_ref()
             .map(|from_clause| {
@@ -142554,7 +142626,7 @@ impl Connection {
                             if let TableOrSubquery::Table { name, .. } = &mut local_source {
                                 name.schema = Some("main".to_owned());
                             }
-                            let schemas = attached.schema.borrow().clone();
+                            let schemas = attached.schema.share();
                             let metadata = CteResultMetadataResolver::new(attached, &schemas)
                                 .resolve_source_metadata(&local_source, None);
                             Ok((
@@ -143745,7 +143817,7 @@ impl Connection {
         let mut cores = Vec::with_capacity(select.body.compounds.len() + 1);
         cores.push(&select.body.select);
         cores.extend(select.body.compounds.iter().map(|(_, core)| core));
-        let schema_snap = self.schema.borrow().clone();
+        let schema_snap = self.schema.share();
         let candidate_rows = cores
             .iter()
             .map(|core| {
@@ -146728,7 +146800,7 @@ impl Connection {
         // is typed as stock types it (bd-m284w); the resolver's cycle guard
         // stays a fail-closed backstop for CTEs that reach each other.
         let cte_result_metadata = {
-            let schema = self.schema.borrow().clone();
+            let schema = self.schema.share();
             CteResultMetadataResolver::new(self, &schema).resolve_with_clause(with_clause)
         };
         for cte_index in materialization_order {
@@ -147207,7 +147279,7 @@ impl Connection {
             recursive: true,
             ctes: vec![cte.clone()],
         };
-        let schema = self.schema.borrow().clone();
+        let schema = self.schema.share();
         CteResultMetadataResolver::new(self, &schema)
             .resolve_with_clause(&with)
             .first()
@@ -147238,7 +147310,7 @@ impl Connection {
         }) {
             return Ok(None);
         }
-        let schema = self.schema.borrow().clone();
+        let schema = self.schema.share();
         let candidate_rows: Vec<Vec<CollationCandidate>> = std::iter::once(&query.body.select)
             .chain(query.body.compounds.iter().map(|(_, core)| core))
             .map(|core| {
@@ -147721,7 +147793,7 @@ impl Connection {
         cores.push(&cte.query.body.select);
         cores.extend(cte.query.body.compounds.iter().map(|(_, core)| core));
         let candidate_rows = {
-            let schemas = self.schema.borrow().clone();
+            let schemas = self.schema.share();
             cores
                 .iter()
                 .map(|core| {
@@ -149170,13 +149242,12 @@ impl Connection {
         for src in &table_sources {
             src.append_col_map(&mut col_map);
         }
-        let schema_snapshot = self.schema.borrow().clone();
         let (col_collations, col_affinities, source_declared_blob_columns) = self
             .join_source_collations_and_affinities(
                 &all_sources,
                 &table_sources,
                 visible_ctes,
-                &schema_snapshot,
+                &self.schema.share(),
             );
         let using_column_projections = build_join_using_column_projections_from_sources(
             &table_sources,
@@ -150052,13 +150123,12 @@ impl Connection {
         for src in &table_sources {
             src.append_col_map(&mut col_map);
         }
-        let schema_snapshot = self.schema.borrow().clone();
         let (col_collations, col_affinities, source_declared_blob_columns) = self
             .join_source_collations_and_affinities(
                 &all_sources,
                 &table_sources,
                 &visible_ctes,
-                &schema_snapshot,
+                &self.schema.share(),
             );
         let using_column_projections = build_join_using_column_projections_from_sources(
             &table_sources,
@@ -150689,7 +150759,8 @@ impl Connection {
             });
             let _exists_memo_guard = stream_where_expr.map(|_| self.arm_exists_probe_memo());
             let distinct_stream_meta = is_distinct.then(|| {
-                let distinct_collations = self.select_result_collations_for_connection(select, &schema_snapshot);
+                let distinct_collations =
+                    self.select_result_collations_for_connection(select, &self.schema.share());
                 let distinct_coll_snapshot =
                     lock_unpoisoned(self.collation_registry.as_ref()).clone();
                 (distinct_collations, distinct_coll_snapshot)
@@ -151696,7 +151767,8 @@ impl Connection {
             && is_distinct
             && let Some((limit_count, offset_count)) = finite_limit
         {
-            let distinct_collations = self.select_result_collations_for_connection(select, &schema_snapshot);
+            let distinct_collations =
+                self.select_result_collations_for_connection(select, &self.schema.share());
             let distinct_coll_snapshot =
                 lock_unpoisoned(self.collation_registry.as_ref()).clone();
             Some((
@@ -151967,8 +152039,8 @@ impl Connection {
 
         // ── 8. Post-process: DISTINCT ──
         if is_distinct && !distinct_applied {
-            let schema_snapshot = self.schema.borrow().clone();
-            let distinct_collations = self.select_result_collations_for_connection(select, &schema_snapshot);
+            let distinct_collations =
+                self.select_result_collations_for_connection(select, &self.schema.share());
             let distinct_coll_snapshot = lock_unpoisoned(self.collation_registry.as_ref()).clone();
             dedup_rows_collated_prefix(
                 &mut result,
@@ -152246,10 +152318,10 @@ impl Connection {
                         // rewrite_in_expr's fold — a bare Literal loses the
                         // donor and `(SELECT CAST(1 AS INTEGER)) = '1'`
                         // compares affinity-less (0 instead of SQLite's 1).
-                        let folded_affinity = {
-                            let schemas = self.schema.borrow().clone();
-                            self.scalar_subquery_result_affinity_for_connection(sub, &schemas)
-                        };
+                        let folded_affinity = self.scalar_subquery_result_affinity_for_connection(
+                            sub,
+                            &self.schema.share(),
+                        );
                         // bd-wp9s1: only the first row is read.
                         let mut probe = (**sub).clone();
                         self.limit_probe_to_its_first_row(&mut probe);
@@ -154047,7 +154119,7 @@ impl Connection {
         let temp_schema = if temp_roots.is_empty() && !targets_shadowed_main {
             None
         } else {
-            let mut schema = self.schema.borrow().clone();
+            let mut schema = self.schema.share();
             // Visits (and so clones a borrowed statement) only while a TEMP
             // table shadows a MAIN one.
             self.apply_shadowed_main_dml_substitution(&mut schema, |mut f| {
@@ -154215,7 +154287,7 @@ impl Connection {
         let temp_schema = if temp_roots.is_empty() && !targets_shadowed_main {
             None
         } else {
-            let mut schema = self.schema.borrow().clone();
+            let mut schema = self.schema.share();
             self.apply_shadowed_main_dml_substitution(&mut schema, |mut f| {
                 visit_update_qualified_name_sites_mut(&mut canonical_update, &mut f);
             });
@@ -154326,7 +154398,7 @@ impl Connection {
         let temp_schema = if temp_roots.is_empty() && !targets_shadowed_main {
             None
         } else {
-            let mut schema = self.schema.borrow().clone();
+            let mut schema = self.schema.share();
             self.apply_shadowed_main_dml_substitution(&mut schema, |mut f| {
                 visit_delete_qualified_name_sites_mut(&mut canonical_delete, &mut f);
             });
@@ -161611,7 +161683,7 @@ impl<'a> CteResultMetadataResolver<'a> {
                             else {
                                 return Ok(None);
                             };
-                            let attached_schemas = attached.schema.borrow().clone();
+                            let attached_schemas = attached.schema.share();
                             let resolver = CteResultMetadataResolver::new(attached, &attached_schemas);
                             Ok(Some(resolver.resolve_view(view_index)))
                         })
@@ -161653,7 +161725,7 @@ impl<'a> CteResultMetadataResolver<'a> {
                                 if let Some(view_index) =
                                     attached.view_index_for_scope(&name.name, PragmaSchemaScope::Main)
                                 {
-                                    let attached_schemas = attached.schema.borrow().clone();
+                                    let attached_schemas = attached.schema.share();
                                     let resolver =
                                         CteResultMetadataResolver::new(attached, &attached_schemas);
                                     return Ok(Some(resolver.resolve_view(view_index)));
@@ -217150,8 +217222,8 @@ fn validate_select_result_collation_metadata(
         return Ok(());
     }
 
-    let schemas = connection.schema.borrow().clone();
-    let collations = connection.select_result_collations_for_connection(select, &schemas);
+    let collations =
+        connection.select_result_collations_for_connection(select, &connection.schema.share());
     for collation in collations.iter().rev().flatten() {
         validate_registered_collation(collation, registry)?;
     }
@@ -217175,7 +217247,7 @@ fn validate_compound_set_collations(
     let mut cores = Vec::with_capacity(select.body.compounds.len() + 1);
     cores.push(&select.body.select);
     cores.extend(select.body.compounds.iter().map(|(_, core)| core));
-    let schemas = connection.schema.borrow().clone();
+    let schemas = connection.schema.share();
     let candidate_rows = cores
         .iter()
         .map(|core| {
@@ -217204,7 +217276,7 @@ fn validate_compound_order_collations(
     cores.push(&select.body.select);
     cores.extend(select.body.compounds.iter().map(|(_, core)| core));
 
-    let schemas = connection.schema.borrow().clone();
+    let schemas = connection.schema.share();
     let candidate_rows = cores
         .iter()
         .map(|core| {
@@ -301956,7 +302028,7 @@ mod autocommit_txn_tests {
         assert_eq!(cell.version(), 0, "reads leave the version alone");
         cell.borrow_mut().push(2);
         assert_eq!(cell.version(), 1);
-        drop(cell.replace(vec![3]));
+        drop(cell.replace_shared(Arc::new(vec![3])));
         assert_eq!(cell.version(), 2);
         cell.arm();
         cell.borrow_mut().push(4);
@@ -302010,6 +302082,188 @@ mod autocommit_txn_tests {
                 conn.catalog_version() > before_temp,
                 "TEMP DDL is catalog DDL"
             );
+            conn.close().await.unwrap();
+        });
+    }
+
+    /// bd-shrsc: a statement reads the parsed schema that the connection has,
+    /// and copies it only to change it for itself. The negative cases need the
+    /// copy: a MAIN table that a TEMP table hides, and a TEMP table with an
+    /// index. Either way the connection's schema stays as it was.
+    #[test]
+    fn test_statements_copy_the_schema_only_to_change_it() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.unwrap();
+            // What codegen reads for a SELECT, and whether that is a copy.
+            let read_by = |sql: &str| {
+                let Statement::Select(mut select) = parse_single_statement(sql).unwrap() else {
+                    panic!("not a SELECT: {sql}");
+                };
+                let mut schema = conn.schema.share();
+                conn.apply_shadowed_main_substitution(&mut schema, &mut select);
+                let temp_roots = conn.temp_storage_roots();
+                Connection::suppress_temp_indexes_for_codegen(&mut schema, &temp_roots);
+                let copied = !Arc::ptr_eq(&schema, &conn.schema.share());
+                (schema, copied)
+            };
+            // The same for an INSERT, UPDATE or DELETE that names no MAIN table
+            // a TEMP table hides.
+            let copied_by_dml = || {
+                let mut schema = conn.schema.share();
+                let temp_roots = conn.temp_storage_roots();
+                Connection::retain_temp_dml_indexes_for_codegen(&mut schema, &temp_roots);
+                !Arc::ptr_eq(&schema, &conn.schema.share())
+            };
+            let names = |scope| {
+                let tables = conn.pragma_table_schemas_for_scope(scope);
+                let mut names = tables
+                    .iter()
+                    .map(|table| table.name.clone())
+                    .collect::<Vec<_>>();
+                names.sort_unstable();
+                names
+            };
+            let table = |schema: &[TableSchema], name: &str| {
+                schema
+                    .iter()
+                    .find(|table| table.name == name)
+                    .unwrap()
+                    .clone()
+            };
+
+            for sql in [
+                "CREATE TABLE t (a INTEGER PRIMARY KEY, b);",
+                "CREATE INDEX t_b ON t(b);",
+                "INSERT INTO t VALUES (1, 'main');",
+            ] {
+                conn.execute(sql).await.unwrap();
+            }
+            for scope in [PragmaSchemaScope::Unqualified, PragmaSchemaScope::Main] {
+                assert!(
+                    Arc::ptr_eq(
+                        &conn.pragma_table_schemas_for_scope(scope),
+                        &conn.schema.share()
+                    ),
+                    "without TEMP tables MAIN is the whole schema"
+                );
+            }
+            assert!(names(PragmaSchemaScope::Temp).is_empty());
+            assert!(!read_by("SELECT a FROM t WHERE b = 'main'").1);
+
+            conn.execute("CREATE TEMP TABLE plain (x);").await.unwrap();
+            assert_eq!(names(PragmaSchemaScope::Main), ["t"]);
+            assert_eq!(names(PragmaSchemaScope::Temp), ["plain"]);
+            assert!(!read_by("SELECT a, x FROM t, plain").1);
+            assert!(!copied_by_dml());
+
+            conn.execute("CREATE TEMP TABLE t (a INTEGER PRIMARY KEY, b);")
+                .await
+                .unwrap();
+            conn.execute("INSERT INTO t VALUES (1, 'temp');")
+                .await
+                .unwrap();
+            assert_eq!(names(PragmaSchemaScope::Main), ["t"]);
+            assert_eq!(names(PragmaSchemaScope::Temp), ["plain", "t"]);
+            assert!(!read_by("SELECT b FROM t").1);
+            let (schema, copied) = read_by("SELECT b FROM main.t");
+            assert!(copied, "the statement needs MAIN's table in TEMP's place");
+            assert_ne!(
+                table(&schema, "t").root_page,
+                table(&conn.schema.borrow(), "t").root_page
+            );
+            for (sql, expected) in [
+                ("SELECT b FROM main.t", ["main"].as_slice()),
+                ("SELECT b FROM t", &["temp"]),
+                (
+                    "SELECT m.b, x.b FROM main.t AS m JOIN temp.t AS x ON x.a = m.a",
+                    &["main", "temp"],
+                ),
+                ("SELECT b FROM t WHERE a = 1", &["temp"]),
+            ] {
+                let row = conn.query_row(sql).await.unwrap();
+                let found = row.values().iter().map(SqliteValue::to_text);
+                assert_eq!(found.collect::<Vec<_>>(), expected, "{sql}");
+            }
+
+            conn.execute("CREATE INDEX temp.plain_x ON plain(x);")
+                .await
+                .unwrap();
+            let (schema, copied) = read_by("SELECT x FROM plain WHERE x = 1");
+            assert!(copied && copied_by_dml(), "TEMP indexes are left out");
+            assert!(table(&schema, "plain").indexes.is_empty());
+            assert_eq!(table(&conn.schema.borrow(), "plain").indexes.len(), 1);
+            conn.close().await.unwrap();
+        });
+    }
+
+    /// bd-shrsc: the table of a materialized view or derived table joins the
+    /// schema that the connection has. In the negative case somebody shares the
+    /// schema meanwhile: then it is copied, and the shared one stays as it was.
+    #[test]
+    fn test_a_materialized_source_joins_the_schema_without_a_copy() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.unwrap();
+            // A `:memory:` database keeps a snapshot of each commit, which shares
+            // the schema: the first table that joins after a commit copies it.
+            conn.time_travel_capture_enabled.set(false);
+            for sql in [
+                "CREATE TABLE t (a INTEGER PRIMARY KEY, b);",
+                "INSERT INTO t VALUES (1, 'x'), (2, 'x'), (3, 'y');",
+                "CREATE VIEW low AS SELECT a, b FROM t WHERE a < 3;",
+                "CREATE VIEW v AS SELECT b, count(*) AS n FROM low GROUP BY b;",
+            ] {
+                conn.execute(sql).await.unwrap();
+            }
+            let select = |sql: &str| {
+                let Statement::Select(select) = parse_single_statement(sql).unwrap() else {
+                    panic!("not a SELECT: {sql}");
+                };
+                select
+            };
+            // Where the connection keeps `t`: a copy of the schema moves it.
+            let place = || {
+                let schema = conn.schema.borrow();
+                let t = schema.iter().find(|table| table.name == "t");
+                t.unwrap().name.as_ptr()
+            };
+            let at_first = place();
+            let mut changes = conn.schema.version();
+            let mut joined_in_place = |what: &str| {
+                assert_ne!(conn.schema.version(), changes, "{what}: no table came");
+                assert_eq!(place(), at_first, "{what}: the schema was copied");
+                changes = conn.schema.version();
+            };
+
+            let rows = conn.query("SELECT n FROM v").await.unwrap();
+            assert_eq!(rows[0].values()[0].to_text(), "2");
+            joined_in_place("view of a view");
+
+            let nested = select("SELECT x FROM (SELECT b AS x FROM (SELECT b FROM t WHERE a = 3))");
+            let rows = conn
+                .execute_with_materialized_derived_tables(&nested, None)
+                .await
+                .unwrap();
+            assert_eq!(rows[0].values()[0].to_text(), "y");
+            joined_in_place("nested derived tables");
+
+            // Whether codegen takes the join does not matter here.
+            let joined = select(
+                "SELECT count(*) FROM t JOIN (SELECT a FROM t WHERE a > 1) AS s ON s.a = t.a",
+            );
+            let cx = conn.op_cx().unwrap();
+            drop(
+                conn.try_execute_subquery_join_aggregate_program(&cx, &joined)
+                    .await,
+            );
+            joined_in_place("derived table of a join aggregate");
+
+            let shared = conn.schema.share();
+            let tables = shared.len();
+            conn.query("SELECT n FROM v").await.unwrap();
+            assert_ne!(place(), at_first, "a schema in use elsewhere is copied");
+            assert_eq!(shared.len(), tables);
+            assert_eq!(conn.schema.borrow().len(), tables);
+            drop(shared);
             conn.close().await.unwrap();
         });
     }

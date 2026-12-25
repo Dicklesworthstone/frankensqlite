@@ -919,7 +919,7 @@ impl Walk<'_> {
         }
         let tables = self.on(place, |conn| {
             conn.pragma_table_schemas_for_scope(place.scope())
-                .into_iter()
+                .iter()
                 .filter(|table| {
                     let wanted = name.is_none_or(|name| {
                         table.name.eq_ignore_ascii_case(name)

@@ -243,7 +243,7 @@ impl Connection {
         let local = if temp { PragmaSchemaScope::Temp } else { PragmaSchemaScope::Main };
         let tables = self.pragma_table_schemas_for_scope(local);
         let mut reports = Vec::new();
-        for table in &tables {
+        for table in tables.iter() {
             if reports.len() >= budget {
                 break;
             }

@@ -103,5 +103,31 @@ fn main_foreign_key_check_seeks_and_still_reports_orphans() {
             );
             conn.close().await.expect("engine close");
         }
+
+        // bd-shrsc: no query is run for the keys of an empty child table.
+        let conn = Connection::open(":memory:").await.expect("engine open");
+        for sql in [
+            "PRAGMA foreign_keys = OFF",
+            "CREATE TABLE parent(id INTEGER PRIMARY KEY, u TEXT UNIQUE)",
+            "CREATE TABLE child(a REFERENCES parent, b REFERENCES parent(u))",
+            "CREATE TABLE orphan(a REFERENCES nowhere)",
+        ] {
+            conn.execute(sql).await.expect(sql);
+        }
+        for (sql, violations) in [
+            ("SELECT 1", 0),
+            ("INSERT INTO child VALUES(1, 'x')", 2),
+            ("DELETE FROM child WHERE a = 1", 0),
+        ] {
+            conn.execute(sql).await.expect(sql);
+            set_hot_path_profile_enabled(true);
+            let guard = ProfileGuard;
+            let before = hot_path_profile_snapshot().vdbe.opcodes_executed_total;
+            let rows = conn.query("PRAGMA foreign_key_check").await.expect(sql);
+            let ops = hot_path_profile_snapshot().vdbe.opcodes_executed_total - before;
+            drop(guard);
+            assert_eq!(rows.len(), violations, "after {sql}");
+            assert_eq!(ops == 0, violations == 0, "after {sql}: {ops} opcodes");
+        }
     });
 }

@@ -446,7 +446,7 @@ impl Connection {
     }
 
     fn requote_views(&self, temp_only: bool, fix: &mut SchemaQuoteFix) {
-        let views = self.views.borrow().clone();
+        let views = self.views.share();
         for (position, view) in views.iter().enumerate() {
             if view.dqs_quoted_spans.is_empty() || (temp_only && !view.temporary) {
                 continue;
@@ -471,7 +471,7 @@ impl Connection {
     }
 
     fn requote_triggers(&self, temp_only: bool, fix: &mut SchemaQuoteFix) {
-        let triggers = self.triggers.borrow().clone();
+        let triggers = self.triggers.share();
         for (position, trigger) in triggers.iter().enumerate() {
             let quoted_nowhere = trigger.dqs_quoted_when_spans.is_empty()
                 && trigger.dqs_quoted_body_spans.iter().all(Vec::is_empty);

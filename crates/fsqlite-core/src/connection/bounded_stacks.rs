@@ -2925,9 +2925,12 @@ impl Connection {
             let col_names = Self::deduplicate_relation_column_names(
                 self.select_result_column_names(&query, &[], &mut Vec::new()),
             );
-            let metadata_schema = self.schema.borrow().clone();
-            let mut metadata_resolver = CteResultMetadataResolver::new(self, &metadata_schema);
-            let result_metadata = metadata_resolver.resolve_select(&query, None);
+            // Shared no longer than this: the table registered below would copy
+            // the schema.
+            let result_metadata = {
+                let schema = self.schema.share();
+                CteResultMetadataResolver::new(self, &schema).resolve_select(&query, None)
+            };
             let rows = self
                 .execute_statement(&Statement::Select(query), params)
                 .await?;
@@ -4660,10 +4663,8 @@ async fn rewrite_bottom_up(
             }
             Task::FinishScalarSubquery { span } => {
                 let probe = out_selects.pop().expect("scalar subquery probe");
-                let folded_affinity = {
-                    let schemas = conn.schema.borrow().clone();
-                    conn.scalar_subquery_result_affinity_for_connection(&probe, &schemas)
-                };
+                let folded_affinity = conn
+                    .scalar_subquery_result_affinity_for_connection(&probe, &conn.schema.share());
                 let rows = run_folded_subquery(conn, probe, params).await?;
                 let val = rows
                     .into_iter()
