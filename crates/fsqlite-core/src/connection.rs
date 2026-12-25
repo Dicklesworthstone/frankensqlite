@@ -28844,6 +28844,15 @@ impl Connection {
         })
     }
 
+    /// The database `name` names if that is neither MAIN nor TEMP, or the
+    /// attached one a bare name means.
+    fn attached_database_of_relation(&self, name: &QualifiedName) -> Option<String> {
+        match name.schema.as_deref() {
+            Some(schema) => (!is_builtin_schema(schema)).then(|| schema.to_owned()),
+            None => self.attached_owner_of_bare_table(&name.name),
+        }
+    }
+
     fn attached_owner_of_bare_table(&self, name: &str) -> Option<String> {
         self.attached_owner_where(|conn, scope| {
             conn.table_exists_for_scope(name, scope)
@@ -78382,11 +78391,22 @@ impl Connection {
                             "no such index: \"{idx}\""
                         )));
                     }
-                    if let Some(table) =
-                        self.local_dml_target_table(&name.name, name.schema.as_deref())
-                    {
+                    let local = self.local_dml_target_table(&name.name, name.schema.as_deref());
+                    let attached_schema = if local.is_some() {
+                        None
+                    } else {
+                        self.attached_database_of_relation(name)
+                    };
+                    let attached_table = attached_schema.as_deref().and_then(|schema| {
+                        self.with_attached_connection(schema, |child| {
+                            Ok(child.local_dml_target_table(&name.name, None).map(|table| table.clone()))
+                        })
+                        .ok()
+                        .flatten()
+                    });
+                    if let Some(table) = local.as_deref().or(attached_table.as_ref()) {
                         let partial_predicate =
-                            Self::resolve_forced_index_partial_predicate(&table, idx)?;
+                            Self::resolve_forced_index_partial_predicate(table, idx)?;
                         if let Some(predicate) = &partial_predicate {
                             // The conjuncts the join tree actually exposes to this
                             // source (bd-wlo29 H4): an outer-join right table sees
@@ -78424,20 +78444,26 @@ impl Connection {
                             self.forced_partial_cover_or_err(
                                 predicate,
                                 available,
-                                &table,
+                                table,
                                 alias.as_deref(),
                                 spelling,
                             )?;
                         }
-                    } else if name.schema.as_deref().is_some_and(|schema| {
-                        !schema.eq_ignore_ascii_case("main") && !schema.eq_ignore_ascii_case("temp")
-                    }) {
-                        // Attached schemas are owned by child connections and
-                        // validated by the attached-statement path.
-                    } else if self.local_view_index_for_relation(name).is_some() {
+                    } else if self.local_view_index_for_relation(name).is_some()
+                        || attached_schema.as_deref().is_some_and(|schema| {
+                            self.with_attached_connection(schema, |child| {
+                                Ok(child
+                                    .view_index_for_scope(&name.name, PragmaSchemaScope::Main)
+                                    .is_some())
+                            })
+                            .unwrap_or(false)
+                        })
+                    {
                         // A view is a valid relation but cannot own a persistent
                         // index selected with INDEXED BY.
                         return Err(FrankenError::FunctionError(format!("no such index: {idx}")));
+                    } else if attached_schema.is_some() {
+                        // The attached database refuses a table it has not.
                     } else if outer.is_none() {
                         // EQP can deliberately fall back when bytecode
                         // compilation is unavailable, so it cannot rely on a
