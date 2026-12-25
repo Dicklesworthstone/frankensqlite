@@ -12,6 +12,7 @@
 #![allow(clippy::large_futures)]
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::future::Future;
@@ -24,7 +25,7 @@ use fsqlite_core::decode_proofs::{
     DECODE_PROOF_SCHEMA_VERSION_V1, DEFAULT_DECODE_PROOF_POLICY_ID, DEFAULT_DECODE_PROOF_SLACK,
     DecodeProofVerificationConfig, EcsDecodeProof, RejectedSymbol, SymbolDigest,
 };
-use fsqlite_parser::lexer::Lexer;
+use fsqlite_parser::lexer::{Lexer, bind_parameter_slots};
 use fsqlite_parser::{Parser, TokenKind};
 use fsqlite_types::cx::{CancelReason, Cx};
 use fsqlite_types::value::format_sqlite_float_g;
@@ -160,6 +161,14 @@ fn shell_string_setting(value: &[u8]) -> Vec<u8> {
     value[..value.len().min(SHELL_STRING_SETTING_MAX_BYTES)].to_vec()
 }
 
+/// Whether `.parameter` has made its table on this connection. Until it has,
+/// no statement looks there for the values of its parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParameterTable {
+    Missing,
+    Made,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OutputOptions {
     mode: OutputMode,
@@ -178,6 +187,7 @@ struct OutputOptions {
     /// The table `.mode insert` names, already quoted as stock's
     /// `set_table_name` quotes it.
     insert_table: Vec<u8>,
+    parameter_table: ParameterTable,
 }
 
 impl Default for OutputOptions {
@@ -193,6 +203,7 @@ impl Default for OutputOptions {
             row_separator: b"\n".to_vec(),
             null_value: Vec::new(),
             insert_table: quote_shell_identifier(b"table"),
+            parameter_table: ParameterTable::Missing,
         }
     }
 }
@@ -2059,8 +2070,19 @@ where
     W: Write,
     E: Write,
 {
+    let parameters = if output_options.parameter_table == ParameterTable::Made {
+        parameter_values(connection, statement_sql).await
+    } else {
+        Vec::new()
+    };
     let timer = output_options.timer.then(StatementTimer::start);
-    let rows = connection.query(statement_sql).await?;
+    let rows = if parameters.is_empty() {
+        connection.query(statement_sql).await?
+    } else {
+        connection
+            .query_with_params(statement_sql, &parameters)
+            .await?
+    };
     let written = if is_query_plan {
         write_query_plan_tree(&rows, out)
     } else {
@@ -3608,6 +3630,8 @@ where
                 } else {
                     *connection = new_connection;
                     *current_db_path = path;
+                    // The table was in the old connection's TEMP schema.
+                    output_options.parameter_table = ParameterTable::Missing;
                 }
             }
             Err(error) => {
@@ -3783,6 +3807,17 @@ where
         };
         output_options.headers = headers;
         output_options.headers_explicit = true;
+        return DotCommandResult::Continue;
+    }
+
+    if let Some(arg) = abbreviated_command_arg(trimmed, "parameter", 3) {
+        match run_parameter_command(connection, arg, output_options, out).await {
+            Ok(()) => {}
+            Err(error) => {
+                let _ = writeln!(err, "error: {error}");
+                *had_error = true;
+            }
+        }
         return DotCommandResult::Continue;
     }
 
@@ -4286,6 +4321,193 @@ fn abbreviated_command_arg<'a>(trimmed: &'a str, command: &str, min_len: usize) 
     } else {
         None
     }
+}
+
+/// What the stock shell prints for a `.parameter` line it cannot use.
+const PARAMETER_USAGE: &str = "\
+.parameter CMD ...       Manage SQL parameter bindings
+   clear                   Erase all bindings
+   init                    Initialize the TEMP table that holds bindings
+   list                    List the current parameter bindings
+   set PARAMETER VALUE     Given SQL parameter PARAMETER a value of VALUE
+                           PARAMETER should start with one of: $ : @ ?
+   unset PARAMETER         Remove PARAMETER from the binding table
+";
+
+/// `.parameter init|list|set KEY VALUE|unset KEY|clear` (shell.c,
+/// `parameter`): the values live in `temp.sqlite_parameters`, where SQL can
+/// read and change them too.
+async fn run_parameter_command(
+    connection: &Connection,
+    arg: &str,
+    output_options: &mut OutputOptions,
+    out: &mut impl Write,
+) -> Result<(), FrankenError> {
+    let words = split_dot_command_args(arg);
+    let words: Vec<Cow<'_, str>> = words
+        .iter()
+        .map(|word| String::from_utf8_lossy(word))
+        .collect();
+    let words: Vec<&str> = words.iter().map(AsRef::as_ref).collect();
+    match words.as_slice() {
+        ["init"] => create_parameter_table(connection, output_options).await?,
+        ["set", key, value] => {
+            create_parameter_table(connection, output_options).await?;
+            set_parameter(connection, key, value).await?;
+        }
+        // Without the table nothing is set. A ROLLBACK may have undone it, so
+        // like stock this does not report a statement that fails.
+        ["unset", key] if output_options.parameter_table == ParameterTable::Made => {
+            let _ = connection
+                .execute_with_params(
+                    "DELETE FROM temp.sqlite_parameters WHERE key=?1",
+                    &[SqliteValue::Text((*key).into())],
+                )
+                .await;
+        }
+        ["clear"] => {
+            connection
+                .execute("DROP TABLE IF EXISTS temp.sqlite_parameters")
+                .await?;
+            output_options.parameter_table = ParameterTable::Missing;
+        }
+        ["list"] if output_options.parameter_table == ParameterTable::Made => {
+            let rows = connection
+                .query("SELECT key, quote(value) FROM temp.sqlite_parameters ORDER BY key")
+                .await
+                .unwrap_or_default();
+            let lines: Vec<(Cow<'_, str>, Cow<'_, str>)> = rows
+                .iter()
+                .filter_map(|row| match row.values() {
+                    [key, value] => Some((display_value_text(key), display_value_text(value))),
+                    _ => None,
+                })
+                .collect();
+            let width = lines
+                .iter()
+                .map(|(key, _)| key.chars().count())
+                .max()
+                .unwrap_or_default()
+                .min(40);
+            for (key, value) in &lines {
+                writeln!(out, "{key:<width$} {value}")?;
+            }
+        }
+        ["list"] | ["unset", _] => {}
+        _ => out.write_all(PARAMETER_USAGE.as_bytes())?,
+    }
+    Ok(())
+}
+
+fn display_value_text(value: &SqliteValue) -> Cow<'_, str> {
+    match render_display_value(value) {
+        Cow::Borrowed(bytes) => String::from_utf8_lossy(bytes),
+        Cow::Owned(bytes) => Cow::Owned(String::from_utf8_lossy(&bytes).into_owned()),
+    }
+}
+
+/// Make `temp.sqlite_parameters` unless it exists. The name is reserved, so
+/// schema writes are allowed for this one statement.
+async fn create_parameter_table(
+    connection: &Connection,
+    output_options: &mut OutputOptions,
+) -> Result<(), FrankenError> {
+    let rows = connection.query("PRAGMA writable_schema").await?;
+    let writable = rows
+        .first()
+        .is_some_and(|row| row.values().first() == Some(&SqliteValue::Integer(1)));
+    if !writable {
+        connection.execute("PRAGMA writable_schema=ON").await?;
+    }
+    let created = connection
+        .execute(
+            "CREATE TABLE IF NOT EXISTS temp.sqlite_parameters(\n  key TEXT PRIMARY KEY,\n  value\n) \
+             WITHOUT ROWID",
+        )
+        .await;
+    if !writable {
+        connection.execute("PRAGMA writable_schema=OFF").await?;
+    }
+    created?;
+    output_options.parameter_table = ParameterTable::Made;
+    Ok(())
+}
+
+/// Store `value`, taken as an SQL expression, or as text where it is not one:
+/// `5+6` stores 11, `it's` stores itself.
+async fn set_parameter(
+    connection: &Connection,
+    key: &str,
+    value: &str,
+) -> Result<(), FrankenError> {
+    let sql = format!(
+        "REPLACE INTO temp.sqlite_parameters(key,value)VALUES('{}',{value});",
+        key.replace('\'', "''")
+    );
+    // Like stock, only the first statement of the text counts.
+    if let Ok(Some((_, end))) = Parser::from_sql(&sql).parse_next_statement_with_tail()
+        && connection.prepare(&sql[..end]).await.is_ok()
+    {
+        let parameters = parameter_values(connection, &sql[..end]).await;
+        connection
+            .execute_with_params(&sql[..end], &parameters)
+            .await?;
+    } else {
+        connection
+            .execute_with_params(
+                "REPLACE INTO temp.sqlite_parameters(key,value)VALUES(?1,?2)",
+                &[
+                    SqliteValue::Text(key.into()),
+                    SqliteValue::Text(value.into()),
+                ],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+/// The values of `sql`'s parameters, in order: what `temp.sqlite_parameters`
+/// holds under the parameter's name, or under `?N` for one without a name, and
+/// NULL where it holds nothing (shell.c, `bind_prepared_stmt`).
+async fn parameter_values(connection: &Connection, sql: &str) -> Vec<SqliteValue> {
+    const MAX_VARIABLE_NUMBER: usize = 32_766;
+    let slots = bind_parameter_slots(sql);
+    // The engine reports a number out of range.
+    if slots.count == 0 || slots.count > MAX_VARIABLE_NUMBER {
+        return Vec::new();
+    }
+    let mut values = vec![SqliteValue::Null; slots.count];
+    // A ROLLBACK may have undone the table: then nothing is set.
+    let Ok(rows) = connection
+        .query("SELECT key, value FROM temp.sqlite_parameters")
+        .await
+    else {
+        return values;
+    };
+    let mut names: Vec<Option<&str>> = vec![None; slots.count];
+    for (number, name) in &slots.names {
+        // The engine refuses `?0`.
+        if let Some(slot) = number.checked_sub(1).and_then(|index| names.get_mut(index)) {
+            slot.get_or_insert(name.as_str());
+        }
+    }
+    let stored: HashMap<&str, &SqliteValue> = rows
+        .iter()
+        .filter_map(|row| match row.values() {
+            [SqliteValue::Text(key), value] => Some((key.as_str(), value)),
+            _ => None,
+        })
+        .collect();
+    for (index, (name, value)) in names.iter().zip(&mut values).enumerate() {
+        let found = name.map_or_else(
+            || stored.get(format!("?{}", index + 1).as_str()),
+            |name| stored.get(name),
+        );
+        if let Some(found) = found {
+            *value = (*found).clone();
+        }
+    }
+    values
 }
 
 /// The stock shell's `integerValue` (shell.c), which reads the number of
@@ -4878,7 +5100,7 @@ struct DumpTable<'a> {
 }
 
 fn dump_tables(catalog: &[Row]) -> Vec<DumpTable<'_>> {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashSet;
 
     let catalog_ddl = catalog
         .iter()
@@ -5722,6 +5944,8 @@ where
          .headers on|off Toggle column headers for row output (`.header` alias also works)\n\
          .timer on|off Print `Run Time: real ... user ... sys ...` after each statement\n\
          .timeout MS   Wait up to MS milliseconds for a locked database (0 or less: fail at once)\n\
+         .parameter init|list|clear|set NAME VALUE|unset NAME\n\
+         \x20             Give the parameters of later statements their values\n\
          .print STRING... Print the words, separated by one space\n\
          .quit         Exit the shell\n\
          .exit         Exit the shell\n\
@@ -7549,6 +7773,136 @@ SELECT 1 AS one, 'two,three' AS two;\n\
             assert_eq!(system_sqlite3_stdout(script.as_bytes()), expected);
             eprintln!("event=display_bytes_stock_verified sqlite={version}");
         }
+    }
+
+    /// `.parameter` in the words of stock's shell: each kind of name and value,
+    /// text that is no expression, anonymous parameters, a statement on two
+    /// lines, a rolled-back value, and the usage text for a line it cannot use.
+    /// Byte-exact against stock 3.46.1 and 3.54.1.
+    #[test]
+    fn test_parameter_command_matches_stock() {
+        asupersync::test_utils::run_test(|| async {
+            assert_display_script_matches_stock(
+                concat!(
+                    "SELECT ?1 IS NULL;\n.parameter list\n",
+                    ".parameter set ?1 5\n",
+                    ".parameter set :a \"hello world\"\n",
+                    ".param set $c 1.5\n",
+                    ".par set ?2 abc\n",
+                    ".parameter set @blob x'0102'\n",
+                    ".parameter set ?3 NULL\n",
+                    ".parameter set ?4 it's\n",
+                    ".parameter set ?5 5+6\n",
+                    // Only the first statement of a value counts.
+                    ".parameter set ?7 \"1); DELETE FROM temp.sqlite_parameters WHERE (1\"\n",
+                    ".parameter list\n",
+                    "SELECT ?1+1, typeof(?1), ?2, ?3 IS NULL, ?4, ?5, ?7;\n",
+                    "SELECT :a, $c, quote(@blob), :unset IS NULL;\n",
+                    // The parameter after `?5` is number 6, which has no value.
+                    "SELECT ?, ?, ?5, ? IS NULL, ?;\n",
+                    "SELECT '?1', ?1 -- ?2\n;\n",
+                    "CREATE TABLE t(x); INSERT INTO t VALUES(?1), (?5); SELECT x FROM t WHERE x=?5;\n",
+                    ".parameter unset ?1\n.parameter unset nothing\n",
+                    ".parameter list\nSELECT ?1 IS NULL;\n",
+                    "BEGIN;\n.parameter set ?1 9\nSELECT ?1;\nROLLBACK;\nSELECT ?1 IS NULL;\n",
+                    ".parameter clear\n.parameter list\nSELECT :a IS NULL;\n",
+                    ".parameter init\n.parameter init\n.parameter list\n",
+                    "SELECT count(*) FROM temp.sqlite_parameters;\n",
+                    "SELECT name, sql LIKE '%) WITHOUT ROWID' FROM sqlite_temp_schema;\n",
+                    ".parameter set ?1\n",
+                ),
+                b"1\n\
+                  $c    1.5\n\
+                  :a    'hello world'\n\
+                  ?1    5\n\
+                  ?2    'abc'\n\
+                  ?3    NULL\n\
+                  ?4    'it''s'\n\
+                  ?5    11\n\
+                  ?7    1\n\
+                  @blob X'0102'\n\
+                  6|integer|abc|1|it's|11|1\n\
+                  hello world|1.5|X'0102'|1\n\
+                  5|abc|11|1|1\n\
+                  ?1|5\n\
+                  11\n\
+                  $c    1.5\n\
+                  :a    'hello world'\n\
+                  ?2    'abc'\n\
+                  ?3    NULL\n\
+                  ?4    'it''s'\n\
+                  ?5    11\n\
+                  ?7    1\n\
+                  @blob X'0102'\n\
+                  1\n\
+                  9\n\
+                  1\n\
+                  1\n\
+                  0\n\
+                  sqlite_parameters|1\n\
+                  .parameter CMD ...       Manage SQL parameter bindings\n\
+                  \x20  clear                   Erase all bindings\n\
+                  \x20  init                    Initialize the TEMP table that holds bindings\n\
+                  \x20  list                    List the current parameter bindings\n\
+                  \x20  set PARAMETER VALUE     Given SQL parameter PARAMETER a value of VALUE\n\
+                  \x20                          PARAMETER should start with one of: $ : @ ?\n\
+                  \x20  unset PARAMETER         Remove PARAMETER from the binding table\n",
+            )
+            .await;
+        });
+    }
+
+    /// What stock 3.54.1 does and 3.46.1 does not: a value may use the
+    /// parameters set before it. And what this shell must get right by itself:
+    /// a new database starts without values, the reserved name stays reserved,
+    /// and the engine still refuses a number out of range.
+    #[test]
+    fn test_parameter_values_are_bound_and_end_with_the_connection() {
+        asupersync::test_utils::run_test(|| async {
+            let script = concat!(
+                ".parameter set ?5 11\n",
+                ".parameter set ?6 \"?5*2\"\n",
+                "SELECT ?6;\n",
+                ".mode column\nSELECT ?5 AS five;\n.mode list\n.headers off\n",
+                "PRAGMA writable_schema;\n",
+                "CREATE TABLE sqlite_other(x);\n",
+                "SELECT ?0;\nSELECT ?99999;\n",
+                "SELECT ?5;\n",
+                ".open :memory:\n",
+                "SELECT ?5 IS NULL;\n.parameter list\n",
+            );
+            let mut input = Cursor::new(script.as_bytes());
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let exit = run_with_shell_options(
+                vec![OsString::from("fsqlite")],
+                &mut input,
+                &mut out,
+                &mut err,
+                ShellOptions::batch(),
+            )
+            .await;
+            assert_eq!(exit, 1, "three statements fail");
+            assert_eq!(
+                String::from_utf8_lossy(&out)
+                    .split_whitespace()
+                    .collect::<Vec<_>>(),
+                ["22", "five", "----", "11", "0", "11", "1"],
+            );
+            let err = String::from_utf8_lossy(&err);
+            let errors: Vec<&str> = err.lines().collect();
+            assert_eq!(errors.len(), 3, "{err}");
+            assert!(
+                errors[0].contains("reserved for internal use: sqlite_other"),
+                "{err}"
+            );
+            assert!(
+                errors[1..]
+                    .iter()
+                    .all(|line| line.contains("variable number")),
+                "{err}"
+            );
+        });
     }
 
     #[test]
