@@ -32,6 +32,7 @@ use fsqlite_types::{
     without_rowid_pk_is_leading,
 };
 
+mod index_choice;
 mod join_order;
 
 // ---------------------------------------------------------------------------
@@ -3394,6 +3395,38 @@ fn find_index_named<'a>(table: &'a TableSchema, index_name: &str) -> Option<&'a 
         .find(|index| index.name.eq_ignore_ascii_case(index_name))
 }
 
+/// The index an equality directive names, when it is the one stock's planner
+/// takes for the statement and a program of ours seeks all of it that stock
+/// does (bd-8uxe0). No other index is then sought in its place.
+///
+/// `None` as well when `sqlite_stat1` data made the planner choose otherwise.
+fn stock_directive_index<'t>(
+    directive: Option<&SelectPlannerDirective>,
+    index_hint: Option<&fsqlite_ast::IndexHint>,
+    columns: &[ResultColumn],
+    where_clause: Option<&Expr>,
+    table: &'t TableSchema,
+    table_alias: Option<&str>,
+    schema: &[TableSchema],
+) -> Option<&'t IndexSchema> {
+    let directive = directive?;
+    if index_hint.is_some()
+        || directive.access_kind != PlannerSelectAccessKind::IndexEquality
+        || directive.index_key_is_expression
+        || !directive.table_name.eq_ignore_ascii_case(&table.name)
+    {
+        return None;
+    }
+    let named = directive.index_name.as_deref()?;
+    index_choice::stock_index_choice(columns, where_clause, table, table_alias)
+        .filter(|choice| {
+            choice.is_stocks
+                && choice.index.name.eq_ignore_ascii_case(named)
+                && choice.is_sought_whole(where_clause, table, table_alias, schema)
+        })
+        .map(|choice| choice.index)
+}
+
 fn directive_index_contract_bypass_reason(
     directive: &SelectPlannerDirective,
     idx_schema: &IndexSchema,
@@ -4490,6 +4523,20 @@ pub fn codegen_select(
     // integer-literal safe subset as the aggregate IN path; declined for ORDER BY (the seek
     // yields value-then-rowid order, which only happens to equal the sort order sometimes),
     // LIMIT, and DISTINCT to keep this first cut small.
+    // bd-8uxe0: when stock seeks an index by equalities alone instead, the directive names that
+    // index and seeks it below. Finding that out costs as much as the rest of a small statement's
+    // plan, so it waits until a list or a range has been found that would be sought in its place.
+    let stock_index = std::cell::LazyCell::new(|| {
+        stock_directive_index(
+            ctx.planner_select_directive.as_ref(),
+            from_index_hint,
+            columns,
+            where_clause.as_deref(),
+            table,
+            table_alias,
+            schema,
+        )
+    });
     let in_list_seek_allowed = !is_aggregate
         && from_index_hint.is_none()
         && stmt.order_by.is_empty()
@@ -4576,6 +4623,7 @@ pub fn codegen_select(
             .or_else(|| {
                 index_text_in_list_residual_target(where_clause.as_deref(), table, table_alias)
             })
+            .filter(|_| stock_index.is_none())
     } else {
         None
     };
@@ -4595,6 +4643,7 @@ pub fn codegen_select(
             schema,
             None,
         )
+        .filter(|_| stock_index.is_none())
     } else {
         None
     };
@@ -4802,6 +4851,7 @@ pub fn codegen_select(
             &scan_ctx,
             from_index_hint,
         ) && idx_schema.key_term_count() == 1
+            && stock_index.is_none()
             && let CountIndexedInTarget::ProbeSource(probe_source)
             | CountIndexedInTarget::MaterializedProbeSource(probe_source) = in_target
         {
@@ -4836,14 +4886,17 @@ pub fn codegen_select(
     // 593-row range lookup on a 9 GB database). The hint now restricts the
     // candidate set to the named index; `NOT INDEXED` still declines by
     // definition.
-    let composite_required_index = match from_index_hint {
+    //
+    // bd-8uxe0: so does the index stock takes, if a program here seeks as much
+    // of it. If it has no range to seek, the directive reads it below.
+    let composite_hinted_index = match from_index_hint {
         None => Some(None),
         Some(fsqlite_ast::IndexHint::IndexedBy(name)) => Some(Some(name.as_str())),
         Some(fsqlite_ast::IndexHint::NotIndexed) => None,
     };
     let composite_prefix_range = if !is_aggregate
         && time_travel.is_none()
-        && let Some(required_index) = composite_required_index
+        && let Some(hinted_index) = composite_hinted_index
         && distinct == Distinctness::All
         && group_by.is_empty()
         && having.is_none()
@@ -4855,16 +4908,33 @@ pub fn codegen_select(
         let covers = |index: &IndexSchema| {
             resolve_covering_output_sources(columns, table, table_alias, index).is_some()
         };
-        composite_index_prefix_range_target(
-            where_clause.as_deref(),
-            table,
-            table_alias,
-            schema,
-            required_index,
-            stmt.order_by
-                .is_empty()
-                .then_some(&covers as &dyn Fn(&IndexSchema) -> bool),
-        )
+        let seek_range = |required_index: Option<&str>| {
+            composite_index_prefix_range_target(
+                where_clause.as_deref(),
+                table,
+                table_alias,
+                schema,
+                required_index,
+                stmt.order_by
+                    .is_empty()
+                    .then_some(&covers as &dyn Fn(&IndexSchema) -> bool),
+            )
+        };
+        // An equality leads the index stock takes, so it is among those searched here: where no
+        // index has a range to seek, that one has none either. It is the one the directive
+        // names, or none.
+        let is_directed = |index: &IndexSchema| {
+            ctx.planner_select_directive
+                .as_ref()
+                .and_then(|directive| directive.index_name.as_deref())
+                .is_some_and(|name| name.eq_ignore_ascii_case(&index.name))
+        };
+        seek_range(hinted_index).and_then(|found| {
+            if is_directed(found.index) {
+                return Some(found);
+            }
+            stock_index.map_or(Some(found), |index| seek_range(Some(&index.name)))
+        })
     } else {
         None
     };
@@ -5798,21 +5868,13 @@ pub fn codegen_select(
                             } else if !directive.index_key_is_expression
                                 && let Some(label) = directive.index_key_label.as_deref()
                                 && let Some(conjunct_target_expr) =
-                                    extract_labeled_eq_conjunct_target(
+                                    extract_leading_eq_conjunct_target(
                                         where_clause.as_deref(),
                                         table,
                                         table_alias,
                                         label,
+                                        idx_schema,
                                     )
-                                    .or_else(|| {
-                                        extract_collated_eq_conjunct_target(
-                                            where_clause.as_deref(),
-                                            table,
-                                            table_alias,
-                                            label,
-                                            idx_schema,
-                                        )
-                                    })
                             {
                                 // bd-kwaam (#377): the directive's key column matched one
                                 // conjunct of a larger AND-tree. Lower through the same seek
@@ -7292,7 +7354,7 @@ fn composite_equality_scan_extra_prefix<'e>(
             break;
         };
         let column = &table.columns[col_idx];
-        if idx.key_term_descending(term) || column.generated_expr.is_some() {
+        if column.generated_expr.is_some() {
             break;
         }
         let pins_column = |operand: &Expr| {
@@ -27784,24 +27846,40 @@ fn stock_index_equality_loop_cost(
     pinned: usize,
     covering: bool,
 ) -> (i16, i16) {
-    const PINNED_ROWS: [i16; 5] = [33, 32, 30, 28, 26];
-    const TABLE_ROWS: i16 = 200;
-    let rows = if index.is_unique && pinned == index.key_term_count() {
-        0
-    } else {
-        PINNED_ROWS.get(pinned.saturating_sub(1)).copied().unwrap_or(23)
-    };
-    let search = stock_log_est(u64::try_from(TABLE_ROWS).expect("positive")) - 33;
-    let walk = rows
-        + 1
-        + (15 * stock_index_row_log_est(index, table)) / stock_table_row_log_est(table);
-    let index_cost = stock_log_est_add(search, walk);
+    let rows = stock_pinned_rows(index, pinned);
+    let walk = rows + 1 + stock_index_entry_cost(index, table);
+    let index_cost = stock_log_est_add(stock_index_search_cost(index), walk);
     let cost = if covering {
         index_cost
     } else {
-        stock_log_est_add(index_cost, rows + 16)
+        stock_log_est_add(index_cost, stock_table_scan_cost(rows))
     };
     (cost, rows)
+}
+
+/// The rows stock expects to share values in the first `pinned` key terms of
+/// `index`, without sqlite_stat1 data (`sqlite3DefaultRowEst`). Past the last
+/// key term comes the rowid, which one row has.
+fn stock_pinned_rows(index: &IndexSchema, pinned: usize) -> i16 {
+    const ROWS: [i16; 5] = [33, 32, 30, 28, 26];
+    let key_terms = index.key_term_count();
+    match pinned {
+        // A partial index is taken to hold half of the rows.
+        0 if index.where_clause.is_some() => STOCK_TABLE_ROWS - 10,
+        0 => STOCK_TABLE_ROWS,
+        _ if pinned > key_terms || (pinned == key_terms && index.is_unique) => 0,
+        _ => ROWS.get(pinned - 1).copied().unwrap_or(23),
+    }
+}
+
+/// What finding an entry of `index` by its key costs stock (`estLog`).
+fn stock_index_search_cost(index: &IndexSchema) -> i16 {
+    stock_log_est(u64::from(stock_pinned_rows(index, 0).unsigned_abs())) - 33
+}
+
+/// What reading an entry of `index` costs stock beside reading a row.
+fn stock_index_entry_cost(index: &IndexSchema, table: &TableSchema) -> i16 {
+    15 * stock_index_row_log_est(index, table) / stock_table_row_log_est(table)
 }
 
 /// An index whose equality prefix pins the WHERE, with the prefix's values.
@@ -28230,33 +28308,30 @@ fn stock_same_key(
     }
 }
 
-/// Whether stock limits an index's key `term` to the texts that begin as the
-/// GLOB or LIKE `pattern` does, up to its first wildcard: a GLOB on a BINARY
-/// term, a LIKE, which ignores case, on a NOCASE one. Beyond a TEXT column it
-/// wants a beginning that no number has.
-fn stock_pattern_bounds_key(
+/// The collation under which stock limits `column` to the texts that begin as
+/// the GLOB or LIKE `pattern` does, up to its first wildcard: BINARY for a
+/// GLOB, NOCASE for a LIKE, which ignores case. Beyond a TEXT column it wants
+/// a beginning that no number has. `None` if it sets no such limit.
+fn stock_pattern_collation(
     pattern: &Expr,
     op: fsqlite_ast::LikeOp,
-    term: &StockKeyTerm<'_>,
+    column: usize,
     table: &TableSchema,
-) -> bool {
+) -> Option<&'static str> {
     let (wildcards, collation) = match op {
         fsqlite_ast::LikeOp::Glob => (['*', '?', '['].as_slice(), "BINARY"),
         fsqlite_ast::LikeOp::Like => (['%', '_'].as_slice(), "NOCASE"),
-        fsqlite_ast::LikeOp::Match | fsqlite_ast::LikeOp::Regexp => return false,
+        fsqlite_ast::LikeOp::Match | fsqlite_ast::LikeOp::Regexp => return None,
     };
     let Expr::Literal(Literal::String(pattern), _) = pattern else {
-        return false;
+        return None;
     };
-    let SortKeySource::Column(column) = term.key else {
-        return false;
-    };
-    use_builtin_like_glob_semantics()
-        && term.collation.eq_ignore_ascii_case(collation)
+    (use_builtin_like_glob_semantics()
         && pattern.chars().next().is_some_and(|first| {
             !wildcards.contains(&first)
                 && (table.columns[column].affinity == 'B' || first.is_alphabetic())
-        })
+        }))
+    .then_some(collation)
 }
 
 /// What the WHERE's `conjuncts` offer stock to seek `term` with.
@@ -28285,6 +28360,11 @@ fn stock_key_seek(
             .or_else(|| column_collation(right, table, table_alias))
             .unwrap_or("BINARY")
             .eq_ignore_ascii_case(term.collation)
+    };
+    let is_bounded_by_pattern = |pattern: &Expr, op: fsqlite_ast::LikeOp| {
+        matches!(term.key, SortKeySource::Column(column)
+            if stock_pattern_collation(pattern, op, column, table)
+                .is_some_and(|collation| collation.eq_ignore_ascii_case(term.collation)))
     };
     let (mut lower, mut upper) = (false, false);
     let mut best = StockKeySeek::Weak;
@@ -28358,9 +28438,7 @@ fn stock_key_seek(
                 op,
                 not: false,
                 ..
-            } if is_key(expr) && stock_pattern_bounds_key(pattern, *op, term, table) => {
-                StockKeySeek::Range
-            }
+            } if is_key(expr) && is_bounded_by_pattern(pattern, *op) => StockKeySeek::Range,
             _ => StockKeySeek::Weak,
         };
         best = best.max(seek);
@@ -28660,28 +28738,126 @@ fn group_walk_sort_keys<'t>(
     keys
 }
 
-/// Choose the secondary index stock SQLite 3.54.1 picks for a single-table
-/// plain equality SELECT without `sqlite_stat1` stats (bd-j7m37).
+/// The index the planner names for a plain SELECT.
+#[derive(Debug, Clone, Copy)]
+pub struct PlannedIndex<'a> {
+    pub name: &'a str,
+    /// Whether it is to be sought by a range, not by an equality.
+    pub is_range: bool,
+    /// Whether an INDEXED BY asks for it.
+    pub is_hinted: bool,
+    /// Whether `sqlite_stat1` data took part in the choice.
+    pub is_analyzed: bool,
+}
+
+/// The index a plain SELECT should seek by an equality on its first key term
+/// instead of what the planner says (bd-j7m37, bd-8uxe0).
 ///
-/// Ranks every non-descending-lead index whose equality prefix pins the entire
-/// `WHERE` clause with [`stock_preferred_equality_index`], returning the chosen
-/// index, its leading equality probe expression, and whether it covers the
-/// projection.
+/// Without a hint or `sqlite_stat1` data this is the index stock SQLite 3.54.1
+/// takes, so that the plan and the order of the rows are stock's. Stock also
+/// seeks a range, a list or IS behind the equality, where the programs here
+/// may have to test that on each row. If they seek less of stock's index than
+/// stock does, it is the index in which equalities find the fewest rows, and
+/// among equals the planner's: stock's order is not worth a lookup that may
+/// read more rows than the planned one.
+///
+/// With a hint or `sqlite_stat1` data, only a planned range behind an equality
+/// that no program can seek is replaced, by the equality, which still beats a
+/// walk through the whole table.
+///
+/// Returns the index, the value its first key term is sought with, and whether
+/// it covers the projection, or `None` to keep the plan. The WHERE may hold
+/// conditions the index does not serve, so its reader must apply all of it to
+/// each row.
 #[must_use]
-pub fn stock_select_equality_index<'t, 'e>(
+pub fn select_equality_index<'t, 'e>(
     columns: &[ResultColumn],
     where_clause: Option<&'e Expr>,
     table: &'t TableSchema,
     table_alias: Option<&str>,
+    schema: &[TableSchema],
+    planned: PlannedIndex<'_>,
 ) -> Option<(&'t IndexSchema, &'e Expr, bool)> {
-    let is_covering = |index: &IndexSchema| {
+    let index = find_index_named(table, planned.name)?;
+    let covers_output = |index: &IndexSchema| {
         resolve_covering_output_sources(columns, table, table_alias, index).is_some()
             || columns_covered_by_index_expr(columns, table, table_alias, index)
     };
-    let (index, prefix) =
-        aggregate_index_eq_seek_target(where_clause, table, table_alias, None, is_covering)?;
-    let lead_target = *prefix.first()?;
-    Some((index, lead_target, is_covering(index)))
+    // A range together with the equalities before it, if the WHERE holds
+    // nothing else, is sought without a word from the planner.
+    let is_range_sought = || {
+        composite_index_prefix_range_target(
+            where_clause,
+            table,
+            table_alias,
+            schema,
+            planned.is_hinted.then_some(planned.name),
+            None,
+        )
+        .is_some()
+    };
+
+    // Nothing to choose from: whatever is found out below, it is this index.
+    if !planned.is_hinted
+        && !planned.is_analyzed
+        && !planned.is_range
+        && let Some(target) =
+            index_choice::only_leading_equality(index, where_clause, table, table_alias)
+    {
+        return Some((index, target, covers_output(index)));
+    }
+    if !planned.is_hinted
+        && !planned.is_analyzed
+        && let Some(stocks) =
+            index_choice::stock_index_choice(columns, where_clause, table, table_alias)
+    {
+        if stocks.is_stocks && stocks.is_sought_whole(where_clause, table, table_alias, schema) {
+            return Some((stocks.index, stocks.target, covers_output(stocks.index)));
+        }
+        if is_range_sought() {
+            return None;
+        }
+        let loses_nothing = |choice: &index_choice::IndexChoice<'_, '_>, other: &IndexSchema| {
+            choice.seeks_no_less_than(other, columns, where_clause, table, table_alias, schema)
+        };
+        let width = |index: &IndexSchema| {
+            index_choice::equality_seek_width(index, where_clause, table, table_alias, schema)
+        };
+        let choice =
+            index_choice::equality_index_choice(columns, where_clause, table, table_alias, schema)
+                .filter(|ours| !loses_nothing(&stocks, ours.index))
+                .unwrap_or(stocks);
+        // Equalities on as many other columns find as many rows by stock's
+        // default counts. Nothing then speaks against the planner's index.
+        if !planned.is_range
+            && width(index) >= width(choice.index)
+            && !loses_nothing(&choice, index)
+        {
+            return None;
+        }
+        return Some((choice.index, choice.target, covers_output(choice.index)));
+    }
+    if !planned.is_range || is_range_sought() {
+        return None;
+    }
+    let mut conjuncts = Vec::new();
+    collect_conjunctive_terms(where_clause?, &mut conjuncts);
+    let target = index_choice::leading_equality(index, &conjuncts, table, table_alias)?;
+    Some((index, target, covers_output(index)))
+}
+
+/// Whether the equality of the WHERE that seeks the first key term of `index`
+/// finds every row the WHERE wants, whatever collations its other conditions
+/// compare under.
+#[must_use]
+pub fn index_equality_finds_every_row(
+    index: &IndexSchema,
+    where_clause: Option<&Expr>,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+    schema: &[TableSchema],
+) -> bool {
+    index_choice::equality_seek_width(index, where_clause, table, table_alias, schema) > 0
 }
 
 fn aggregate_index_eq_seek_target<'t, 'e>(
@@ -31381,9 +31557,9 @@ fn emit_covering_expr_column_reads(
 }
 
 /// GH#444: a query conjunct proves a partial-index predicate `x IS NOT NULL`
-/// when it can only be TRUE for a non-NULL `x`. Ordinary comparisons propagate
-/// NULL, so `x = <anything but an explicit NULL>` (and `<`, `<=`, `>`, `>=`,
-/// `<>`) does. SQLite also recognizes boolean truth tests, bare x and NOT x.
+/// when it can only be TRUE for a non-NULL `x`
+/// ([`Expr::is_true_only_if_not_null`]). For stock a LIKE or GLOB is one if it
+/// fixes how `x` begins, because it derives two comparisons of `x` from it.
 fn query_conjunct_proves_is_not_null(
     query_conjunct: &Expr,
     predicate_conjunct: &Expr,
@@ -31398,33 +31574,28 @@ fn query_conjunct_proves_is_not_null(
     else {
         return false;
     };
+    // The match copies both sides, so an operator is not held to a column.
     let is_operand = |side: &Expr| {
-        expressions_match_table_locally(side, predicate_operand, table, table_alias)
+        std::mem::discriminant(side) == std::mem::discriminant(&**predicate_operand)
+            && expressions_match_table_locally(side, predicate_operand, table, table_alias)
     };
-    let Expr::BinaryOp {
-        left, op, right, ..
+    if let Expr::Like {
+        expr,
+        pattern,
+        escape: None,
+        op,
+        not: false,
+        ..
     } = query_conjunct
-    else {
-        return match query_conjunct {
-            Expr::Column(..) => is_operand(query_conjunct),
-            Expr::UnaryOp { op: fsqlite_ast::UnaryOp::Not, expr, .. } => is_operand(expr),
-            _ => false,
-        };
-    };
-    match op {
-        BinaryOp::Eq
-        | BinaryOp::Ne
-        | BinaryOp::Lt
-        | BinaryOp::Le
-        | BinaryOp::Gt
-        | BinaryOp::Ge => {
-            let is_explicit_null = |side: &Expr| matches!(side, Expr::Literal(Literal::Null, _));
-            (is_operand(left) && !is_explicit_null(right))
-                || (is_operand(right) && !is_explicit_null(left))
-        }
-        BinaryOp::Is => op.truth_test(right).is_some() && is_operand(left),
-        _ => false,
+    {
+        return is_operand(expr)
+            && matches!(
+                resolve_column_ref(expr, table, table_alias),
+                Some(SortKeySource::Column(column))
+                    if stock_pattern_collation(pattern, *op, column, table).is_some()
+            );
     }
+    query_conjunct.is_true_only_if_not_null(is_operand)
 }
 
 /// Emit one value's index seek + duplicate-run accumulate for the aggregate IN-list path.
@@ -55775,6 +55946,20 @@ fn extract_collated_eq_conjunct_target<'a>(
     })
 }
 
+/// The value one conjunct of the WHERE holds the first key column of `index`,
+/// `key_label`, equal to, as an equality directive seeks it.
+fn extract_leading_eq_conjunct_target<'a>(
+    where_clause: Option<&'a Expr>,
+    table: &TableSchema,
+    table_alias: Option<&str>,
+    key_label: &str,
+    index: &IndexSchema,
+) -> Option<&'a Expr> {
+    extract_labeled_eq_conjunct_target(where_clause, table, table_alias, key_label).or_else(|| {
+        extract_collated_eq_conjunct_target(where_clause, table, table_alias, key_label, index)
+    })
+}
+
 /// Complete, binary-collated UNIQUE secondary keys can be probed without a
 /// duplicate-run scan. Keep partial/expression/descending indexes and probes
 /// whose affinity or parameter numbering cannot be preserved on the old path.
@@ -67772,6 +67957,306 @@ mod tests {
         assert_eq!(pick(vec![unique_a, ab.clone(), ac], &["ac"]), Some("ua".into()));
         // No candidate, no choice.
         assert_eq!(pick(Vec::new(), &[]), None);
+    }
+
+    /// bd-8uxe0: the index read beside conditions that no index serves, and how
+    /// much of its key is sought, are what stock 3.54.1 says in EXPLAIN QUERY
+    /// PLAN for this table. Where stock's index starts with a condition the
+    /// program cannot seek, the best of the others is taken and said not to be
+    /// stock's.
+    ///
+    /// What the program itself cannot seek all of is said to be sought in
+    /// part, and replaces the planner's index only if that loses nothing.
+    #[test]
+    fn index_beside_leftover_conditions_is_stocks() {
+        let index = |name: &str, columns: &[&str]| IndexSchema {
+            name: name.to_owned(),
+            root_page: 10,
+            columns: columns.iter().map(|c| (*c).to_owned()).collect(),
+            key_expressions: Vec::new(),
+            key_sort_directions: Vec::new(),
+            where_clause: None,
+            is_unique: false,
+            key_collations: Vec::new(),
+            conflict_action: None,
+        };
+        let mut table = bd_2dgf5_table();
+        table.columns = ["id", "a", "b", "c", "d", "e", "f"]
+            .into_iter()
+            .map(|name| {
+                let (affinity, declared) = match name {
+                    "f" => ('B', "TEXT"),
+                    _ => ('D', "INTEGER"),
+                };
+                let mut column = ColumnInfo::basic(name, affinity, name == "id");
+                column.type_name = Some(declared.to_owned());
+                column.notnull = name == "d";
+                column
+            })
+            .collect();
+        table.indexes = vec![
+            index("ab", &["a", "b"]),
+            index("acd", &["a", "c", "d"]),
+            IndexSchema {
+                key_sort_directions: vec![
+                    SortDirection::Asc,
+                    SortDirection::Desc,
+                    SortDirection::Asc,
+                ],
+                ..index("adc", &["a", "d", "c"])
+            },
+            IndexSchema {
+                where_clause: Some("e IS NOT NULL".to_owned()),
+                ..index("part", &["a", "f"])
+            },
+            index("e1", &["e"]),
+            IndexSchema {
+                is_unique: true,
+                ..index("bf", &["b", "f"])
+            },
+        ];
+        let schema = [table.clone()];
+        let output_column = |name: &str| {
+            [ResultColumn::Expr {
+                expr: Expr::Column(ColumnRef::bare(name), Span::ZERO),
+                alias: None,
+            }]
+        };
+        // Each index alone and beside each other one. Of the last, only our
+        // programs can use what proves its WHERE where stock takes that for
+        // true.
+        let mut indexes = table.indexes.clone();
+        indexes.push(IndexSchema {
+            where_clause: Some("d IS NOT NULL".to_owned()),
+            ..index("not_null", &["a", "c"])
+        });
+        let index_pairs: Vec<(&IndexSchema, Option<&IndexSchema>)> = indexes
+            .iter()
+            .flat_map(|first| {
+                let others = indexes.iter().filter(|other| other.name != first.name);
+                std::iter::once(None)
+                    .chain(others.map(Some))
+                    .map(move |second| (first, second))
+            })
+            .collect();
+        let mut taken_alone = 0;
+        for (output, condition, expected) in [
+            ("f", "a = 1 AND c = 2 AND f <> 'x'", "acd(a, c)"),
+            ("f", "a = 1 AND c > 2 AND f <> 'x'", "acd(a, c..) in part"),
+            ("b", "a = 1 AND c > 2", "acd(a, c..)"),
+            ("f", "a = 1 AND c IS NULL AND f <> 'x'", "acd(a, c) in part"),
+            (
+                "f",
+                "a = 1 AND c IN (1, 2) AND f <> 'x'",
+                "acd(a, c) in part",
+            ),
+            (
+                "d",
+                "a = 1 AND (c = 3 OR c = 4) AND f <> 'x'",
+                "acd(a, c) in part",
+            ),
+            (
+                "d",
+                "a = 1 AND c BETWEEN 3 AND 4 AND f <> 'x'",
+                "acd(a, c..) in part",
+            ),
+            ("d", "a = 1 AND (c = 3 OR b = 4) AND f <> 'x'", "ab(a)"),
+            // A descending key term pins as an ascending one does; a column
+            // that is never NULL is not sought by IS NULL.
+            ("f", "a = 1 AND d = 2 AND b <> 3", "adc(a, d)"),
+            ("f", "a = 1 AND d IS NULL AND b <> 3", "ab(a)"),
+            // One pinned column each: the narrowest index, or one that covers.
+            ("f", "a = 1 AND b <> 3", "ab(a)"),
+            ("b", "a = 1 AND b <> 3", "ab(a)"),
+            ("d", "a = 1 AND id > 2", "adc(a)"),
+            ("d", "a = 1 AND e = 5", "e1(e)"),
+            ("d", "a = 1 AND e IN (5, 6)", "ab(a)"),
+            // Behind the whole key come the rowids.
+            ("d", "e = 5 AND id > 2", "e1(e, rowid..)"),
+            (
+                "f",
+                "a = 1 AND c = 2 AND d = 3 AND id > 4",
+                "adc(a, d, c, rowid..) in part",
+            ),
+            // The partial index needs proof that `e` is not NULL, and its key
+            // the collation of the comparison.
+            ("d", "a = 1 AND f = 'x'", "ab(a)"),
+            ("d", "a = 1 AND f = 'x' AND e > 2", "part(a, f)"),
+            ("d", "a = 1 AND f = 'x' COLLATE NOCASE AND e > 2", "ab(a)"),
+            // Stock takes `d IS NOT NULL` for true: `d` is NOT NULL.
+            (
+                "f",
+                "a = 1 AND c = 2 AND b > 3 AND d IS NOT NULL",
+                "ab(a, b..) in part",
+            ),
+            // The whole key of a UNIQUE index is one row, a part of it is not.
+            (
+                "d",
+                "b = 1 AND f = 'x' AND a = 1 AND c = 2 AND d = 3",
+                "bf(b, f)",
+            ),
+            ("d", "b = 1 AND a = 2", "ab(a, b)"),
+            ("d", "a > 1 AND b = 2", "bf(b)"),
+            // Stock seeks `a IS 1`; the program needs an equality.
+            ("d", "a IS 1 AND c = 2 AND e = 5", "not stock's: e1(e)"),
+            (
+                "d",
+                "b = 1 AND a IS 3 AND c = 2 AND d = 1",
+                "not stock's: bf(b)",
+            ),
+            ("d", "a IS 1 AND c = 2", "none"),
+            ("d", "a > 1 AND f = 'x'", "none"),
+        ] {
+            let condition_expr = parse_sql_expr(condition).expect("test WHERE should parse");
+            let choice = index_choice::stock_index_choice(
+                &output_column(output),
+                Some(&condition_expr),
+                &table,
+                None,
+            );
+            let choice = choice.map_or_else(
+                || "none".to_owned(),
+                |choice| {
+                    let key = choice.index.columns.iter().map(String::as_str);
+                    let sought: Vec<&str> = key
+                        .chain(["rowid"])
+                        .take(choice.pinned + usize::from(choice.has_range))
+                        .collect();
+                    let is_whole =
+                        choice.is_sought_whole(Some(&condition_expr), &table, None, &schema);
+                    let owner = if choice.is_stocks {
+                        ""
+                    } else {
+                        "not stock's: "
+                    };
+                    format!(
+                        "{owner}{}({}{}){}",
+                        choice.index.name,
+                        sought.join(", "),
+                        if choice.has_range { ".." } else { "" },
+                        if is_whole { "" } else { " in part" },
+                    )
+                },
+            );
+            assert_eq!(choice, expected, "SELECT {output} FROM t WHERE {condition}");
+
+            // An index is taken without costing any loop only where both ways
+            // of costing them end at it.
+            for (first, second) in index_pairs.iter().copied() {
+                let mut table = table.clone();
+                table.indexes = vec![first.clone()];
+                table.indexes.extend(second.cloned());
+                let schema = [table.clone()];
+                let columns = output_column(output);
+                for index in &table.indexes {
+                    let Some(value) = index_choice::only_leading_equality(
+                        index,
+                        Some(&condition_expr),
+                        &table,
+                        None,
+                    ) else {
+                        continue;
+                    };
+                    taken_alone += usize::from(second.is_some());
+                    let stocks = index_choice::stock_index_choice(
+                        &columns,
+                        Some(&condition_expr),
+                        &table,
+                        None,
+                    );
+                    let equalities = index_choice::equality_index_choice(
+                        &columns,
+                        Some(&condition_expr),
+                        &table,
+                        None,
+                        &schema,
+                    );
+                    assert!(stocks.is_some(), "{}: WHERE {condition}", index.name);
+                    for choice in [stocks, equalities].into_iter().flatten() {
+                        assert_eq!(
+                            (&choice.index.name, choice.target),
+                            (&index.name, value),
+                            "{:?}: SELECT {output} FROM t WHERE {condition}",
+                            table.indexes
+                        );
+                    }
+                }
+            }
+        }
+        assert!(taken_alone > 0, "no index had a rival to be taken before");
+
+        let equality = |name| PlannedIndex {
+            name,
+            is_range: false,
+            is_hinted: false,
+            is_analyzed: false,
+        };
+        let range = |name| PlannedIndex {
+            is_range: true,
+            ..equality(name)
+        };
+        let hinted = |planned| PlannedIndex {
+            is_hinted: true,
+            ..planned
+        };
+        let analyzed = |planned| PlannedIndex {
+            is_analyzed: true,
+            ..planned
+        };
+        for (planned, condition, expected) in [
+            // Sought whole, stock's index is taken whatever the planner says.
+            (equality("e1"), "a = 1 AND c = 2 AND e = 5", Some("acd")),
+            (
+                equality("ab"),
+                "a = 1 AND c IN (1, 2) AND e = 5",
+                Some("e1"),
+            ),
+            // Of `acd`, which stock takes for this, only `a = 1` is sought
+            // here. One equality is as good as another: the plan stays.
+            (equality("e1"), "a = 1 AND c > 2 AND e = 5", Some("e1")),
+            (equality("ab"), "a = 1 AND c > 2 AND e = 5", None),
+            // Two of them are better, also without the range behind them.
+            (
+                equality("e1"),
+                "a = 1 AND d = 2 AND c > 3 AND e = 5",
+                Some("adc"),
+            ),
+            // Where `a = 1` is all there is, stock's index loses nothing.
+            (equality("ab"), "a = 1 AND c > 2 AND f <> 'x'", Some("acd")),
+            // A program seeks this range, but not beside another condition:
+            // then the equality before it is left.
+            (range("acd"), "a = 1 AND c > 2", Some("acd")),
+            (range("acd"), "a = 1 AND c > 2 AND f <> 'x'", Some("acd")),
+            (hinted(range("acd")), "a = 1 AND c > 2", None),
+            (
+                hinted(range("acd")),
+                "a = 1 AND c > 2 AND f <> 'x'",
+                Some("acd"),
+            ),
+            (
+                analyzed(range("ab")),
+                "a = 1 AND b > 2 AND f <> 'x'",
+                Some("ab"),
+            ),
+            // A hint or `sqlite_stat1` data outranks the default row counts.
+            (hinted(equality("ab")), "a = 1 AND c = 2 AND b <> 3", None),
+            (analyzed(equality("ab")), "a = 1 AND c = 2 AND b <> 3", None),
+        ] {
+            let condition_expr = parse_sql_expr(condition).expect("test WHERE should parse");
+            let index = select_equality_index(
+                &output_column("f"),
+                Some(&condition_expr),
+                &table,
+                None,
+                &schema,
+                planned,
+            )
+            .map(|(index, ..)| index.name.as_str());
+            assert_eq!(
+                index, expected,
+                "{planned:?}: SELECT f FROM t WHERE {condition}"
+            );
+        }
     }
 
     #[test]

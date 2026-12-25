@@ -1468,6 +1468,108 @@ impl Expr {
         None
     }
 
+    /// Whether SQLite takes this condition to be true only of rows in which
+    /// the expression that `is_operand` recognizes is not NULL.
+    ///
+    /// That is how it proves that an index `WHERE x IS NOT NULL` holds every
+    /// row a query asks for (`exprImpliesNotNull` of 3.54.1). It goes by the
+    /// operators that make NULL of NULL, and by no others: `length(x) = 1`
+    /// proves nothing about `x`. An `OR` proves something only if SQLite makes
+    /// a list of it, so each side must be an equality of `x`.
+    #[must_use]
+    pub fn is_true_only_if_not_null(&self, is_operand: impl Fn(&Self) -> bool) -> bool {
+        let is_or = |expr: &Self| {
+            matches!(
+                expr,
+                Self::BinaryOp {
+                    op: BinaryOp::Or,
+                    ..
+                }
+            )
+        };
+        if is_or(self) {
+            let mut sides = vec![self];
+            while let Some(side) = sides.pop() {
+                match side {
+                    Self::BinaryOp { left, right, .. } if is_or(side) => {
+                        sides.extend([&**left, &**right]);
+                    }
+                    Self::BinaryOp {
+                        left,
+                        op: BinaryOp::Eq,
+                        right,
+                        ..
+                    } if is_operand(left) || is_operand(right) => {}
+                    _ => return false,
+                }
+            }
+            return true;
+        }
+        // Each expression with whether it may be false: the condition itself
+        // must be true, an operand of a comparison only not NULL.
+        let mut pending = vec![(self, false)];
+        while let Some((expr, may_be_false)) = pending.pop() {
+            if is_operand(expr) {
+                return true;
+            }
+            match expr {
+                Self::BinaryOp {
+                    left, op, right, ..
+                } => match op {
+                    BinaryOp::Eq
+                    | BinaryOp::Ne
+                    | BinaryOp::Lt
+                    | BinaryOp::Le
+                    | BinaryOp::Gt
+                    | BinaryOp::Ge
+                    | BinaryOp::Add
+                    | BinaryOp::Subtract
+                    | BinaryOp::BitOr
+                    | BinaryOp::ShiftLeft
+                    | BinaryOp::ShiftRight
+                    | BinaryOp::Concat => pending.extend([(&**left, true), (&**right, true)]),
+                    BinaryOp::Multiply | BinaryOp::Divide | BinaryOp::Modulo | BinaryOp::BitAnd => {
+                        pending.extend([(&**left, may_be_false), (&**right, may_be_false)]);
+                    }
+                    BinaryOp::Is if !may_be_false && op.truth_test(right).is_some() => {
+                        pending.push((left, true));
+                    }
+                    _ => {}
+                },
+                Self::UnaryOp { op, expr, .. } => pending.push((
+                    expr,
+                    may_be_false || matches!(op, UnaryOp::Not | UnaryOp::BitNot),
+                )),
+                Self::Collate { expr, .. } => pending.push((expr, may_be_false)),
+                Self::Between {
+                    expr,
+                    low,
+                    high,
+                    not: false,
+                    ..
+                } if !may_be_false => {
+                    pending.extend([(&**expr, true), (&**low, true), (&**high, true)]);
+                }
+                // A list that turns out empty compares nothing: `NULL IN ()`
+                // is false and `NULL NOT IN ()` true.
+                Self::In { expr, set, not, .. } => {
+                    let compares = match set {
+                        InSet::List(values) => !values.is_empty(),
+                        InSet::Subquery(_) | InSet::Table(_) => !may_be_false && !not,
+                    };
+                    if compares {
+                        pending.push((expr, true));
+                    }
+                }
+                Self::IsNull {
+                    expr, not: true, ..
+                } if !may_be_false && is_operand(expr) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Marks the ON expression of a `LEFT`, `RIGHT` or `FULL` join the way
     /// SQLite's `sqlite3SetJoinExpr` marks it `EP_OuterON`: every operand and
     /// list element, not a subquery's body. `ExprAlwaysTrue` /
@@ -5104,6 +5206,75 @@ mod tests {
             }
             .contains_subquery()
         );
+    }
+
+    #[test]
+    fn a_condition_proves_its_operand_not_null_as_in_sqlite() {
+        let is_x = |expr: &Expr| *expr == col("x");
+        let list = |values: Vec<Expr>, not: bool| Expr::In {
+            expr: Box::new(col("x")),
+            set: InSet::List(values),
+            not,
+            span: Span::ZERO,
+        };
+        let between = |not: bool| Expr::Between {
+            expr: Box::new(int(3)),
+            low: Box::new(int(1)),
+            high: Box::new(col("x")),
+            not,
+            span: Span::ZERO,
+        };
+        let unary = |op: UnaryOp, expr: Expr| Expr::UnaryOp {
+            op,
+            expr: Box::new(expr),
+            span: Span::ZERO,
+        };
+        let x_is = |value: i64| binary(col("x"), BinaryOp::Eq, int(value));
+        let x_times = binary(col("x"), BinaryOp::Multiply, int(2));
+        // Each measured on SQLite 3.54.1, which reads an index WHERE x IS NOT
+        // NULL for the first group and never for the second.
+        for proof in [
+            col("x"),
+            x_is(5),
+            binary(int(5), BinaryOp::Lt, col("x")),
+            binary(x_times.clone(), BinaryOp::Eq, int(4)),
+            x_times,
+            unary(UnaryOp::Not, x_is(5)),
+            list(vec![int(1)], false),
+            list(vec![int(1), int(2)], true),
+            binary(list(vec![int(1)], false), BinaryOp::Eq, int(0)),
+            between(false),
+            binary(
+                x_is(1),
+                BinaryOp::Or,
+                binary(x_is(2), BinaryOp::Or, x_is(3)),
+            ),
+        ] {
+            assert!(proof.is_true_only_if_not_null(is_x), "{proof:?}");
+        }
+        for other in [
+            col("y"),
+            binary(col("x"), BinaryOp::Is, int(5)),
+            // An empty list compares nothing: true even of NULL.
+            list(vec![], true),
+            list(vec![], false),
+            // `NULL BETWEEN 9 AND 1` is false, so its opposite is true.
+            between(true),
+            unary(UnaryOp::Not, between(false)),
+            binary(between(false), BinaryOp::Eq, int(0)),
+            binary(
+                x_is(1),
+                BinaryOp::Or,
+                binary(col("y"), BinaryOp::Eq, int(1)),
+            ),
+            binary(
+                binary(x_is(1), BinaryOp::And, x_is(2)),
+                BinaryOp::Eq,
+                int(1),
+            ),
+        ] {
+            assert!(!other.is_true_only_if_not_null(is_x), "{other:?}");
+        }
     }
 
     #[test]

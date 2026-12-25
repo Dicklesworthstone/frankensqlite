@@ -78494,9 +78494,30 @@ impl Connection {
                 Self::query_term_implies_predicate(query_term, left, table)
                     || Self::query_term_implies_predicate(query_term, right, table)
             }
+            // Each side of an OR may be sought in the index on its own, and
+            // then any one of its conditions is proof for that side.
             Expr::IsNull {
                 expr, not: true, ..
-            } => Self::query_term_rejects_null(query_term, expr),
+            } => {
+                let mut sides = vec![query_term];
+                while let Some(side) = sides.pop() {
+                    if let Expr::BinaryOp {
+                        left,
+                        op: BinaryOp::Or,
+                        right,
+                        ..
+                    } = side
+                    {
+                        sides.extend([&**left, &**right]);
+                    } else if !decompose_where(side)
+                        .into_iter()
+                        .any(|term| term.is_true_only_if_not_null(|operand| operand == &**expr))
+                    {
+                        return false;
+                    }
+                }
+                true
+            }
             _ => false,
         }
     }
@@ -128475,12 +128496,12 @@ impl Connection {
         }
 
         let (
-            access_kind,
+            mut access_kind,
             mut index_name,
             mut index_key_label,
             index_key_is_expression,
             mut index_equality_target,
-            index_range_target,
+            mut index_range_target,
             mut covering,
         ) = match effective_access_kind {
             PlannerAccessPathKind::FullTableScan => (
@@ -128625,34 +128646,47 @@ impl Connection {
             }
         };
 
-        // bd-j7m37: without `sqlite_stat1` stats or an explicit index hint,
-        // `fsqlite-planner` charges `CoveringIndexScan` a full index walk while
-        // charging `IndexScanEquality` a single lookup, so among multiple
-        // indexes led by the probed equality column it picks the first
-        // non-covering index — the reverse of stock SQLite 3.54.1. Apply
-        // stock's equality ranking (covering over non-covering, LogEst loop
-        // cost, newest on tie, fully-pinned UNIQUE shortcut) so EQP, covering
-        // scans, and unordered row order match stock 3.54.1.
-        if stats_source == PlannerStatsSource::Heuristic
-            && planner_indexes
-                .iter()
-                .all(|idx| idx.rows_per_key.is_empty())
-            && index_hint.is_none()
-            && !table.without_rowid
-            && access_kind == PlannerSelectAccessKind::IndexEquality
-            && !index_key_is_expression
-            && let Some((stock_index, stock_target, stock_covering)) =
-                fsqlite_vdbe::codegen::stock_select_equality_index(
+        // bd-j7m37, bd-8uxe0: stock SQLite 3.54.1 ranks the indexes of an
+        // unanalyzed table by its default row counts, which `fsqlite-planner`
+        // does not model: it charges a covering walk more than a lookup and
+        // takes the first of two equally cheap indexes. Nor does it know which
+        // ranges behind an equality a program can seek.
+        if !index_key_is_expression
+            && matches!(
+                access_kind,
+                PlannerSelectAccessKind::IndexEquality | PlannerSelectAccessKind::IndexRange
+            )
+            && let Some((index, target, covers_output)) = index_name.as_deref().and_then(|name| {
+                fsqlite_vdbe::codegen::select_equality_index(
                     columns,
                     where_clause.as_deref(),
                     table,
                     table_alias,
+                    schema,
+                    fsqlite_vdbe::codegen::PlannedIndex {
+                        name,
+                        is_range: access_kind == PlannerSelectAccessKind::IndexRange,
+                        is_hinted: index_hint.is_some(),
+                        is_analyzed: stats_source != PlannerStatsSource::Heuristic
+                            || planner_indexes
+                                .iter()
+                                .any(|index| !index.rows_per_key.is_empty()),
+                    },
                 )
+            })
+            && index_access_compares_as_its_key(
+                select,
+                schema,
+                index,
+                PlannerSelectAccessKind::IndexEquality,
+            )
         {
-            index_name = Some(stock_index.name.clone());
-            index_key_label = stock_index.columns.first().cloned();
-            index_equality_target = Some(stock_target.clone());
-            covering = stock_covering;
+            access_kind = PlannerSelectAccessKind::IndexEquality;
+            index_name = Some(index.name.clone());
+            index_key_label = index.columns.first().cloned();
+            index_equality_target = Some(target.clone());
+            index_range_target = None;
+            covering = covers_output;
         }
 
         let plan_fingerprint = format!(
@@ -129449,13 +129483,6 @@ impl Connection {
             ) {
                 return true;
             }
-            // The planner's access-path summary does not retain the effective
-            // collation selected by an explicit COLLATE on either comparison
-            // operand, so the comparisons of the index's leading column are
-            // checked below against its key collation (bd-73em1). A COLLATE
-            // naming the column's own collation is already gone
-            // (`elide_redundant_comparison_collations`).
-            let explicit_collate = select_where_contains_explicit_collate(canonical_select);
             let Some(index_name) = directive.index_name.as_deref() else {
                 return false;
             };
@@ -129481,56 +129508,14 @@ impl Connection {
                 return false;
             }
             if !directive.index_key_is_expression {
-                let leading_column = index.columns.first().and_then(|column_name| {
-                    table
-                        .columns
-                        .iter()
-                        .find(|column| column.name.eq_ignore_ascii_case(column_name))
-                });
-                let Some(column) = leading_column else {
-                    return false;
-                };
-                let declared = column.collation.as_deref();
-                // The collation each comparison of the leading column uses:
-                // its explicit COLLATE, else the column's declared one. The
-                // probe holds the rows they match only when every one is the
-                // key's collation; any COLLATE this cannot place declines.
-                let comparisons = if explicit_collate {
-                    let Some(where_clause) = select_where_clause(canonical_select) else {
-                        return false;
-                    };
-                    let Ok(collations) =
-                        leading_column_comparison_collations(where_clause, &column.name)
-                    else {
-                        return false;
-                    };
-                    collations
-                        .into_iter()
-                        .map(|collation| collation.or(declared))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                let effective: Vec<Option<&str>> = if comparisons.is_empty() {
-                    vec![declared]
-                } else {
-                    comparisons
-                };
-                return match directive.access_kind {
-                    PlannerSelectAccessKind::IndexEquality => effective.iter().all(|collation| {
-                        planner_collations_equivalent(index.key_term_collation(0), *collation)
-                    }),
-                    PlannerSelectAccessKind::IndexRange => {
-                        planner_collation_is_binary(index.key_term_collation(0))
-                            && effective
-                                .iter()
-                                .all(|collation| planner_collation_is_binary(*collation))
-                    }
-                    PlannerSelectAccessKind::FullTableScan
-                    | PlannerSelectAccessKind::RowidLookup => true,
-                };
+                return index_access_compares_as_its_key(
+                    canonical_select,
+                    schema,
+                    index,
+                    directive.access_kind,
+                );
             }
-            if explicit_collate {
+            if select_where_contains_explicit_collate(canonical_select) {
                 return false;
             }
             // Expression-index directives omit the source predicate from the
@@ -203995,7 +203980,8 @@ fn single_table_select_source<'a>(
     Some((table, alias.as_deref(), where_clause.as_deref()))
 }
 
-/// Multi-column key terms for a verified planner IndexEquality directive.
+/// Key terms for a verified planner IndexEquality directive: every equality
+/// the program seeks, and the range it seeks behind them.
 fn directive_index_equality_key_terms(
     select: &SelectStatement,
     directive: &SelectPlannerDirective,
@@ -204009,6 +203995,16 @@ fn directive_index_equality_key_terms(
         .iter()
         .find(|candidate| candidate.name.eq_ignore_ascii_case(index_name))?;
     index_seek_eqp_equality_key_terms(where_clause, &table.name, alias, index, seek_key_columns)
+        .or_else(|| {
+            index_seek_eqp_composite_key_terms(
+                where_clause,
+                &[],
+                &table.name,
+                alias,
+                index,
+                seek_key_columns,
+            )
+        })
 }
 
 /// True when a program-derived index seek binds two or more leading index
@@ -204334,6 +204330,80 @@ fn select_where_clause(select: &SelectStatement) -> Option<&Expr> {
             ..
         } => Some(where_clause),
         _ => None,
+    }
+}
+
+/// Whether an access through `index` finds every row that a single-table
+/// SELECT wants, given the collations its WHERE compares the index's first
+/// column under.
+///
+/// The planner's access-path summary does not retain the collation that an
+/// explicit COLLATE on either operand selects, so the comparisons are held
+/// against the key's collation here (bd-73em1). A COLLATE naming the column's
+/// own collation is already gone (`elide_redundant_comparison_collations`).
+fn index_access_compares_as_its_key(
+    select: &SelectStatement,
+    schema: &[TableSchema],
+    index: &IndexSchema,
+    access_kind: PlannerSelectAccessKind,
+) -> bool {
+    let Some((table, alias, where_clause)) = single_table_select_source(select, schema) else {
+        return false;
+    };
+    let Some(column) = index.columns.first().and_then(|name| {
+        table
+            .columns
+            .iter()
+            .find(|column| column.name.eq_ignore_ascii_case(name))
+    }) else {
+        return false;
+    };
+    let key = index.key_term_collation(0);
+    let declared = column.collation.as_deref();
+    // The collation each comparison of the column uses: its explicit COLLATE,
+    // else the column's declared one. The probe holds the rows they match only
+    // when every one is the key's collation; any COLLATE this cannot place
+    // declines.
+    let mut effective: Vec<Option<&str>> = Vec::new();
+    if let Some(where_clause) = where_clause.filter(|expr| expr_contains_explicit_collate(expr)) {
+        // bd-8uxe0: one equality under the key's collation is enough. The
+        // program tests the other conditions, whatever they compare under, on
+        // each row that one finds.
+        if access_kind == PlannerSelectAccessKind::IndexEquality
+            && fsqlite_vdbe::codegen::index_equality_finds_every_row(
+                index,
+                Some(where_clause),
+                table,
+                alias,
+                schema,
+            )
+        {
+            return true;
+        }
+        let Ok(collations) = leading_column_comparison_collations(where_clause, &column.name)
+        else {
+            return false;
+        };
+        effective.extend(
+            collations
+                .into_iter()
+                .map(|collation| collation.or(declared)),
+        );
+    }
+    if effective.is_empty() {
+        effective.push(declared);
+    }
+    match access_kind {
+        PlannerSelectAccessKind::IndexEquality => effective
+            .iter()
+            .all(|collation| planner_collations_equivalent(key, *collation)),
+        PlannerSelectAccessKind::IndexRange => {
+            planner_collation_is_binary(key)
+                && effective
+                    .iter()
+                    .all(|collation| planner_collation_is_binary(*collation))
+        }
+        PlannerSelectAccessKind::FullTableScan | PlannerSelectAccessKind::RowidLookup => true,
     }
 }
 
@@ -337164,11 +337234,12 @@ mod pager_routing_tests {
             conn.execute("CREATE TABLE sel_stats (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c TEXT);")
                 .await
                 .unwrap();
-            // Declared first, and far less selective: two distinct values.
-            conn.execute("CREATE INDEX idx_sel_stats_a ON sel_stats(a);")
+            conn.execute("CREATE INDEX idx_sel_stats_b ON sel_stats(b);")
                 .await
                 .unwrap();
-            conn.execute("CREATE INDEX idx_sel_stats_b ON sel_stats(b);")
+            // The newest index is taken without statistics, as SQLite does.
+            // It is far less selective: two distinct values.
+            conn.execute("CREATE INDEX idx_sel_stats_a ON sel_stats(a);")
                 .await
                 .unwrap();
             conn.execute("BEGIN;").await.unwrap();

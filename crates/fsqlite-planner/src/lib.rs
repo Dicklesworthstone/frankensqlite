@@ -470,6 +470,14 @@ pub struct IndexInfo {
     pub rows_per_key: Vec<u64>,
 }
 
+impl IndexInfo {
+    /// Whether one value of the leading key term alone finds at most one row:
+    /// a UNIQUE index over several terms may hold many rows for it.
+    fn leading_term_is_unique(&self) -> bool {
+        self.unique && self.columns.len().max(self.expression_columns.len()) == 1
+    }
+}
+
 /// Schema hint that a visible table column is an alias for SQLite's hidden
 /// rowid, as with `INTEGER PRIMARY KEY`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1912,7 +1920,7 @@ fn best_access_path_internal(
         let mut analyzed_probe_rows = None;
         let (kind, mut est_rows) = match usability {
             IndexUsability::Equality => {
-                let rows = if idx.unique {
+                let rows = if idx.leading_term_is_unique() {
                     1.0
                 } else if let Some(rows) = analyzed_rows_per_probe(idx, 1) {
                     analyzed_probe_rows = Some(rows);
@@ -2008,7 +2016,7 @@ fn best_access_path_internal(
             IndexUsability::InExpansion { probe_count } => {
                 // Each probe is like an equality lookup; total cost
                 // and rows are scaled by the number of probes.
-                let per_probe_rows: f64 = if idx.unique {
+                let per_probe_rows: f64 = if idx.leading_term_is_unique() {
                     1.0
                 } else if let Some(rows) = analyzed_rows_per_probe(idx, 1) {
                     analyzed_probe_rows = Some(rows);
@@ -2304,73 +2312,8 @@ fn expr_guarantees_non_null(
     index_table: &str,
     unqualified_terms_are_table_local: bool,
 ) -> bool {
-    if direct_comparison_guarantees_non_null(
-        expr,
-        predicate_column,
-        index_table,
-        unqualified_terms_are_table_local,
-    ) {
-        return true;
-    }
-
-    if let Some((column, _)) = classify_or_disjunction_as_in_list(expr) {
-        return where_columns_match_partial_index(
-            &column,
-            predicate_column,
-            index_table,
-            unqualified_terms_are_table_local,
-        );
-    }
-
-    match expr {
-        Expr::Between { expr: inner, .. } => extract_where_column(inner).is_some_and(|column| {
-            where_columns_match_partial_index(
-                &column,
-                predicate_column,
-                index_table,
-                unqualified_terms_are_table_local,
-            )
-        }),
-        Expr::In {
-            expr: inner,
-            set,
-            not,
-            ..
-        } => {
-            membership_proves_non_null_lhs(set, *not)
-                && extract_where_column(inner).is_some_and(|column| {
-                    where_columns_match_partial_index(
-                        &column,
-                        predicate_column,
-                        index_table,
-                        unqualified_terms_are_table_local,
-                    )
-                })
-        }
-        Expr::IsNull {
-            expr: inner,
-            not: true,
-            ..
-        } => extract_where_column(inner).is_some_and(|column| {
-            where_columns_match_partial_index(
-                &column,
-                predicate_column,
-                index_table,
-                unqualified_terms_are_table_local,
-            )
-        }),
-        _ => false,
-    }
-}
-
-fn direct_comparison_guarantees_non_null(
-    expr: &Expr,
-    predicate_column: &WhereColumn,
-    index_table: &str,
-    unqualified_terms_are_table_local: bool,
-) -> bool {
-    let column_matches = |candidate: &Expr| {
-        extract_where_column(candidate).is_some_and(|column| {
+    expr.is_true_only_if_not_null(|operand| {
+        extract_where_column(operand).is_some_and(|column| {
             where_columns_match_partial_index(
                 &column,
                 predicate_column,
@@ -2378,58 +2321,7 @@ fn direct_comparison_guarantees_non_null(
                 unqualified_terms_are_table_local,
             )
         })
-    };
-    let Expr::BinaryOp {
-        left, op, right, ..
-    } = expr
-    else {
-        return match expr {
-            Expr::Column(..) => column_matches(expr),
-            Expr::UnaryOp {
-                op: fsqlite_ast::UnaryOp::Not,
-                expr,
-                ..
-            } => column_matches(expr),
-            _ => false,
-        };
-    };
-    let is_explicit_null = |candidate: &Expr| {
-        let mut candidate = candidate;
-        loop {
-            match candidate {
-                Expr::Literal(Literal::Null, _)
-                | Expr::BoundOuterValue {
-                    value: SqliteValue::Null,
-                    ..
-                } => break true,
-                Expr::UnaryOp { expr: inner, .. }
-                | Expr::Cast { expr: inner, .. }
-                | Expr::Collate { expr: inner, .. } => candidate = inner,
-                _ => break false,
-            }
-        }
-    };
-
-    match op {
-        // SQL's ordinary comparisons are NULL-propagating. Regardless of the
-        // opposite operand's shape or runtime value, a TRUE result proves that
-        // every directly referenced comparison column is non-NULL. Keep an
-        // explicit NULL operand fail-closed: that predicate can never be TRUE,
-        // so selecting a partial index provides no useful probe while making
-        // the implication proof depend on vacuous truth.
-        AstBinaryOp::Eq
-        | AstBinaryOp::Ne
-        | AstBinaryOp::Lt
-        | AstBinaryOp::Le
-        | AstBinaryOp::Gt
-        | AstBinaryOp::Ge => {
-            (column_matches(left) && !is_explicit_null(right))
-                || (column_matches(right) && !is_explicit_null(left))
-        }
-        // SQLite uses truth tests as proof. Ordinary IS is a value comparison.
-        AstBinaryOp::Is => op.truth_test(right).is_some() && column_matches(left),
-        _ => false,
-    }
+    })
 }
 
 fn where_columns_match_partial_index(
@@ -8853,7 +8745,8 @@ mod tests {
         };
         assert!(!expr_guarantees_non_null(&is_null, &pcol, "t", true));
 
-        // x = 5 (non-null literal) guarantees non-null; x = NULL does not.
+        // x = 5 guarantees non-null, and so does x = NULL, which is true of no
+        // row: SQLite 3.54.1 reads both through an index WHERE x IS NOT NULL.
         let eq = |lit: Literal| Expr::BinaryOp {
             left: col("x"),
             op: AstBinaryOp::Eq,
@@ -8866,7 +8759,7 @@ mod tests {
             "t",
             true
         ));
-        assert!(!expr_guarantees_non_null(
+        assert!(expr_guarantees_non_null(
             &eq(Literal::Null),
             &pcol,
             "t",
@@ -9453,6 +9346,36 @@ mod tests {
         idx_ab.rows_per_key = vec![50_000, 1];
         let ap = best_access_path(&table, &[idx_ab], &terms, None);
         assert!((ap.estimated_rows - 1.0).abs() < f64::EPSILON);
+    }
+
+    /// bd-8uxe0: a UNIQUE index of which only a part of the key is pinned was
+    /// taken to find one row, and so beat an index that pins more.
+    #[test]
+    fn a_part_of_a_unique_key_is_not_one_row() {
+        let table = table_stats("t1", 1_000, 100_000);
+        let unique_ab = index_info("unique_ab", "t1", &["a", "b"], true, 80);
+        let idx_ac = index_info("idx_ac", "t1", &["a", "c"], false, 80);
+        let a_and_c = [eq_term("a"), eq_term("c")];
+
+        for indexes in [
+            [unique_ab.clone(), idx_ac.clone()],
+            [idx_ac, unique_ab.clone()],
+        ] {
+            let ap = best_access_path(&table, &indexes, &a_and_c, None);
+            assert_eq!(ap.index.as_deref(), Some("idx_ac"));
+            assert!((ap.estimated_rows - 1_000.0).abs() < f64::EPSILON);
+        }
+
+        let rows = |index: &IndexInfo, terms: &[WhereTerm<'_>]| {
+            best_access_path(&table, std::slice::from_ref(index), terms, None).estimated_rows
+        };
+        assert!((rows(&unique_ab, &[eq_term("a")]) - 10_000.0).abs() < f64::EPSILON);
+        assert!((rows(&unique_ab, &[in_term("a", 2)]) - 20_000.0).abs() < f64::EPSILON);
+        assert!((rows(&unique_ab, &[eq_term("a"), eq_term("b")]) - 1.0).abs() < f64::EPSILON);
+
+        let unique_a = index_info("unique_a", "t1", &["a"], true, 80);
+        assert!((rows(&unique_a, &[eq_term("a")]) - 1.0).abs() < f64::EPSILON);
+        assert!((rows(&unique_a, &[in_term("a", 2)]) - 2.0).abs() < f64::EPSILON);
     }
 
     #[test]
