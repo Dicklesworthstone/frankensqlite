@@ -949,8 +949,8 @@ impl Connection {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .find(name)
-                    .ok_or_else(|| {
-                        FrankenError::function_error(format!("no such collation sequence: {name}"))
+                    .ok_or_else(|| FrankenError::NoSuchCollation {
+                        name: name.to_owned(),
                     })
             })
             .transpose()

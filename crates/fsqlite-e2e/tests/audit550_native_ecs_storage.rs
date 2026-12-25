@@ -766,9 +766,9 @@ fn acceptance_3_wrong_format_incompatible_options_and_missing_or_wrong_key_prese
         assert!(
             matches!(
                 err,
-                FrankenError::NotADatabase { .. } | FrankenError::DatabaseCorrupt { .. }
+                FrankenError::NotADatabase { .. } | FrankenError::InvalidDatabaseHeader { .. }
             ),
-            "expected NotADatabase/DatabaseCorrupt, got {err:?}"
+            "expected SQLITE_NOTADB as from stock, got {err:?}"
         );
     });
     assert_eq!(snapshot_native_files(&enc_db), enc_snapshot);

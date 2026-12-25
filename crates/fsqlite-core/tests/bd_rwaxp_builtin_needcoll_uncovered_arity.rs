@@ -76,8 +76,7 @@ fn builtin_min_needcoll_survives_partial_custom_registration_uncovered_arity() {
             assert!(
                 matches!(
                     &error,
-                    FrankenError::FunctionError(message)
-                        if message == "no such collation sequence: missing"
+                    FrankenError::NoSuchCollation { name } if name == "missing"
                 ),
                 "expected a missing-collation error for builtin min/3, got {error:?}"
             );

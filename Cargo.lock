@@ -1151,6 +1151,7 @@ dependencies = [
  "fsqlite",
  "fsqlite-ast",
  "fsqlite-error",
+ "fsqlite-func",
  "fsqlite-parser",
  "fsqlite-types",
  "tempfile",

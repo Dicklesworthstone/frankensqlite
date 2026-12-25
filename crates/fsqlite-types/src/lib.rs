@@ -1606,8 +1606,11 @@ impl DatabaseHeaderError {
     /// (`SQLITE_OPEN_NEWER_FORMAT`, bd-3j2c5): the header parsed cleanly but a
     /// newer build wrote it. A legacy schema format (1..=3) is a valid stock
     /// file that this project deliberately does not open; the refusal names
-    /// stock's one-step upgrade instead of calling the file malformed. Every
-    /// other header error is corruption, reported with `context` for provenance.
+    /// stock's one-step upgrade instead of calling the file malformed. A header
+    /// that stock's `lockBtree` answers with `SQLITE_NOTADB` is not that of a
+    /// database; the text encoding and an impossible schema format, which it
+    /// reads later, are corruption. Both are reported with `context` for
+    /// provenance.
     #[must_use]
     pub fn to_franken_error(&self, context: &str) -> fsqlite_error::FrankenError {
         match self {
@@ -1623,9 +1626,20 @@ impl DatabaseHeaderError {
                      format 4"
                 ))
             }
-            other => fsqlite_error::FrankenError::DatabaseCorrupt {
-                detail: format!("{context}: {other}"),
-            },
+            Self::InvalidMagic
+            | Self::InvalidPageSize { .. }
+            | Self::InvalidPayloadFractions { .. }
+            | Self::UsableSizeTooSmall { .. }
+            | Self::UnsupportedReadVersion { .. } => {
+                fsqlite_error::FrankenError::InvalidDatabaseHeader {
+                    detail: format!("{context}: {self}"),
+                }
+            }
+            Self::InvalidTextEncoding { .. } | Self::InvalidSchemaFormat { .. } => {
+                fsqlite_error::FrankenError::DatabaseCorrupt {
+                    detail: format!("{context}: {self}"),
+                }
+            }
         }
     }
 }
@@ -4205,8 +4219,33 @@ mod tests {
                 "{error:?}"
             );
         }
+        for not_a_database in [
+            DatabaseHeaderError::InvalidMagic,
+            DatabaseHeaderError::InvalidPageSize { raw: 3 },
+            DatabaseHeaderError::InvalidPayloadFractions {
+                max: 0,
+                min: 32,
+                leaf: 32,
+            },
+            DatabaseHeaderError::UsableSizeTooSmall {
+                page_size: 512,
+                reserved_per_page: 40,
+                usable_size: 472,
+            },
+            DatabaseHeaderError::UnsupportedReadVersion {
+                read_version: 3,
+                max_supported: 2,
+            },
+        ] {
+            let error = not_a_database.to_franken_error("ctx");
+            assert_eq!(error.error_code(), fsqlite_error::ErrorCode::NotADb);
+            assert_eq!(
+                error.to_string(),
+                format!("file is not a database: ctx: {not_a_database}")
+            );
+        }
         assert!(matches!(
-            DatabaseHeaderError::InvalidMagic.to_franken_error("ctx"),
+            DatabaseHeaderError::InvalidTextEncoding { raw: 9 }.to_franken_error("ctx"),
             fsqlite_error::FrankenError::DatabaseCorrupt { .. }
         ));
         assert!(matches!(

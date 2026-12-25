@@ -12409,9 +12409,11 @@ impl<'conn> PreparedStatement<'conn> {
 
     /// True when the `SchemaChanged` this statement raised is answered by
     /// re-preparing, as `sqlite3_prepare_v2` does: a schema change made on this
-    /// connection (GH #239), or (bd-9zuif) a schema cookie another connection
-    /// committed that this connection has since loaded. Recompiling against the
-    /// connection's current schema is what stock's `sqlite3_step` does.
+    /// connection (GH #239), (bd-9zuif) a schema cookie another connection
+    /// committed that this connection has since loaded, or (bd-capiw) a
+    /// function, collation or module registered or removed since the statement
+    /// was compiled. Recompiling against the connection's current schema and
+    /// functions is what stock's `sqlite3_step` does.
     ///
     /// That holds inside an explicit transaction too. A transaction never loads
     /// a peer's schema mid-flight (`committed_pager_refresh_allowed` is false
@@ -12419,13 +12421,10 @@ impl<'conn> PreparedStatement<'conn> {
     /// loaded at or before the transaction began, and every other statement in
     /// the transaction compiles against it. Refusing there left a handle
     /// prepared before a peer's DDL failing in every later transaction.
-    ///
-    /// A function, collation or module redefinition, which leaves the cookie
-    /// alone, keeps `SchemaChanged`.
     fn schema_change_is_reprepareable(&self) -> bool {
         self.schema_change_is_same_connection()
-            || (self.conn.function_registry_generation() == self.function_registry_generation
-                && self.conn.schema_cookie() != self.schema_cookie)
+            || self.conn.function_registry_generation() != self.function_registry_generation
+            || self.conn.schema_cookie() != self.schema_cookie
     }
 
     /// Re-parse / re-plan / re-compile this statement's ORIGINAL SQL against the
@@ -40300,9 +40299,8 @@ impl Connection {
     /// Register a deterministic custom scalar function.
     ///
     /// The function becomes available immediately for subsequent queries.
-    /// Existing prepared statements invalidate and subsequently fail with
-    /// [`FrankenError::SchemaChanged`] so stale cached function bindings
-    /// cannot execute against the redefined registry.
+    /// Existing prepared statements compile again when they next run, as
+    /// SQLite's do, so that they never call the function they were bound to.
     ///
     /// Overwrites any existing function with the same `(name, num_args)` key.
     pub fn register_deterministic_scalar_function<F>(&self, function: F)
@@ -40399,9 +40397,8 @@ impl Connection {
     /// Register a custom aggregate function.
     ///
     /// The function becomes available immediately for subsequent queries.
-    /// Existing prepared statements invalidate and subsequently fail with
-    /// [`FrankenError::SchemaChanged`] so stale cached function bindings
-    /// cannot execute against the redefined registry.
+    /// Existing prepared statements compile again when they next run, as
+    /// SQLite's do, so that they never call the function they were bound to.
     ///
     /// Overwrites any existing function with the same `(name, num_args)` key.
     pub fn register_aggregate_function<F>(&self, function: F)
@@ -40473,9 +40470,8 @@ impl Connection {
     /// Register a custom window function.
     ///
     /// The function becomes available immediately for subsequent queries.
-    /// Existing prepared statements invalidate and subsequently fail with
-    /// [`FrankenError::SchemaChanged`] so stale cached function bindings
-    /// cannot execute against the redefined registry.
+    /// Existing prepared statements compile again when they next run, as
+    /// SQLite's do, so that they never call the function they were bound to.
     ///
     /// Overwrites any existing function with the same `(name, num_args)` key.
     pub fn register_window_function<F>(&self, function: F)
@@ -40544,6 +40540,20 @@ impl Connection {
         drop(displaced_registry);
     }
 
+    /// Whether there is a function `name`, built in or registered, for exactly
+    /// `num_args` arguments, or for any number of them if that is `-1`: the one
+    /// that a registration under this key replaces.
+    #[must_use]
+    pub fn has_function(&self, name: &str, num_args: i32) -> bool {
+        num_args >= -1 && self.func_registry.borrow().declares_function(name, num_args)
+    }
+
+    /// Whether there is a collation `name`, built in or registered.
+    #[must_use]
+    pub fn has_collation(&self, name: &str) -> bool {
+        lock_unpoisoned(self.collation_registry.as_ref()).contains(name)
+    }
+
     /// Remove the function `name` registered for `num_args` arguments, or for
     /// any number of them if that is `-1`, as `sqlite3_create_function` without
     /// callbacks does.
@@ -40553,7 +40563,7 @@ impl Connection {
     /// registered under the same key. Removing a function that does not exist
     /// does nothing.
     pub fn remove_function(&self, name: &str, num_args: i32) {
-        if num_args < -1 || !self.func_registry.borrow().declares_function(name, num_args) {
+        if !self.has_function(name, num_args) {
             return;
         }
         let mut registry = {
@@ -96785,9 +96795,9 @@ impl Connection {
                                     .find(collation_name)
                                     .is_none()
                             {
-                                return Err(FrankenError::function_error(format!(
-                                    "no such collation sequence: {collation_name}"
-                                )));
+                                return Err(FrankenError::NoSuchCollation {
+                                    name: collation_name.clone(),
+                                });
                             }
                         }
                         let collation = column_def_declared_collation(col);
@@ -96925,9 +96935,9 @@ impl Connection {
                         true,
                         |collation_name| {
                             if registry.find(collation_name).is_none() {
-                                return Err(FrankenError::function_error(format!(
-                                    "no such collation sequence: {collation_name}"
-                                )));
+                                return Err(FrankenError::NoSuchCollation {
+                                    name: collation_name.to_owned(),
+                                });
                             }
                             Ok(())
                         },
@@ -98770,9 +98780,9 @@ impl Connection {
                             .find(collation)
                             .is_none() =>
                     {
-                        return Err(FrankenError::function_error(format!(
-                            "no such collation sequence: {collation}"
-                        )));
+                        return Err(FrankenError::NoSuchCollation {
+                            name: collation.clone(),
+                        });
                     }
                     _ => {}
                 }
@@ -155181,9 +155191,7 @@ impl Connection {
     fn is_uninitialized_page_one_header_error(error: &FrankenError) -> bool {
         matches!(
             error,
-            FrankenError::DatabaseCorrupt { detail }
-                if detail.contains("invalid database header")
-                    && detail.contains("magic")
+            FrankenError::InvalidDatabaseHeader { detail } if detail.contains("magic")
         )
     }
 
@@ -205964,9 +205972,9 @@ fn validate_registered_collation(collation: &str, registry: &CollationRegistry) 
     if registry.contains(collation) {
         Ok(())
     } else {
-        Err(FrankenError::FunctionError(format!(
-            "no such collation sequence: {collation}"
-        )))
+        Err(FrankenError::NoSuchCollation {
+            name: collation.to_owned(),
+        })
     }
 }
 
@@ -224476,10 +224484,8 @@ fn invoke_scalar_for_sync_evaluation(
                         |context| context.registry.find(collation_name),
                     )
                 })
-                .ok_or_else(|| {
-                    FrankenError::function_error(format!(
-                        "no such collation sequence: {collation_name}"
-                    ))
+                .ok_or_else(|| FrankenError::NoSuchCollation {
+                    name: collation_name.to_owned(),
                 })
             })
             .transpose()?;
@@ -226781,7 +226787,6 @@ fn error_is_prepare_time(error: &FrankenError) -> bool {
         "no such column: ",
         "no such function: ",
         "no such index: ",
-        "no such collation sequence: ",
         "wrong number of arguments to function ",
         "ambiguous column name: ",
         "near \"",
@@ -226811,6 +226816,7 @@ fn error_is_prepare_time(error: &FrankenError) -> bool {
         | FrankenError::NoSuchTable { .. }
         | FrankenError::NoSuchColumn { .. }
         | FrankenError::NoSuchIndex { .. }
+        | FrankenError::NoSuchCollation { .. }
         | FrankenError::AmbiguousColumn { .. }
         | FrankenError::ViewNestingTooDeep { .. }
         | FrankenError::ExpressionTooDeep { .. }
@@ -229036,10 +229042,8 @@ fn invoke_current_registered_pattern_operator(
                             |context| context.registry.find(&collation_name),
                         )
                     })
-                    .ok_or_else(|| {
-                        FrankenError::function_error(format!(
-                            "no such collation sequence: {collation_name}"
-                        ))
+                    .ok_or_else(|| FrankenError::NoSuchCollation {
+                        name: collation_name.clone(),
                     })
                 })
                 .transpose()?
@@ -239150,8 +239154,7 @@ mod tests {
                     assert!(
                         matches!(
                             &error,
-                            FrankenError::FunctionError(message)
-                                if message == "no such collation sequence: nope"
+                            FrankenError::NoSuchCollation { name } if name == "nope"
                         ),
                         "unexpected used-window collation error for `{sql}`: {error:?}"
                     );
@@ -239363,7 +239366,6 @@ mod tests {
                     "deadwindowbad",
                 ),
             ] {
-                let expected = format!("no such collation sequence: {expected_collation}");
                 let direct_error = conn
                     .query(sql)
                     .await
@@ -239379,7 +239381,7 @@ mod tests {
                     assert!(
                         matches!(
                             &error,
-                            FrankenError::FunctionError(message) if message == &expected
+                            FrankenError::NoSuchCollation { name } if name == expected_collation
                         ),
                         "unexpected collation precedence for `{sql}`: {error:?}"
                     );
@@ -239590,8 +239592,7 @@ mod tests {
                 assert!(
                     matches!(
                         &error,
-                        FrankenError::FunctionError(message)
-                            if message == "no such collation sequence: missing"
+                        FrankenError::NoSuchCollation { name } if name == "missing"
                     ),
                     "unexpected collation error for `{sql}`: {error:?}"
                 );
@@ -277039,21 +277040,23 @@ mod tests {
                     .contains_key("FROM_FACTORY_DROP"),
                 "the reentrant factory destructor should publish its nested module"
             );
-            assert!(
-                matches!(prepared.query().await, Err(FrankenError::SchemaChanged)),
-                "prepared table-function metadata must invalidate when its module is replaced"
-            );
-            let rows = connection
+            let before = prepared
+                .query()
+                .await
+                .expect("an existing handle should bind the replacement factory");
+            let fresh = connection
                 .query("SELECT label, score FROM replaced()")
                 .await
                 .expect("a freshly prepared query should bind the replacement factory");
-            assert_eq!(
-                rows.iter().map(row_values).collect::<Vec<_>>(),
-                vec![vec![
-                    SqliteValue::Text("alpha".into()),
-                    SqliteValue::Integer(7),
-                ]]
-            );
+            for rows in [before, fresh] {
+                assert_eq!(
+                    rows.iter().map(row_values).collect::<Vec<_>>(),
+                    vec![vec![
+                        SqliteValue::Text("alpha".into()),
+                        SqliteValue::Integer(7),
+                    ]]
+                );
+            }
         });
     }
 
@@ -338287,7 +338290,7 @@ mod pager_routing_tests {
     }
 
     #[test]
-    fn test_prepared_expression_statement_rejects_scalar_function_redefinition() {
+    fn test_prepared_expression_statement_follows_scalar_function_redefinition() {
         use fsqlite_func::ScalarFunction;
 
         struct Double;
@@ -338335,16 +338338,16 @@ mod pager_routing_tests {
 
             conn.register_deterministic_scalar_function(Triple);
 
-            let err = stmt
+            let row = stmt
                 .query_row_with_params(&[SqliteValue::Integer(2)])
                 .await
-                .expect_err(
-                    "prepared expression-only statement must invalidate after UDF redefinition",
-                );
-            assert!(
-                matches!(err, FrankenError::SchemaChanged),
-                "prepared expression-only statement should reject stale function bindings: {err:?}"
+                .unwrap();
+            assert_eq!(
+                row.values()[0],
+                SqliteValue::Integer(6),
+                "a statement prepared before the redefinition must call the new function"
             );
+            assert_eq!(stmt.reprepare_count(), 1);
 
             let rebound = conn.prepare("SELECT scale1(?1);").await.unwrap();
             let rebound_row = rebound
@@ -358378,10 +358381,11 @@ mod pager_routing_tests {
             ));
 
             connection.register_nondeterministic_scalar_function(ValuesDonorProbe);
-            assert!(matches!(
-                prepared_deterministic.query().await,
-                Err(FrankenError::SchemaChanged)
-            ));
+            assert_eq!(
+                prepared_deterministic.query().await.unwrap()[0].values()[0],
+                SqliteValue::Integer(1),
+                "the handle must compile again and choose its donor anew"
+            );
             let already_frozen =
                 connection.freeze_statement_values_snapshot(deterministic_snapshot.as_ref());
             assert!(matches!(&already_frozen, std::borrow::Cow::Borrowed(_)));

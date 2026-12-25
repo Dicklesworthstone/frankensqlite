@@ -29596,7 +29596,7 @@ where
                 Err(_) => requested_page_size,
             }
         } else if disposition == ReadWriteOpenDisposition::ExistingOnly && file_size != 0 {
-            return Err(FrankenError::DatabaseCorrupt {
+            return Err(FrankenError::InvalidDatabaseHeader {
                 detail: format!(
                     "database file too small for header: {file_size} bytes (< {DATABASE_HEADER_SIZE})"
                 ),
@@ -29732,12 +29732,12 @@ where
                 // slot. A non-empty file too small to hold a header is not a
                 // coherent DB, so it refuses with the uniform reserved-open
                 // CannotOpen contract (every sibling reserved refusal surfaces
-                // CannotOpen) rather than leaking the raw DatabaseCorrupt
+                // CannotOpen) rather than leaking the raw InvalidDatabaseHeader
                 // diagnostic a normal open would.
                 if reserved_empty_existing_size.is_some() {
                     return Err(FrankenError::CannotOpen { path: db_path });
                 }
-                return Err(FrankenError::DatabaseCorrupt {
+                return Err(FrankenError::InvalidDatabaseHeader {
                     detail: format!(
                         "database file too small for header: {file_size} bytes (< {DATABASE_HEADER_SIZE})"
                     ),
@@ -30401,7 +30401,7 @@ where
                             return Ok((0, zero_length_main_file_header(PageSize::DEFAULT)?));
                         }
                         if file_size < DATABASE_HEADER_SIZE as u64 {
-                            return Err(FrankenError::DatabaseCorrupt {
+                            return Err(FrankenError::InvalidDatabaseHeader {
                                 detail: format!(
                                     "database file too small for header: {file_size} bytes (< {DATABASE_HEADER_SIZE})"
                                 ),

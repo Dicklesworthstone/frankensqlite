@@ -2488,7 +2488,16 @@ impl Vfs for UnixVfs {
                 open_file,
             )
             .map_err(|e| {
+                // Whatever keeps a database file from being opened, SQLite
+                // reports SQLITE_CANTOPEN. An exclusive create that finds the
+                // file there already is for the caller to handle.
+                let database = flags.contains(VfsOpenFlags::MAIN_DB) && !create_new;
                 if e.kind() == std::io::ErrorKind::NotFound {
+                    FrankenError::CannotOpen {
+                        path: resolved.clone(),
+                    }
+                } else if database {
+                    warn!(path = %resolved.display(), error = %e, "cannot open database file");
                     FrankenError::CannotOpen {
                         path: resolved.clone(),
                     }
@@ -2665,22 +2674,28 @@ impl Vfs for UnixVfs {
                 .map_err(FrankenError::Io)?
                 .join(path)
         };
+        let cannot_open = || FrankenError::CannotOpen {
+            path: absolute.clone(),
+        };
+        // A path that leads nowhere is one that cannot be opened, whatever the
+        // system's reason (a missing folder, one that may not be searched, a
+        // loop of links), as in stock SQLite.
+        let unusable = |error: std::io::Error| {
+            warn!(path = %absolute.display(), %error, "cannot resolve database path");
+            cannot_open()
+        };
 
         match absolute.canonicalize() {
+            // Refused before anything is created beside it.
+            Ok(canonical) if canonical.is_dir() => Err(cannot_open()),
             Ok(canonical) => Ok(canonical),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                let parent = absolute.parent().ok_or_else(|| FrankenError::CannotOpen {
-                    path: absolute.clone(),
-                })?;
-                let file_name = absolute
-                    .file_name()
-                    .ok_or_else(|| FrankenError::CannotOpen {
-                        path: absolute.clone(),
-                    })?;
-                let canonical_parent = parent.canonicalize().map_err(FrankenError::Io)?;
+                let parent = absolute.parent().ok_or_else(cannot_open)?;
+                let file_name = absolute.file_name().ok_or_else(cannot_open)?;
+                let canonical_parent = parent.canonicalize().map_err(unusable)?;
                 Ok(canonical_parent.join(file_name))
             }
-            Err(error) => Err(FrankenError::Io(error)),
+            Err(error) => Err(unusable(error)),
         }
     }
 
@@ -11973,6 +11988,39 @@ mod tests {
 
         let rel = vfs.full_pathname(&cx, Path::new("test.db")).unwrap();
         assert!(rel.is_absolute());
+    }
+
+    #[test]
+    fn what_is_no_database_path_cannot_be_opened() {
+        let cx = Cx::new();
+        let vfs = UnixVfs::new();
+        let (dir, file) = make_temp_path("plain");
+        std::fs::write(&file, b"").unwrap();
+        for path in [
+            dir.path().to_owned(),
+            dir.path().join("missing/x.db"),
+            file.join("x.db"),
+        ] {
+            assert!(
+                matches!(
+                    vfs.full_pathname(&cx, &path),
+                    Err(FrankenError::CannotOpen { .. })
+                ),
+                "{path:?}"
+            );
+            let flags = VfsOpenFlags::MAIN_DB | VfsOpenFlags::CREATE;
+            let opened = vfs.open(&cx, Some(&path), flags | VfsOpenFlags::READWRITE);
+            assert!(
+                matches!(opened, Err(FrankenError::CannotOpen { .. })),
+                "{path:?}"
+            );
+        }
+        // Other files keep the system's error.
+        let journal = VfsOpenFlags::MAIN_JOURNAL | VfsOpenFlags::READWRITE;
+        assert!(matches!(
+            vfs.open(&cx, Some(dir.path()), journal),
+            Err(FrankenError::Io(_))
+        ));
     }
 
     #[test]

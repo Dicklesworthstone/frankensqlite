@@ -374,16 +374,14 @@ fn composite_literal_exists_declines_overridden_binary() {
         assert!(prepared.query().await.unwrap().is_empty());
         assert!(has_composite_exists_seek(&f, sql, 2).await);
         f.register_collation_function(ExistsCaseFoldBinary);
-        assert!(matches!(
-            prepared.query().await.unwrap_err(),
-            fsqlite_error::FrankenError::SchemaChanged
-        ));
+        let after = prepared.query().await.unwrap();
         assert!(!has_composite_exists_seek(&f, sql, 2).await);
         let expected = sqlite_rows(
             &r,
             "SELECT 1 FROM probe WHERE a IS 'GROUP' COLLATE NOCASE AND b IS 'KIND' COLLATE NOCASE AND flag=1 LIMIT 1",
         );
         assert!(!expected.is_empty());
+        assert_eq!(after.len(), expected.len());
         assert_eq!(frank_rows(&f, sql).await, expected);
     });
 }

@@ -345,22 +345,26 @@ fn resolve_path(path: &Path) -> Result<PathBuf> {
 
 fn stable_full_path(path: &Path) -> Result<PathBuf> {
     let absolute = resolve_path(path)?;
+    let cannot_open = || FrankenError::CannotOpen {
+        path: absolute.clone(),
+    };
+    // As in the Unix VFS, a path that leads nowhere is one that cannot be
+    // opened, whatever the system's reason.
+    let unusable = |error: std::io::Error| {
+        warn!(path = %absolute.display(), %error, "cannot resolve database path");
+        cannot_open()
+    };
 
     match absolute.canonicalize() {
+        Ok(canonical) if canonical.is_dir() => Err(cannot_open()),
         Ok(canonical) => Ok(canonical),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            let parent = absolute.parent().ok_or_else(|| FrankenError::CannotOpen {
-                path: absolute.clone(),
-            })?;
-            let file_name = absolute
-                .file_name()
-                .ok_or_else(|| FrankenError::CannotOpen {
-                    path: absolute.clone(),
-                })?;
-            let canonical_parent = parent.canonicalize()?;
+            let parent = absolute.parent().ok_or_else(cannot_open)?;
+            let file_name = absolute.file_name().ok_or_else(cannot_open)?;
+            let canonical_parent = parent.canonicalize().map_err(unusable)?;
             Ok(canonical_parent.join(file_name))
         }
-        Err(error) => Err(FrankenError::Io(error)),
+        Err(error) => Err(unusable(error)),
     }
 }
 

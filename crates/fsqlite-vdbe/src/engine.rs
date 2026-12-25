@@ -740,6 +740,7 @@ fn page_one_read_error_must_propagate(error: &FrankenError) -> bool {
                 | FrankenError::Io(_)
                 | FrankenError::ShortRead { .. }
                 | FrankenError::DatabaseCorrupt { .. }
+                | FrankenError::InvalidDatabaseHeader { .. }
         )
 }
 
@@ -27679,9 +27680,9 @@ impl VdbeEngine {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     Some(registry.find(collation_name).ok_or_else(|| {
-                        FrankenError::function_error(format!(
-                            "no such collation sequence: {collation_name}"
-                        ))
+                        FrankenError::NoSuchCollation {
+                            name: collation_name.clone(),
+                        }
                     })?)
                 }
                 P4::FuncName(_) => None,
@@ -33621,6 +33622,7 @@ impl VdbeEngine {
                     Err(
                         err @ (FrankenError::Abort
                         | FrankenError::DatabaseCorrupt { .. }
+                        | FrankenError::InvalidDatabaseHeader { .. }
                         | FrankenError::NotADatabase { .. }),
                     ) => return Err(err),
                     Err(err) => {
@@ -33927,6 +33929,7 @@ impl VdbeEngine {
                             err,
                             FrankenError::Abort
                                 | FrankenError::DatabaseCorrupt { .. }
+                                | FrankenError::InvalidDatabaseHeader { .. }
                                 | FrankenError::NotADatabase { .. }
                         ) {
                             Err(err)

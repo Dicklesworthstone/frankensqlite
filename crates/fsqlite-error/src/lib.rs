@@ -69,6 +69,10 @@ pub enum FrankenError {
     #[error("file is not a database: '{path}'")]
     NotADatabase { path: PathBuf },
 
+    /// The file does not begin with the header of a database (`SQLITE_NOTADB`).
+    #[error("file is not a database: {detail}")]
+    InvalidDatabaseHeader { detail: String },
+
     /// The on-disk `.fsqlite` format version is newer than this build supports.
     ///
     /// Refusing to open prevents a downgraded binary from silently corrupting a
@@ -154,6 +158,10 @@ pub enum FrankenError {
     /// No such index.
     #[error("no such index: {name}")]
     NoSuchIndex { name: String },
+
+    /// No such collation (`SQLITE_ERROR_MISSING_COLLSEQ`).
+    #[error("no such collation sequence: {name}")]
+    NoSuchCollation { name: String },
 
     /// Table already exists.
     #[error("table {name} already exists")]
@@ -721,7 +729,7 @@ impl FrankenError {
             | Self::VirtualTableCorrupt { .. }
             | Self::WalCorrupt { .. }
             | Self::RepairBudgetExceeded { .. } => ErrorCode::Corrupt,
-            Self::NotADatabase { .. } => ErrorCode::NotADb,
+            Self::NotADatabase { .. } | Self::InvalidDatabaseHeader { .. } => ErrorCode::NotADb,
             // Refusing to open a newer on-disk format is an open failure
             // (SQLITE_CANTOPEN base); see `SQLITE_OPEN_NEWER_FORMAT` for the
             // FrankenSQLite-private extended code (bd-yaomh.6).
@@ -741,6 +749,7 @@ impl FrankenError {
             | Self::NoSuchTable { .. }
             | Self::NoSuchColumn { .. }
             | Self::NoSuchIndex { .. }
+            | Self::NoSuchCollation { .. }
             | Self::TableExists { .. }
             | Self::IndexExists { .. }
             | Self::AmbiguousColumn { .. }
@@ -929,6 +938,8 @@ impl FrankenError {
     /// - `BusySnapshot` → 517 (SQLITE_BUSY_SNAPSHOT = 5 | (2 << 8))
     pub const fn extended_error_code(&self) -> i32 {
         match self {
+            // SQLITE_ERROR_MISSING_COLLSEQ = 257
+            Self::NoSuchCollation { .. } => 0x01 | (1 << 8),
             // SQLITE_CORRUPT_VTAB = 267
             Self::VirtualTableCorrupt { .. } => 0x0b | (1 << 8),
             Self::Busy => 5,                           // SQLITE_BUSY
@@ -1952,6 +1963,16 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_collation_has_its_own_extended_code() {
+        let error = FrankenError::NoSuchCollation {
+            name: "nope".to_owned(),
+        };
+        assert_eq!(error.error_code(), ErrorCode::Error);
+        assert_eq!(error.extended_error_code(), 257);
+        assert_eq!(error.to_string(), "no such collation sequence: nope");
+    }
+
+    #[test]
     fn a_function_result_code_keeps_its_primary_and_extended_code() {
         let error = FrankenError::FunctionResultCode {
             code: 2067,
@@ -1994,7 +2015,7 @@ mod tests {
             (261, "database is locked"),
             (2067, "constraint failed"),
             (516, "abort due to ROLLBACK"),
-            (100 | (1 << 8), "unknown error"),
+            (356, "unknown error"),
             (-1, "unknown error"),
         ] {
             assert_eq!(ErrorCode::message(code), message, "{code}");

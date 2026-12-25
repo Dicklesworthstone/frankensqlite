@@ -18,6 +18,8 @@
 //!       `SchemaChanged`.
 //!   (e) prepared INSERT DML followed by an unrelated ADD COLUMN — the INSERT
 //!       succeeds after transparent re-prepare.
+//!   (f) a collation replaced, then removed, under a prepared statement: the
+//!       statement follows the new one, then reports it missing (bd-capiw).
 
 use fsqlite_core::connection::Connection;
 use fsqlite_types::SqliteValue;
@@ -319,6 +321,74 @@ fn drop_table_surfaces_real_error_not_schemachanged() {
             .expect("failed re-prepare must not leave a read-only transaction active");
         assert_eq!(conn.query("SELECT value FROM replacement;").await.unwrap()[0].values(), &[SqliteValue::Integer(42)]);
         conn.close().await.unwrap();
+    });
+}
+
+/// Compares without regard to case, backwards if the flag is set.
+struct Low(bool);
+
+impl Low {
+    fn order(&self, left: &str, right: &str) -> std::cmp::Ordering {
+        let order = left.to_lowercase().cmp(&right.to_lowercase());
+        if self.0 { order.reverse() } else { order }
+    }
+}
+
+impl fsqlite_func::collation::CollationFunction for Low {
+    fn name(&self) -> &str {
+        "low"
+    }
+    fn compare(&self, left: &[u8], right: &[u8]) -> std::cmp::Ordering {
+        let text = |bytes| std::str::from_utf8(bytes).unwrap();
+        self.order(text(left), text(right))
+    }
+}
+
+#[test]
+fn prepared_statement_follows_a_replaced_or_removed_collation() {
+    const SETUP: &str = "CREATE TABLE t(x TEXT); INSERT INTO t VALUES('b'),('a'),('C');";
+    const SQL: &str = "SELECT x, x < 'B' COLLATE low FROM t ORDER BY x COLLATE low";
+
+    asupersync::test_utils::run_test(|| async {
+        let stock = rusqlite::Connection::open_in_memory().unwrap();
+        stock.execute_batch(SETUP).unwrap();
+        let conn = Connection::open(":memory:").await.unwrap();
+        conn.execute(SETUP).await.unwrap();
+
+        let register = |backwards: bool| {
+            stock
+                .create_collation(c"low", move |a, b| Low(backwards).order(a, b))
+                .unwrap();
+            conn.register_collation_function(Low(backwards));
+        };
+        register(false);
+        let mut theirs = stock.prepare(SQL).unwrap();
+        let ours = conn.prepare(SQL).await.unwrap();
+        let mut answers = Vec::new();
+        for backwards in [false, true, false] {
+            register(backwards);
+            let expected = oracle_rows(&mut theirs);
+            assert_eq!(franken_rows(&ours.query().await.unwrap()), expected);
+            answers.push(expected);
+        }
+        assert_ne!(answers[0], answers[1]);
+        assert_eq!(answers[0], answers[2]);
+
+        stock.remove_collation(c"low").unwrap();
+        conn.remove_collation("low");
+        let refused = theirs
+            .query([])
+            .and_then(|mut rows| rows.next().map(|_| ()))
+            .unwrap_err()
+            .to_string();
+        assert!(refused.starts_with("no such collation sequence: low"), "{refused}");
+        let error = ours.query().await.unwrap_err().to_string();
+        assert!(error.starts_with("no such collation sequence: low"), "{error}");
+
+        // Both handles work again once the collation is back.
+        register(true);
+        assert_eq!(oracle_rows(&mut theirs), answers[1]);
+        assert_eq!(franken_rows(&ours.query().await.unwrap()), answers[1]);
     });
 }
 

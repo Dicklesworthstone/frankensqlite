@@ -84,11 +84,8 @@ fn wr_unique_point_probe_honors_overridden_binary() {
             })
             .unwrap();
             assert_eq!(stock_rows(&r, sql).unwrap(), expected, "stock, a TEXT{clause}");
-            assert!(matches!(
-                prepared.query().await.unwrap_err(),
-                fsqlite_error::FrankenError::SchemaChanged
-            ));
             for rows in [
+                prepared.query().await.unwrap(),
                 f.prepare(sql).await.unwrap().query().await.unwrap(),
                 f.query(sql).await.unwrap(),
             ] {

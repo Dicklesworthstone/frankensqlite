@@ -1,14 +1,16 @@
 # fsqlite-c-api
 
-SQLite C API compatibility shim for FrankenSQLite. Provides a drop-in
-replacement for the most commonly used `sqlite3_*` functions via C FFI.
+SQLite's C API on FrankenSQLite: a shared or static library with the
+`sqlite3_*` functions, for programs written for SQLite's own.
 
 ## Overview
 
-`fsqlite-c-api` exposes FrankenSQLite through the standard SQLite C API, making
-it possible to link existing C/C++ applications against FrankenSQLite without
-code changes. The crate builds as a `cdylib` (shared library), `staticlib`
-(static library), and `rlib` (Rust library).
+A C or C++ program, or a language binding, links against this library in place
+of SQLite's and needs no code changes as long as it uses the functions listed
+below. Everything that Python's `sqlite3` module links against is among them,
+so that module runs on FrankenSQLite as it is; the crate's tests compare its
+answers on both libraries. The crate builds as a `cdylib` (shared library),
+`staticlib` (static library), and `rlib` (Rust library).
 
 The shim wraps the Rust `Connection` type behind opaque `Sqlite3` and
 `Sqlite3Stmt` handles, translating between C types and Rust types at the
@@ -16,9 +18,9 @@ boundary. All SQLite result codes (`SQLITE_OK`, `SQLITE_ERROR`, `SQLITE_ROW`,
 `SQLITE_DONE`, etc.) and column type constants (`SQLITE_INTEGER`,
 `SQLITE_FLOAT`, `SQLITE_TEXT`, `SQLITE_BLOB`, `SQLITE_NULL`) are exported.
 
-Built-in observability: every API call increments an atomic counter, accessible
-via `compat_metrics_snapshot()`. Tracing spans are emitted at INFO level with
-the `compat_api` span name.
+Built-in observability: `compat_metrics_snapshot()` counts the calls that open,
+close, execute, prepare, step, finalize, and read columns or errors. Tracing
+spans are emitted at INFO level with the `compat_api` span name.
 
 **Position in the dependency graph:**
 
@@ -30,36 +32,69 @@ C/C++ application
         --> fsqlite-parser, fsqlite-planner, fsqlite-vdbe, ...
 ```
 
-Dependencies: `fsqlite`, `fsqlite-error`, `fsqlite-types`.
+Dependencies: `fsqlite`, `fsqlite-ast`, `fsqlite-error`, `fsqlite-func`,
+`fsqlite-parser`, `fsqlite-types`.
 
 Note: This crate allows `unsafe_code` (required for FFI) while the rest of the
 workspace forbids it.
 
 ## Exported FFI Functions
 
-- `sqlite3_open` -- Open a database connection.
-- `sqlite3_close` -- Close a database connection.
-- `sqlite3_exec` -- Execute SQL with a callback for each result row.
-- `sqlite3_free` -- Free memory allocated by `sqlite3_exec` error messages.
-- `sqlite3_prepare_v2` -- Compile SQL into a prepared statement.
-- `sqlite3_step` -- Advance a prepared statement to the next result row.
-- `sqlite3_finalize` -- Destroy a prepared statement.
-- `sqlite3_reset` -- Reset a prepared statement for re-execution.
-- `sqlite3_column_count` -- Number of columns in the result set.
-- `sqlite3_column_name` -- UTF-8 result labels, available before stepping.
-- `sqlite3_column_type` -- Datatype of a result column.
-- `sqlite3_column_int` / `sqlite3_column_int64` -- Integer column accessors.
-- `sqlite3_column_double` -- Float column accessor.
-- `sqlite3_column_text` -- Text column accessor.
-- `sqlite3_column_blob` -- Blob column accessor.
-- `sqlite3_column_bytes` -- Byte length of a column value.
-- `sqlite3_errmsg` -- Last error message.
-- `sqlite3_errcode` -- Last error code.
-- `sqlite3_changes` -- Number of rows changed by the last DML statement.
-- `sqlite3_total_changes` -- Number of rows changed since the connection opened.
-- `sqlite3_last_insert_rowid` -- Rowid of the last successful INSERT.
-- `sqlite3_get_autocommit` -- Whether no explicit transaction or outer SAVEPOINT is open.
-- `sqlite3_busy_timeout` -- Configure how long to wait for a busy database.
+All names start with `sqlite3_`, and each function does what SQLite documents
+for it, except as listed under "Differences from SQLite".
+
+| Purpose | Functions |
+|---------|-----------|
+| Connections | `open`, `open_v2`, `close`, `close_v2`, `exec`, `busy_timeout`, `limit`, `db_config`, `extended_result_codes` |
+| Connection state | `changes`, `changes64`, `total_changes`, `total_changes64`, `last_insert_rowid`, `get_autocommit` |
+| Errors | `errcode`, `extended_errcode`, `errmsg`, `errstr` |
+| Statements | `prepare_v2`, `prepare_v3`, `step`, `reset`, `finalize`, `sql`, `expanded_sql`, `db_handle`, `next_stmt`, `stmt_busy`, `stmt_readonly`, `stmt_isexplain` |
+| Parameters | `bind_blob`, `bind_double`, `bind_int`, `bind_int64`, `bind_null`, `bind_text`, `bind_zeroblob`, `bind_parameter_count`, `bind_parameter_index`, `bind_parameter_name`, `clear_bindings` |
+| Result columns | `column_count`, `data_count`, `column_name`, `column_decltype`, `column_type`, `column_int`, `column_int64`, `column_double`, `column_text`, `column_blob`, `column_bytes` |
+| Application functions | `create_function`, `create_function_v2`, `create_window_function`, `create_collation`, `create_collation_v2`, `user_data`, `context_db_handle`, `aggregate_context` |
+| Their arguments | `value_type`, `value_numeric_type`, `value_int`, `value_int64`, `value_double`, `value_text`, `value_blob`, `value_bytes` |
+| Their results | `result_null`, `result_int`, `result_int64`, `result_double`, `result_text`, `result_blob`, `result_zeroblob`, `result_value`, `result_error`, `result_error_code`, `result_error_nomem`, `result_error_toobig` |
+| Copies of a database | `backup_init`, `backup_step`, `backup_remaining`, `backup_pagecount`, `backup_finish`, `serialize`, `deserialize` |
+| Watching and stopping | `interrupt`, `is_interrupted`, `progress_handler`, `trace_v2` |
+| Library | `initialize`, `shutdown`, `libversion`, `libversion_number`, `threadsafe`, `sleep`, `complete`, `stricmp`, `strnicmp` |
+| Memory | `malloc`, `malloc64`, `realloc`, `realloc64`, `msize`, `free` |
+| Always refused | `set_authorizer`, `enable_load_extension`, `load_extension`, `blob_open` (with `blob_read`, `blob_write`, `blob_bytes`, `blob_close`) |
+
+The functions in the last row exist so that programs load, and fail with
+`SQLITE_ERROR` and the text "... is not supported". Switching the authorizer or
+extension loading off succeeds.
+
+Not there yet: the UTF-16 functions, the `sqlite3_mprintf` family,
+`sqlite3_column_value`, `sqlite3_bind_value`, `sqlite3_db_filename`, the hooks
+(`update_hook`, `commit_hook`, `rollback_hook`, `wal_hook`), virtual-table
+modules, and the page-encryption keys.
+
+## Differences from SQLite
+
+- The first `sqlite3_step` of a query computes all of its rows and keeps them in
+  memory until the statement is reset or finalized. A query without an end never
+  returns its first row.
+- One connection may be used by one thread at a time (`sqlite3_threadsafe()` is
+  2). `sqlite3_interrupt` may be called from any thread.
+- `sqlite3_progress_handler` is called every few thousand steps at the most
+  often, however small the interval.
+- `sqlite3_open` reads the header of a file, and so refuses one that is no
+  database. SQLite does that when the first statement runs.
+- `sqlite3_close_v2` rolls back and closes the files of a database at once. The
+  statements that remain keep the rows they have but do not run again. With
+  SQLite, and here for `:memory:`, the connection lasts until the last of them.
+- A callback of a running statement cannot use that statement's transaction. In
+  one, it may not write, commit, roll back or use savepoints, and outside of one
+  it may not begin one: `SQLITE_BUSY`. SQLite allows most of that.
+- `sqlite3_db_config` cannot switch off what the engine always does (triggers,
+  views, double-quoted strings, comments), nor on what it does not have. Asking
+  for that fails; asking for the current state succeeds.
+- `sqlite3_deserialize` only replaces a database that is in memory, copies the
+  bytes, and refuses at once those that are not a database.
+- `sqlite3_serialize` returns null while the connection has uncommitted changes.
+- `sqlite3_libversion` is the SQLite version whose behavior the engine follows.
+- `sqlite3_open("")` keeps its temporary database in a private folder of the
+  system's temporary directory and removes the folder when it is closed.
 
 Result column names are available immediately after `sqlite3_prepare_v2`,
 including for empty queries, PRAGMAs, EXPLAIN, and DML with RETURNING. Each
@@ -164,6 +199,19 @@ library, binds 64-bit IDs, UTF-8 text and binary data, recovers from a
 duplicate key, reuses and clears bindings, and rolls back a deletion.
 After the client closes the handle, SQLite independently verifies all rows
 and checks the file's integrity.
+
+On Linux, a second client runs Python's own `sqlite3` module: once on the
+`libsqlite3.so.0` that Python uses, and once with this library under that name.
+Both runs must print the same, and each library must read the database file
+that the other one wrote:
+
+```sh
+python3 -I crates/fsqlite-c-api/tests/python_module.py /path/to/libfsqlite_c_api.so
+```
+
+To run any other Python program on FrankenSQLite, put a link named
+`libsqlite3.so.0` to the library into a folder and set `LD_LIBRARY_PATH` to
+that folder. This works for a Python that loads SQLite as a shared library.
 
 ## License
 
