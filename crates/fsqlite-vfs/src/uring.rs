@@ -1932,6 +1932,14 @@ impl VfsFile for IoUringFile {
         self.inner.lock_external_maintenance(cx, wal_mode)
     }
 
+    fn lock_external_rollback_recovery(&mut self, cx: &Cx, wal_mode: bool) -> Result<()> {
+        self.inner.lock_external_rollback_recovery(cx, wal_mode)
+    }
+
+    fn live_writer_owns_rollback_journal(&self, cx: &Cx) -> Result<bool> {
+        self.inner.live_writer_owns_rollback_journal(cx)
+    }
+
     fn lock_external_wal_checkpoint(&mut self, cx: &Cx) -> Result<()> {
         self.inner.lock_external_wal_checkpoint(cx)
     }

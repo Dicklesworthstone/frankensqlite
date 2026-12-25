@@ -212,6 +212,10 @@ trait ErasedVfsFile: Send + Sync {
 
     fn lock_external_maintenance(&mut self, cx: &Cx, wal_mode: bool) -> Result<()>;
 
+    fn lock_external_rollback_recovery(&mut self, cx: &Cx, wal_mode: bool) -> Result<()>;
+
+    fn live_writer_owns_rollback_journal(&self, cx: &Cx) -> Result<bool>;
+
     fn lock_external_wal_checkpoint(&mut self, cx: &Cx) -> Result<()>;
 
     fn lock_external_wal_passive_checkpoint(&mut self, cx: &Cx) -> Result<()>;
@@ -578,6 +582,14 @@ where
 
     fn lock_external_maintenance(&mut self, cx: &Cx, wal_mode: bool) -> Result<()> {
         VfsFile::lock_external_maintenance(self, cx, wal_mode)
+    }
+
+    fn lock_external_rollback_recovery(&mut self, cx: &Cx, wal_mode: bool) -> Result<()> {
+        VfsFile::lock_external_rollback_recovery(self, cx, wal_mode)
+    }
+
+    fn live_writer_owns_rollback_journal(&self, cx: &Cx) -> Result<bool> {
+        VfsFile::live_writer_owns_rollback_journal(self, cx)
     }
 
     fn lock_external_wal_checkpoint(&mut self, cx: &Cx) -> Result<()> {
@@ -1256,6 +1268,19 @@ impl VfsFile for DynVfsFile {
             }
             Err(error) => Err(error),
         }
+    }
+
+    fn lock_external_rollback_recovery(&mut self, cx: &Cx, wal_mode: bool) -> Result<()> {
+        match self.inner.lock_external_rollback_recovery(cx, wal_mode) {
+            Err(FrankenError::Unsupported) => {
+                <Self as VfsFile>::lock_external_maintenance(self, cx, wal_mode)
+            }
+            other => other,
+        }
+    }
+
+    fn live_writer_owns_rollback_journal(&self, cx: &Cx) -> Result<bool> {
+        self.inner.live_writer_owns_rollback_journal(cx)
     }
 
     fn lock_external_wal_checkpoint(&mut self, cx: &Cx) -> Result<()> {

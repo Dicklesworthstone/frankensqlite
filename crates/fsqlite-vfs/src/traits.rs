@@ -1967,6 +1967,31 @@ pub trait VfsFile: Send + Sync {
     /// restore the outer fence in reverse order without losing failed claims.
     fn lock_external_maintenance(&mut self, cx: &Cx, wal_mode: bool) -> Result<()>;
 
+    /// Acquire the fence to roll a hot rollback journal back.
+    ///
+    /// The surfaces are those of [`Self::lock_external_maintenance`], and so is
+    /// the restoration. As in SQLite, RESERVED is passed over on the way to
+    /// EXCLUSIVE: a reader takes a journal beside a held RESERVED for that of a
+    /// live writer, and would read the database before it is rolled back. A
+    /// refusal is reported at once, because a holder of PENDING that waits
+    /// would keep a writer from its commit.
+    ///
+    /// The default takes the ordinary fence; see
+    /// [`Self::live_writer_owns_rollback_journal`].
+    fn lock_external_rollback_recovery(&mut self, cx: &Cx, wal_mode: bool) -> Result<()> {
+        self.lock_external_maintenance(cx, wal_mode)
+    }
+
+    /// Whether the rollback journal beside this file belongs to a live writer,
+    /// so that the database is good to read under SHARED.
+    ///
+    /// RESERVED proves that only where a recovery never takes it
+    /// ([`Self::lock_external_rollback_recovery`]). The default answers `false`,
+    /// and the caller goes by the journal alone.
+    fn live_writer_owns_rollback_journal(&self, _cx: &Cx) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Acquire an appender-excluding fence for a WAL checkpoint.
     ///
     /// Unlike whole-image replacement, a checkpoint also observes the WAL

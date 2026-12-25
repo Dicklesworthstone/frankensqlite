@@ -24843,7 +24843,8 @@ impl Connection {
             Ok(transactions) if transactions.is_empty() => {}
             Ok(_) | Err(_) => return Err(FrankenError::Busy),
         }
-        self.quiesce_pager_export_state(cx).await
+        self.quiesce_pager_export_state(cx).await?;
+        self.play_back_journal_of_dead_peer(cx).await
     }
 
     /// Capture an identity- and content-bound receipt for the current durable
@@ -28454,6 +28455,23 @@ impl Connection {
         self.invalidate_cached_read_snapshot(cx).await;
         self.invalidate_cached_write_txn(cx).await;
         Ok(())
+    }
+
+    /// Work on the whole file refuses to run beside the journal of a writer
+    /// that has died, and has no transaction of its own whose begin would play
+    /// that journal back. So it lets one begin first; else it would go on
+    /// refusing until some other statement had run (bd-keptj).
+    async fn play_back_journal_of_dead_peer(&self, cx: &Cx) -> Result<()> {
+        if !self.pager.is_file_backed()
+            || self.pager.is_readonly()
+            || self.pager.journal_mode() == JournalMode::Wal
+        {
+            return Ok(());
+        }
+        let mut txn = self
+            .begin_pager_txn_with_busy_timeout(&self.pager, cx, TransactionMode::ReadOnly, false)
+            .await?;
+        txn.rollback(cx).await
     }
 
     fn current_last_insert_rowid(&self) -> i64 {
@@ -93707,6 +93725,7 @@ impl Connection {
             self.invalidate_cached_read_snapshot(&cx).await;
             self.invalidate_cached_write_txn(&cx).await;
             let _ = self.cached_vdbe_engine.borrow_mut().take();
+            self.play_back_journal_of_dead_peer(&cx).await?;
 
             let applied = self
                 .pager
@@ -102536,6 +102555,7 @@ impl Connection {
             }
         }
         self.quiesce_pager_export_state(&cx).await?;
+        self.play_back_journal_of_dead_peer(&cx).await?;
         // The source checkpoint folds WAL into the main file to stabilise the
         // source-image receipt; a read-only source cannot be written, and the
         // exported rows are read WAL-aware via reload_memdb_from_pager below, so

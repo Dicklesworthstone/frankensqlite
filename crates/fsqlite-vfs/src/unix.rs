@@ -1006,6 +1006,8 @@ struct InodeInfo {
     reserved_by_attempt: bool,
     /// Number of handles holding a PENDING lock.
     n_pending: u32,
+    /// How many of `n_pending` passed over RESERVED (bd-keptj).
+    n_pending_without_reserved: u32,
     /// Number of interrupted SHARED acquisitions that still retain their
     /// transient read lock on SQLite's PENDING byte.
     ///
@@ -1069,6 +1071,7 @@ impl InodeInfo {
             n_reserved: 0,
             reserved_by_attempt: false,
             n_pending: 0,
+            n_pending_without_reserved: 0,
             n_transient_shared_pending: 0,
             n_exclusive: 0,
             deferred_close_files: Vec::new(),
@@ -2811,10 +2814,19 @@ struct UnixExternalMaintenanceAttempt {
     prior_main_level: LockLevel,
     main_restore_pending: bool,
     wal_mode: bool,
-    /// Distinguishes recovery from ordinary maintenance in retained-owner diagnostics.
-    recovery_mode: bool,
+    kind: UnixMaintenanceKind,
     /// Bit `slot` is set only when this attempt newly acquired that WAL slot.
     newly_acquired_wal_slots: u8,
+}
+
+/// What an external maintenance fence is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnixMaintenanceKind {
+    Maintenance,
+    WalRecovery,
+    /// The main lock goes from SHARED to PENDING without RESERVED, and waits for
+    /// nobody (bd-keptj). See [`VfsFile::lock_external_rollback_recovery`].
+    RollbackRecovery,
 }
 
 impl UnixExternalMaintenanceAttempt {
@@ -3472,7 +3484,12 @@ impl UnixFile {
                 }
             }
             info.n_pending -= 1;
-            *lock_level = LockLevel::Reserved;
+            // There is never more than one holder of PENDING.
+            *lock_level = if std::mem::take(&mut info.n_pending_without_reserved) > 0 {
+                LockLevel::Shared
+            } else {
+                LockLevel::Reserved
+            };
         }
 
         if *lock_level >= LockLevel::Reserved && target < LockLevel::Reserved {
@@ -3987,7 +4004,7 @@ impl UnixFile {
         cx: &Cx,
         wal_mode: bool,
         main_level: LockLevel,
-        recovery_mode: bool,
+        kind: UnixMaintenanceKind,
     ) -> Result<()> {
         let wal_slots: &[u32] = if wal_mode {
             &[WAL_WRITE_LOCK, WAL_CKPT_LOCK]
@@ -3995,11 +4012,7 @@ impl UnixFile {
             &[]
         };
         self.acquire_external_maintenance_fence_with_slots(
-            cx,
-            wal_mode,
-            main_level,
-            wal_slots,
-            recovery_mode,
+            cx, wal_mode, main_level, wal_slots, kind,
         )
     }
 
@@ -4009,7 +4022,7 @@ impl UnixFile {
         wal_mode: bool,
         main_level: LockLevel,
         wal_slots: &[u32],
-        recovery_mode: bool,
+        kind: UnixMaintenanceKind,
     ) -> Result<()> {
         checkpoint_or_abort(cx)?;
         if self.external_append_attempt.is_some() {
@@ -4033,7 +4046,7 @@ impl UnixFile {
             prior_main_level: self.lock_level,
             main_restore_pending: true,
             wal_mode,
-            recovery_mode,
+            kind,
             newly_acquired_wal_slots: 0,
         });
         tracing::trace!(
@@ -4041,7 +4054,7 @@ impl UnixFile {
             event = "unix_maintenance_begin",
             ?main_level,
             wal_mode,
-            recovery_mode,
+            ?kind,
             "acquiring external maintenance fence"
         );
         // Match BEGIN IMMEDIATE: settle the main-file prefix before taking
@@ -5822,7 +5835,14 @@ impl VfsFile for UnixFile {
         if self.takes_no_locks() {
             return Self::refuse_write_lock_without_locking(level);
         }
-        let timeout = Duration::from_millis(self.busy_timeout_ms);
+        let passes_over_reserved = self
+            .external_maintenance_attempt
+            .is_some_and(|attempt| attempt.kind == UnixMaintenanceKind::RollbackRecovery);
+        let timeout = if passes_over_reserved {
+            Duration::ZERO
+        } else {
+            Duration::from_millis(self.busy_timeout_ms)
+        };
         let prior_level = self.lock_level;
         let mut wait_started = None;
         let mut backoff = Duration::from_millis(1);
@@ -5975,7 +5995,10 @@ impl VfsFile for UnixFile {
                 }
 
                 // Shared -> Reserved: acquire F_WRLCK on the reserved byte.
-                if self.lock_level < LockLevel::Reserved && level >= LockLevel::Reserved {
+                if self.lock_level < LockLevel::Reserved
+                    && level >= LockLevel::Reserved
+                    && !passes_over_reserved
+                {
                     if info.n_reserved > 0 {
                         // Another handle in this process already holds RESERVED.
                         refused_by_local_transaction = !info.reserved_by_attempt;
@@ -6068,6 +6091,8 @@ impl VfsFile for UnixFile {
                         }
                     }
                     info.n_pending = next_pending;
+                    info.n_pending_without_reserved =
+                        u32::from(self.lock_level < LockLevel::Reserved);
                     self.lock_level = LockLevel::Pending;
                 }
 
@@ -6474,7 +6499,43 @@ impl VfsFile for UnixFile {
         if self.takes_no_locks() {
             return Err(FrankenError::ReadOnly);
         }
-        self.acquire_external_maintenance_fence(cx, wal_mode, LockLevel::Exclusive, false)
+        self.acquire_external_maintenance_fence(
+            cx,
+            wal_mode,
+            LockLevel::Exclusive,
+            UnixMaintenanceKind::Maintenance,
+        )
+    }
+
+    fn lock_external_rollback_recovery(&mut self, cx: &Cx, wal_mode: bool) -> Result<()> {
+        if self.takes_no_locks() {
+            return Err(FrankenError::ReadOnly);
+        }
+        self.acquire_external_maintenance_fence(
+            cx,
+            wal_mode,
+            LockLevel::Exclusive,
+            UnixMaintenanceKind::RollbackRecovery,
+        )
+    }
+
+    fn live_writer_owns_rollback_journal(&self, _cx: &Cx) -> Result<bool> {
+        if self.takes_no_locks() || self.locking_downgraded_to_whole_file_flock() {
+            return Ok(false);
+        }
+        // Not `check_reserved_lock`, which counts a sibling's PENDING: that may
+        // be a recovery's.
+        let inode_info = Arc::clone(self.inode_info_ref());
+        let info = inode_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if info.n_reserved > u32::from(self.lock_level >= LockLevel::Reserved) {
+            return Ok(true);
+        }
+        let holder = posix_getlk(&info.file, libc::F_WRLCK, RESERVED_BYTE, 1)?;
+        #[allow(clippy::cast_possible_truncation)]
+        let unlocked: libc::c_short = libc::F_UNLCK as libc::c_short;
+        Ok(holder.l_type != unlocked)
     }
 
     fn lock_external_wal_checkpoint(&mut self, cx: &Cx) -> Result<()> {
@@ -6486,7 +6547,12 @@ impl VfsFile for UnixFile {
         // RESERVED with it. Hold both, plus CKPT, while allowing foreign idle
         // WAL-lifetime SHARED claims. The caller must still acquire the
         // backfill/reset reader gates before page writes.
-        self.acquire_external_maintenance_fence(cx, true, LockLevel::Reserved, false)
+        self.acquire_external_maintenance_fence(
+            cx,
+            true,
+            LockLevel::Reserved,
+            UnixMaintenanceKind::Maintenance,
+        )
     }
 
     fn lock_external_wal_passive_checkpoint(&mut self, cx: &Cx) -> Result<()> {
@@ -6503,7 +6569,7 @@ impl VfsFile for UnixFile {
             true,
             LockLevel::Shared,
             &[WAL_CKPT_LOCK],
-            false,
+            UnixMaintenanceKind::Maintenance,
         )
     }
 
@@ -6547,7 +6613,7 @@ impl VfsFile for UnixFile {
             true,
             main_level,
             &ALL_WAL_RECOVERY_SLOTS,
-            true,
+            UnixMaintenanceKind::WalRecovery,
         )?;
         Ok(())
     }
@@ -6556,10 +6622,10 @@ impl VfsFile for UnixFile {
         let Some(attempt) = self.external_maintenance_attempt else {
             return Ok(());
         };
-        let maintenance_kind = if attempt.recovery_mode {
-            "WAL recovery"
-        } else {
-            "maintenance"
+        let maintenance_kind = match attempt.kind {
+            UnixMaintenanceKind::Maintenance => "maintenance",
+            UnixMaintenanceKind::WalRecovery => "WAL recovery",
+            UnixMaintenanceKind::RollbackRecovery => "rollback recovery",
         };
         let mut restore_errors = Vec::new();
 
@@ -10850,7 +10916,7 @@ mod tests {
             .expect("acquire recovery");
         assert_eq!(file.lock_level, LockLevel::Reserved);
         let attempt = file.external_maintenance_attempt.expect("recovery marker");
-        assert!(attempt.recovery_mode);
+        assert_eq!(attempt.kind, UnixMaintenanceKind::WalRecovery);
         assert_eq!(attempt.prior_main_level, LockLevel::Shared);
         for slot in 0..WAL_TOTAL_LOCKS {
             assert_eq!(attempt.acquired_slot(slot), !preowned.contains(&slot));
@@ -10928,7 +10994,7 @@ mod tests {
             let attempt = file
                 .external_maintenance_attempt
                 .expect("partial recovery marker");
-            assert!(attempt.recovery_mode);
+            assert_eq!(attempt.kind, UnixMaintenanceKind::WalRecovery);
             assert_eq!(attempt.newly_acquired_wal_slots, (1_u8 << blocked_slot) - 1);
             assert_eq!(file.lock_level, LockLevel::Reserved);
             assert!(file.shm_unmap(&cx, false).is_err());
@@ -10994,7 +11060,7 @@ mod tests {
         let retained = file
             .external_maintenance_attempt
             .expect("retained recovery");
-        assert!(retained.recovery_mode);
+        assert_eq!(retained.kind, UnixMaintenanceKind::WalRecovery);
         assert!(retained.main_restore_pending);
         assert_eq!(
             retained.newly_acquired_wal_slots,
@@ -11019,7 +11085,10 @@ mod tests {
         assert!(file.file.is_none());
         assert!(file.shm_info.is_none());
         assert!(file.external_maintenance_attempt.is_none());
-        assert!(deferred.external_maintenance_attempt.unwrap().recovery_mode);
+        assert_eq!(
+            deferred.external_maintenance_attempt.unwrap().kind,
+            UnixMaintenanceKind::WalRecovery
+        );
         assert_eq!(deferred.lock_level, LockLevel::Reserved);
         assert_eq!(deferred.wal_lifetime_claim, WalLifetimeClaim::Held);
         assert!(!file.shm_dms_lifetime_claim);
@@ -11072,7 +11141,7 @@ mod tests {
                     .is_err()
             );
             let attempt = file.external_maintenance_attempt.unwrap();
-            assert!(!attempt.recovery_mode);
+            assert_eq!(attempt.kind, UnixMaintenanceKind::Maintenance);
             assert!(attempt.main_restore_pending);
             assert_eq!(
                 attempt.newly_acquired_wal_slots,
@@ -11235,7 +11304,7 @@ mod tests {
                 let attempt = peer
                     .external_maintenance_attempt
                     .expect("foreign partial recovery");
-                assert!(attempt.recovery_mode);
+                assert_eq!(attempt.kind, UnixMaintenanceKind::WalRecovery);
                 assert_eq!(attempt.newly_acquired_wal_slots, (1_u8 << reader_slot) - 1);
                 assert_eq!(peer.lock_level, LockLevel::Reserved);
                 peer.restore_external_maintenance_attempt(&cx).unwrap();
@@ -12236,6 +12305,182 @@ mod tests {
         assert!(!observer.check_reserved_lock(&cx).unwrap());
         observer.close(&cx).unwrap();
         writer.close(&cx).unwrap();
+    }
+
+    /// bd-keptj: a reader takes a held RESERVED for the sign of a live writer,
+    /// whose journal it may pass by. Rolling a journal back must not show it,
+    /// neither to other processes (here a file description of its own) nor to
+    /// a sibling handle. Ordinary maintenance shows it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_rollback_recovery_never_looks_like_a_live_writer() {
+        let cx = Cx::new();
+        let vfs = UnixVfs::new();
+        let (_dir, path) = make_temp_path("recovery-lock.db");
+        let (mut file, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+        let flags = VfsOpenFlags::MAIN_DB | VfsOpenFlags::READWRITE;
+        let (mut sibling, _) = vfs.open(&cx, Some(&path), flags).unwrap();
+        let foreign = File::options().read(true).write(true).open(&path).unwrap();
+        let is_locked = |start: u64, len: u64| {
+            let holder = posix_getlk(&foreign, libc::F_WRLCK, start, len).unwrap();
+            i32::from(holder.l_type) != libc::F_UNLCK
+        };
+        let locks = || {
+            [
+                is_locked(RESERVED_BYTE, 1),
+                is_locked(PENDING_BYTE, 1),
+                is_locked(SHARED_FIRST, SHARED_SIZE),
+            ]
+        };
+
+        for prior in [LockLevel::None, LockLevel::Shared] {
+            file.lock(&cx, prior).unwrap();
+            file.lock_external_rollback_recovery(&cx, false).unwrap();
+            assert_eq!(file.lock_level, LockLevel::Exclusive);
+            assert_eq!(locks(), [false, true, true], "from {prior:?}");
+            assert!(sibling.check_reserved_lock(&cx).unwrap());
+            assert!(!sibling.live_writer_owns_rollback_journal(&cx).unwrap());
+            file.restore_external_maintenance_attempt(&cx).unwrap();
+            assert_eq!(file.lock_level, prior);
+            assert_eq!(locks(), [false, false, prior == LockLevel::Shared]);
+            file.unlock(&cx, LockLevel::None).unwrap();
+        }
+
+        // The mark of a recovery is gone with it.
+        file.lock_external_maintenance(&cx, false).unwrap();
+        assert_eq!(locks(), [true, true, true]);
+        assert!(sibling.live_writer_owns_rollback_journal(&cx).unwrap());
+        file.restore_external_maintenance_attempt(&cx).unwrap();
+        assert_eq!(locks(), [false, false, false]);
+
+        file.lock(&cx, LockLevel::Reserved).unwrap();
+        assert!(sibling.live_writer_owns_rollback_journal(&cx).unwrap());
+        assert!(!file.live_writer_owns_rollback_journal(&cx).unwrap());
+        file.unlock(&cx, LockLevel::None).unwrap();
+
+        // Nor does it look like one in WAL mode, where the file's claim on the
+        // WAL, a SHARED, is left when it is over.
+        file.lock_external_rollback_recovery(&cx, true).unwrap();
+        assert_eq!(locks(), [false, true, true]);
+        assert!(!sibling.live_writer_owns_rollback_journal(&cx).unwrap());
+        file.restore_external_maintenance_attempt(&cx).unwrap();
+        assert_eq!(locks(), [false, false, true]);
+        sibling.close(&cx).unwrap();
+        file.close(&cx).unwrap();
+    }
+
+    /// bd-keptj: the trait's defaults take RESERVED and know no live writer. A
+    /// wrapper that fell back to them would bring the fault back unseen.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_wrapped_file_rolls_a_journal_back_like_its_inner_one() {
+        fn check<F: VfsFile>(wrapper: &str, path: &Path, mut file: F, mut sibling: F) {
+            let cx = Cx::new();
+            let foreign = File::options().read(true).write(true).open(path).unwrap();
+            let reserved = || {
+                let holder = posix_getlk(&foreign, libc::F_WRLCK, RESERVED_BYTE, 1).unwrap();
+                i32::from(holder.l_type) != libc::F_UNLCK
+            };
+            file.lock_external_rollback_recovery(&cx, false).unwrap();
+            assert!(!reserved(), "{wrapper}: a recovery");
+            assert!(!sibling.live_writer_owns_rollback_journal(&cx).unwrap());
+            file.restore_external_maintenance_attempt(&cx).unwrap();
+            file.lock(&cx, LockLevel::Reserved).unwrap();
+            assert!(reserved(), "{wrapper}: a writer");
+            assert!(
+                sibling.live_writer_owns_rollback_journal(&cx).unwrap(),
+                "{wrapper}"
+            );
+            file.unlock(&cx, LockLevel::None).unwrap();
+            sibling.close(&cx).unwrap();
+            file.close(&cx).unwrap();
+        }
+
+        fn open_two<V: Vfs>(vfs: &V, path: &Path) -> [V::File; 2] {
+            [(); 2].map(|()| {
+                let (file, _) = vfs
+                    .open(&Cx::new(), Some(path), open_flags_create())
+                    .unwrap();
+                file
+            })
+        }
+
+        let (_dir, path) = make_temp_path("recovery-wrapped.db");
+        let [file, sibling] = open_two(&UnixVfs::new(), &path);
+        check(
+            "TracingFile",
+            &path,
+            crate::TracingFile::new(file, "recovery-wrapped.db"),
+            crate::TracingFile::new(sibling, "recovery-wrapped.db"),
+        );
+        let [file, sibling] = open_two(&crate::DynVfs::new(UnixVfs::new()), &path);
+        check("DynVfs", &path, file, sibling);
+        let [file, sibling] = open_two(&crate::IoUringVfs::new(), &path);
+        check("IoUringVfs", &path, file, sibling);
+    }
+
+    /// bd-keptj: while a recovery waited for the readers with PENDING held, the
+    /// live writer whose journal it had misjudged could not commit. It asks
+    /// once, whatever the busy timeout, and lets go of all it had.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_rollback_recovery_holds_nothing_and_waits_for_nobody() {
+        let cx = Cx::new();
+        let vfs = UnixVfs::new();
+        let (_dir, path) = make_temp_path("recovery-refused.db");
+        let (mut file, _) = vfs.open(&cx, Some(&path), open_flags_create()).unwrap();
+        file.set_busy_timeout_ms(60_000);
+        let foreign = File::options().read(true).write(true).open(&path).unwrap();
+        assert!(posix_lock(&foreign, libc::F_RDLCK, SHARED_FIRST, SHARED_SIZE).unwrap());
+
+        for writes in [false, true] {
+            if writes {
+                assert!(posix_lock(&foreign, libc::F_WRLCK, RESERVED_BYTE, 1).unwrap());
+            }
+            assert_eq!(file.live_writer_owns_rollback_journal(&cx).unwrap(), writes);
+            let _ = take_main_lock_witness();
+            let refused = file.lock_external_rollback_recovery(&cx, false);
+            assert!(matches!(refused, Err(FrankenError::Busy)), "{refused:?}");
+            assert_eq!(take_main_lock_witness().1, 0, "it slept");
+            file.restore_external_maintenance_attempt(&cx).unwrap();
+            assert_eq!(file.lock_level, LockLevel::None);
+            // The foreign process can go on to its commit.
+            assert!(posix_lock(&foreign, libc::F_WRLCK, PENDING_BYTE, 1).unwrap());
+            posix_unlock(&foreign, PENDING_BYTE, 1).unwrap();
+        }
+        posix_unlock(&foreign, SHARED_FIRST, SHARED_SIZE).unwrap();
+        posix_unlock(&foreign, RESERVED_BYTE, 1).unwrap();
+
+        // Nor for a writer that is about to commit, or a sibling that reads.
+        let flags = VfsOpenFlags::MAIN_DB | VfsOpenFlags::READWRITE;
+        let (mut sibling, _) = vfs.open(&cx, Some(&path), flags).unwrap();
+        for by_sibling in [false, true] {
+            if by_sibling {
+                sibling.lock(&cx, LockLevel::Shared).unwrap();
+            } else {
+                assert!(posix_lock(&foreign, libc::F_WRLCK, PENDING_BYTE, 1).unwrap());
+            }
+            let _ = take_main_lock_witness();
+            let refused = file.lock_external_rollback_recovery(&cx, false);
+            assert!(matches!(refused, Err(FrankenError::Busy)), "{refused:?}");
+            assert_eq!(take_main_lock_witness().1, 0, "it slept");
+            file.restore_external_maintenance_attempt(&cx).unwrap();
+            assert_eq!(file.lock_level, LockLevel::None);
+            if by_sibling {
+                sibling.lock(&cx, LockLevel::Exclusive).unwrap();
+                sibling.unlock(&cx, LockLevel::None).unwrap();
+            } else {
+                assert!(posix_lock(&foreign, libc::F_WRLCK, SHARED_FIRST, SHARED_SIZE).unwrap());
+                posix_unlock(&foreign, SHARED_FIRST, SHARED_SIZE).unwrap();
+                posix_unlock(&foreign, PENDING_BYTE, 1).unwrap();
+            }
+        }
+
+        drop(foreign);
+        file.lock_external_rollback_recovery(&cx, false).unwrap();
+        file.restore_external_maintenance_attempt(&cx).unwrap();
+        sibling.close(&cx).unwrap();
+        file.close(&cx).unwrap();
     }
 
     #[test]

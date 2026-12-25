@@ -87,6 +87,12 @@ impl ChildPeer {
         let status = self.process.wait().expect("the peer ends");
         assert!(status.success(), "the peer failed: {status}");
     }
+
+    /// End it in the middle of whatever it was doing.
+    fn kill(mut self) {
+        self.process.kill().expect("kill the peer");
+        self.process.wait().expect("the peer is gone");
+    }
 }
 
 enum Peer {
@@ -850,6 +856,359 @@ fn an_empty_wal_beside_a_database_in_rollback_mode_is_cut() {
             ours.close().await;
             stock.close().await;
             assert_eq!(wrong_in_the_file(&path, stored, false), [""; 0]);
+        }
+    });
+}
+
+/// bd-keptj: in the modes TRUNCATE and PERSIST the journal stays beside the
+/// database for good, empty or with its header zeroed. That is no crash to
+/// recover from: `b` reads beside a reader, leaves the journal where it is, and
+/// holds no lock afterwards that would keep a writer out.
+#[test]
+fn a_journal_kept_after_the_commit_is_no_crash() {
+    asupersync::test_utils::run_test(|| async {
+        for (b_kind, left, idle) in [Kind::Stock, Kind::Ours].into_iter().flat_map(|kind| {
+            ["TRUNCATE", "PERSIST", "empty"]
+                .into_iter()
+                .flat_map(move |left| [(kind, left, false), (kind, left, true)])
+        }) {
+            let case = format!("{b_kind:?}, {left}, idle: {idle}");
+            let folder = tempfile::tempdir().expect("tempdir");
+            let path = folder.path().join("modes.db");
+            let database = path.to_str().expect("utf8 path");
+            let journal = folder.path().join("modes.db-journal");
+            let mut a = database_in("DELETE", &path, Kind::StockInAProcess).await;
+            let mut early = None;
+            if idle {
+                let mut b = Peer::open(b_kind, database).await;
+                assert_eq!(b.run(ALL_ROWS).await.as_deref(), Ok("zero"), "{case}");
+                early = Some(b);
+            }
+            let keep = format!("PRAGMA journal_mode = {left}");
+            if left != "empty" {
+                a.run(&keep).await.expect("SQLite changes its mode");
+            }
+            a.run(&insert("s1")).await.expect("SQLite commits");
+            if left == "empty" {
+                std::fs::write(&journal, "").expect("leave an empty journal");
+            }
+            let kept = std::fs::read(&journal).expect("the journal is kept");
+            assert_eq!(kept.is_empty(), left != "PERSIST", "{case}");
+
+            a.run("BEGIN").await.expect("SQLite begins");
+            a.run(ALL_ROWS).await.expect("SQLite reads on");
+            let mut b = match early {
+                Some(b) => b,
+                None => Peer::open(b_kind, database).await,
+            };
+            assert_eq!(b.run(ALL_ROWS).await.as_deref(), Ok("zero,s1"), "{case}");
+            let now = std::fs::read(&journal).expect("the journal is still there");
+            assert!(now == kept, "{case}: reading has changed the journal");
+            a.run("COMMIT").await.expect("SQLite has read");
+
+            // `b` keeps its own journal after that, where it can.
+            let (keep, answer) = if left == "empty" {
+                ("PRAGMA journal_mode".to_owned(), "delete".to_owned())
+            } else {
+                (keep, left.to_lowercase())
+            };
+            for (by_a, sql, answer) in [
+                (true, insert("s2"), ""),
+                (false, insert("b1"), ""),
+                (false, keep, answer.as_str()),
+                (false, insert("b2"), ""),
+                (false, ALL_ROWS.to_owned(), "zero,s1,s2,b1,b2"),
+                (true, insert("s3"), ""),
+            ] {
+                let answered = if by_a { &mut a } else { &mut b }.run(&sql).await;
+                assert_eq!(answered.as_deref(), Ok(answer), "{case}: {sql}");
+            }
+            b.close().await;
+            a.close().await;
+            assert_eq!(
+                wrong_in_the_file(&path, "zero,s1,s2,b1,b2,s3", false),
+                [""; 0],
+                "{case}"
+            );
+        }
+    });
+}
+
+/// bd-keptj: the journal of a writer that is still at work is not `b`'s to roll
+/// back, and nothing to wait for either: until the writer commits, the database
+/// is as it was. SQLite writes the journal's header last, just before it writes
+/// to the database; with `synchronous = OFF`, though, at once.
+#[test]
+fn the_journal_of_a_writer_at_work_is_left_alone() {
+    asupersync::test_utils::run_test(|| async {
+        for (b_kind, level, idle) in [Kind::Stock, Kind::Ours].into_iter().flat_map(|kind| {
+            ["FULL", "OFF"]
+                .into_iter()
+                .flat_map(move |level| [(kind, level, false), (kind, level, true)])
+        }) {
+            let case = format!("{b_kind:?}, synchronous {level}, idle: {idle}");
+            let folder = tempfile::tempdir().expect("tempdir");
+            let path = folder.path().join("modes.db");
+            let database = path.to_str().expect("utf8 path");
+            let journal = folder.path().join("modes.db-journal");
+            let mut a = database_in("DELETE", &path, Kind::StockInAProcess).await;
+            let mut early = None;
+            if idle {
+                let mut b = Peer::open(b_kind, database).await;
+                assert_eq!(b.run(ALL_ROWS).await.as_deref(), Ok("zero"), "{case}");
+                early = Some(b);
+            }
+            for sql in [
+                &format!("PRAGMA synchronous = {level}"),
+                "BEGIN",
+                &insert("s1"),
+            ] {
+                a.run(sql).await.expect(sql);
+            }
+            let written = std::fs::read(&journal).expect("SQLite's journal");
+            assert_eq!(written[0] != 0, level == "OFF", "{case}: its header");
+
+            let mut b = match early {
+                Some(b) => b,
+                None => Peer::open(b_kind, database).await,
+            };
+            assert_eq!(b.run(ALL_ROWS).await.as_deref(), Ok("zero"), "{case}");
+            let now = std::fs::read(&journal).expect("the journal is still there");
+            assert!(now == written, "{case}: reading has changed the journal");
+            assert_eq!(a.run("COMMIT").await.as_deref(), Ok(""), "{case}");
+            assert_eq!(b.run(ALL_ROWS).await.as_deref(), Ok("zero,s1"), "{case}");
+            assert_eq!(b.run(&insert("b1")).await.as_deref(), Ok(""), "{case}");
+            b.close().await;
+            a.close().await;
+            assert_eq!(
+                wrong_in_the_file(&path, "zero,s1,b1", false),
+                [""; 0],
+                "{case}"
+            );
+        }
+    });
+}
+
+/// bd-keptj, the other side: a journal with a header whose writer has died is
+/// rolled back, whether or not the writer had reached the database. Not beside
+/// a reader, though, under whom the pages would change; and a refused attempt
+/// keeps no lock. A journal still without its header is no more than a kept one.
+#[test]
+fn the_journal_of_a_dead_writer_is_rolled_back() {
+    const SPILLED: (&str, i64) = ("FULL", 5);
+    const VALID_AT_ONCE: (&str, i64) = ("OFF", 2000);
+    const NO_HEADER_YET: (&str, i64) = ("FULL", 2000);
+    asupersync::test_utils::run_test(|| async {
+        for (b_kind, writes, idle) in [Kind::Stock, Kind::Ours].into_iter().flat_map(|kind| {
+            [SPILLED, VALID_AT_ONCE, NO_HEADER_YET]
+                .into_iter()
+                .flat_map(move |writes| [(kind, writes, false), (kind, writes, true)])
+        }) {
+            let case = format!("{b_kind:?}, {writes:?}, idle: {idle}");
+            let due = writes != NO_HEADER_YET;
+            let folder = tempfile::tempdir().expect("tempdir");
+            let path = folder.path().join("modes.db");
+            let database = path.to_str().expect("utf8 path");
+            let journal = folder.path().join("modes.db-journal");
+            let mut a = database_in("DELETE", &path, Kind::StockInAProcess).await;
+            a.run("CREATE TABLE big(id INTEGER PRIMARY KEY, a TEXT)")
+                .await
+                .expect("another table");
+            a.run(FILL).await.expect("fill it");
+            let mut early = None;
+            if idle {
+                let mut b = Peer::open(b_kind, database).await;
+                assert_eq!(b.run(STORED).await.as_deref(), Ok("1 30"), "{case}");
+                early = Some(b);
+            }
+            // A writer that has written to the database lets no reader in.
+            let beside_a_reader = idle && writes != SPILLED;
+            if beside_a_reader {
+                a.run("BEGIN").await.expect("SQLite begins");
+                a.run(ALL_ROWS).await.expect("SQLite reads on");
+            }
+            let mut writer = ChildPeer::start("stock", database);
+            let (level, cache) = writes;
+            for sql in [
+                &format!("PRAGMA synchronous = {level}"),
+                &format!("PRAGMA cache_size = {cache}"),
+                "BEGIN",
+                &insert("lost"),
+                "UPDATE big SET a = upper(a) || 'lost'",
+                FILL,
+            ] {
+                writer.run(sql).expect(sql);
+            }
+            writer.kill();
+            let left = std::fs::read(&journal).expect("the dead writer's journal");
+            assert_eq!(left[0] != 0, due, "{case}: its header");
+
+            let mut b = match early {
+                Some(b) => b,
+                None => Peer::open(b_kind, database).await,
+            };
+            if beside_a_reader {
+                let answer = b.run(STORED).await;
+                assert_eq!(answer.is_err(), due, "{case}: {answer:?} beside a reader");
+                assert!(journal.exists(), "{case}: the journal is still there");
+                let read_on = a.run(ALL_ROWS).await;
+                assert_eq!(read_on.as_deref(), Ok("zero"), "{case}");
+                a.run("COMMIT").await.expect("SQLite has read");
+            }
+            assert_eq!(b.run(STORED).await.as_deref(), Ok("1 30"), "{case}");
+            assert_eq!(journal.exists(), !due, "{case}: rolled back if due");
+            for (peer, word) in [(&mut a, "s1"), (&mut b, "b1")] {
+                let answer = peer.run(&insert(word)).await;
+                assert_eq!(answer.as_deref(), Ok(""), "{case}: {word}");
+            }
+            b.close().await;
+            a.close().await;
+            assert_eq!(
+                wrong_in_the_file(&path, "zero,s1,b1", false),
+                [""; 0],
+                "{case}"
+            );
+        }
+    });
+}
+
+/// The journal of a transaction that has changed page 1 alone, as SQLite leaves
+/// it right before it would delete it: `page` is what was there before.
+fn journal_of_page_one(page: &[u8], pages: u32) -> Vec<u8> {
+    const NONCE: u32 = 0x1234_5678;
+    let mut journal = b"\xd9\xd5\x05\xf9\x20\xa1\x63\xd7".to_vec();
+    let page_size = u32::try_from(page.len()).expect("a page's size");
+    for number in [1, NONCE, pages, 512, page_size] {
+        journal.extend(number.to_be_bytes());
+    }
+    journal.resize(512, 0);
+    journal.extend(1_u32.to_be_bytes());
+    journal.extend(page);
+    let summed = (1..page.len().div_ceil(200)).map(|step| page[page.len() - 200 * step]);
+    let checksum = summed.fold(NONCE, |sum, byte| sum.wrapping_add(byte.into()));
+    journal.extend(checksum.to_be_bytes());
+    journal
+}
+
+/// `b` is idle in rollback mode, SQLite has taken the database into WAL mode,
+/// and died in the commit that was to take it back. The journal `b` plays back
+/// is the one that says WAL mode, and `b` has to follow into it at once: what
+/// it wrote to the main file now, SQLite would miss in the WAL.
+#[test]
+fn a_played_back_journal_may_change_the_mode() {
+    const VERSIONS: std::ops::Range<usize> = 18..20;
+    asupersync::test_utils::run_test(|| async {
+        for b_kind in [Kind::StockInAProcess, Kind::Ours, Kind::OursInAProcess] {
+            let folder = tempfile::tempdir().expect("tempdir");
+            let path = folder.path().join("modes.db");
+            let journal = folder.path().join("modes.db-journal");
+            let database = path.to_str().expect("utf8 path");
+            let a = database_in("DELETE", &path, Kind::StockInAProcess).await;
+            a.close().await;
+            let mut b = Peer::open(b_kind, database).await;
+            assert_eq!(b.run(ALL_ROWS).await.as_deref(), Ok("zero"), "{b_kind:?}");
+
+            let mut stock = ChildPeer::start("stock", database);
+            let changed = stock.run("PRAGMA journal_mode = WAL");
+            assert!(is_wal(&changed), "{b_kind:?}: {changed:?}");
+            assert_eq!(stock.run(&insert("w1")).as_deref(), Ok(""), "{b_kind:?}");
+            stock.close();
+            let before = std::fs::read(&path).expect("the database in WAL mode");
+            let mut stock = ChildPeer::start("stock", database);
+            let changed = stock.run("PRAGMA journal_mode = DELETE");
+            assert_eq!(changed.as_deref(), Ok("delete"), "{b_kind:?}");
+            stock.close();
+            let after = std::fs::read(&path).expect("the database in rollback mode");
+            assert_eq!(
+                (&before[VERSIONS], &after[VERSIONS]),
+                (&[2, 2][..], &[1, 1][..])
+            );
+            let page = usize::from(u16::from_be_bytes([before[16], before[17]]));
+            assert!(before[page..] == after[page..], "only page 1 has changed");
+            let pages = u32::try_from(before.len() / page).expect("a few pages");
+            std::fs::write(&journal, journal_of_page_one(&before[..page], pages))
+                .expect("the journal of the crash");
+
+            assert_eq!(
+                b.run(ALL_ROWS).await.as_deref(),
+                Ok("zero,w1"),
+                "{b_kind:?}"
+            );
+            assert!(!journal.exists(), "{b_kind:?}: the journal is played back");
+            // This one keeps the WAL open, and has its own row in it.
+            let mut stock = ChildPeer::start("stock", database);
+            assert_eq!(stock.run(&insert("s1")).as_deref(), Ok(""), "{b_kind:?}");
+            assert_eq!(b.run(&insert("b1")).await.as_deref(), Ok(""), "{b_kind:?}");
+            let stored = "zero,w1,s1,b1";
+            assert_eq!(stock.run(ALL_ROWS).as_deref(), Ok(stored), "{b_kind:?}");
+            assert_eq!(b.run(ALL_ROWS).await.as_deref(), Ok(stored), "{b_kind:?}");
+            stock.close();
+            b.close().await;
+            assert_eq!(
+                wrong_in_the_file(&path, stored, true),
+                [""; 0],
+                "{b_kind:?}"
+            );
+        }
+    });
+}
+
+/// bd-keptj: a VACUUM or a copy of the whole file does not start with a
+/// transaction that would meet the journal of a dead writer. It was refused,
+/// every time until some other statement had played the journal back.
+#[test]
+fn work_on_the_whole_file_plays_back_a_dead_writers_journal() {
+    asupersync::test_utils::run_test(|| async {
+        for (kind, work) in [
+            (Kind::Stock, "VACUUM"),
+            (Kind::Stock, "VACUUM INTO"),
+            (Kind::Ours, "VACUUM"),
+            (Kind::Ours, "VACUUM INTO"),
+            (Kind::Ours, "a receipt"),
+        ] {
+            let case = format!("{kind:?}, {work}");
+            let folder = tempfile::tempdir().expect("tempdir");
+            let path = folder.path().join("modes.db");
+            let copy = folder.path().join("copy.db");
+            let journal = folder.path().join("modes.db-journal");
+            let database = path.to_str().expect("utf8 path");
+            let mut a = database_in("DELETE", &path, Kind::StockInAProcess).await;
+            a.run("CREATE TABLE big(id INTEGER PRIMARY KEY, a TEXT)")
+                .await
+                .expect("another table");
+            a.run(FILL).await.expect("fill it");
+            a.close().await;
+            let mut b = Peer::open(kind, database).await;
+            assert_eq!(b.run(STORED).await.as_deref(), Ok("1 30"), "{case}");
+
+            let mut writer = ChildPeer::start("stock", database);
+            for sql in ["PRAGMA cache_size = 5", "BEGIN", &insert("lost"), FILL] {
+                writer.run(sql).expect(sql);
+            }
+            writer.kill();
+            let left = std::fs::read(&journal).expect("the dead writer's journal");
+            assert_ne!(left[0], 0, "{case}: the writer has reached the database");
+
+            let done = match (&mut b, work) {
+                (Peer::Ours(connection), "a receipt") => connection
+                    .capture_database_image_receipt()
+                    .await
+                    .map(|_| String::new())
+                    .map_err(|error| error.to_string()),
+                (b, "VACUUM INTO") => b.run(&format!("VACUUM INTO '{}'", copy.display())).await,
+                (b, _) => b.run(work).await,
+            };
+            assert_eq!(done.as_deref(), Ok(""), "{case}");
+            assert!(!journal.exists(), "{case}: the journal is played back");
+            assert_eq!(b.run(STORED).await.as_deref(), Ok("1 30"), "{case}");
+            b.close().await;
+            assert_eq!(wrong_in_the_file(&path, "zero", false), [""; 0], "{case}");
+            if work == "VACUUM INTO" {
+                let stock = rusqlite::Connection::open(&copy).expect("stock opens the copy");
+                assert_eq!(run_stock(&stock, STORED).as_deref(), Ok("1 30"), "{case}");
+                let check = run_stock(&stock, "PRAGMA integrity_check");
+                assert_eq!(check.as_deref(), Ok("ok"), "{case}");
+            }
         }
     });
 }

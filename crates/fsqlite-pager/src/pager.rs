@@ -26,7 +26,7 @@ use fsqlite_types::{
     AutoVacuumMode, BTreePageHeader, CommitSeq, DATABASE_HEADER_MAGIC, DATABASE_HEADER_SIZE,
     DatabaseHeader, FRANKENSQLITE_SQLITE_VERSION_NUMBER, LockLevel, PageData, PageNumber,
     PageNumberBuildHasher, PageNumberTagBuildHasher, PageSize, PtrMapEntry, PtrMapType,
-    SecureDeleteMode, is_ptrmap_page, ptrmap_entry_offset, ptrmap_page_for,
+    SecureDeleteMode, boxed_future, is_ptrmap_page, ptrmap_entry_offset, ptrmap_page_for,
 };
 #[cfg(all(feature = "native", any(unix, windows)))]
 use fsqlite_vfs::{
@@ -5455,6 +5455,9 @@ enum PendingExternalUnlockTarget {
     /// Release the cross-process maintenance epoch, including WAL writer and
     /// checkpoint slots when recovery entered from WAL mode.
     ExternalMaintenance,
+    /// The maintenance epoch, then the main-file SHARED it was entered above
+    /// ([`BeginExternalLockState::acquire_shared_for_maintenance`]).
+    ExternalMaintenanceAboveShared,
     /// One exact native SHM claim, independent of main-file restoration.
     NativeShmLock { slot: u32, exclusive: bool },
 }
@@ -5466,6 +5469,10 @@ impl PendingExternalUnlockTarget {
             Self::ExternalWalAppend => file.restore_external_wal_append_attempt(cx),
             Self::ExternalSnapshot => file.restore_external_shared_snapshot_attempt(cx),
             Self::ExternalMaintenance => file.restore_external_maintenance_attempt(cx),
+            Self::ExternalMaintenanceAboveShared => {
+                file.restore_external_maintenance_attempt(cx)?;
+                file.unlock(cx, LockLevel::None)
+            }
             Self::NativeShmLock { slot, exclusive } => {
                 use fsqlite_vfs::shm::{SQLITE_SHM_EXCLUSIVE, SQLITE_SHM_SHARED, SQLITE_SHM_UNLOCK};
                 file.shm_lock(cx, slot, 1, SQLITE_SHM_UNLOCK | if exclusive {
@@ -5671,23 +5678,89 @@ impl<F: VfsFile + 'static> BeginExternalLockState<F> {
         result
     }
 
-    async fn acquire_maintenance(&mut self, cx: &Cx, wal_mode: bool) -> Result<()> {
+    /// Take SHARED, to keep it beneath the maintenance that is acquired next:
+    /// from here on no other process can change the database (bd-keptj).
+    async fn acquire_shared_for_maintenance(&mut self, cx: &Cx) -> Result<()> {
+        debug_assert!(
+            self.restore_target.is_none(),
+            "SHARED for maintenance requires no previously armed external lock"
+        );
+        self.restore_target = Some(PendingExternalUnlockTarget::ExternalMaintenanceAboveShared);
+        self.restore_scope = Some(ProcessRootFinalizationScope::IdentityWide);
+        shared_db_lock(&self.db_file, cx, LockLevel::Shared).await
+    }
+
+    /// Arm the restoration of a maintenance epoch, which may stand above the
+    /// SHARED of [`Self::acquire_shared_for_maintenance`].
+    fn arm_maintenance(&mut self) {
+        if self.restore_target == Some(PendingExternalUnlockTarget::ExternalMaintenanceAboveShared)
+        {
+            return;
+        }
         debug_assert!(
             self.restore_target.is_none(),
             "maintenance acquisition requires no previously armed external lock"
         );
         self.restore_target = Some(PendingExternalUnlockTarget::ExternalMaintenance);
         self.restore_scope = Some(ProcessRootFinalizationScope::IdentityWide);
+    }
+
+    async fn acquire_maintenance(&mut self, cx: &Cx, wal_mode: bool) -> Result<()> {
+        self.arm_maintenance();
         shared_db_lock_external_maintenance(&self.db_file, cx, wal_mode).await
     }
 
-    async fn acquire_wal_checkpoint(&mut self, cx: &Cx) -> Result<()> {
+    /// The fence to roll a journal back
+    /// ([`VfsFile::lock_external_rollback_recovery`]).
+    ///
+    /// EXCLUSIVE keeps every other process out, one in WAL mode too: it holds
+    /// SHARED as long as it is attached to the `-shm`. The siblings in this
+    /// process are kept out by the caller's exclusive lease. So `wal_mode` is
+    /// for a pager that is itself attached; any other would leave a `-shm`, and
+    /// its own SHARED for good, beside a database in rollback mode (bd-keptj).
+    async fn acquire_rollback_recovery(&mut self, cx: &Cx, wal_mode: bool) -> Result<()> {
         debug_assert!(
             self.restore_target.is_none(),
-            "checkpoint acquisition requires no previously armed external lock"
+            "recovery acquisition requires no previously armed external lock"
         );
         self.restore_target = Some(PendingExternalUnlockTarget::ExternalMaintenance);
         self.restore_scope = Some(ProcessRootFinalizationScope::IdentityWide);
+        shared_db_file_write(&self.db_file, cx)
+            .await?
+            .lock_external_rollback_recovery(cx, wal_mode)
+    }
+
+    /// [`Self::acquire_rollback_recovery`], tried again for up to `timeout`:
+    /// for a failed commit, whose recovery no later begin can take over while
+    /// its transaction is open.
+    ///
+    /// Each try is given up whole before the next, so that neither the readers
+    /// nor the writers it meets have to wait for this one.
+    async fn acquire_rollback_recovery_within(
+        &mut self,
+        cx: &Cx,
+        wal_mode: bool,
+        timeout: Duration,
+    ) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        let mut pause = Duration::from_millis(1);
+        loop {
+            let error = match self.acquire_rollback_recovery(cx, wal_mode).await {
+                Err(error @ FrankenError::Busy) => error,
+                other => return other,
+            };
+            self.restore().await?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(error);
+            }
+            asupersync::time::sleep(asupersync::time::wall_now(), pause.min(remaining)).await;
+            pause = pause.saturating_mul(2).min(Duration::from_millis(100));
+        }
+    }
+
+    async fn acquire_wal_checkpoint(&mut self, cx: &Cx) -> Result<()> {
+        self.arm_maintenance();
         shared_db_file_write(&self.db_file, cx)
             .await?
             .lock_external_wal_checkpoint(cx)
@@ -10923,13 +10996,14 @@ async fn classify_rollback_journal_prefix<F: VfsFile>(
 ///
 /// 1. Try the fail-if-exists `CREATE|EXCLUSIVE` open. This is the fast path and
 ///    the crash-safety guard: it refuses to silently reuse an existing journal.
-/// 2. On an `AlreadyExists` collision — every VFS backend maps it to
-///    [`FrankenError::Io`] with [`std::io::ErrorKind::AlreadyExists`]; the
-///    io_uring VFS delegates its `open` to the Unix VFS — re-open the existing
-///    file WITHOUT `EXCLUSIVE` and reclaim it only if it classifies NON-HOT. A
-///    HOT leftover (which must have been recovered at connection open, not left
-///    for a fresh commit) keeps the original collision error so its pending
-///    rollback data is never overwritten.
+/// 2. On a collision — [`FrankenError::Io`] with
+///    [`std::io::ErrorKind::AlreadyExists`] from the file systems (the io_uring
+///    VFS delegates its `open` to the Unix VFS), [`FrankenError::CannotOpen`]
+///    from [`fsqlite_vfs::MemoryVfs`] — re-open the existing file WITHOUT
+///    `EXCLUSIVE` and reclaim it only if it classifies NON-HOT. The rollback
+///    data of a HOT leftover is never overwritten. The caller has to play it
+///    back first, as a commit does; otherwise it is refused as busy, and the
+///    next begin does.
 ///
 /// The caller re-initializes the returned handle with its own `truncate(0)` +
 /// fresh header write, so a reclaimed leftover is indistinguishable from a
@@ -10944,23 +11018,25 @@ async fn open_rollback_journal_reclaiming_non_hot<V: Vfs>(
         | VfsOpenFlags::EXCLUSIVE
         | VfsOpenFlags::READWRITE
         | VfsOpenFlags::MAIN_JOURNAL;
-    match vfs.open(cx, Some(journal_path), exclusive_flags) {
-        Ok((journal_file, _)) => Ok(journal_file),
-        Err(FrankenError::Io(err)) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            // A leftover journal exists — only possible under truncate/persist,
-            // which keep the file. Re-open without EXCLUSIVE and reclaim it iff
-            // it is non-hot.
-            let reuse_flags = VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_JOURNAL;
-            let (existing, _) = vfs.open(cx, Some(journal_path), reuse_flags)?;
-            match classify_rollback_journal_prefix(cx, &existing).await? {
-                (RollbackJournalPrefixState::NonHot, _) => Ok(existing),
-                // Never overwrite a hot journal: surface the original
-                // fail-if-exists collision so the caller aborts. Connection-open
-                // recovery — not a fresh commit — owns hot-journal replay.
-                (RollbackJournalPrefixState::Hot, _) => Err(FrankenError::Io(err)),
-            }
-        }
-        Err(other) => Err(other),
+    let refusal = match vfs.open(cx, Some(journal_path), exclusive_flags) {
+        Ok((journal_file, _)) => return Ok(journal_file),
+        Err(refusal) => refusal,
+    };
+    let is_collision = match &refusal {
+        FrankenError::Io(err) => err.kind() == std::io::ErrorKind::AlreadyExists,
+        FrankenError::CannotOpen { .. } => vfs.access(cx, journal_path, AccessFlags::EXISTS)?,
+        _ => false,
+    };
+    if !is_collision {
+        return Err(refusal);
+    }
+    // A leftover journal exists, as truncate/persist keep one. Re-open without
+    // EXCLUSIVE and reclaim it iff it is non-hot.
+    let reuse_flags = VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_JOURNAL;
+    let (existing, _) = vfs.open(cx, Some(journal_path), reuse_flags)?;
+    match classify_rollback_journal_prefix(cx, &existing).await? {
+        (RollbackJournalPrefixState::NonHot, _) => Ok(existing),
+        (RollbackJournalPrefixState::Hot, _) => Err(FrankenError::BusyRecovery),
     }
 }
 
@@ -13540,6 +13616,26 @@ impl<F: VfsFile> PagerInner<F> {
         }
         self.rollback_journal_recovery_state = next_state;
         Ok(())
+    }
+
+    /// Take note that the journal of a failed commit is gone, or no longer hot,
+    /// now that EXCLUSIVE is held.
+    ///
+    /// The commit had given up its locks, so another process may have played
+    /// the journal back. Or the commit ended the journal after all, although
+    /// that was reported as an error. Either way the database file is the truth,
+    /// as it is for SQLite, and only this pager's view of it is out of date.
+    fn note_rollback_journal_already_played_back(&mut self) -> Result<()> {
+        if !self.rollback_journal_recovery_state.needs_replay() {
+            return Ok(());
+        }
+        let owner = self.rollback_journal_recovery_owner.ok_or_else(|| {
+            FrankenError::internal("a pending journal replay lost its exact owner receipt")
+        })?;
+        self.transition_rollback_journal_recovery(
+            owner,
+            RollbackJournalRecoveryState::MetadataRefreshPending,
+        )
     }
 
     fn finish_rollback_journal_recovery(&mut self, owner: RollbackRecoveryOwnerId) -> Result<()> {
@@ -23925,13 +24021,14 @@ where
                 Arc::clone(&inner.db_file),
                 cx,
             );
+            self.take_shared_beside_no_due_journal(cx, &mut external_lock).await?;
             external_lock
                 .acquire_maintenance(
                     cx,
                     inner.journal_mode == JournalMode::Wal || retiring_wal.is_some(),
                 )
                 .await?;
-            // A rollback-mode writer may have died since the last begin. Its
+            // A rollback-mode writer may have died while this one waited. Its
             // journal belongs to the old header, so it is played back first.
             Self::verify_readonly_rollback_journal_state(
                 cx,
@@ -24271,18 +24368,23 @@ where
             }
             Arc::clone(&inner.db_file)
         };
+        let no_wait = BusyWaitBudget::new(Duration::ZERO);
+        let fence_cx = cx.clone().with_busy_wait_budget(no_wait);
         let Ok(mut upgrade) = JournalModeMaintenanceUpgrade::new(lease) else {
             return Ok(false);
         };
 
-        let no_wait = BusyWaitBudget::new(Duration::ZERO);
-        let fence_cx = cx.clone().with_busy_wait_budget(no_wait);
         let mut external_lock = BeginExternalLockState::new(
             &self.group_commit_queue,
             Arc::clone(&db_file),
             &fence_cx,
         );
-        let cut = match external_lock.acquire_maintenance(&fence_cx, false).await {
+        let fenced = async {
+            self.take_shared_beside_no_due_journal(&fence_cx, &mut external_lock).await?;
+            external_lock.acquire_maintenance(&fence_cx, false).await
+        }
+        .await;
+        let cut = match fenced {
             Ok(()) => self.cut_empty_wal_of_rollback_database(cx, &db_file, wal_path).await,
             Err(error) if error.is_transient() => Ok(false),
             Err(error) => Err(error),
@@ -24658,11 +24760,15 @@ where
             );
         let mut external_lock =
             BeginExternalLockState::new(&self.group_commit_queue, Arc::clone(&inner.db_file), cx);
-        let maintenance_lock_result = if read_only_wal_fence {
-            external_lock.acquire_wal_checkpoint(cx).await
-        } else {
-            external_lock.acquire_maintenance(cx, wal_mode).await
-        };
+        let maintenance_lock_result = async {
+            self.take_shared_beside_no_due_journal(cx, &mut external_lock).await?;
+            if read_only_wal_fence {
+                external_lock.acquire_wal_checkpoint(cx).await
+            } else {
+                external_lock.acquire_maintenance(cx, wal_mode).await
+            }
+        }
+        .await;
         if let Err(err) = maintenance_lock_result {
             // Terminalize synchronously or publish the process-root retry
             // before advertising that maintenance is inactive.
@@ -25265,6 +25371,7 @@ where
             Arc::clone(&inner.db_file)
         };
         let mut external_lock = BeginExternalLockState::new(&self.group_commit_queue, db_file, cx);
+        self.take_shared_beside_no_due_journal(cx, &mut external_lock).await?;
         external_lock.acquire_maintenance(cx, true).await?;
         // No PagerInner or database-file guard crosses the callback. The
         // local lease and exact external attempt still exclude replacement.
@@ -26972,9 +27079,13 @@ where
                     return Err(FrankenError::Busy);
                 }
             }
-            let journal_path = Self::journal_path(&self.db_path);
-            Self::verify_readonly_rollback_journal_state(cx, &*self.vfs, &journal_path).await?;
             let source_file = shared_db_file_read(&db_file, cx).await?;
+            let journal_path = Self::journal_path(&self.db_path);
+            if Self::rollback_journal_needs_recovery(cx, &*self.vfs, &journal_path, &*source_file)
+                .await
+            {
+                return Err(FrankenError::BusyRecovery);
+            }
             let file_size = source_file.file_size(cx)?;
             let output_len = usize::try_from(file_size).map_err(|_| FrankenError::OutOfRange {
                 what: "database export size".to_owned(),
@@ -27766,11 +27877,21 @@ where
             Arc::clone(&inner.db_file),
             cx,
         );
+        self.take_shared_beside_no_due_journal(cx, &mut external_lock).await?;
         external_lock
             .acquire_maintenance(cx, was_wal || has_wal)
             .await?;
 
         let update_result: Result<ReconfigureEmptyPageSizeOutcome> = async {
+            // A writer may have died while this one waited for the fence. Its
+            // journal would later undo the new page size, or be left beside a
+            // database it does not belong to.
+            Self::verify_readonly_rollback_journal_state(
+                cx,
+                &*self.vfs,
+                &self.rollback_journal_path,
+            )
+            .await?;
             let wal_handle = has_wal
                 .then(|| wal_backend_handle(&self.wal_backend))
                 .transpose()?;
@@ -28310,9 +28431,10 @@ where
     /// Recover one runtime pager while its identity-bound maintenance lease is
     /// exclusive and no VFS lock is held by the caller.
     ///
-    /// The cross-process order is always WAL write/checkpoint slots followed
-    /// by main-file EXCLUSIVE. Replay and the exact metadata rebuild occur in
-    /// the same epoch. If the rebuild fails after durable replay, the distinct
+    /// The cross-process order is WAL write/checkpoint slots, which only a
+    /// pager in WAL mode takes (see
+    /// [`BeginExternalLockState::acquire_rollback_recovery`]), then main-file
+    /// EXCLUSIVE. Replay and the exact metadata rebuild occur in the same epoch. If the rebuild fails after durable replay, the distinct
     /// `MetadataRefreshPending` state makes a later attempt retry metadata
     /// without requiring the already-invalidated journal.
     #[allow(clippy::too_many_arguments)]
@@ -28353,16 +28475,22 @@ where
             RollbackJournalRecoveryState::JournalConstructionPending
                 | RollbackJournalRecoveryState::JournalActivationPending
         );
+        let at_a_begin = begin_external_lock.is_some();
         let mut standalone_external_lock = begin_external_lock.is_none().then(|| {
             BeginExternalLockState::new(group_commit_queue, Arc::clone(&inner.db_file), cx)
         });
         let external_lock = begin_external_lock
             .or(standalone_external_lock.as_mut())
             .expect("runtime recovery must own one external-lock attempt guard");
-        // Recovery may be adopted by a pager whose cached journal mode lags
-        // the origin owner. Conservatively exclude WAL writers/checkpointers
-        // as well as main-file users for every rollback-journal recovery.
-        external_lock.acquire_maintenance(cx, true).await?;
+        Self::acquire_runtime_recovery_fence(
+            cx,
+            vfs,
+            inner,
+            journal_path,
+            external_lock,
+            at_a_begin,
+        )
+        .await?;
         let recovery_result = async {
             if let Some(namespace) = &recovery_namespace {
                 Self::validate_rollback_recovery_namespace(
@@ -28374,10 +28502,8 @@ where
                 )?;
             }
             let journal_exists = vfs.access(cx, journal_path, AccessFlags::EXISTS)?;
-            if inner.rollback_journal_recovery_state.needs_replay() && !journal_exists {
-                return Err(FrankenError::internal(
-                    "rollback journal missing while failed commit replay was pending",
-                ));
+            if !journal_exists {
+                inner.note_rollback_journal_already_played_back()?;
             }
 
             let mut journal_observed = false;
@@ -28414,14 +28540,9 @@ where
                             )?;
                         }
                     }
-                    RollbackJournalReplayOutcome::NonHot
-                        if inner.rollback_journal_recovery_state.needs_replay() =>
-                    {
-                        return Err(FrankenError::internal(
-                            "rollback journal became non-hot before pending replay completed",
-                        ));
+                    RollbackJournalReplayOutcome::NonHot => {
+                        inner.note_rollback_journal_already_played_back()?;
                     }
-                    RollbackJournalReplayOutcome::NonHot => {}
                 }
             }
 
@@ -28434,6 +28555,25 @@ where
                 let db_file = shared_db_file_read(&inner.db_file, cx).await?;
                 Self::journal_mode_from_database_file(cx, &*db_file, &inner.page_cipher).await?
             };
+            if at_a_begin
+                && inner.refuses_other_journal_mode
+                && recovered_journal_mode != inner.journal_mode
+            {
+                // The database is whole again, in the mode a peer had chosen
+                // for it. `Busy` sends the connection to
+                // `SimplePager::follow_peer_journal_mode`, as in
+                // `refresh_committed_state_with_mode` (bd-jmode). Nothing of
+                // the recovery is left for the next begin.
+                cache.clear();
+                inner.peer_journal_mode = Some(recovered_journal_mode);
+                if journal_observed {
+                    Self::delete_recovered_journal(cx, vfs, journal_path);
+                }
+                if let Some(owner) = inner.rollback_journal_recovery_owner {
+                    inner.finish_rollback_journal_recovery(owner)?;
+                }
+                return Err(FrankenError::Busy);
+            }
             inner.journal_mode = recovered_journal_mode;
             if let Some(namespace) = inner.rollback_journal_recovery_namespace.as_mut() {
                 namespace.journal_mode = recovered_journal_mode;
@@ -28476,13 +28616,8 @@ where
                     inner.rollback_journal_recovery_state,
                     RollbackJournalRecoveryState::ExternalFinalizationPending
                 )
-                && let Err(error) = vfs.delete(cx, journal_path, true)
             {
-                tracing::warn!(
-                    %error,
-                    journal = %journal_path.display(),
-                    "runtime recovery left a durable non-hot rollback journal"
-                );
+                Self::delete_recovered_journal(cx, vfs, journal_path);
             }
             Ok(journal_observed)
         }
@@ -28494,6 +28629,54 @@ where
             (Err(recovery_error), Err(unlock_error)) => Err(FrankenError::internal(format!(
                 "runtime rollback recovery failed and could not release the maintenance lock: recovery={recovery_error}; unlock={unlock_error}"
             ))),
+        }
+    }
+
+    /// Take the fence for [`Self::recover_runtime_rollback_journal`].
+    async fn acquire_runtime_recovery_fence(
+        cx: &Cx,
+        vfs: &V,
+        inner: &PagerInner<V::File>,
+        journal_path: &Path,
+        external_lock: &mut BeginExternalLockState<V::File>,
+        at_a_begin: bool,
+    ) -> Result<()> {
+        let wal_mode = inner.journal_mode == JournalMode::Wal;
+        let state = inner.rollback_journal_recovery_state;
+        if state.is_pending() && !state.needs_replay() {
+            // What an own commit has left, with nothing to play back. Beside no
+            // due journal the ordinary fence is safe, whose PENDING keeps a
+            // stream of readers from holding this up for ever.
+            external_lock.acquire_shared_for_maintenance(cx).await?;
+            let is_due = {
+                let db_file = shared_db_file_read(&inner.db_file, cx).await?;
+                Self::rollback_journal_needs_recovery(cx, vfs, journal_path, &*db_file).await
+            };
+            if !is_due {
+                return external_lock.acquire_maintenance(cx, wal_mode).await;
+            }
+            external_lock.restore().await?;
+        }
+        if at_a_begin {
+            // The begin is repeated as a whole, as is SQLite's.
+            external_lock.acquire_rollback_recovery(cx, wal_mode).await
+        } else {
+            let timeout = Duration::from_millis(inner.vfs_busy_timeout_ms);
+            external_lock
+                .acquire_rollback_recovery_within(cx, wal_mode, timeout)
+                .await
+        }
+    }
+
+    /// Delete a journal that has been played back, or never was hot. One that
+    /// stays is harmless: it is no longer hot.
+    fn delete_recovered_journal(cx: &Cx, vfs: &V, journal_path: &Path) {
+        if let Err(error) = vfs.delete(cx, journal_path, true) {
+            tracing::warn!(
+                %error,
+                journal = %journal_path.display(),
+                "runtime recovery left a durable non-hot rollback journal"
+            );
         }
     }
 
@@ -28522,13 +28705,9 @@ where
             return Ok(None);
         }
 
-        // Open-time recovery has not yet established a trustworthy journal
-        // mode. Conservatively exclude WAL writers/checkpointers as well as
-        // main-file users; this is safe for rollback-mode files and prevents a
-        // crashed WAL-mode whole-image publication racing recovery.
         let mut maintenance_attempt =
             BeginExternalLockState::new(group_commit_queue, Arc::clone(db_file), cx);
-        maintenance_attempt.acquire_maintenance(cx, true).await?;
+        maintenance_attempt.acquire_rollback_recovery(cx, false).await?;
         let mut file = shared_db_file_write(db_file, cx).await?;
         let recovery_result = async {
             if let Some(recovery) = orphaned_recovery.as_deref() {
@@ -28541,13 +28720,9 @@ where
                 )?;
             }
             if !vfs.access(cx, exact_journal_path, AccessFlags::EXISTS)? {
-                if orphaned_recovery.as_deref().is_some_and(|recovery| {
-                    recovery.recovery_state.needs_replay()
-                }) {
-                    return Err(FrankenError::internal(
-                        "rollback journal missing while orphaned replay was pending",
-                    ));
-                }
+                // Another process may have played it back since the commit
+                // failed; see
+                // `PagerInner::note_rollback_journal_already_played_back`.
                 if let Some(recovery) = orphaned_recovery.as_deref_mut() {
                     recovery.recovery_state =
                         RollbackJournalRecoveryState::ExternalFinalizationPending;
@@ -28620,21 +28795,13 @@ where
                             RollbackJournalRecoveryState::MetadataRefreshPending;
                     }
                 }
-                RollbackJournalReplayOutcome::NonHot
-                    if orphaned_recovery
-                        .as_deref()
-                        .is_some_and(|recovery| recovery.recovery_state.needs_replay()) =>
-                {
-                    return Err(FrankenError::internal(
-                        "rollback journal became non-hot before orphaned replay completed",
-                    ));
-                }
                 RollbackJournalReplayOutcome::NonHot => {
                     if let Some(recovery) = orphaned_recovery.as_deref_mut()
                         && matches!(
                             recovery.recovery_state,
                             RollbackJournalRecoveryState::JournalConstructionPending
                                 | RollbackJournalRecoveryState::JournalActivationPending
+                                | RollbackJournalRecoveryState::ReplayPending
                         )
                     {
                         recovery.recovery_state =
@@ -28701,10 +28868,89 @@ where
         }
     }
 
-    /// Classify a reader's journal while its main-file SHARED fence is held.
+    /// Whether the rollback journal beside the database has to be rolled back
+    /// before a writable pager reads the database, whose SHARED the caller holds
+    /// (bd-keptj).
+    ///
+    /// Not a live writer's: it cannot change the database while SHARED is held.
+    /// Nor one without a header, such as `journal_mode = truncate` and `persist`
+    /// leave beside the database for good. What cannot be judged is left to the
+    /// recovery, which takes the journal up under EXCLUSIVE.
+    async fn rollback_journal_needs_recovery(
+        cx: &Cx,
+        vfs: &V,
+        journal_path: &Path,
+        db_file: &V::File,
+    ) -> bool {
+        if matches!(db_file.live_writer_owns_rollback_journal(cx), Ok(true)) {
+            return false;
+        }
+        Self::verify_readonly_rollback_journal_state(cx, vfs, journal_path)
+            .await
+            .is_err()
+    }
+
+    /// Take SHARED for the maintenance that `external_lock` acquires next, and
+    /// refuse that beside a journal that is due.
+    ///
+    /// The look comes before RESERVED, which a reader takes as the sign of a
+    /// live writer whose journal it may pass by. SHARED stays: a writer that
+    /// comes in between and dies leaves a journal, but no change of its own in
+    /// the database for such a reader to see.
+    async fn take_shared_beside_no_due_journal(
+        &self,
+        cx: &Cx,
+        external_lock: &mut BeginExternalLockState<V::File>,
+    ) -> Result<()> {
+        external_lock.acquire_shared_for_maintenance(cx).await?;
+        let db_file = shared_db_file_read(&external_lock.db_file, cx).await?;
+        Self::refuse_beside_a_due_journal(cx, &*self.vfs, &self.rollback_journal_path, &*db_file)
+            .await
+    }
+
+    /// `BusyRecovery` if [`Self::rollback_journal_needs_recovery`], for a caller
+    /// that holds SHARED and has no recovery of its own to begin.
+    async fn refuse_beside_a_due_journal(
+        cx: &Cx,
+        vfs: &V,
+        journal_path: &Path,
+        db_file: &V::File,
+    ) -> Result<()> {
+        if Self::rollback_journal_needs_recovery(cx, vfs, journal_path, db_file).await {
+            Err(FrankenError::BusyRecovery)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// [`Self::rollback_journal_needs_recovery`] for a caller without SHARED,
+    /// which is taken for the look if there is a journal at all.
+    async fn rollback_journal_is_due(
+        cx: &Cx,
+        vfs: &Arc<V>,
+        queue: &Arc<GroupCommitQueue>,
+        db_file: &SharedDbFile<V::File>,
+        journal_path: &Path,
+    ) -> Result<bool> {
+        if !vfs.access(cx, journal_path, AccessFlags::EXISTS)? {
+            return Ok(false);
+        }
+        let mut state = (Arc::clone(vfs), journal_path.to_owned());
+        with_main_shared_lock(cx, queue, db_file, &mut state, |cx, db_file, state| {
+            let (vfs, journal_path) = state;
+            Box::pin(async move {
+                Ok(Self::rollback_journal_needs_recovery(cx, &*vfs, journal_path, db_file).await)
+            })
+        })
+        .await
+    }
+
+    /// Classify the journal for a read-only pager, which can recover nothing,
+    /// while its main-file SHARED fence is held.
     /// A valid journal owned by a RESERVED writer is not an orphan requiring
     /// recovery: SHARED still prevents that writer from changing the main image.
-    /// Recovery/finalization callers must keep using the strict classifier.
+    /// Only under a maintenance fence, where no other writer can be at work, is
+    /// the strict [`Self::verify_readonly_rollback_journal_state`] the right one.
     async fn verify_readonly_snapshot_journal_state(
         cx: &Cx,
         vfs: &V,
@@ -29018,7 +29264,8 @@ where
                 && !self.vfs.is_memory();
             if !skip_post_recovery_journal_probe {
                 let journal_path = Self::journal_path(&self.db_path);
-                Self::verify_readonly_rollback_journal_state(cx, &*self.vfs, &journal_path)
+                let db_file = shared_db_file_read(&inner.db_file, cx).await?;
+                Self::refuse_beside_a_due_journal(cx, &*self.vfs, &journal_path, &*db_file)
                     .await?;
             }
             recovered_once = true;
@@ -29188,37 +29435,21 @@ where
             };
         }
 
-        // bd-rdhot: a journal beside a RESERVED holder is that writer's own,
-        // not a crashed writer's: stock's hasHotJournal asks
-        // xCheckReservedLock before it calls a journal hot. The SHARED lock
-        // held here keeps the writer from changing the main file, so the
-        // committed image is read as it is, as the read-only path does
-        // (verify_readonly_snapshot_journal_state). A writer's begin then
-        // meets the holder when it asks for RESERVED.
-        let journal_is_a_live_writers = if journal_exists
-            && !had_pending
-            && !self.maintenance_gate.rollback_recovery_pending()
-        {
-            let reserved = match shared_db_file_read(&inner.db_file, cx).await {
-                Ok(db_file) => db_file.check_reserved_lock(cx),
-                Err(error) => Err(error),
-            };
-            match reserved {
-                Ok(reserved) => reserved,
-                Err(error) => {
-                    return match external_lock.restore().await {
-                        Ok(()) => Err(error),
-                        Err(unlock_error) => Err(FrankenError::internal(format!(
-                            "rollback-journal owner probe failed and could not release SHARED: probe={error}; unlock={unlock_error}"
-                        ))),
-                    };
-                }
-            }
-        } else {
-            false
-        };
-
-        if had_pending || (journal_exists && !journal_is_a_live_writers) {
+        // A writer's begin beside a live writer (bd-rdhot) meets it when it asks
+        // for RESERVED.
+        let needs_recovery = had_pending
+            || (journal_exists
+                && (self.maintenance_gate.rollback_recovery_pending() || {
+                    let db_file = shared_db_file_read(&inner.db_file, cx).await?;
+                    Self::rollback_journal_needs_recovery(
+                        cx,
+                        &*self.vfs,
+                        journal_path,
+                        &*db_file,
+                    )
+                    .await
+                }));
+        if needs_recovery {
             // Drop this read snapshot before waiting for the recovery fence:
             // an earlier recovery owner may need main EXCLUSIVE. The backend
             // then establishes the new recovery attempt's complete fence.
@@ -29233,17 +29464,19 @@ where
                     || journal_path.to_path_buf(),
                     |namespace| namespace.journal_path.clone(),
                 );
-            let recovery_result = Self::recover_runtime_rollback_journal(
-                cx,
-                &*self.vfs,
-                inner,
-                &recovery_journal_path,
-                &self.cache,
-                &self.wal_backend,
-                self.refresh_publication(),
-                &self.group_commit_queue,
-                Some(&mut *external_lock),
-            )
+            let recovery_result = boxed_future(|| {
+                Self::recover_runtime_rollback_journal(
+                    cx,
+                    &*self.vfs,
+                    inner,
+                    &recovery_journal_path,
+                    &self.cache,
+                    &self.wal_backend,
+                    self.refresh_publication(),
+                    &self.group_commit_queue,
+                    Some(&mut *external_lock),
+                )
+            })
             .await;
             let external_restore_pending = external_lock.is_armed();
             if external_restore_pending {
@@ -29268,17 +29501,25 @@ where
             }
 
             external_lock.acquire_snapshot(cx).await?;
-            // A non-hot leftover is harmless if deletion failed. A new hot
-            // record here means another process won a publication race after
-            // our recovery epoch; fail closed instead of reading through it.
-            if let Err(error) =
-                Self::verify_readonly_rollback_journal_state(cx, &*self.vfs, &recovery_journal_path)
-                    .await
-            {
+            // A non-hot leftover is harmless if deletion failed, and so is the
+            // journal of a writer that began after our recovery epoch. Another
+            // hot one means that such a writer has died already; fail closed
+            // instead of reading through it.
+            let hot_again = {
+                let db_file = shared_db_file_read(&inner.db_file, cx).await?;
+                Self::rollback_journal_needs_recovery(
+                    cx,
+                    &*self.vfs,
+                    &recovery_journal_path,
+                    &*db_file,
+                )
+                .await
+            };
+            if hot_again {
                 return match external_lock.restore().await {
-                    Ok(()) => Err(error),
+                    Ok(()) => Err(FrankenError::BusyRecovery),
                     Err(unlock_error) => Err(FrankenError::internal(format!(
-                        "post-recovery journal verification failed and could not release SHARED: verification={error}; unlock={unlock_error}"
+                        "another hot journal after the recovery, and SHARED could not be released: unlock={unlock_error}"
                     ))),
                 };
             }
@@ -29863,19 +30104,22 @@ where
             let recovery_owner = claim.recovery().owner;
             let _recovery_guard = recovery_fence.acquire_for_recovery()?;
             let prior_kind = maintenance_open_lease.upgrade_to_exclusive(Some(recovery_owner))?;
-            let recovery_result = Self::recover_rollback_journal_for_open(
-                cx,
-                &*vfs,
-                RollbackJournalOpenRecoveryContext {
-                    group_commit_queue: &group_commit_queue,
-                    db_file: &db_file,
-                    page_cipher: &PageCipherSlot::default(),
-                    current_db_path: &db_path,
-                    current_db_identity: database_identity,
-                    journal_path: &journal_path,
-                },
-                Some(claim.recovery_mut()),
-            )
+            let page_cipher = PageCipherSlot::default();
+            let recovery_result = boxed_future(|| {
+                Self::recover_rollback_journal_for_open(
+                    cx,
+                    &*vfs,
+                    RollbackJournalOpenRecoveryContext {
+                        group_commit_queue: &group_commit_queue,
+                        db_file: &db_file,
+                        page_cipher: &page_cipher,
+                        current_db_path: &db_path,
+                        current_db_identity: database_identity,
+                        journal_path: &journal_path,
+                    },
+                    Some(claim.recovery_mut()),
+                )
+            })
             .await;
             let cleanup_cx = cleanup_child_cx(cx);
             let _cleanup_mask = cleanup_cx.masked();
@@ -29898,16 +30142,23 @@ where
             let mut final_snapshot =
                 BeginExternalLockState::new(&group_commit_queue, Arc::clone(&db_file), &cleanup_cx);
             final_snapshot.acquire_snapshot(&cleanup_cx).await?;
-            let finalization_result = Self::verify_readonly_rollback_journal_state(
-                &cleanup_cx,
-                &*vfs,
-                &recovery_journal_path,
-            )
-            .await
-            .and_then(|()| {
-                maintenance_gate.release_rollback_recovery_owner(recovery_owner)?;
-                Ok(claim.finish())
-            });
+            let hot_again = {
+                let db_file = shared_db_file_read(&db_file, &cleanup_cx).await?;
+                Self::rollback_journal_needs_recovery(
+                    &cleanup_cx,
+                    &*vfs,
+                    &recovery_journal_path,
+                    &*db_file,
+                )
+                .await
+            };
+            let finalization_result = if hot_again {
+                Err(FrankenError::BusyRecovery)
+            } else {
+                maintenance_gate
+                    .release_rollback_recovery_owner(recovery_owner)
+                    .map(|()| claim.finish())
+            };
             let unlock_result = final_snapshot.restore().await;
             let completed = match (finalization_result, unlock_result) {
                 (Ok(completed), Ok(())) => completed,
@@ -29954,7 +30205,7 @@ where
         } else {
             None
         };
-        let (mut file_size, coherent_header_bytes, accept_proven_non_hot_leftover) =
+        let (mut file_size, coherent_header_bytes) =
             if defer_locked_header {
                 let locked_size = with_main_shared_lock(
                     cx,
@@ -29964,9 +30215,9 @@ where
                     |cx, db_file, ()| Box::pin(async move { db_file.file_size(cx) }),
                 )
                 .await?;
-                (locked_size, None, false)
+                (locked_size, None)
             } else if reserved_empty_existing_size == Some(0) {
-                (0, None, false)
+                (0, None)
             } else {
                 if reserved_empty_existing_size.is_some() && database_identity != expected_identity
                 {
@@ -29974,39 +30225,39 @@ where
                     // than reserved is a genuine mismatch — reject.
                     return Err(FrankenError::CannotOpen { path: db_path });
                 }
-                let mut accept_proven_non_hot_leftover = false;
+                let mut recovery_due = false;
+                let mut recovered = false;
                 loop {
                     // Never wait for the recovery fence while holding main
                     // SHARED: another opener may own the fence while trying to
-                    // upgrade to EXCLUSIVE. An unlocked existence probe is only
-                    // a routing hint; every decision is rechecked under a lock.
-                    if vfs.access(cx, &journal_path, AccessFlags::EXISTS)?
-                        && !accept_proven_non_hot_leftover
-                    {
+                    // upgrade to EXCLUSIVE. So the journal is judged under
+                    // SHARED below, and rolled back here once that is released.
+                    if recovery_due {
                         let _recovery_guard = recovery_fence.acquire_for_recovery()?;
                         let prior_kind = maintenance_open_lease.upgrade_to_exclusive(None)?;
-                        let recovery_result = Self::recover_rollback_journal_for_open(
-                            cx,
-                            &*vfs,
-                            RollbackJournalOpenRecoveryContext {
-                                group_commit_queue: &group_commit_queue,
-                                db_file: &db_file,
-                                page_cipher: &PageCipherSlot::default(),
-                                current_db_path: &db_path,
-                                current_db_identity: database_identity,
-                                journal_path: &journal_path,
-                            },
-                            None,
-                        )
+                        let page_cipher = PageCipherSlot::default();
+                        let recovery_result = boxed_future(|| {
+                            Self::recover_rollback_journal_for_open(
+                                cx,
+                                &*vfs,
+                                RollbackJournalOpenRecoveryContext {
+                                    group_commit_queue: &group_commit_queue,
+                                    db_file: &db_file,
+                                    page_cipher: &page_cipher,
+                                    current_db_path: &db_path,
+                                    current_db_identity: database_identity,
+                                    journal_path: &journal_path,
+                                },
+                                None,
+                            )
+                        })
                         .await;
                         let cleanup_cx = cleanup_child_cx(cx);
                         let _cleanup_mask = cleanup_cx.masked();
                         let downgrade_result =
                             maintenance_open_lease.downgrade_from_exclusive(prior_kind);
                         match (recovery_result, downgrade_result) {
-                            (Ok(outcome), Ok(())) => {
-                                accept_proven_non_hot_leftover = outcome.is_some();
-                            }
+                            (Ok(_), Ok(())) => recovered = true,
                             (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
                             (Err(recovery_error), Err(downgrade_error)) => {
                                 return Err(FrankenError::internal(format!(
@@ -30014,7 +30265,6 @@ where
                                 )));
                             }
                         }
-                        continue;
                     }
 
                     let promote_wal_lifetime =
@@ -30022,7 +30272,7 @@ where
                     let mut snapshot_state = (
                         Arc::clone(&vfs),
                         journal_path.clone(),
-                        accept_proven_non_hot_leftover,
+                        recovered,
                         disposition,
                         db_path.clone(),
                         promote_wal_lifetime,
@@ -30036,31 +30286,31 @@ where
                     let (
                         vfs,
                         journal_path,
-                        accept_non_hot,
+                        recovered,
                         disposition,
                         db_path,
                         promote_wal_lifetime,
                     ) = state;
                     Box::pin(async move {
-                    if vfs.access(cx, journal_path, AccessFlags::EXISTS)? {
-                        if !*accept_non_hot {
-                            return Ok((None, false));
-                        }
-                        match Self::verify_readonly_rollback_journal_state(
-                            cx,
-                            &*vfs,
-                            journal_path,
-                        )
-                        .await {
-                            Ok(()) => {}
-                            Err(FrankenError::BusyRecovery) => return Ok((None, false)),
-                            Err(error) => return Err(error),
-                        }
-                    }
+                    let journal_exists = vfs.access(cx, journal_path, AccessFlags::EXISTS)?;
                     let file_size = db_file.file_size(cx)?;
+                    // Beside an empty database every journal is a stray one,
+                    // for the recovery to remove.
+                    if journal_exists
+                        && ((file_size == 0 && !*recovered)
+                            || Self::rollback_journal_needs_recovery(
+                                cx,
+                                &*vfs,
+                                journal_path,
+                                db_file,
+                            )
+                            .await)
+                    {
+                        return Ok((None, false));
+                    }
                     if *disposition == ReadWriteOpenDisposition::ExistingOnly
                         && file_size == 0
-                        && vfs.access(cx, journal_path, AccessFlags::EXISTS)?
+                        && journal_exists
                     {
                         return Err(FrankenError::CannotOpen {
                             path: db_path.clone(),
@@ -30084,7 +30334,7 @@ where
                         // WAL install does not release SHARED only to re-lock and
                         // re-read the header 6 syscalls later (`bd-w4pr1.13.10`).
                         if *promote_wal_lifetime
-                            && !*accept_non_hot
+                            && !journal_exists
                             && header_bytes[18] == 2
                             && header_bytes[19] == 2
                         {
@@ -30099,9 +30349,9 @@ where
                 })
                 .await?;
                     if let Some((file_size, header_bytes)) = snapshot {
-                        break (file_size, header_bytes, accept_proven_non_hot_leftover);
+                        break (file_size, header_bytes);
                     }
-                    accept_proven_non_hot_leftover = false;
+                    recovery_due = true;
                 }
             };
 
@@ -30361,7 +30611,6 @@ where
             let mut freelist_state = (
                 Arc::clone(&vfs),
                 journal_path.clone(),
-                accept_proven_non_hot_leftover,
                 file_size,
                 expected_header_bytes,
                 page_size,
@@ -30380,7 +30629,6 @@ where
                     let (
                         vfs,
                         journal_path,
-                        accept_non_hot,
                         file_size,
                         expected_header_bytes,
                         page_size,
@@ -30391,12 +30639,16 @@ where
                         defer_wal_freelist,
                     ) = state;
                     Box::pin(async move {
-                        if vfs.access(cx, journal_path, AccessFlags::EXISTS)? {
-                            if !*accept_non_hot {
-                                return Err(FrankenError::BusyRecovery);
-                            }
-                            Self::verify_readonly_rollback_journal_state(cx, &*vfs, journal_path)
-                                .await?;
+                        if vfs.access(cx, journal_path, AccessFlags::EXISTS)?
+                            && Self::rollback_journal_needs_recovery(
+                                cx,
+                                &*vfs,
+                                journal_path,
+                                db_file,
+                            )
+                            .await
+                        {
+                            return Err(FrankenError::BusyRecovery);
                         }
                         if db_file.file_size(cx)? != *file_size {
                             return Err(FrankenError::BusyRecovery);
@@ -31326,9 +31578,14 @@ where
         self.page_cipher.set(Some(active.clone()));
         let unlock_result: Result<(u64, DatabaseHeader, u32, Vec<PageNumber>)> = async {
             if !is_readonly
-                && self
-                    .vfs
-                    .access(cx, &self.rollback_journal_path, AccessFlags::EXISTS)?
+                && Self::rollback_journal_is_due(
+                    cx,
+                    &self.vfs,
+                    &self.group_commit_queue,
+                    &db_file,
+                    &self.rollback_journal_path,
+                )
+                .await?
             {
                 let _recovery_guard = self.recovery_fence.acquire_for_recovery()?;
                 let mut open_lease = self
@@ -31345,19 +31602,21 @@ where
                     .or(txn_lease.as_mut())
                     .ok_or_else(|| FrankenError::internal("unlock maintenance lease missing"))?;
                 let prior_kind = lease.upgrade_to_exclusive(None)?;
-                let recovery_result = Self::recover_rollback_journal_for_open(
-                    cx,
-                    &*self.vfs,
-                    RollbackJournalOpenRecoveryContext {
-                        group_commit_queue: &self.group_commit_queue,
-                        db_file: &db_file,
-                        page_cipher: &self.page_cipher,
-                        current_db_path: &self.db_path,
-                        current_db_identity: database_identity,
-                        journal_path: &self.rollback_journal_path,
-                    },
-                    None,
-                )
+                let recovery_result = boxed_future(|| {
+                    Self::recover_rollback_journal_for_open(
+                        cx,
+                        &*self.vfs,
+                        RollbackJournalOpenRecoveryContext {
+                            group_commit_queue: &self.group_commit_queue,
+                            db_file: &db_file,
+                            page_cipher: &self.page_cipher,
+                            current_db_path: &self.db_path,
+                            current_db_identity: database_identity,
+                            journal_path: &self.rollback_journal_path,
+                        },
+                        None,
+                    )
+                })
                 .await;
                 let cleanup_cx = cleanup_child_cx(cx);
                 let _cleanup_mask = cleanup_cx.masked();
@@ -33398,17 +33657,19 @@ where
             }
         };
 
-        let recovery_result = SimplePager::<V>::recover_runtime_rollback_journal(
-            cx,
-            &*self.vfs,
-            &mut inner,
-            &self.journal_path,
-            &self.cache,
-            &self.wal_backend,
-            RefreshPublication { pages: &self.published, snapshot: &self.committed_snapshot },
-            &self.group_commit_queue,
-            None,
-        )
+        let recovery_result = boxed_future(|| {
+            SimplePager::<V>::recover_runtime_rollback_journal(
+                cx,
+                &*self.vfs,
+                &mut inner,
+                &self.journal_path,
+                &self.cache,
+                &self.wal_backend,
+                RefreshPublication { pages: &self.published, snapshot: &self.committed_snapshot },
+                &self.group_commit_queue,
+                None,
+            )
+        })
         .await;
         let cleanup_cx = cleanup_child_cx(cx);
         let _cleanup_mask = cleanup_cx.masked();
@@ -33426,15 +33687,19 @@ where
         let _journal_observed = operation_result?;
 
         // The external maintenance lock was released before the snapshot lock
-        // was reacquired. Reclassify a surviving/new journal while the shared
-        // snapshot is held; a new hot journal is a retry boundary, never a
-        // state that may be published through.
-        SimplePager::<V>::verify_readonly_rollback_journal_state(
-            &cleanup_cx,
-            &*self.vfs,
-            &self.journal_path,
-        )
-        .await?;
+        // was reacquired. Look at the journal again while the shared snapshot
+        // is held: one that is due is a retry boundary, never a state that may
+        // be published through. That of a writer at work is no obstacle.
+        {
+            let db_file = shared_db_file_read(&self.db_file, &cleanup_cx).await?;
+            SimplePager::<V>::refuse_beside_a_due_journal(
+                &cleanup_cx,
+                &*self.vfs,
+                &self.journal_path,
+                &*db_file,
+            )
+            .await?;
+        }
         self.cache.clear();
         inner
             .refresh_committed_state_after_recovery(&cleanup_cx, &self.cache, &self.wal_backend, RefreshPublication { pages: &self.published, snapshot: &self.committed_snapshot }, false)
@@ -36296,6 +36561,26 @@ where
             {
                 return Err(FrankenError::BusyRecovery);
             }
+            // bd-keptj: a journal that is hot now is that of a writer which was
+            // at work when this transaction began, and has died since. SQLite
+            // commits over it: the SHARED held since the begin has kept that
+            // writer from changing the database, so there is nothing to undo.
+            // Play it back all the same, before anything is read. It restores
+            // the last committed state in any case, and no journal with
+            // rollback data in it is overwritten.
+            if vfs.access(cx, journal_path, AccessFlags::EXISTS)? {
+                boxed_future(|| {
+                    SimplePager::<V>::replay_journal_with_optional_page_size_validator(
+                        cx,
+                        &**vfs,
+                        &mut *db_file,
+                        journal_path,
+                        Some(inner.page_size),
+                        |_, _, _| Box::pin(async { Ok(()) }),
+                    )
+                })
+                .await?;
+            }
 
             let mut nonce_bytes = [0_u8; 4];
             vfs.randomness(cx, &mut nonce_bytes);
@@ -36482,8 +36767,8 @@ where
             // the fail-if-exists EXCLUSIVE create on the next write. truncate and
             // persist keep the <db>-journal after commit and frank re-opens it
             // per transaction, so a plain EXCLUSIVE create would reject the 2nd
-            // write on a connection; the helper reuses a non-hot leftover and
-            // stays fail-closed on a hot one. The `truncate(0)` + header rewrite
+            // write on a connection; the helper reuses a non-hot leftover, such
+            // as the one played back above. The `truncate(0)` + header rewrite
             // below re-initializes whichever handle it returns.
             let mut jrnl_file =
                 open_rollback_journal_reclaiming_non_hot(cx, &**vfs, journal_path).await?;
@@ -52539,10 +52824,18 @@ mod tests {
             );
             drop(reopened);
 
-            // Control: with a rollback journal present the same open does
-            // queue behind this fence, which proves the fence held above is
-            // the one the open consults.
-            std::fs::write(&journal_path, b"").expect("create empty rollback journal");
+            // Control: with a rollback journal that has to be played back the
+            // same open does queue behind this fence, which proves the fence
+            // held above is the one the open consults. An empty journal would
+            // not do: `journal_mode = truncate` keeps one beside the database.
+            let due = JournalHeader {
+                page_count: 0,
+                nonce: 0x434F_4E56,
+                initial_db_size: 1,
+                sector_size: 512,
+                page_size: PageSize::DEFAULT.get(),
+            };
+            std::fs::write(&journal_path, due.encode_padded()).expect("leave a hot journal");
             let blocked = SimplePager::open_with_cx(
                 &cx,
                 fsqlite_vfs::UnixVfs::new(),
@@ -53005,6 +53298,8 @@ mod tests {
         observed_lock_level: ObservedLockLevel,
         observed_unlock_trace_ids: ObservedUnlockTraceIds,
         before_reserved_acquisition: ReservedAcquisitionHook,
+        before_maintenance_acquisition: ReservedAcquisitionHook,
+        after_maintenance: ReservedAcquisitionHook,
         wal_reader_release_failures: Arc<AtomicUsize>,
         wal_reader_release_slots: Arc<Mutex<Vec<u32>>>,
         checkpoint_backfill_held: Arc<AtomicBool>,
@@ -53030,6 +53325,8 @@ mod tests {
                 observed_lock_level: Arc::new(Mutex::new(LockLevel::None)),
                 observed_unlock_trace_ids: Arc::new(Mutex::new(Vec::new())),
                 before_reserved_acquisition: Arc::new(Mutex::new(None)),
+                before_maintenance_acquisition: Arc::new(Mutex::new(None)),
+                after_maintenance: Arc::new(Mutex::new(None)),
                 wal_reader_release_failures: Arc::new(AtomicUsize::new(0)),
                 wal_reader_release_slots: Arc::new(Mutex::new(Vec::new())),
                 checkpoint_backfill_held: Arc::new(AtomicBool::new(false)),
@@ -53105,6 +53402,8 @@ mod tests {
         observed_lock_level: ObservedLockLevel,
         observed_unlock_trace_ids: ObservedUnlockTraceIds,
         before_reserved_acquisition: ReservedAcquisitionHook,
+        before_maintenance_acquisition: ReservedAcquisitionHook,
+        after_maintenance: ReservedAcquisitionHook,
         wal_reader_release_failures: Arc<AtomicUsize>,
         wal_reader_release_slots: Arc<Mutex<Vec<u32>>>,
         checkpoint_backfill_held: Arc<AtomicBool>,
@@ -53175,6 +53474,10 @@ mod tests {
                     observed_lock_level: self.observed_lock_level(),
                     observed_unlock_trace_ids: self.observed_unlock_trace_ids(),
                     before_reserved_acquisition: Arc::clone(&self.before_reserved_acquisition),
+                    before_maintenance_acquisition: Arc::clone(
+                        &self.before_maintenance_acquisition,
+                    ),
+                    after_maintenance: Arc::clone(&self.after_maintenance),
                     wal_reader_release_failures: Arc::clone(&self.wal_reader_release_failures),
                     wal_reader_release_slots: Arc::clone(&self.wal_reader_release_slots),
                     checkpoint_backfill_held: Arc::clone(&self.checkpoint_backfill_held),
@@ -53448,6 +53751,10 @@ mod tests {
             }
             let prior_level = *self.observed_lock_level.lock().unwrap();
             self.external_maintenance_prior_level = Some(prior_level);
+            let hook = self.before_maintenance_acquisition.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook()?;
+            }
             self.inner.lock_external_maintenance(cx, wal_mode)?;
             *self.observed_lock_level.lock().unwrap() = LockLevel::Exclusive;
             if consume_observed_lock_failure(&self.external_maintenance_acquire_failures) {
@@ -53488,7 +53795,8 @@ mod tests {
             self.inner.restore_external_maintenance_attempt(cx)?;
             *self.observed_lock_level.lock().unwrap() = prior_level;
             self.external_maintenance_prior_level = None;
-            Ok(())
+            let hook = self.after_maintenance.lock().unwrap().take();
+            hook.map_or(Ok(()), |hook| hook())
         }
 
         fn wal_checkpoint_backfill_gate_acquire(&mut self, cx: &Cx) -> Result<bool> {
@@ -57688,6 +57996,493 @@ mod tests {
                 !vfs.access(&cx, &journal_path, AccessFlags::EXISTS).unwrap(),
                 "bead_id={BEAD_ID} case=existing_pager_removes_hot_journal"
             );
+        });
+    }
+
+    /// bd-keptj: a writer that was at work when this transaction began, and has
+    /// died before its commit, leaves a journal. The commit plays it back, and
+    /// only then looks for a conflict with what others have committed.
+    ///
+    /// `MemoryVfs` has no locks between its handles, so the dead writer could
+    /// change the database here, which shows that the journal was played back.
+    #[test]
+    fn a_commit_plays_back_the_journal_of_a_writer_that_died_since_its_begin() {
+        async fn die_after_writing(
+            vfs: &MemoryVfs,
+            path: &Path,
+            initial_db_size: u32,
+            record: (u32, Vec<u8>),
+            written: (u32, Vec<u8>),
+        ) {
+            let cx = Cx::new();
+            let header = JournalHeader {
+                page_count: 1,
+                nonce: 0x4445_4144,
+                initial_db_size,
+                sector_size: 512,
+                page_size: PageSize::DEFAULT.get(),
+            };
+            let mut left = header.encode_padded();
+            left.extend(JournalPageRecord::new(record.0, record.1, header.nonce).encode());
+            let journal_path = SimplePager::<MemoryVfs>::journal_path(path);
+            let flags = VfsOpenFlags::CREATE | VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_JOURNAL;
+            let (journal, _) = vfs.open(&cx, Some(&journal_path), flags).unwrap();
+            journal.write(&cx, &left, 0).await.unwrap();
+            let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_DB;
+            let (database, _) = vfs.open(&cx, Some(path), flags).unwrap();
+            let offset = u64::from(written.0 - 1) * u64::from(header.page_size);
+            database.write(&cx, &written.1, offset).await.unwrap();
+        }
+
+        async fn page_on_disk(vfs: &MemoryVfs, path: &Path, page_no: u32) -> Vec<u8> {
+            let cx = Cx::new();
+            let flags = VfsOpenFlags::READONLY | VfsOpenFlags::MAIN_DB;
+            let (database, _) = vfs.open(&cx, Some(path), flags).unwrap();
+            let mut page = vec![0_u8; PageSize::DEFAULT.as_usize()];
+            let offset = u64::from(page_no - 1) * u64::from(PageSize::DEFAULT.get());
+            database.read_fully(&cx, &mut page, offset).await.unwrap();
+            page
+        }
+
+        asupersync::test_utils::run_test(|| async {
+            let vfs = MemoryVfs::new();
+            let path = PathBuf::from("/writer_died_before_commit.db");
+            let journal_path = SimplePager::<MemoryVfs>::journal_path(&path);
+            let cx = Cx::new();
+            let ps = PageSize::DEFAULT.as_usize();
+            let page_two = PageNumber::new(2).unwrap();
+            let page_three = PageNumber::new(3).unwrap();
+            let page_four = PageNumber::new(4).unwrap();
+            let pager = SimplePager::open(vfs.clone(), &path, PageSize::DEFAULT)
+                .await
+                .unwrap();
+            let mut txn = pager.begin(&cx, TransactionMode::Immediate).await.unwrap();
+            for (page_no, fill) in [(page_two, 0x22), (page_three, 0x33)] {
+                assert_eq!(txn.allocate_page(&cx).await.unwrap(), page_no);
+                txn.write_page(&cx, page_no, &vec![fill; ps]).await.unwrap();
+            }
+            txn.commit(&cx).await.unwrap();
+
+            let mut txn = pager.begin(&cx, TransactionMode::Immediate).await.unwrap();
+            txn.write_page(&cx, page_two, &vec![0x24; ps]).await.unwrap();
+            die_after_writing(&vfs, &path, 3, (3, vec![0x33; ps]), (3, vec![0x99; ps])).await;
+            txn.commit(&cx).await.unwrap();
+            drop(txn);
+            assert!(page_on_disk(&vfs, &path, 2).await == vec![0x24; ps]);
+            assert!(page_on_disk(&vfs, &path, 3).await == vec![0x33; ps]);
+            assert!(!vfs.access(&cx, &journal_path, AccessFlags::EXISTS).unwrap());
+
+            // Another process has committed page four, and the dead writer had
+            // journaled page one, which counts it. Page one on disk does not.
+            let mut txn = pager.begin(&cx, TransactionMode::Immediate).await.unwrap();
+            assert_eq!(txn.allocate_page(&cx).await.unwrap(), page_four);
+            txn.write_page(&cx, page_four, &vec![0x55; ps]).await.unwrap();
+            let mut counts_four = page_on_disk(&vfs, &path, 1).await;
+            assert_eq!(counts_four[28..32], 3_u32.to_be_bytes());
+            counts_four[28..32].copy_from_slice(&4_u32.to_be_bytes());
+            die_after_writing(&vfs, &path, 4, (1, counts_four.clone()), (4, vec![0x44; ps])).await;
+            let refused = txn.commit(&cx).await;
+            assert!(
+                matches!(&refused, Err(FrankenError::BusySnapshot { conflicting_pages }) if conflicting_pages == "4"),
+                "{refused:?}"
+            );
+            txn.rollback(&cx).await.unwrap();
+            assert!(page_on_disk(&vfs, &path, 1).await == counts_four);
+            assert!(page_on_disk(&vfs, &path, 4).await == vec![0x44; ps]);
+        });
+    }
+
+    /// bd-keptj: a failed commit gives up its locks before it plays its journal
+    /// back, so another process may do that first, and may commit changes of
+    /// its own. What the database then says is the truth. Every begin of this
+    /// process used to fail with an internal error from there on.
+    #[test]
+    fn somebody_else_may_have_played_back_the_journal_of_a_failed_commit() {
+        asupersync::test_utils::run_test(|| async {
+            for (journal_is_kept, by_an_open) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let case = format!("journal kept: {journal_is_kept}, by an open: {by_an_open}");
+                let cx = Cx::new();
+                let vfs = ObservedLockVfs::new();
+                let path = PathBuf::from("/played-back-by-somebody-else.db");
+                let journal_path = SimplePager::<ObservedLockVfs>::journal_path(&path);
+                let ps = PageSize::DEFAULT.as_usize();
+                let pager = vfs.open_file_backed_pager(&path).await.unwrap();
+                let mut seed = pager.begin(&cx, TransactionMode::Immediate).await.unwrap();
+                let page_two = seed.allocate_page(&cx).await.unwrap();
+                seed.write_page(&cx, page_two, &vec![0x11; ps]).await.unwrap();
+                seed.commit(&cx).await.unwrap();
+                drop(seed);
+                // Keeps what this process knows of the file for the open.
+                let witness = vfs.open_file_backed_readonly_pager(&cx, &path).await.unwrap();
+                pager
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .claim_rollback_journal_recovery(
+                        RollbackJournalRecoveryState::ReplayPending,
+                        &journal_path,
+                    )
+                    .unwrap();
+
+                let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_DB;
+                let (database, _) = vfs.open(&cx, Some(&path), flags).unwrap();
+                database.write(&cx, &vec![0x12; ps], ps as u64).await.unwrap();
+                drop(database);
+                if journal_is_kept {
+                    let flags =
+                        VfsOpenFlags::CREATE | VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_JOURNAL;
+                    let (journal, _) = vfs.open(&cx, Some(&journal_path), flags).unwrap();
+                    let mut ended = JOURNAL_MAGIC;
+                    ended[0] = 0;
+                    journal.write(&cx, &ended, 0).await.unwrap();
+                }
+
+                let pager = if by_an_open {
+                    drop(pager);
+                    vfs.open_file_backed_pager(&path).await.expect(&case)
+                } else {
+                    pager
+                };
+                let mut reader = pager.begin(&cx, TransactionMode::ReadOnly).await.expect(&case);
+                let page = reader.get_page(&cx, page_two).await.unwrap().into_vec();
+                assert!(page == vec![0x12; ps], "{case}: read a page of {:#x}", page[0]);
+                reader.rollback(&cx).await.unwrap();
+                assert_eq!(pager.maintenance_gate.rollback_recovery_owner(), None, "{case}");
+                assert!(!vfs.access(&cx, &journal_path, AccessFlags::EXISTS).unwrap());
+                drop(witness);
+            }
+        });
+    }
+
+    /// What a writer leaves who dies in the commit that was to change page two
+    /// from bytes of `before` to bytes of `after`.
+    fn die_in_a_commit(vfs: &ObservedLockVfs, path: &Path, before: u8, after: u8) {
+        let cx = Cx::new();
+        let page_size = PageSize::DEFAULT;
+        let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_DB;
+        let (database, _) = vfs.open(&cx, Some(path), flags).unwrap();
+        let pages = database.file_size(&cx).unwrap() / u64::from(page_size.get());
+        let nonce = 0x4449_4544;
+        let mut left = JournalHeader {
+            page_count: 1,
+            nonce,
+            initial_db_size: u32::try_from(pages).unwrap(),
+            sector_size: 512,
+            page_size: page_size.get(),
+        }
+        .encode_padded();
+        let before = vec![before; page_size.as_usize()];
+        left.extend(JournalPageRecord::new(2, before, nonce).encode());
+        let after = vec![after; page_size.as_usize()];
+
+        let flags = VfsOpenFlags::CREATE | VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_JOURNAL;
+        let journal_path = SimplePager::<ObservedLockVfs>::journal_path(path);
+        let (journal, _) = vfs.open(&cx, Some(&journal_path), flags).unwrap();
+        // A file in memory is written at once.
+        let mut task_cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut write = std::pin::pin!(journal.write(&cx, &left, 0));
+        assert!(write.as_mut().poll(&mut task_cx).is_ready());
+        let mut write = std::pin::pin!(database.write(&cx, &after, u64::from(page_size.get())));
+        assert!(write.as_mut().poll(&mut task_cx).is_ready());
+    }
+
+    /// A pager of a database with two pages, the second full of 0x11.
+    async fn pager_of_two_pages(
+        vfs: &ObservedLockVfs,
+        path: &Path,
+    ) -> SimplePager<ObservedLockVfs> {
+        let cx = Cx::new();
+        let pager = vfs.open_file_backed_pager(path).await.unwrap();
+        let mut seed = pager.begin(&cx, TransactionMode::Immediate).await.unwrap();
+        let page_two = seed.allocate_page(&cx).await.unwrap();
+        assert_eq!(page_two.get(), 2);
+        let content = vec![0x11; PageSize::DEFAULT.as_usize()];
+        seed.write_page(&cx, page_two, &content).await.unwrap();
+        seed.commit(&cx).await.unwrap();
+        drop(seed);
+        pager
+    }
+
+    /// bd-keptj: a recovery gives up its fence before the begin has its
+    /// snapshot, and another writer may begin and die in between. Its journal is
+    /// not read through, and the next begin plays it back.
+    #[test]
+    fn a_writer_may_die_right_after_a_recovery() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            let vfs = ObservedLockVfs::new();
+            let path = PathBuf::from("/two-dead-writers.db");
+            let journal_path = SimplePager::<ObservedLockVfs>::journal_path(&path);
+            let pager = pager_of_two_pages(&vfs, &path).await;
+
+            die_in_a_commit(&vfs, &path, 0x21, 0x2F);
+            let (again, at, played_back) = (vfs.clone(), path.clone(), journal_path.clone());
+            *vfs.after_maintenance.lock().unwrap() = Some(Box::new(move || {
+                assert!(!again.access(&Cx::new(), &played_back, AccessFlags::EXISTS)?);
+                die_in_a_commit(&again, &at, 0x31, 0x3F);
+                Ok(())
+            }));
+            let refused = pager.begin(&cx, TransactionMode::ReadOnly).await.map(drop);
+            assert!(
+                matches!(refused, Err(FrankenError::BusyRecovery)),
+                "{refused:?}"
+            );
+            assert!(vfs.after_maintenance.lock().unwrap().is_none());
+            assert_eq!(*vfs.observed_lock_level.lock().unwrap(), LockLevel::None);
+
+            let mut reader = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+            let page_two = PageNumber::new(2).unwrap();
+            let page = reader.get_page(&cx, page_two).await.unwrap().into_vec();
+            assert!(
+                page.iter().all(|&byte| byte == 0x31),
+                "read a page of {:#x}",
+                page[0]
+            );
+            reader.rollback(&cx).await.unwrap();
+            assert_eq!(pager.maintenance_gate.rollback_recovery_owner(), None);
+            assert!(!vfs.access(&cx, &journal_path, AccessFlags::EXISTS).unwrap());
+        });
+    }
+
+    /// bd-keptj: what a failed commit owes is still owed after a begin that was
+    /// refused the fence, and the next begin settles it.
+    #[test]
+    fn a_refused_recovery_of_a_failed_commit_is_still_owed() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            let vfs = ObservedLockVfs::new();
+            let path = PathBuf::from("/refused-recovery.db");
+            let journal_path = SimplePager::<ObservedLockVfs>::journal_path(&path);
+            let pager = pager_of_two_pages(&vfs, &path).await;
+            let owed = || {
+                pager
+                    .inner
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .rollback_journal_recovery_state
+            };
+
+            die_in_a_commit(&vfs, &path, 0x21, 0x2F);
+            pager
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .claim_rollback_journal_recovery(
+                    RollbackJournalRecoveryState::ReplayPending,
+                    &journal_path,
+                )
+                .unwrap();
+            for _ in 0..2 {
+                *vfs.before_maintenance_acquisition.lock().unwrap() =
+                    Some(Box::new(|| Err(FrankenError::Busy)));
+                let refused = pager.begin(&cx, TransactionMode::ReadOnly).await.map(drop);
+                assert!(matches!(refused, Err(FrankenError::Busy)), "{refused:?}");
+                assert_eq!(owed(), RollbackJournalRecoveryState::ReplayPending);
+                assert!(pager.maintenance_gate.rollback_recovery_owner().is_some());
+                assert_eq!(*vfs.observed_lock_level.lock().unwrap(), LockLevel::None);
+                assert!(vfs.access(&cx, &journal_path, AccessFlags::EXISTS).unwrap());
+            }
+
+            let mut reader = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+            let page_two = PageNumber::new(2).unwrap();
+            let page = reader.get_page(&cx, page_two).await.unwrap().into_vec();
+            assert!(
+                page.iter().all(|&byte| byte == 0x21),
+                "read a page of {:#x}",
+                page[0]
+            );
+            reader.rollback(&cx).await.unwrap();
+            assert_eq!(pager.maintenance_gate.rollback_recovery_owner(), None);
+            assert!(!vfs.access(&cx, &journal_path, AccessFlags::EXISTS).unwrap());
+        });
+    }
+
+    /// bd-keptj: the recovery after a failed commit has nobody who would repeat
+    /// it, so it tries again itself. In between it holds nothing.
+    #[cfg(all(feature = "native", unix))]
+    #[test]
+    fn the_recovery_after_a_failed_commit_waits_for_the_readers() {
+        asupersync::test_utils::run_test(|| async {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("failed-commit.db");
+            let cx = Cx::new();
+            let vfs = UnixVfs::new();
+            let pager = SimplePager::open_with_cx(&cx, vfs, &path, PageSize::DEFAULT)
+                .await
+                .unwrap();
+            let db_file = Arc::clone(&pager.inner.lock().unwrap().db_file);
+            let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_DB;
+            let (mut reader, _) = vfs.open(&cx, Some(&path), flags).unwrap();
+            reader.lock(&cx, LockLevel::Shared).unwrap();
+
+            let mut recovery = BeginExternalLockState::new(&pager.group_commit_queue, db_file, &cx);
+            let refused = recovery
+                .acquire_rollback_recovery_within(&cx, false, Duration::ZERO)
+                .await;
+            assert!(matches!(refused, Err(FrankenError::Busy)), "{refused:?}");
+            assert!(!recovery.is_armed());
+            reader.lock(&cx, LockLevel::Exclusive).unwrap();
+
+            let leaves = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                reader.unlock(&Cx::new(), LockLevel::None).unwrap();
+                reader
+            });
+            recovery
+                .acquire_rollback_recovery_within(&cx, false, Duration::from_secs(60))
+                .await
+                .unwrap();
+            let mut reader = leaves.join().unwrap();
+            assert!(reader.lock(&cx, LockLevel::Shared).is_err());
+            recovery.restore().await.unwrap();
+            reader.lock(&cx, LockLevel::Shared).unwrap();
+        });
+    }
+
+    /// bd-keptj: maintenance looks at the journal, then waits for its fence,
+    /// long enough for a writer to begin and to die. It holds SHARED from the
+    /// look on, and under the fence it looks again.
+    #[test]
+    fn maintenance_looks_again_for_a_journal_once_it_has_its_fence() {
+        asupersync::test_utils::run_test(|| async {
+            for maintenance in ["a journal mode", "a WAL", "a page size"] {
+                let cx = Cx::new();
+                let vfs = ObservedLockVfs::new();
+                let path = PathBuf::from("/a-writer-died-meanwhile.db");
+                let journal_path = SimplePager::<ObservedLockVfs>::journal_path(&path);
+                let pager = vfs.open_file_backed_pager(&path).await.unwrap();
+                let flags = VfsOpenFlags::READONLY | VfsOpenFlags::MAIN_DB;
+                let (database, _) = vfs.open(&cx, Some(&path), flags).unwrap();
+                let size = usize::try_from(database.file_size(&cx).unwrap()).unwrap();
+                let mut before = vec![0_u8; size];
+                database.read_fully(&cx, &mut before, 0).await.unwrap();
+
+                let (dying, left_at) = (vfs.clone(), journal_path.clone());
+                let writer_dies = move || {
+                    assert_eq!(*dying.observed_lock_level.lock().unwrap(), LockLevel::Shared);
+                    let cx = Cx::new();
+                    let left = JournalHeader {
+                        page_count: 0,
+                        nonce: 0x4D45_414E,
+                        initial_db_size: 1,
+                        sector_size: 512,
+                        page_size: PageSize::DEFAULT.get(),
+                    }
+                    .encode_padded();
+                    let flags =
+                        VfsOpenFlags::CREATE | VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_JOURNAL;
+                    let (journal, _) = dying.open(&cx, Some(&left_at), flags)?;
+                    let mut write = std::pin::pin!(journal.write(&cx, &left, 0));
+                    let mut task_cx = std::task::Context::from_waker(std::task::Waker::noop());
+                    assert!(write.as_mut().poll(&mut task_cx).is_ready());
+                    Ok(())
+                };
+                *vfs.before_maintenance_acquisition.lock().unwrap() = Some(Box::new(writer_dies));
+
+                let mut entered = false;
+                let refused = match maintenance {
+                    "a journal mode" => {
+                        let (wal, ..) = MockWalBackend::new();
+                        pager.set_wal_backend(Box::new(wal)).unwrap();
+                        pager.set_journal_mode(&cx, JournalMode::Wal).await.map(drop)
+                    }
+                    "a WAL" => {
+                        pager
+                            .with_wal_initialization(&cx, &mut entered, |_, entered| {
+                                *entered = true;
+                                Box::pin(async { Ok(()) })
+                            })
+                            .await
+                    }
+                    _ => pager
+                        .reconfigure_empty_database_page_size(&cx, PageSize::new(8192).unwrap())
+                        .await
+                        .map(drop),
+                };
+                assert!(
+                    matches!(refused, Err(FrankenError::BusyRecovery)),
+                    "{maintenance}: {refused:?}"
+                );
+                assert!(!entered);
+                assert!(vfs.before_maintenance_acquisition.lock().unwrap().is_none());
+                assert_eq!(*vfs.observed_lock_level.lock().unwrap(), LockLevel::None);
+                assert_eq!(database.file_size(&cx).unwrap(), size as u64);
+                let mut after = vec![0_u8; size];
+                database.read_fully(&cx, &mut after, 0).await.unwrap();
+                assert!(before == after, "{maintenance}: the database has changed");
+                assert!(vfs.access(&cx, &journal_path, AccessFlags::EXISTS).unwrap());
+            }
+        });
+    }
+
+    /// bd-keptj: the journal of a SQLite writer at work is no obstacle to
+    /// maintenance, though its RESERVED is. The same journal left by a dead one
+    /// is played back first, by a begin.
+    ///
+    /// SQLite's locks are the process's and the pager's those of its open
+    /// files, so on Linux the two meet here as two processes do.
+    #[cfg(all(feature = "native", target_os = "linux"))]
+    #[test]
+    fn maintenance_tells_the_journal_of_a_dead_sqlite_writer_from_a_live_ones() {
+        asupersync::test_utils::run_test(|| async {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("maintenance.db");
+            let journal_path = SimplePager::<UnixVfs>::journal_path(&path);
+            let stock = rusqlite::Connection::open(&path).unwrap();
+            stock.busy_timeout(Duration::ZERO).unwrap();
+            // Without syncs a journal has its header from the start.
+            stock
+                .execute_batch("PRAGMA synchronous=OFF; CREATE TABLE t(a); INSERT INTO t VALUES(1)")
+                .unwrap();
+            let insert = |value: i32| stock.execute("INSERT INTO t VALUES(?1)", [value]);
+            let is_busy = |result: rusqlite::Result<usize>| {
+                let error = result.unwrap_err();
+                assert_eq!(error.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
+            };
+
+            let cx = Cx::new();
+            let pager = SimplePager::open_with_cx(&cx, UnixVfs::new(), &path, PageSize::DEFAULT)
+                .await
+                .unwrap();
+            pager.set_vfs_busy_timeout_ms(&cx, 0).await;
+            let db_file = Arc::clone(&pager.inner.lock().unwrap().db_file);
+            let new_lock = || {
+                BeginExternalLockState::new(&pager.group_commit_queue, Arc::clone(&db_file), &cx)
+            };
+
+            // Nobody commits between the look and the fence.
+            let mut lock = new_lock();
+            pager.take_shared_beside_no_due_journal(&cx, &mut lock).await.unwrap();
+            is_busy(insert(2));
+            lock.acquire_maintenance(&cx, false).await.unwrap();
+            is_busy(insert(2));
+            lock.restore().await.unwrap();
+            insert(2).unwrap();
+
+            stock.execute_batch("BEGIN").unwrap();
+            insert(3).unwrap();
+            let journal = std::fs::read(&journal_path).unwrap();
+            assert!(journal.starts_with(&JOURNAL_MAGIC));
+            let mut lock = new_lock();
+            pager.take_shared_beside_no_due_journal(&cx, &mut lock).await.unwrap();
+            let refused = lock.acquire_maintenance(&cx, false).await;
+            assert!(matches!(refused, Err(FrankenError::Busy)), "{refused:?}");
+            lock.restore().await.unwrap();
+            stock.execute_batch("COMMIT").unwrap();
+
+            std::fs::write(&journal_path, &journal).unwrap();
+            let mut lock = new_lock();
+            let refused = pager.take_shared_beside_no_due_journal(&cx, &mut lock).await;
+            assert!(matches!(refused, Err(FrankenError::BusyRecovery)), "{refused:?}");
+            lock.restore().await.unwrap();
+            let reader = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+            drop(reader);
+            assert!(!journal_path.exists());
+            let stock = rusqlite::Connection::open(&path).unwrap();
+            let rows: i64 = stock.query_row("SELECT count(*) FROM t", [], |row| row.get(0)).unwrap();
+            assert_eq!(rows, 2);
         });
     }
 

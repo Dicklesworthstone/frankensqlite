@@ -495,6 +495,20 @@ impl<F: VfsFile> VfsFile for TracingFile<F> {
         )
     }
 
+    fn lock_external_rollback_recovery(&mut self, cx: &Cx, wal_mode: bool) -> Result<()> {
+        GLOBAL_VFS_METRICS.lock_ops.fetch_add(1, Ordering::Relaxed);
+        vfs_trace_lock!(
+            "lock_external_rollback_recovery",
+            &*self.path,
+            LockLevel::Exclusive,
+            self.inner.lock_external_rollback_recovery(cx, wal_mode)
+        )
+    }
+
+    fn live_writer_owns_rollback_journal(&self, cx: &Cx) -> Result<bool> {
+        self.inner.live_writer_owns_rollback_journal(cx)
+    }
+
     fn lock_external_wal_checkpoint(&mut self, cx: &Cx) -> Result<()> {
         GLOBAL_VFS_METRICS.lock_ops.fetch_add(1, Ordering::Relaxed);
         vfs_trace_lock!(
