@@ -11213,8 +11213,7 @@ fn parse_rank_spec(spec: &str) -> Option<(&str, Vec<SqliteValue>)> {
 /// name when the mapping is saved and looks it up when a query reads `rank`,
 /// so the error is for that query to raise.
 pub fn fts5_rank_weights(spec: &str) -> std::result::Result<Vec<f64>, String> {
-    let (name, args) = parse_rank_spec(spec)
-        .ok_or_else(|| format!("parse error in FTS5 rank function: {spec}"))?;
+    let (name, args) = parse_rank_spec(spec).ok_or_else(|| rank_spec_error(spec))?;
     if name.eq_ignore_ascii_case("bm25") {
         return Ok(args.iter().map(SqliteValue::to_float).collect());
     }
@@ -11225,6 +11224,19 @@ pub fn fts5_rank_weights(spec: &str) -> std::result::Result<Vec<f64>, String> {
         return Err(format!("unsupported FTS5 rank function: {name}"));
     }
     Err(format!("no such function: {name}"))
+}
+
+/// Refuse a query's `rank MATCH 'spec'` that has not the form of a function
+/// call. Which function it names matters only once `rank` is read.
+pub fn check_fts5_rank_spec(spec: &str) -> Result<()> {
+    if parse_rank_spec(spec).is_none() {
+        return Err(FrankenError::function_error(rank_spec_error(spec)));
+    }
+    Ok(())
+}
+
+fn rank_spec_error(spec: &str) -> String {
+    format!("parse error in rank function: {spec}")
 }
 
 #[derive(Debug)]

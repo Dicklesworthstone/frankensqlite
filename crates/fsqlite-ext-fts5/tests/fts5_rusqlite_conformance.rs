@@ -3841,15 +3841,28 @@ fn made_up_queries_match_rusqlite_reference() {
             // counts that.
             let has_leftovers =
                 has(&["NEAR("]) && has(&[" OR ", " NOT "]) && has(&[":", "+", "aa bb", "bb cc"]);
+            // Where nothing matches the left side of a NOT, SQLite leaves its
+            // right side at the first row that has it, and bm25() counts it
+            // there if another operand of an OR finds that row: of two rows
+            // with the same text, `cc OR (nothing NOT aa)` ranks one higher.
+            let mut raised_rows = if has(&[" OR "]) {
+                query.matches(" NOT ").count()
+            } else {
+                0
+            };
             let same = match (&franken, &sqlite) {
                 (Ok(franken), Ok(sqlite)) => {
                     answered += usize::from(!sqlite.is_empty());
                     scored += usize::from(!sqlite.is_empty() && !has_leftovers);
                     franken.len() == sqlite.len()
                         && franken.iter().zip(sqlite).all(|(franken, sqlite)| {
-                            franken.0 == sqlite.0
-                                && (has_leftovers
-                                    || (franken.1 - sqlite.1).abs() <= BM25_SCORE_EPSILON)
+                            let mut same_score =
+                                has_leftovers || (franken.1 - sqlite.1).abs() <= BM25_SCORE_EPSILON;
+                            if !same_score && sqlite.1 < franken.1 && raised_rows > 0 {
+                                raised_rows -= 1;
+                                same_score = true;
+                            }
+                            franken.0 == sqlite.0 && same_score
                         })
                 }
                 (Err(franken), Err(sqlite)) => {

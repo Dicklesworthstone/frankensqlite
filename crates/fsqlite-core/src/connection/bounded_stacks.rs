@@ -4694,22 +4694,30 @@ async fn rewrite_bottom_up(
 //    and function-call modifier validation)
 // ---------------------------------------------------------------------------
 
-/// Iterative replacement for `select_may_need_pragma_tvf_rewrite`.
-pub(super) fn select_may_need_pragma_tvf_rewrite_iter(root: &SelectStatement) -> bool {
-    items_may_need_pragma_tvf_rewrite(vec![DeepSubqueryItem::Select(root)])
+/// Whether `root` names a table-valued function without its call, or uses one
+/// of the virtual tables `vtabs` as a function or as the operand of an
+/// equality.
+pub(super) fn select_may_need_pragma_tvf_rewrite(root: &SelectStatement, vtabs: &[String]) -> bool {
+    items_may_need_pragma_tvf_rewrite(vec![DeepSubqueryItem::Select(root)], vtabs)
 }
 
-/// `select_may_need_pragma_tvf_rewrite_iter` for one expression.
-pub(super) fn expr_may_need_pragma_tvf_rewrite(root: &Expr) -> bool {
-    items_may_need_pragma_tvf_rewrite(vec![DeepSubqueryItem::Expr(root)])
+/// `select_may_need_pragma_tvf_rewrite` for one expression.
+pub(super) fn expr_may_need_pragma_tvf_rewrite(root: &Expr, vtabs: &[String]) -> bool {
+    items_may_need_pragma_tvf_rewrite(vec![DeepSubqueryItem::Expr(root)], vtabs)
 }
 
-/// `select_may_need_pragma_tvf_rewrite_iter` for one FROM clause.
-pub(super) fn from_may_need_pragma_tvf_rewrite(root: &FromClause) -> bool {
-    items_may_need_pragma_tvf_rewrite(vec![DeepSubqueryItem::From(root)])
+/// `select_may_need_pragma_tvf_rewrite` for one FROM clause.
+pub(super) fn from_may_need_pragma_tvf_rewrite(root: &FromClause, vtabs: &[String]) -> bool {
+    items_may_need_pragma_tvf_rewrite(vec![DeepSubqueryItem::From(root)], vtabs)
 }
 
-fn items_may_need_pragma_tvf_rewrite(mut stack: Vec<DeepSubqueryItem<'_>>) -> bool {
+fn items_may_need_pragma_tvf_rewrite(
+    mut stack: Vec<DeepSubqueryItem<'_>>,
+    vtabs: &[String],
+) -> bool {
+    let is_vtab = |name: &str| vtabs.iter().any(|vtab| vtab.eq_ignore_ascii_case(name));
+    let names_vtab =
+        |expr: &Expr| matches!(expr, Expr::Column(column, _) if is_vtab(&column.column));
     while let Some(item) = stack.pop() {
         match item {
             DeepSubqueryItem::Select(sel) => {
@@ -4785,7 +4793,7 @@ fn items_may_need_pragma_tvf_rewrite(mut stack: Vec<DeepSubqueryItem<'_>>) -> bo
                     }
                 }
                 TableOrSubquery::TableFunction { name, args, .. } => {
-                    if args.len() < table_function_hidden_columns(name).len() {
+                    if args.len() < table_function_hidden_columns(name).len() || is_vtab(name) {
                         return true;
                     }
                     for arg in args.iter().rev() {
@@ -4801,6 +4809,12 @@ fn items_may_need_pragma_tvf_rewrite(mut stack: Vec<DeepSubqueryItem<'_>>) -> bo
                 push_window_spec_exprs(window, &mut stack, DeepSubqueryItem::Expr);
             }
             DeepSubqueryItem::Expr(expr) => match expr {
+                Expr::BinaryOp {
+                    left,
+                    op: BinaryOp::Eq,
+                    right,
+                    ..
+                } if names_vtab(left) || names_vtab(right) => return true,
                 Expr::Subquery(sub, _) | Expr::Exists { subquery: sub, .. } => {
                     stack.push(DeepSubqueryItem::Select(sub));
                 }

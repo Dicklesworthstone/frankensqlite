@@ -8,6 +8,9 @@
 //! docs_fts MATCH '"hello world"'` lost rows, and a MATCH in ON, one under OR
 //! or one whose pattern reads another table was an error.
 //!
+//! SQLite documents `f = 'query'` and `f('query')` as other spellings of
+//! `f MATCH 'query'`; fsqlite knew neither.
+//!
 //! Every statement is compared, rows in order, with rusqlite's bundled SQLite
 //! 3.54.1: in memory, in a file, and after the file was reopened, where the
 //! index is read from its shadow tables; each time ad hoc and prepared.
@@ -19,7 +22,10 @@
 //! Not covered, and not claimed: a MATCH in WHERE on the side an outer join
 //! extends with NULLs, one in the result list, and one under OR, NOT or CASE.
 //! fsqlite answers these from the index; SQLite refuses them with "unable to
-//! use function MATCH in the requested context" (bd-b6sbq).
+//! use function MATCH in the requested context" (bd-b6sbq). Nor `f = 'query'`
+//! where SQLite does not ask the index and finds nothing (in WHERE on such a
+//! side, under OR or NOT) and `f('query')` in a FULL JOIN or a LEFT JOIN with
+//! USING: fsqlite refuses these.
 
 use fsqlite_core::connection::{Connection, Row};
 use fsqlite_types::value::SqliteValue;
@@ -118,6 +124,51 @@ const STATEMENTS: &[&str] = &[
     "SELECT none.id, @T@.rank FROM none LEFT JOIN @T@ ON @T@ MATCH '('",
     "SELECT none.id, @T@.rowid FROM none CROSS JOIN @T@ WHERE @T@ MATCH '('",
     "SELECT q.id, @T@.rowid FROM q JOIN none ON none.id = q.id LEFT JOIN @T@ ON @T@ MATCH '('",
+    "SELECT none.id, x.rowid FROM none LEFT JOIN @T@('(', 'bad spec') x",
+    // The query is an equality with the hidden column.
+    "SELECT rowid FROM @T@ WHERE @T@ = 'running' ORDER BY 1",
+    "SELECT rowid, rank < 0 FROM @T@ WHERE '\"hello world\"' = @T@.@T@ ORDER BY rank, 1",
+    "SELECT d.id FROM docs d JOIN @T@ ON @T@.rowid = d.id WHERE (@T@) = ('one NOT two') AND d.kind <> 'x' ORDER BY 1",
+    "SELECT d.id, a.title FROM docs d LEFT JOIN @T@ a ON a.rowid = d.id AND @T@ = 'one NOT two' ORDER BY 1",
+    "SELECT d.id, @T@.rowid FROM docs d RIGHT JOIN @T@ ON @T@.rowid = d.id AND @T@ = 'running' ORDER BY 2",
+    "SELECT d.id, @T@.rowid FROM docs d FULL JOIN @T@ ON @T@.rowid = d.id AND @T@ = 'running' ORDER BY 1, 2",
+    "SELECT @T@.rowid, q.id FROM @T@ LEFT JOIN q ON q.id = @T@.rowid WHERE @T@ = 'running' ORDER BY 1",
+    "SELECT d.id FROM docs d JOIN @T@ ON @T@.rowid = d.id JOIN q ON q.id = d.id AND @T@ = 'hello' ORDER BY 1",
+    "SELECT d.id FROM docs d LEFT JOIN (q JOIN @T@ ON @T@ = 'running' AND q.id = 1) ON @T@.rowid = d.id ORDER BY 1",
+    "SELECT q.id, @T@.rowid FROM q JOIN @T@ ON @T@ = q.term ORDER BY 1, 2",
+    "SELECT q.id, (SELECT count(*) FROM @T@ WHERE @T@ = q.term) FROM q ORDER BY 1",
+    "SELECT rowid FROM @T@ WHERE @T@ = 'hello' AND @T@ MATCH 'one' ORDER BY 1",
+    "SELECT rowid FROM @T@ WHERE @T@ = 5",
+    // It is an argument.
+    "SELECT rowid, title FROM @T@('running') ORDER BY 1",
+    "SELECT x.rowid FROM main.@T@('\"hello world\"') AS x WHERE x.rowid > 1 ORDER BY x.rank, 1",
+    "SELECT highlight(@T@, 0, '[', ']') FROM @T@('\"hello world\"') ORDER BY rowid",
+    "SELECT d.id, x.rowid FROM docs d JOIN @T@('hello') x ON x.rowid = d.id ORDER BY 1",
+    "SELECT d.id, x.rowid FROM docs d, @T@('hello') x WHERE x.rowid = d.id ORDER BY 1",
+    "SELECT d.id, x.rowid FROM docs d LEFT JOIN @T@('hello') x ON x.rowid = d.id ORDER BY 1",
+    "SELECT d.id, x.rowid FROM docs d RIGHT JOIN @T@('hello') x ON x.rowid = d.id AND d.id > 1 ORDER BY 2",
+    "SELECT d.id, x.rowid FROM @T@('hello') x RIGHT JOIN docs d ON x.rowid = d.id ORDER BY 1",
+    "SELECT title, x.rowid FROM docs d JOIN @T@('hello') x USING (title) ORDER BY 2",
+    "SELECT x.rowid FROM docs d NATURAL JOIN @T@('hello') x ORDER BY 1",
+    "SELECT q.id, x.rowid FROM q JOIN @T@(q.term) x ORDER BY 1, 2",
+    "SELECT q.id, x.rowid FROM q LEFT JOIN @T@(q.term) x ORDER BY 1, 2",
+    "SELECT q.id, (SELECT count(*) FROM @T@(q.term)) FROM q ORDER BY 1",
+    "SELECT a.rowid, a.rank < 0, b.rank < 0 FROM @T@('hello') a JOIN @T@('one') b ON a.rowid = b.rowid ORDER BY 1",
+    "SELECT d.id FROM docs d JOIN (q JOIN @T@('hello') x ON q.id = 1) ON x.rowid = d.id ORDER BY 1",
+    "SELECT count(*) FROM @T@()",
+    "WITH m AS (SELECT rowid AS id FROM @T@('cafe')) SELECT * FROM m",
+    "SELECT id FROM docs WHERE id IN (SELECT rowid FROM @T@('cafe'))",
+    // The ranking function, too, has three spellings.
+    "SELECT rowid FROM @T@('hello', 'bm25(1.0, 100.0)') ORDER BY rank, 1",
+    "SELECT rowid FROM @T@ WHERE @T@ = 'hello' AND rank = 'bm25(1.0, 100.0)' ORDER BY rank, 1",
+    "SELECT rowid FROM @T@ WHERE @T@ MATCH 'hello' AND rank MATCH 'bm25(100.0, 1.0)' ORDER BY rank, 1",
+    "SELECT a.rowid FROM docs d JOIN @T@('hello', 'bm25(1.0, 100.0)') a ON a.rowid = d.id ORDER BY a.rank, 1",
+    "SELECT a.rowid, a.rank < b.rank FROM @T@('hello', 'bm25(1.0, 9.0)') a \
+     JOIN @T@('hello', 'bm25(9.0, 1.0)') b ON a.rowid = b.rowid ORDER BY 1",
+    "SELECT a.rowid, @T@.rank < a.rank FROM @T@('hello', 'bm25(1.0, 9.0)') \
+     JOIN @T@('hello', 'bm25(9.0, 1.0)') a ON a.rowid = @T@.rowid ORDER BY 1",
+    "SELECT rowid FROM @T@('hello', 'nosuch()') ORDER BY 1",
+    "SELECT rowid FROM @T@ WHERE rank = 5 ORDER BY 1",
 ];
 
 const NO_MATCH: &str = "unable to use function MATCH in the requested context";
@@ -146,6 +197,17 @@ const REFUSED: &[(&str, &str)] = &[
         "SELECT d.id, bm25(@T@) FROM docs d LEFT JOIN @T@ ON @T@.rowid = d.id AND @T@ MATCH 'running'",
         "no such cursor: 0",
     ),
+    ("SELECT rowid FROM @T@ WHERE @T@ = '('", UNFINISHED),
+    ("SELECT x.rowid FROM @T@ x WHERE x = 'hello'", "no such column: x"),
+    ("SELECT rowid FROM @T@('')", UNFINISHED),
+    ("SELECT rowid FROM @T@(NULL)", UNFINISHED),
+    ("SELECT rowid FROM @T@('hello', 'x', 3)", "too many arguments on @T@() - max 2"),
+    ("SELECT * FROM docs('x')", "'docs' is not a function"),
+    ("WITH @T@ AS (SELECT 1) SELECT * FROM @T@('x')", "'@T@' is not a function"),
+    ("SELECT rowid FROM @T@('hello', 'bad spec')", "parse error in rank function: bad spec"),
+    ("SELECT rowid FROM @T@('hello', NULL)", "parse error in rank function: "),
+    ("SELECT rowid FROM @T@ WHERE @T@ MATCH 'hello' AND rank = 5", "parse error in rank function: 5"),
+    ("SELECT rowid FROM @T@('hello', 'nosuch()') ORDER BY rank", "no such function: nosuch"),
 ];
 
 /// Statements whose pattern is a parameter, with its values.
@@ -161,6 +223,14 @@ const BOUND: &[(&str, &[&str])] = &[
     (
         "SELECT q.id, @T@.rowid FROM q JOIN @T@ ON @T@ MATCH q.term || ?1 ORDER BY 1, 2",
         &["", " OR open"],
+    ),
+    (
+        "SELECT d.id FROM docs d JOIN @T@ ON @T@.rowid = d.id WHERE @T@ = ?1 ORDER BY 1",
+        &["\"hello world\"", "one NOT two", "zzz"],
+    ),
+    (
+        "SELECT d.id FROM docs d JOIN @T@(?) x ON x.rowid = d.id WHERE d.kind <> 'x' ORDER BY 1",
+        &["hello", "run"],
     ),
 ];
 
@@ -201,6 +271,29 @@ const WRITES: &[(&str, &str)] = &[
         "UPDATE f SET title = 'renamed' WHERE rowid IN (SELECT d.id FROM docs d JOIN f ON f.rowid = d.id WHERE f MATCH 'cafe')",
         "SELECT d.id FROM docs d JOIN f ON f.rowid = d.id WHERE f MATCH 'renamed'",
     ),
+    // The same with the other two spellings.
+    (
+        "CREATE VIEW w AS SELECT rowid AS id, title FROM f('hello')",
+        "SELECT * FROM w ORDER BY 1",
+    ),
+    (
+        "CREATE TRIGGER u AFTER UPDATE OF term ON q BEGIN \
+         INSERT INTO made SELECT rowid + 2000 FROM f(new.term); \
+         DELETE FROM made WHERE id IN (SELECT rowid + 2000 FROM f WHERE f = 'one'); END",
+        "SELECT count(*) FROM made",
+    ),
+    ("UPDATE q SET term = 'hello' WHERE id = 1", "SELECT id FROM made ORDER BY 1"),
+    (
+        "UPDATE docs SET kind = 'n' FROM f('hello') x WHERE x.rowid = docs.id",
+        "SELECT id, kind FROM docs ORDER BY 1",
+    ),
+    (
+        "UPDATE docs SET kind = 'o' FROM f WHERE f.rowid = docs.id AND f = 'plain'",
+        "SELECT id, kind FROM docs ORDER BY 1",
+    ),
+    ("UPDATE f SET body = 'changed' WHERE f = 'renamed'", "SELECT rowid FROM f('changed')"),
+    ("INSERT INTO made SELECT rowid + 3000 FROM f('changed')", "SELECT id FROM made ORDER BY 1"),
+    ("DELETE FROM f WHERE f = 'changed'", "SELECT rowid, title FROM f ORDER BY 1"),
 ];
 
 type Rows = Result<Vec<Vec<String>>, String>;

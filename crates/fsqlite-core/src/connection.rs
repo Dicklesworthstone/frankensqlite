@@ -151,7 +151,8 @@ use fsqlite_ext_fts5::{
     Fts5OnDiskReader, Fts5ScoreSnapshot, Fts5ShadowRows, Fts5SnippetFunc, Fts5StructureLevel,
     Fts5StructureRecord,
     Fts5StructureSegment, Fts5Table, Fts5TombstonePage, Fts5VocabTable, Fts5VocabType,
-    build_fts5vocab_rows, collect_merged_term_groups_for_detail, decode_docsize_blob,
+    build_fts5vocab_rows, check_fts5_rank_spec, collect_merged_term_groups_for_detail,
+    decode_docsize_blob,
     digest_live_postings, encode_contentless_delete_all_flush, encode_incremental_delete_flush,
     encode_merged_segment_for_detail,
     fts5vocab_module_factory, main_index_term_groups, resolve_tombstone_target_segment,
@@ -33554,7 +33555,7 @@ impl Connection {
         &self,
         src: &JoinTableSource,
         queries: &[Fts5MatchQuery<'_>],
-        rank_weights: Option<Vec<f64>>,
+        rank_spec: Option<String>,
     ) -> Result<Option<Fts5AuxTableContext>> {
         if queries.is_empty() {
             return Ok(None);
@@ -33613,13 +33614,14 @@ impl Connection {
         };
 
         // A query that does not set `rank` uses the table's saved mapping.
-        let rank_weights = rank_weights.map(Ok).or_else(|| {
-            saved_rank.as_deref().map(fsqlite_ext_fts5::fts5_rank_weights)
-        });
+        let rank_weights = rank_spec
+            .or(saved_rank)
+            .map(|spec| fsqlite_ext_fts5::fts5_rank_weights(&spec));
         Ok(Some(Fts5AuxTableContext {
             score_snapshot,
             text_query,
             column_count,
+            table_name: src.table_name.clone(),
             row_table_label: src.alias.clone().unwrap_or_else(|| src.table_name.clone()),
             rank_weights,
         }))
@@ -109282,7 +109284,7 @@ impl Connection {
     ) -> Cow<'a, TriggerDef> {
         let mut rewritten = Cow::Borrowed(trigger);
         if let Some(when) = &trigger.when_clause
-            && expr_may_need_pragma_tvf_rewrite(when)
+            && expr_may_need_pragma_tvf_rewrite(when, &self.live_vtab_names())
         {
             let mut when = when.clone();
             self.rewrite_bare_pragma_in_expr(&mut when, &[]);
@@ -111968,13 +111970,16 @@ impl Connection {
     /// CTE shadows it, and its missing hidden arguments are bound from
     /// top-level `WHERE`, `JOIN ON`, and `JOIN USING` equalities, dropping each
     /// WHERE or ON equality that became an argument (matching SQLite's
-    /// `pragmaVtabBestIndex`). Returns a borrowed statement when no such
-    /// function appears, so the common path pays only a cheap scan with zero
-    /// clones.
+    /// `pragmaVtabBestIndex`). An FTS5 query written as a call or an equality
+    /// becomes a MATCH ([`Self::bind_fts5_queries`]). Returns a borrowed
+    /// statement when it names neither, so the common path pays only a cheap
+    /// scan with zero clones.
     fn rewrite_statement_bare_pragma_table_functions<'a>(
         &self,
         statement: &'a Statement,
     ) -> Cow<'a, Statement> {
+        let vtabs = self.live_vtab_names();
+        let expr_needs_rewrite = |expr: &Expr| expr_may_need_pragma_tvf_rewrite(expr, &vtabs);
         match statement {
             Statement::Select(select) => match self.rewrite_bare_pragma_table_functions(select) {
                 Cow::Borrowed(_) => Cow::Borrowed(statement),
@@ -111983,12 +111988,12 @@ impl Connection {
             Statement::Insert(insert) => {
                 let source_needs_rewrite = match &insert.source {
                     fsqlite_ast::InsertSource::Select(select) => {
-                        select_may_need_pragma_tvf_rewrite(select)
+                        select_may_need_pragma_tvf_rewrite(select, &vtabs)
                     }
                     // bd-f21t9: a VALUES row, RETURNING column or DO UPDATE
                     // clause can hold a subquery naming one too.
                     fsqlite_ast::InsertSource::Values(rows) => {
-                        rows.iter().flatten().any(expr_may_need_pragma_tvf_rewrite)
+                        rows.iter().flatten().any(expr_needs_rewrite)
                     }
                     fsqlite_ast::InsertSource::DefaultValues => false,
                 };
@@ -111996,18 +112001,17 @@ impl Connection {
                     || insert.with.as_ref().is_some_and(|with| {
                         with.ctes
                             .iter()
-                            .any(|cte| select_may_need_pragma_tvf_rewrite(&cte.query))
+                            .any(|cte| select_may_need_pragma_tvf_rewrite(&cte.query, &vtabs))
                     })
-                    || result_column_exprs(&insert.returning).any(expr_may_need_pragma_tvf_rewrite)
+                    || result_column_exprs(&insert.returning).any(expr_needs_rewrite)
                     || insert.upsert.iter().any(|upsert| {
                         matches!(
                             &upsert.action,
                             UpsertAction::Update { assignments, where_clause }
-                                if assignments.iter().any(|assignment| {
-                                    expr_may_need_pragma_tvf_rewrite(&assignment.value)
-                                }) || where_clause
-                                    .as_deref()
-                                    .is_some_and(expr_may_need_pragma_tvf_rewrite)
+                                if assignments
+                                    .iter()
+                                    .any(|assignment| expr_needs_rewrite(&assignment.value))
+                                    || where_clause.as_deref().is_some_and(expr_needs_rewrite)
                         )
                     });
                 if !needs_rewrite {
@@ -112059,7 +112063,7 @@ impl Connection {
                 let fsqlite_ast::CreateTableBody::AsSelect(select) = &create.body else {
                     return Cow::Borrowed(statement);
                 };
-                if !select_may_need_pragma_tvf_rewrite(select) {
+                if !select_may_need_pragma_tvf_rewrite(select, &vtabs) {
                     return Cow::Borrowed(statement);
                 }
                 let mut owned = create.clone();
@@ -112082,14 +112086,15 @@ impl Connection {
                     &update.returning,
                     &update.order_by,
                     update.limit.as_ref(),
+                    &vtabs,
                 ) && !update
                     .assignments
                     .iter()
-                    .any(|assignment| expr_may_need_pragma_tvf_rewrite(&assignment.value))
+                    .any(|assignment| expr_needs_rewrite(&assignment.value))
                     && !update
                         .from
                         .as_ref()
-                        .is_some_and(from_may_need_pragma_tvf_rewrite)
+                        .is_some_and(|from| from_may_need_pragma_tvf_rewrite(from, &vtabs))
                 {
                     return Cow::Borrowed(statement);
                 }
@@ -112113,6 +112118,13 @@ impl Connection {
                 if let Some(from) = &mut owned.from {
                     self.rewrite_bare_pragma_in_from_clause(from, &scope);
                 }
+                let filters = self.bind_fts5_queries(
+                    Some(&owned.table),
+                    owned.from.as_mut(),
+                    owned.where_clause.as_mut(),
+                    &scope,
+                );
+                owned.where_clause = and_filters(owned.where_clause, filters);
                 Cow::Owned(Statement::Update(owned))
             }
             Statement::Delete(delete) => {
@@ -112122,17 +112134,24 @@ impl Connection {
                     &delete.returning,
                     &delete.order_by,
                     delete.limit.as_ref(),
+                    &vtabs,
                 ) {
                     return Cow::Borrowed(statement);
                 }
                 let mut owned =
                     canonicalize_delete_placeholders(delete).unwrap_or_else(|_| delete.clone());
-                self.rewrite_bare_pragma_in_dml_clauses(
+                let scope = self.rewrite_bare_pragma_in_dml_clauses(
                     owned.with.as_mut(),
                     owned.where_clause.as_mut(),
                     &mut owned.returning,
                     &mut owned.order_by,
                     owned.limit.as_mut(),
+                );
+                self.bind_fts5_queries(
+                    Some(&owned.table),
+                    None,
+                    owned.where_clause.as_mut(),
+                    &scope,
                 );
                 Cow::Owned(Statement::Delete(owned))
             }
@@ -112182,7 +112201,7 @@ impl Connection {
         &self,
         select: &'a SelectStatement,
     ) -> Cow<'a, SelectStatement> {
-        if !select_may_need_pragma_tvf_rewrite(select) {
+        if !select_may_need_pragma_tvf_rewrite(select, &self.live_vtab_names()) {
             return Cow::Borrowed(select);
         }
         let mut owned = select.clone();
@@ -112354,6 +112373,16 @@ impl Connection {
                         where_clause.as_deref_mut(),
                         cte_names,
                     );
+                    let filters = self.bind_fts5_queries(
+                        None,
+                        Some(from),
+                        where_clause.as_deref_mut(),
+                        cte_names,
+                    );
+                    if !filters.is_empty() {
+                        let clause = where_clause.take().map(|clause| *clause);
+                        *where_clause = and_filters(clause, filters).map(Box::new);
+                    }
                 }
                 for expr in group_by {
                     self.rewrite_bare_pragma_in_expr(expr, cte_names);
@@ -112582,6 +112611,257 @@ impl Connection {
             }
             TableOrSubquery::ParenJoin(_) => None,
         }
+    }
+
+    fn live_vtab_names(&self) -> Vec<String> {
+        self.vtab_instances.borrow().keys().cloned().collect()
+    }
+
+    /// Whether a FROM source of this name is one of this connection's own
+    /// virtual tables.
+    fn names_live_vtab(&self, schema: Option<&str>, name: &str, cte_names: &[String]) -> bool {
+        let in_scope = schema.map_or_else(
+            || !cte_names.iter().any(|cte| cte.eq_ignore_ascii_case(name)),
+            |schema| schema.eq_ignore_ascii_case("main") || schema.eq_ignore_ascii_case("temp"),
+        );
+        in_scope && self.has_live_vtab_instance(name)
+    }
+
+    /// bd-m7jnv: SQLite reads three spellings of one FTS5 query:
+    /// `f MATCH 'query'`, `f = 'query'` and `f('query')`, whose second
+    /// argument is a ranking function. Write the last two as the first, which
+    /// the table's scan answers from its index, and return the terms to add to
+    /// the WHERE clause. `target` is the table an UPDATE or DELETE changes.
+    fn bind_fts5_queries(
+        &self,
+        target: Option<&fsqlite_ast::QualifiedTableRef>,
+        mut from: Option<&mut FromClause>,
+        where_clause: Option<&mut Expr>,
+        cte_names: &[String],
+    ) -> Vec<Expr> {
+        let mut filters = Vec::new();
+        let mut ranks = Vec::new();
+        if let Some(from) = &mut from {
+            self.bind_fts5_calls(from, cte_names, true, &mut filters, &mut ranks);
+        }
+        filters.append(&mut ranks);
+
+        let target = target.map(|target| TableOrSubquery::Table {
+            name: target.name.clone(),
+            alias: target.alias.clone(),
+            index_hint: None,
+            time_travel: None,
+        });
+        self.bind_fts5_equalities(target.as_ref(), from, where_clause, cte_names);
+        filters
+    }
+
+    /// Spell `f = 'query'` as `f MATCH 'query'` where SQLite gives it to the
+    /// table's index: in the ON clause that joins `f`, whatever the join, and
+    /// in WHERE and the ON of an inner join if no outer join stands between.
+    /// Elsewhere SQLite compares the hidden column's own value, which equals
+    /// no text; there the name stays an unknown column here.
+    fn bind_fts5_equalities(
+        &self,
+        target: Option<&TableOrSubquery>,
+        mut from: Option<&mut FromClause>,
+        where_clause: Option<&mut Expr>,
+        cte_names: &[String],
+    ) {
+        let mut columns = Fts5QueryColumns::default();
+        if let Some(target) = target {
+            self.collect_fts5_query_columns(target, None, true, cte_names, &mut columns);
+        }
+        if let Some(from) = &mut from {
+            let nested = std::iter::once(&mut from.source)
+                .chain(from.joins.iter_mut().map(|join| &mut join.table));
+            for source in nested {
+                if let TableOrSubquery::ParenJoin(nested) = source {
+                    self.bind_fts5_equalities(None, Some(nested), None, cte_names);
+                }
+            }
+            let first = (None, &from.source);
+            let joined = from.joins.iter().map(|join| &join.table);
+            for (own_join, source) in
+                std::iter::once(first).chain((0..).map(Some).zip(joined))
+            {
+                let is_inner = own_join.is_none_or(|own| !joins_outer(&from.joins[own]));
+                let later = &from.joins[own_join.map_or(0, |own| own + 1)..];
+                let in_where = is_inner
+                    && !later.iter().any(|join| {
+                        matches!(join.join_type.kind, JoinKind::Right | JoinKind::Full)
+                    });
+                self.collect_fts5_query_columns(
+                    source,
+                    own_join,
+                    in_where,
+                    cte_names,
+                    &mut columns,
+                );
+            }
+        }
+        if columns.tables.is_empty() {
+            return;
+        }
+        if let Some(where_clause) = where_clause {
+            columns.equalities_to_matches(where_clause, |table| table.in_where);
+        }
+        for (index, join) in from.into_iter().flat_map(|from| &mut from.joins).enumerate() {
+            let is_inner = !joins_outer(join);
+            if let Some(JoinConstraint::On(on)) = &mut join.constraint {
+                columns.equalities_to_matches(on, |table| {
+                    table.own_join == Some(index) || (is_inner && table.in_where)
+                });
+            }
+        }
+    }
+
+    fn collect_fts5_query_columns(
+        &self,
+        source: &TableOrSubquery,
+        own_join: Option<usize>,
+        in_where: bool,
+        cte_names: &[String],
+        columns: &mut Fts5QueryColumns,
+    ) {
+        if let TableOrSubquery::ParenJoin(from) = source {
+            // SQLite hides the query columns of the tables inside.
+            for source in
+                std::iter::once(&from.source).chain(from.joins.iter().map(|join| &join.table))
+            {
+                let mut nested = Fts5QueryColumns::default();
+                self.collect_fts5_query_columns(source, None, false, cte_names, &mut nested);
+                columns.declared.append(&mut nested.declared);
+            }
+            return;
+        }
+        let declared = self.pragma_source_known_columns(source, cte_names);
+        columns.declared.extend(declared.into_iter().flatten());
+        if let TableOrSubquery::Table { name, alias, .. } = source
+            && self.names_live_vtab(name.schema.as_deref(), &name.name, cte_names)
+            && self.has_live_fts5_instance(&name.name)
+        {
+            columns.tables.push(Fts5QueryColumn {
+                label: alias.as_ref().unwrap_or(&name.name).clone(),
+                name: name.name.clone(),
+                own_join,
+                in_where,
+            });
+        }
+    }
+
+    /// Turn each `f('query', 'rank')` of `from` into the table `f` and MATCH
+    /// terms. A table joined by an inner or LEFT JOIN takes its term into that
+    /// join's ON clause, the others into `filters`, which holds for the whole
+    /// join (`can_filter`: the caller has a place for that). Where neither is
+    /// right (FULL JOIN, LEFT JOIN ... USING), the call stays and is refused.
+    fn bind_fts5_calls(
+        &self,
+        from: &mut FromClause,
+        cte_names: &[String],
+        can_filter: bool,
+        filters: &mut Vec<Expr>,
+        ranks: &mut Vec<Expr>,
+    ) {
+        enum Place {
+            Filter,
+            On(usize),
+        }
+        for index in 0..=from.joins.len() {
+            // The first later join that adds rows without this source.
+            let extended_by = (index..)
+                .zip(&from.joins[index..])
+                .find(|(_, join)| matches!(join.join_type.kind, JoinKind::Right | JoinKind::Full));
+            let takes_on = |join: &JoinClause| {
+                !join.join_type.natural
+                    && !matches!(join.constraint, Some(JoinConstraint::Using(_)))
+            };
+            let filter = (can_filter && extended_by.is_none()).then_some(Place::Filter);
+            let own = index.checked_sub(1).map(|own| (own, &from.joins[own]));
+            let place = match own {
+                Some((_, join)) if join.join_type.kind == JoinKind::Full => None,
+                Some((_, join)) if join.join_type.kind == JoinKind::Right => filter,
+                Some((own, join)) if takes_on(join) => Some(Place::On(own)),
+                Some((_, join)) if join.join_type.kind == JoinKind::Left => None,
+                _ => filter.or_else(|| {
+                    // A RIGHT JOIN keeps no row of its left side alone, so
+                    // its ON clause can drop some of them.
+                    let (join, clause) = extended_by?;
+                    (clause.join_type.kind == JoinKind::Right && takes_on(clause))
+                        .then_some(Place::On(join))
+                }),
+            };
+            let source = if index == 0 {
+                &mut from.source
+            } else {
+                &mut from.joins[index - 1].table
+            };
+            let mut terms = Vec::new();
+            if let TableOrSubquery::ParenJoin(nested) = source {
+                self.bind_fts5_calls(nested, cte_names, place.is_some(), &mut terms, ranks);
+            } else if place.is_some()
+                && let Some((query, rank)) = self.take_fts5_call(source, cte_names)
+            {
+                terms.extend(query);
+                ranks.extend(rank);
+            }
+            match place {
+                Some(Place::On(join)) if !terms.is_empty() => {
+                    let constraint = &mut from.joins[join].constraint;
+                    let on = match constraint.take() {
+                        Some(JoinConstraint::On(on)) => Some(on),
+                        _ => None,
+                    };
+                    *constraint = and_filters(on, terms).map(JoinConstraint::On);
+                }
+                _ => filters.append(&mut terms),
+            }
+        }
+    }
+
+    /// Replace a call of an FTS5 table by the table, and return the MATCH
+    /// terms its arguments stand for. Any virtual table can be called without
+    /// arguments; SQLite allows no more than a table has hidden columns.
+    fn take_fts5_call(
+        &self,
+        source: &mut TableOrSubquery,
+        cte_names: &[String],
+    ) -> Option<(Option<Expr>, Option<Expr>)> {
+        let TableOrSubquery::TableFunction {
+            schema,
+            name,
+            args,
+            alias,
+        } = source
+        else {
+            return None;
+        };
+        let max_args = if self.has_live_fts5_instance(name) {
+            FTS5_CALL_MAX_ARGS
+        } else {
+            0
+        };
+        if args.len() > max_args || !self.names_live_vtab(schema.as_deref(), name, cte_names) {
+            return None;
+        }
+        let label = alias.as_ref().unwrap_or(name).as_str();
+        let mut args = std::mem::take(args).into_iter();
+        let mut term = |column: &str| {
+            let pattern = args.next()?;
+            let operand = Expr::Column(ColumnRef::qualified(label, column), pattern.span());
+            Some(match_expr(operand, pattern))
+        };
+        let terms = (term(name), term("rank"));
+        *source = TableOrSubquery::Table {
+            name: QualifiedName {
+                schema: schema.take(),
+                name: std::mem::take(name),
+            },
+            alias: alias.take(),
+            index_hint: None,
+            time_travel: None,
+        };
+        Some(terms)
     }
 
     /// Bind missing hidden arguments of eponymous built-in TVFs (`pragma_*`,
@@ -147465,7 +147745,7 @@ impl Connection {
                     // it, wherever it does so.
                     let needs_context =
                         |expr: &Expr| expr_needs_fts5_aux_context(expr, &fts5_source_names);
-                    if !(columns.iter().any(|column| {
+                    let is_scored = columns.iter().any(|column| {
                         result_column_needs_fts5_aux_context(column, &fts5_source_names)
                     }) || select.order_by.iter().any(|term| needs_context(&term.expr))
                         || where_clause.as_deref().is_some_and(needs_context)
@@ -147474,35 +147754,35 @@ impl Connection {
                         || from.joins.iter().any(|join| {
                             matches!(&join.constraint, Some(JoinConstraint::On(on_expr))
                                 if needs_context(on_expr))
-                        }))
-                    {
-                        continue;
-                    }
-                    // Scoring and markup use exactly the queries of the scan,
-                    // including multiple AND constraints.
-                    let queries = plan.match_queries();
-                    // bd-pulz6: capture any `rank MATCH '<bm25(...)>'` directive's
-                    // column weights so `rank` (in SELECT / ORDER BY) re-ranks with
-                    // them instead of the default all-ones weighting.
-                    let rank_weights = where_clause.as_deref().and_then(|clause| {
+                        });
+                    // bd-pulz6: a `rank MATCH 'bm25(...)'` directive's column
+                    // weights replace the default all-ones weighting of `rank`.
+                    let label = src.alias.as_ref().unwrap_or(&src.table_name).as_str();
+                    let rank_spec = resolved_where_clause.and_then(|clause| {
                         let mut terms: Vec<&Expr> = Vec::new();
                         flatten_and_terms(clause, &mut terms);
-                        terms
-                            .iter()
-                            .find_map(|term| fts5_rank_directive_weights(term, &fts5_source_names))
+                        terms.iter().find_map(|term| fts5_rank_directive_spec(term, &[label]))
                     });
-                    let built = lean_future(|| {
-                        self.build_fts5_aux_context_for_source(src, &queries, rank_weights)
-                    })
-                    .await;
+                    // What is no ranking function at all is refused even if
+                    // the statement never reads `rank`.
+                    let checked = rank_spec.as_deref().map_or(Ok(()), check_fts5_rank_spec);
+                    let built = match checked {
+                        Err(error) => Err(error),
+                        Ok(()) if !is_scored => Ok(None),
+                        Ok(()) => {
+                            // Scoring and markup use exactly the queries of the
+                            // scan, including multiple AND constraints.
+                            let queries = plan.match_queries();
+                            lean_future(|| {
+                                self.build_fts5_aux_context_for_source(src, &queries, rank_spec)
+                            })
+                            .await
+                        }
+                    };
                     match built {
                         // The scan below refuses the query too.
                         Err(FrankenError::FunctionError(_)) if scan_needs_left_row(i) => {}
-                        built => {
-                            if let Some(aux_table) = built? {
-                                context.insert(src.table_name.clone(), aux_table);
-                            }
-                        }
+                        built => context.tables.extend(built?),
                     }
                 }
                 context
@@ -166758,35 +167038,129 @@ fn table_function_may_expose_column(name: &str, column: &str, include_hidden: bo
         .any(|candidate| candidate.eq_ignore_ascii_case(column))
 }
 
-fn select_may_need_pragma_tvf_rewrite(select: &SelectStatement) -> bool {
-    select_may_need_pragma_tvf_rewrite_iter(select)
-}
-
-/// Whether the WITH, WHERE, RETURNING, ORDER BY or LIMIT clause an UPDATE or
-/// DELETE carries may name a parenless eponymous table-valued function.
+/// [`select_may_need_pragma_tvf_rewrite`] for the WITH, WHERE, RETURNING,
+/// ORDER BY and LIMIT clauses an UPDATE or DELETE carries.
 fn dml_clauses_may_need_pragma_tvf_rewrite(
     with: Option<&fsqlite_ast::WithClause>,
     where_clause: Option<&Expr>,
     returning: &[ResultColumn],
     order_by: &[OrderingTerm],
     limit: Option<&LimitClause>,
+    vtabs: &[String],
 ) -> bool {
+    let expr_needs_rewrite = |expr: &Expr| expr_may_need_pragma_tvf_rewrite(expr, vtabs);
     with.is_some_and(|with| {
         with.ctes
             .iter()
-            .any(|cte| select_may_need_pragma_tvf_rewrite(&cte.query))
-    }) || where_clause.is_some_and(expr_may_need_pragma_tvf_rewrite)
-        || result_column_exprs(returning).any(expr_may_need_pragma_tvf_rewrite)
+            .any(|cte| select_may_need_pragma_tvf_rewrite(&cte.query, vtabs))
+    }) || where_clause.is_some_and(expr_needs_rewrite)
+        || result_column_exprs(returning).any(expr_needs_rewrite)
         || order_by
             .iter()
-            .any(|term| expr_may_need_pragma_tvf_rewrite(&term.expr))
+            .any(|term| expr_needs_rewrite(&term.expr))
         || limit.is_some_and(|limit| {
-            expr_may_need_pragma_tvf_rewrite(&limit.limit)
-                || limit
-                    .offset
-                    .as_ref()
-                    .is_some_and(expr_may_need_pragma_tvf_rewrite)
+            expr_needs_rewrite(&limit.limit)
+                || limit.offset.as_ref().is_some_and(expr_needs_rewrite)
         })
+}
+
+/// `f(query, rank)`: the two hidden columns of an FTS5 table.
+const FTS5_CALL_MAX_ARGS: usize = 2;
+
+/// The columns of a statement's scope that stand for a whole FTS5 table in
+/// `f MATCH 'query'`: SQLite declares one of the table's name, hidden.
+#[derive(Default)]
+struct Fts5QueryColumns {
+    tables: Vec<Fts5QueryColumn>,
+    /// The declared columns of all sources, which a bare name means first.
+    declared: Vec<String>,
+}
+
+struct Fts5QueryColumn {
+    /// The table's alias, or its name.
+    label: String,
+    /// The name of the table and of the column.
+    name: String,
+    /// The join that adds the table; the first one of a FROM clause has none.
+    own_join: Option<usize>,
+    /// Whether an equality in WHERE is a query.
+    in_where: bool,
+}
+
+impl Fts5QueryColumns {
+    fn names(&self, expr: &Expr, is_query: impl Fn(&Fts5QueryColumn) -> bool) -> bool {
+        let Expr::Column(column, _) = expr else {
+            return false;
+        };
+        let is_named = |name: &String| name.eq_ignore_ascii_case(&column.column);
+        let qualifier = column.table.as_deref();
+        column.schema.is_none()
+            && !(qualifier.is_none() && self.declared.iter().any(is_named))
+            && self.tables.iter().any(|table| {
+                is_named(&table.name)
+                    && qualifier.is_none_or(|label| label.eq_ignore_ascii_case(&table.label))
+                    && is_query(table)
+            })
+    }
+
+    /// Spell `f = 'query'` and `'query' = f` as `f MATCH 'query'` in each
+    /// top-level AND term of `filter`, for the tables of which `is_query`
+    /// holds.
+    fn equalities_to_matches(
+        &self,
+        filter: &mut Expr,
+        is_query: impl Fn(&Fts5QueryColumn) -> bool + Copy,
+    ) {
+        let mut terms = vec![filter];
+        while let Some(term) = terms.pop() {
+            match term {
+                Expr::BinaryOp {
+                    left,
+                    op: BinaryOp::And,
+                    right,
+                    ..
+                } => terms.extend([left.as_mut(), right.as_mut()]),
+                Expr::BinaryOp {
+                    left,
+                    op: BinaryOp::Eq,
+                    right,
+                    ..
+                } if self.names(left, is_query) != self.names(right, is_query) => {
+                    let (operand, pattern) = if self.names(left, is_query) {
+                        (left, right)
+                    } else {
+                        (right, left)
+                    };
+                    *term = match_expr(operand.as_ref().clone(), pattern.as_ref().clone());
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn joins_outer(join: &JoinClause) -> bool {
+    matches!(join.join_type.kind, JoinKind::Left | JoinKind::Right | JoinKind::Full)
+}
+
+fn match_expr(operand: Expr, pattern: Expr) -> Expr {
+    let span = pattern.span();
+    Expr::Like {
+        expr: Box::new(operand),
+        pattern: Box::new(pattern),
+        escape: None,
+        op: LikeOp::Match,
+        not: false,
+        span,
+    }
+}
+
+/// `clause AND filter AND ...`.
+fn and_filters(clause: Option<Expr>, filters: Vec<Expr>) -> Option<Expr> {
+    if filters.is_empty() {
+        return clause;
+    }
+    rebuild_and_terms(clause.into_iter().chain(filters).collect())
 }
 
 fn expr_contains_anonymous_placeholder(expr: &Expr) -> bool {
@@ -211923,7 +212297,13 @@ impl<'connection, 'select> SelectRelationResolver<'connection, 'select> {
         };
         match catalog_match {
             TableFunctionCatalogMatch::CallableVirtual => {
-                return self.refuse_unsafe_schema_vtab_instance(name);
+                self.refuse_unsafe_schema_vtab_instance(name)?;
+                if arg_count > FTS5_CALL_MAX_ARGS && self.connection.has_live_fts5_instance(name) {
+                    return Err(FrankenError::function_error(format!(
+                        "too many arguments on {name}() - max {FTS5_CALL_MAX_ARGS}"
+                    )));
+                }
+                return Ok(());
             }
             TableFunctionCatalogMatch::Ordinary => {
                 return Err(FrankenError::FunctionError(format!(
@@ -223714,18 +224094,20 @@ struct Fts5AuxTableContext {
     /// The same MATCH queries, for markup.
     text_query: Fts5AuxiliaryQuery,
     column_count: usize,
+    table_name: String,
     row_table_label: String,
-    /// Per-column bm25 weights from a `rank MATCH '<bm25(...)>'` directive, if
-    /// the query supplied one. `None` means default all-ones weighting. Fewer
-    /// weights than columns leaves the trailing columns at weight 1.0 (matching
-    /// stock FTS5, since `bm25_score` defaults missing entries). bd-pulz6.
+    /// Per-column bm25 weights from a `rank MATCH '<bm25(...)>'` directive or
+    /// the table's saved mapping, or why that ranks nothing. `None` means
+    /// default all-ones weighting, which also holds for the columns after the
+    /// last weight, as in stock FTS5. bd-pulz6.
     rank_weights: Option<std::result::Result<Vec<f64>, String>>,
 }
 
 #[cfg(feature = "ext-fts5")]
 #[derive(Debug, Clone, Default)]
 struct Fts5AuxContext {
-    tables: HashMap<String, Fts5AuxTableContext>,
+    /// One for each FTS5 table of the FROM clause that a MATCH searches.
+    tables: Vec<Fts5AuxTableContext>,
     missing: Option<Arc<Fts5MissingContent>>,
 }
 
@@ -223735,13 +224117,19 @@ struct Fts5AuxContext;
 
 #[cfg(feature = "ext-fts5")]
 impl Fts5AuxContext {
-    fn insert(&mut self, table_label: String, context: Fts5AuxTableContext) {
-        self.tables
-            .insert(table_label.to_ascii_uppercase(), context);
-    }
-
-    fn table(&self, table_label: &str) -> Option<&Fts5AuxTableContext> {
-        self.tables.get(&table_label.to_ascii_uppercase())
+    /// The table a qualifier means: its alias, or its name if no other source
+    /// reads the same table.
+    fn table(&self, name: &str) -> Option<&Fts5AuxTableContext> {
+        let labelled = |table: &&Fts5AuxTableContext| {
+            table.row_table_label.eq_ignore_ascii_case(name)
+        };
+        self.tables.iter().find(labelled).or_else(|| {
+            let mut named = self
+                .tables
+                .iter()
+                .filter(|table| table.table_name.eq_ignore_ascii_case(name));
+            named.next().filter(|_| named.next().is_none())
+        })
     }
 
     fn is_empty(&self) -> bool {
@@ -227607,13 +227995,9 @@ fn try_eval_fts5_rank_column(
         };
 
         let table_ctx = if let Some(prefix) = col_ref.table.as_deref() {
-            ctx.table(prefix).or_else(|| {
-                ctx.tables
-                    .values()
-                    .find(|table_ctx| table_ctx.row_table_label.eq_ignore_ascii_case(prefix))
-            })
+            ctx.table(prefix)
         } else {
-            let mut matches = ctx.tables.values().filter(|table_ctx| {
+            let mut matches = ctx.tables.iter().filter(|table_ctx| {
                 current_fts5_rowid(&table_ctx.row_table_label, row, col_map).is_some()
             });
             let first = matches.next();
@@ -232093,33 +232477,6 @@ fn is_fts5_rank_column_reference(col_ref: &ColumnRef, table_names: &[&str]) -> b
         })
 }
 
-/// Parse a `rank` ranking-function spec of the form `bm25(w0, w1, ...)` into its
-/// per-column weight list. Returns `None` for any other ranking function (only
-/// bm25 is supported) or a malformed spec. An empty argument list (`bm25()`)
-/// yields an empty weight vector, which `bm25_score` treats as all-ones.
-/// bd-pulz6.
-#[cfg(feature = "ext-fts5")]
-fn parse_bm25_rank_weights(spec: &str) -> Option<Vec<f64>> {
-    let spec = spec.trim();
-    let open = spec.find('(')?;
-    if !spec[..open].trim().eq_ignore_ascii_case("bm25") {
-        return None;
-    }
-    let close = spec.rfind(')')?;
-    if close < open {
-        return None;
-    }
-    let inner = spec[open + 1..close].trim();
-    if inner.is_empty() {
-        return Some(Vec::new());
-    }
-    let mut weights = Vec::with_capacity(4);
-    for part in inner.split(',') {
-        weights.push(part.trim().parse::<f64>().ok()?);
-    }
-    Some(weights)
-}
-
 /// True when `expr` is a reference to the FTS5 `rank` column of one of
 /// `fts5_names`. bd-pulz6.
 #[cfg(feature = "ext-fts5")]
@@ -232127,40 +232484,35 @@ fn expr_is_fts5_rank_reference(expr: &Expr, fts5_names: &[&str]) -> bool {
     matches!(expr, Expr::Column(col_ref, _) if is_fts5_rank_column_reference(col_ref, fts5_names))
 }
 
-/// If `term` is an FTS5 rank-assignment directive — `rank MATCH '<bm25(...)>'`
-/// or `rank = '<bm25(...)>'` against one of `fts5_names` — return the parsed
-/// bm25 column weights. Both idioms bind a custom ranking function for the
-/// query rather than filtering rows. bd-pulz6.
+/// If `term` is an FTS5 rank-assignment directive — `rank MATCH 'bm25(...)'` or
+/// `rank = 'bm25(...)'` against one of `fts5_names` — return the ranking
+/// function it names. Both idioms bind a custom ranking function for the query
+/// rather than filtering rows. bd-pulz6.
 #[cfg(feature = "ext-fts5")]
-fn fts5_rank_directive_weights(term: &Expr, fts5_names: &[&str]) -> Option<Vec<f64>> {
-    let spec_expr = match term {
+fn fts5_rank_directive_spec(term: &Expr, fts5_names: &[&str]) -> Option<String> {
+    let spec = match term {
         Expr::Like {
             expr,
             pattern,
             op: LikeOp::Match,
             not: false,
             ..
-        } if expr_is_fts5_rank_reference(expr, fts5_names) => pattern.as_ref(),
+        } if expr_is_fts5_rank_reference(expr, fts5_names) => pattern,
         Expr::BinaryOp {
             left,
             op: BinaryOp::Eq,
             right,
             ..
-        } => {
-            if expr_is_fts5_rank_reference(left, fts5_names) {
-                right.as_ref()
-            } else if expr_is_fts5_rank_reference(right, fts5_names) {
-                left.as_ref()
-            } else {
-                return None;
-            }
-        }
+        } if expr_is_fts5_rank_reference(left, fts5_names) => right,
+        Expr::BinaryOp {
+            left,
+            op: BinaryOp::Eq,
+            right,
+            ..
+        } if expr_is_fts5_rank_reference(right, fts5_names) => left,
         _ => return None,
     };
-    match eval_live_vtab_constant_expr(spec_expr)? {
-        SqliteValue::Text(spec) => parse_bm25_rank_weights(&spec),
-        _ => None,
-    }
+    eval_live_vtab_constant_expr(spec).map(|spec| spec.to_text())
 }
 
 /// Whether any AND-term of `expr` is an FTS5 rank-assignment directive. bd-pulz6.
@@ -232170,7 +232522,7 @@ fn where_has_fts5_rank_directive(expr: &Expr, fts5_names: &[&str]) -> bool {
     flatten_and_terms(expr, &mut terms);
     terms
         .iter()
-        .any(|term| fts5_rank_directive_weights(term, fts5_names).is_some())
+        .any(|term| fts5_rank_directive_spec(term, fts5_names).is_some())
 }
 
 /// Rebuild `expr` with every FTS5 rank-assignment directive AND-term removed.
@@ -232182,7 +232534,7 @@ fn strip_fts5_rank_directive_terms(expr: &Expr, fts5_names: &[&str]) -> Option<E
     flatten_and_terms(expr, &mut terms);
     let kept: Vec<Expr> = terms
         .into_iter()
-        .filter(|term| fts5_rank_directive_weights(term, fts5_names).is_none())
+        .filter(|term| fts5_rank_directive_spec(term, fts5_names).is_none())
         .cloned()
         .collect();
     rebuild_and_terms(kept)

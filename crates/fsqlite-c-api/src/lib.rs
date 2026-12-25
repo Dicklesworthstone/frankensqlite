@@ -4172,14 +4172,12 @@ mod tests {
             let sql = CString::new("SELECT 1 SELECT 2").unwrap();
             let mut stmt: *mut Sqlite3Stmt = ptr::null_mut();
             let rc = sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, ptr::null_mut());
-            assert_ne!(rc, SQLITE_OK);
+            assert_eq!(rc, SQLITE_ERROR);
             assert!(stmt.is_null());
 
+            // The answer of SQLite 3.54.1.
             let msg = CStr::from_ptr(sqlite3_errmsg(db)).to_string_lossy();
-            assert!(
-                msg.contains("separator") || msg.contains("unexpected token"),
-                "unexpected error: {msg}"
-            );
+            assert_eq!(msg, "near \"SELECT\": syntax error");
 
             sqlite3_close(db);
         }
@@ -5202,30 +5200,30 @@ mod tests {
     }
 
     #[test]
-    fn test_exec_error_in_later_statement_reports_global_offset() {
+    fn test_exec_names_the_syntax_error_of_a_later_statement() {
         unsafe {
             let db = open_memory();
-            let mut errmsg: *mut c_char = ptr::null_mut();
-            let sql = CString::new("SELECT 1; SELECT * FROM").unwrap();
-
-            assert_eq!(
-                sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), &mut errmsg),
-                SQLITE_ERROR
-            );
-            assert!(!errmsg.is_null());
-            let message = CStr::from_ptr(errmsg).to_string_lossy().into_owned();
-            let offset = message
-                .split("offset ")
-                .nth(1)
-                .and_then(|suffix| suffix.split(':').next())
-                .and_then(|value| value.parse::<usize>().ok())
-                .expect("errmsg should contain parse offset");
-            assert!(
-                offset >= "SELECT 1; ".len(),
-                "later statement parse error should report an offset in the original SQL string: {message}"
-            );
-
-            sqlite3_free(errmsg.cast());
+            // The answers of SQLite 3.54.1.
+            for (sql, expected) in [
+                (c"SELECT 1; SELECT * FROM", "incomplete input"),
+                (c"SELECT 1; SELECT * FORM t", "near \"FORM\": syntax error"),
+                (
+                    c"SELECT 1; SELECT 1 SELECT 2",
+                    "near \"SELECT\": syntax error",
+                ),
+                (c"SELECT 1; SELECT 'a", "unrecognized token: \"'a\""),
+            ] {
+                let mut errmsg: *mut c_char = ptr::null_mut();
+                assert_eq!(
+                    sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), &mut errmsg),
+                    SQLITE_ERROR
+                );
+                assert!(!errmsg.is_null());
+                let message = CStr::from_ptr(errmsg).to_string_lossy().into_owned();
+                assert_eq!(message, expected, "{sql:?}");
+                assert_eq!(last_error(db), (SQLITE_ERROR, expected.to_owned()));
+                sqlite3_free(errmsg.cast());
+            }
             sqlite3_close(db);
         }
     }
