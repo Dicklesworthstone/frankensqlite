@@ -79,6 +79,67 @@ const QUERIES: &[&str] = &[
     "SELECT c, max(a) AS a, b FROM t GROUP BY c HAVING a > 4 ORDER BY c",
 ];
 
+/// `s` has no index on its key `k`, `ks` has one, `w` has no rowid.
+const STAR_SETUP: &[&str] = &[
+    "CREATE TABLE s(id INTEGER PRIMARY KEY, a, b, k)",
+    "INSERT INTO s VALUES (1,'r1',5,1),(2,'r2',9,1),(3,'r3',7,1),(4,'r4',2,2),(5,'r5',8,2),\
+     (6,'r6',1,2),(7,'r7',NULL,3)",
+    "CREATE TABLE ks(id INTEGER PRIMARY KEY, a, b, k)",
+    "INSERT INTO ks SELECT * FROM s",
+    "CREATE INDEX ks_k ON ks(k)",
+    "CREATE TABLE w(p TEXT PRIMARY KEY, b, k) WITHOUT ROWID",
+    "INSERT INTO w VALUES ('a',1,1),('b',3,1),('c',2,1),('d',4,2),('e',0,2)",
+    "CREATE TABLE n(sid, note)",
+    "INSERT INTO n VALUES (1,'n1'),(2,'n2'),(3,'n3'),(5,'n5'),(6,'n6')",
+    "CREATE VIEW latest AS SELECT s.*, max(b) AS mb FROM s GROUP BY k",
+    "CREATE VIRTUAL TABLE f USING fts5(title, body)",
+    "INSERT INTO f(rowid, title, body) VALUES (1,'Hello, world','one running'),\
+     (2,'open','two walks'),(3,'one twofold','Hello'),(4,'state','run')",
+];
+
+/// The latest row of each group is written with a star as often as with the
+/// columns' names, and is the same row.
+const STAR_QUERIES: &[&str] = &[
+    "SELECT s.*, max(b) FROM s GROUP BY k",
+    "SELECT *, max(b) FROM s GROUP BY k",
+    "SELECT s.*, min(b) FROM s GROUP BY k ORDER BY k DESC",
+    "SELECT id, a, b, k, max(b) FROM s GROUP BY k",
+    "SELECT s.*, max(b) FROM s",
+    "SELECT s.*, max(b) FROM s WHERE k = 2",
+    "SELECT s.*, max(b) FROM s WHERE k < 3 GROUP BY k",
+    "SELECT ks.*, max(b) FROM ks GROUP BY k",
+    "SELECT ks.*, max(b) FROM ks GROUP BY k LIMIT 1",
+    "SELECT ks.*, min(b) FROM ks WHERE id <> 6 GROUP BY k",
+    "SELECT w.*, max(b) FROM w GROUP BY k",
+    "SELECT w.*, max(b) FROM w",
+    // The last min()/max() decides here too, wherever it stands.
+    "SELECT s.*, max(b), min(b) FROM s GROUP BY k",
+    "SELECT s.* FROM s GROUP BY k ORDER BY max(b)",
+    "SELECT s.* FROM s GROUP BY k HAVING max(b) > 0",
+    "SELECT s.*, max(b) AS m FROM s GROUP BY k HAVING m > 8",
+    "SELECT s.*, count(*), max(b) FROM s GROUP BY k",
+    "SELECT s.*, max(b) FILTER (WHERE b < 9) FROM s GROUP BY k",
+    "SELECT s.*, max(DISTINCT b) FROM s GROUP BY k",
+    "SELECT s.*, max(b) FROM s GROUP BY a > 'r2'",
+    // Without one the star stays with the group's row as before.
+    "SELECT s.*, count(*) FROM s WHERE id IN (1, 4) GROUP BY k",
+    "SELECT s.*, n.*, max(b) FROM s JOIN n ON n.sid = s.id",
+    "SELECT s.*, max(b) FROM s JOIN n ON n.sid = s.id GROUP BY k",
+    "SELECT *, min(b) FROM s JOIN n ON n.sid = s.id GROUP BY k",
+    "SELECT s.*, max(s.b) FROM s LEFT JOIN n ON n.sid = s.id GROUP BY s.k ORDER BY s.k",
+    "SELECT x.* FROM (SELECT s.*, max(b) AS mb FROM s GROUP BY k) x JOIN n ON n.sid = x.id",
+    "SELECT * FROM latest",
+    "SELECT a FROM latest WHERE k = 2",
+    "SELECT (SELECT x.a FROM (SELECT s.*, max(b) FROM s) x)",
+    "SELECT DISTINCT s.*, max(b) FROM s GROUP BY k",
+    "SELECT s.*, max(b) FROM s GROUP BY k UNION ALL SELECT s.*, min(b) FROM s GROUP BY k",
+    "SELECT f.*, max(rowid) FROM f",
+    "SELECT f.*, max(rowid) FROM f GROUP BY rowid > 2",
+    "SELECT title FROM (SELECT f.*, min(rank) FROM f WHERE f MATCH 'hello')",
+    "SELECT title FROM (SELECT f.*, min(rank) FROM f WHERE f MATCH 'hello OR run' \
+     GROUP BY rowid > 2)",
+];
+
 async fn rows_f(conn: &Connection, sql: &str) -> Vec<Vec<String>> {
     conn.query(sql)
         .await
@@ -115,6 +176,15 @@ fn rows_r(conn: &rusqlite::Connection, sql: &str) -> Vec<Vec<String>> {
 
 #[test]
 fn last_minmax_decides_the_bare_column_row() {
+    agrees_with_sqlite(SETUP, QUERIES);
+}
+
+#[test]
+fn a_star_beside_minmax_is_that_row_too() {
+    agrees_with_sqlite(STAR_SETUP, STAR_QUERIES);
+}
+
+fn agrees_with_sqlite(setup: &'static [&str], queries: &'static [&str]) {
     for file_backed in [false, true] {
         asupersync::test_utils::run_test(|| async move {
             let dir = tempfile::tempdir().unwrap();
@@ -128,11 +198,11 @@ fn last_minmax_decides_the_bare_column_row() {
             };
             let f = Connection::open(&target).await.unwrap();
             let r = rusqlite::Connection::open_in_memory().unwrap();
-            for sql in SETUP {
+            for sql in setup {
                 f.execute(sql).await.unwrap();
                 r.execute(sql, []).unwrap();
             }
-            for sql in QUERIES {
+            for sql in queries {
                 let stock = rows_r(&r, sql);
                 assert_eq!(rows_f(&f, sql).await, stock, "query `{sql}`");
                 assert_eq!(rows_prepared(&f, sql).await, stock, "prepared `{sql}`");

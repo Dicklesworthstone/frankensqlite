@@ -36047,6 +36047,7 @@ impl Connection {
         // disqualify it here and let the collation-aware connection path
         // (`execute_group_by_select`) handle these queries instead. The common
         // all-BINARY case is unaffected, so this adds no fast-path regression.
+        let tracked_minmax = self.select_uses_builtin_minmax_bare_tracking(select);
         let (bare_columns, compiled_columns): (Vec<bool>, Vec<bool>) = {
             let schema = self.schema.borrow();
             let Some(table_schema) = schema
@@ -36122,7 +36123,9 @@ impl Connection {
                         let position = expr_position(expr);
                         position.is_some() && !keys.contains(&position)
                     }
-                    ResultColumn::Star | ResultColumn::TableStar(_) => false,
+                    // Beside a tracked min() or max() a star goes where its
+                    // columns, written out, would go.
+                    ResultColumn::Star | ResultColumn::TableStar(_) => tracked_minmax.is_some(),
                 })
                 .collect();
             let an_index_holds_the_keys = || {
@@ -36161,7 +36164,7 @@ impl Connection {
         // those columns taken out nothing may be left to track: a bare column
         // inside an expression or in HAVING stays with
         // `execute_group_by_select`.
-        if let Some((.., distinct)) = self.select_uses_builtin_minmax_bare_tracking(select) {
+        if let Some((.., distinct)) = tracked_minmax {
             let mut rest = select.clone();
             if let SelectCore::Select { columns, .. } = &mut rest.body.select {
                 let mut bare = bare_columns.iter();
@@ -41391,8 +41394,9 @@ impl Connection {
             return false;
         }
         columns.iter().all(|column| {
+            // The bytecode spells out the star of its one table.
             let ResultColumn::Expr { expr, .. } = column else {
-                return false;
+                return true;
             };
             if !self.expr_contains_aggregate_with_registry(expr) {
                 return true;
@@ -160454,10 +160458,14 @@ fn select_minmax_bare_tracking_walk(
         ..MinMaxBareTrackingWalk::default()
     };
     for col in columns {
-        let ResultColumn::Expr { expr, .. } = col else {
-            return None;
-        };
-        walk_minmax_bare_tracking(expr, group_by, &mut state);
+        match col {
+            ResultColumn::Expr { expr, .. } => {
+                walk_minmax_bare_tracking(expr, group_by, &mut state);
+            }
+            // A star stands for its source's columns, which are bare: the
+            // latest row of each group is `SELECT t.*, max(at) ... GROUP BY k`.
+            ResultColumn::Star | ResultColumn::TableStar(_) => state.has_bare = true,
+        }
         if state.bail {
             return None;
         }
