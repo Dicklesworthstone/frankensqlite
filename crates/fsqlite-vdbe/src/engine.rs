@@ -27596,8 +27596,8 @@ impl VdbeEngine {
                         .filter(|resolution| resolution.kind() != ApplicationFunctionKind::Scalar)
                         .map_or_else(
                             || {
-                                FrankenError::Internal(format!(
-                                    "no such function: {func_name}/{arg_count}",
+                                FrankenError::function_error(format!(
+                                    "no such function: {func_name}",
                                 ))
                             },
                             |resolution| {

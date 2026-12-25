@@ -1304,6 +1304,16 @@ enum ColValTask<'s> {
         first_arg_validated: bool,
         resolved_aggregate_or_window: bool,
     },
+    /// The rest of LIKE, GLOB, MATCH or REGEXP, which SQLite resolves as a
+    /// call whose first argument is the pattern.
+    PatternOperatorAfterPattern {
+        op: LikeOp,
+        expr: &'s Expr,
+        escape: Option<&'s Expr>,
+        scope: Rc<SelectColumnReferenceScope>,
+        alias_use: SelectOutputAliasUse,
+        seq_before: u64,
+    },
     ValidateOverWindow {
         window: &'s WindowSpec,
         scope: Rc<SelectColumnReferenceScope>,
@@ -2767,6 +2777,35 @@ impl<'select> SelectColumnReferenceResolver<'_, 'select> {
                         }
                     }
                 }
+                ColValTask::PatternOperatorAfterPattern {
+                    op,
+                    expr,
+                    escape,
+                    scope,
+                    alias_use,
+                    seq_before,
+                } => {
+                    if self.deferred_function_error_seq == seq_before
+                        && let Err(err) = validate_pattern_operator(op, escape.is_some())
+                    {
+                        self.record_deferred_function_error(err);
+                        continue;
+                    }
+                    if let Some(escape) = escape {
+                        stack.push(ColValTask::ValidateExprWalk {
+                            expr: escape,
+                            scope: Rc::clone(&scope),
+                            alias_use,
+                        });
+                    }
+                    if !matches!(op, LikeOp::Match) || !scope.is_match_table_operand(expr) {
+                        stack.push(ColValTask::ValidateExprWalk {
+                            expr,
+                            scope,
+                            alias_use,
+                        });
+                    }
+                }
                 ColValTask::ValidateOverWindow { window, scope } => {
                     let saved = self.deferred_function_error.take();
                     let saved_seq = self.deferred_function_error_seq;
@@ -2943,20 +2982,14 @@ impl<'select> SelectColumnReferenceResolver<'_, 'select> {
                             escape,
                             ..
                         } => {
-                            if let Some(escape) = escape {
-                                stack.push(ColValTask::ValidateExprWalk {
-                                    expr: escape,
-                                    scope: Rc::clone(&scope),
-                                    alias_use,
-                                });
-                            }
-                            if !matches!(op, LikeOp::Match) || !scope.is_match_table_operand(expr) {
-                                stack.push(ColValTask::ValidateExprWalk {
-                                    expr,
-                                    scope: Rc::clone(&scope),
-                                    alias_use,
-                                });
-                            }
+                            stack.push(ColValTask::PatternOperatorAfterPattern {
+                                op: *op,
+                                expr,
+                                escape: escape.as_deref(),
+                                scope: Rc::clone(&scope),
+                                alias_use,
+                                seq_before: self.deferred_function_error_seq,
+                            });
                             stack.push(ColValTask::ValidateExprWalk {
                                 expr: pattern,
                                 scope,
@@ -3422,6 +3455,9 @@ enum StructTask<'a> {
         semantic_depth: usize,
     },
     RestoreRowValueCtx(bool),
+    /// A pattern operator without a function, once its pattern was looked at:
+    /// SQLite resolves the call's first argument and then refuses the call.
+    Refuse(FrankenError),
     ClearOrderErrorFallback,
     SimpleAfterLimit {
         select: &'a SelectStatement,
@@ -3592,6 +3628,7 @@ impl<'a> SelectStructureResolver<'a> {
                     StructTask::RestoreRowValueCtx(saved) => {
                         self.connection.scalar_subquery_row_value_context.set(saved);
                     }
+                    StructTask::Refuse(err) => return Err(self.name_error_before(err)),
                     StructTask::ClearOrderErrorFallback => {
                         active_order_error_fallback = None;
                     }
@@ -4317,23 +4354,26 @@ impl<'a> SelectStructureResolver<'a> {
                             Expr::Like {
                                 expr,
                                 pattern,
+                                op,
                                 escape,
                                 ..
                             } => {
-                                if let Some(escape) = escape {
+                                let push = |stack: &mut Vec<StructTask<'a>>, expr: &'a Expr| {
                                     stack.push(StructTask::Expr {
-                                        expr: escape,
+                                        expr,
                                         named_windows,
                                     });
+                                };
+                                if let Err(err) = self.pattern_operator(*op, escape.is_some()) {
+                                    stack.push(StructTask::Refuse(err));
+                                    push(&mut stack, pattern);
+                                    continue;
                                 }
-                                stack.push(StructTask::Expr {
-                                    expr: pattern,
-                                    named_windows,
-                                });
-                                stack.push(StructTask::Expr {
-                                    expr,
-                                    named_windows,
-                                });
+                                push(&mut stack, pattern);
+                                push(&mut stack, expr);
+                                if let Some(escape) = escape {
+                                    push(&mut stack, escape);
+                                }
                             }
                             Expr::Case {
                                 operand,
@@ -4581,20 +4621,26 @@ impl<'a> SelectStructureResolver<'a> {
                             Expr::Like {
                                 expr,
                                 pattern,
+                                op,
                                 escape,
                                 ..
                             } => {
-                                if let Some(escape) = escape {
+                                let push = |stack: &mut Vec<StructTask<'a>>, expr: &'a Expr| {
                                     stack.push(StructTask::OrderExpr {
-                                        expr: escape,
+                                        expr,
                                         ctx: Rc::clone(&ctx),
                                     });
+                                };
+                                if let Err(err) = self.pattern_operator(*op, escape.is_some()) {
+                                    stack.push(StructTask::Refuse(err));
+                                    push(&mut stack, pattern);
+                                    continue;
                                 }
-                                stack.push(StructTask::OrderExpr {
-                                    expr: pattern,
-                                    ctx: Rc::clone(&ctx),
-                                });
-                                stack.push(StructTask::OrderExpr { expr, ctx });
+                                push(&mut stack, pattern);
+                                push(&mut stack, expr);
+                                if let Some(escape) = escape {
+                                    push(&mut stack, escape);
+                                }
                             }
                             Expr::Case {
                                 operand,

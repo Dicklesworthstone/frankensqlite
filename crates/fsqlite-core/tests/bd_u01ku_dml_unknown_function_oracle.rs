@@ -62,7 +62,11 @@ fn stock_outcome(conn: &rusqlite::Connection, sql: &str) -> String {
 async fn fsqlite_outcome(conn: &Connection, sql: &str, prepared: bool) -> String {
     let result = if prepared {
         match conn.prepare(sql).await {
-            Ok(statement) if sql.starts_with("SELECT") || sql.contains("RETURNING") => {
+            Ok(statement)
+                if sql.starts_with("SELECT")
+                    || sql.starts_with("WITH")
+                    || sql.contains("RETURNING") =>
+            {
                 statement.query().await
             }
             Ok(statement) => statement.execute().await.map(|_| Vec::new()),
@@ -144,18 +148,162 @@ const STATEMENTS: &[(&str, &str)] = &[
     (READ, "rows=[[\"3\", \"2\"]]"),
 ];
 
+const NO_REGEXP: &str = "error: no such function: REGEXP";
+const GLOB_ARITY: &str = "error: wrong number of arguments to function GLOB()";
+
+/// SQLite resolves `v REGEXP p` as a call `regexp(p, v)` while it prepares
+/// the statement, and has no function of that name. fsqlite raised it when a
+/// row reached the operator, as "internal error: no such function: REGEXP/2",
+/// and ran a statement whose rows never did.
+const OPERATORS: &[(&str, &str)] = &[
+    ("SELECT x REGEXP 'a' FROM w", NO_REGEXP),
+    ("SELECT x FROM w WHERE x NOT REGEXP 'a'", NO_REGEXP),
+    ("SELECT x FROM w WHERE 0 AND x REGEXP 'a'", NO_REGEXP),
+    (
+        "SELECT CASE WHEN 0 THEN x REGEXP 'a' END FROM w",
+        NO_REGEXP,
+    ),
+    ("SELECT max(x REGEXP 'a') FROM w GROUP BY y", NO_REGEXP),
+    ("SELECT x FROM w GROUP BY y HAVING x REGEXP 'a'", NO_REGEXP),
+    ("SELECT x FROM w ORDER BY x REGEXP 'a'", NO_REGEXP),
+    ("SELECT w.x FROM w JOIN u ON w.x REGEXP u.v", NO_REGEXP),
+    (
+        "SELECT x, (SELECT v REGEXP w.x FROM u) FROM w",
+        NO_REGEXP,
+    ),
+    (
+        "SELECT sum(x) OVER (ORDER BY x REGEXP 'a') FROM w",
+        NO_REGEXP,
+    ),
+    (
+        "WITH q AS (SELECT x REGEXP 'a' AS r FROM w) SELECT r FROM q",
+        NO_REGEXP,
+    ),
+    ("SELECT 'x' REGEXP 'x' ESCAPE 'y'", NO_REGEXP),
+    // No row to read.
+    ("SELECT x REGEXP 'a' FROM w WHERE x > 5", NO_REGEXP),
+    ("INSERT INTO w SELECT x REGEXP 'a', y FROM w", NO_REGEXP),
+    ("INSERT INTO w VALUES ('x' REGEXP 'a', 1)", NO_REGEXP),
+    ("UPDATE w SET y = x REGEXP 'a'", NO_REGEXP),
+    ("UPDATE w SET y = 1 WHERE 0 AND x REGEXP 'a'", NO_REGEXP),
+    ("UPDATE w SET y = 1 RETURNING x REGEXP 'a'", NO_REGEXP),
+    ("DELETE FROM w WHERE x REGEXP 'a'", NO_REGEXP),
+    (
+        "INSERT INTO u VALUES (5, 2) ON CONFLICT(k) DO UPDATE SET v = k REGEXP 'a'",
+        NO_REGEXP,
+    ),
+    ("CREATE INDEX wi ON w(x REGEXP 'a')", NO_REGEXP),
+    ("CREATE INDEX wi ON w(x) WHERE x REGEXP 'a'", NO_REGEXP),
+    // A view or trigger may name it; using them may not.
+    ("CREATE VIEW wr AS SELECT x REGEXP 'a' AS r FROM w", "rows=[]"),
+    ("SELECT r FROM wr", NO_REGEXP),
+    ("SELECT count(*) FROM wr", NO_REGEXP),
+    (
+        "CREATE TRIGGER ut AFTER INSERT ON u BEGIN UPDATE w SET y = new.k REGEXP 'a'; END",
+        "rows=[]",
+    ),
+    ("INSERT INTO u VALUES (6, 2)", NO_REGEXP),
+    ("DROP TRIGGER ut", "rows=[]"),
+    ("DROP VIEW wr", "rows=[]"),
+    // The pattern is the first argument; the last operand in error is named.
+    ("SELECT nope REGEXP 'a' FROM w", NO_REGEXP),
+    ("SELECT nofunc(1) REGEXP 'a' FROM w", NO_REGEXP),
+    ("SELECT x REGEXP nofunc(1) FROM w", NO_SUCH),
+    (
+        "SELECT x REGEXP nope FROM w",
+        "error: no such column: nope",
+    ),
+    ("SELECT nofunc(1) LIKE 'a' FROM w", NO_SUCH),
+    ("SELECT nofunc(1) LIKE nofunc2(1) FROM w", NO_SUCH),
+    ("UPDATE w SET y = nofunc(1) LIKE nofunc2(1)", NO_SUCH),
+    (
+        "SELECT nofunc(1) LIKE 'a' ESCAPE nofunc2(1) FROM w",
+        "error: no such function: nofunc2",
+    ),
+    (
+        "UPDATE w SET y = nofunc(1) LIKE 'a' ESCAPE nofunc2(1)",
+        "error: no such function: nofunc2",
+    ),
+    ("SELECT x GLOB 'a' ESCAPE 'b' FROM w", GLOB_ARITY),
+    ("UPDATE w SET y = x GLOB 'a' ESCAPE 'b'", GLOB_ARITY),
+    (
+        "UPDATE w SET y = x MATCH 'a' ESCAPE 'b'",
+        "error: wrong number of arguments to function MATCH()",
+    ),
+    // Nothing ran, and the operators SQLite has work.
+    (READ, UNCHANGED),
+    ("SELECT k, v FROM u", "rows=[[\"1\", \"2\"]]"),
+    (
+        "SELECT 'abc' LIKE 'A_c', 'a%c' LIKE 'a\\%c' ESCAPE '\\', 'abc' GLOB 'a*'",
+        "rows=[[\"1\", \"1\", \"1\"]]",
+    ),
+    ("SELECT 0 AND 'x' MATCH 'x'", "rows=[[\"0\"]]"),
+];
+
 #[test]
 fn dml_naming_an_unknown_function_is_refused_with_stocks_text() {
+    outcomes_match_stock(STATEMENTS);
+}
+
+#[test]
+fn an_operator_without_a_function_is_refused_like_a_call() {
+    outcomes_match_stock(OPERATORS);
+}
+
+/// `regexp(pattern, value)`: whether `value` contains `pattern`.
+struct ContainsRegexp;
+
+impl fsqlite_func::ScalarFunction for ContainsRegexp {
+    fn invoke(&self, args: &[SqliteValue]) -> fsqlite_error::Result<SqliteValue> {
+        let found = args[1].to_text().contains(&args[0].to_text());
+        Ok(SqliteValue::Integer(i64::from(found)))
+    }
+
+    fn num_args(&self) -> i32 {
+        2
+    }
+
+    fn name(&self) -> &str {
+        "regexp"
+    }
+}
+
+/// The same operator once the application has defined regexp().
+#[test]
+fn a_registered_regexp_answers_the_operator() {
+    asupersync::test_utils::run_test(|| async {
+        let conn = Connection::open(":memory:").await.unwrap();
+        for sql in SETUP {
+            conn.execute(sql).await.unwrap();
+        }
+        let sql = "SELECT 'cab' REGEXP 'a', 'cob' NOT REGEXP 'a' FROM w WHERE x REGEXP '1'";
+        assert_eq!(fsqlite_outcome(&conn, sql, false).await, NO_REGEXP);
+        conn.register_deterministic_scalar_function(ContainsRegexp);
+        for prepared in [false, true] {
+            assert_eq!(
+                fsqlite_outcome(&conn, sql, prepared).await,
+                "rows=[[\"1\", \"1\"]]"
+            );
+        }
+        // One of another arity does not define the operator.
+        assert_eq!(
+            fsqlite_outcome(&conn, "SELECT 'a' REGEXP 'a' ESCAPE 'b'", false).await,
+            "error: wrong number of arguments to function REGEXP()"
+        );
+    });
+}
+
+fn outcomes_match_stock(statements: &[(&str, &str)]) {
     let stock = rusqlite::Connection::open_in_memory().unwrap();
     for sql in SETUP {
         stock.execute_batch(sql).unwrap();
     }
-    let expected: Vec<String> = STATEMENTS
+    let expected: Vec<String> = statements
         .iter()
         .map(|(sql, _)| stock_outcome(&stock, sql))
         .collect();
     // Not vacuous: stock gives each pinned outcome.
-    for ((sql, pinned), stock_gave) in STATEMENTS.iter().zip(&expected) {
+    for ((sql, pinned), stock_gave) in statements.iter().zip(&expected) {
         assert_eq!(stock_gave, pinned, "stock on `{sql}`");
     }
     asupersync::test_utils::run_test(|| async {
@@ -171,7 +319,7 @@ fn dml_naming_an_unknown_function_is_refused_with_stocks_text() {
                 for sql in SETUP {
                     conn.execute(sql).await.unwrap();
                 }
-                for ((sql, _), expected) in STATEMENTS.iter().zip(&expected) {
+                for ((sql, _), expected) in statements.iter().zip(&expected) {
                     let got = fsqlite_outcome(&conn, sql, prepared).await;
                     assert_eq!(
                         &got, expected,

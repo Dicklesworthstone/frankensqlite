@@ -40941,12 +40941,7 @@ impl Connection {
                 op,
                 ..
             } => {
-                let name = match op {
-                    LikeOp::Like => "LIKE",
-                    LikeOp::Glob => "GLOB",
-                    LikeOp::Match => "MATCH",
-                    LikeOp::Regexp => "REGEXP",
-                };
+                let name = pattern_operator_name(*op);
                 // Resolved as like(pattern, operand[, escape]).
                 let mut values = vec![pattern.as_ref().clone(), operand.as_ref().clone()];
                 values.extend(escape.iter().map(|escape| escape.as_ref().clone()));
@@ -161780,6 +161775,45 @@ fn validate_function_call_resolution(
     }
 }
 
+/// The name SQLite resolves a pattern operator's function by, and gives it in
+/// an error.
+const fn pattern_operator_name(op: LikeOp) -> &'static str {
+    match op {
+        LikeOp::Like => "LIKE",
+        LikeOp::Glob => "GLOB",
+        LikeOp::Match => "MATCH",
+        LikeOp::Regexp => "REGEXP",
+    }
+}
+
+/// [`validate_function_call_resolution`] for LIKE, GLOB, MATCH and REGEXP,
+/// which SQLite resolves as calls: a REGEXP without a function of that name
+/// and a GLOB with an ESCAPE are refused at prepare.
+fn validate_pattern_operator(op: LikeOp, has_escape: bool) -> Result<()> {
+    let name = pattern_operator_name(op);
+    let num_args = if has_escape { 3 } else { 2 };
+    // An aggregate of that name is a misuse the evaluation reports.
+    if current_application_function_kind(name, num_args)
+        .is_some_and(ApplicationFunctionKind::is_aggregate_callable)
+    {
+        return Ok(());
+    }
+    let accepted = with_current_sync_function_registry(|registry| {
+        registry
+            .unwrap_or_else(|| shared_builtin_function_registry().as_ref())
+            .scalar_accepts_arg_count(name, num_args)
+    });
+    match accepted {
+        Some(true) => Ok(()),
+        Some(false) => Err(FrankenError::FunctionError(format!(
+            "wrong number of arguments to function {name}()"
+        ))),
+        None => Err(FrankenError::FunctionError(format!(
+            "no such function: {name}"
+        ))),
+    }
+}
+
 /// The checks SQLite's parser makes on a function call: a window call takes
 /// no DISTINCT (`sqlite3WindowAttach`) and, given arguments, no ORDER BY
 /// (`sqlite3ExprAddFunctionOrderBy`). A CREATE VIEW body gets only these;
@@ -184795,12 +184829,7 @@ fn visit_index_expr_function_calls(
             op,
             ..
         } => {
-            let name = match op {
-                LikeOp::Like => "LIKE",
-                LikeOp::Glob => "GLOB",
-                LikeOp::Match => "MATCH",
-                LikeOp::Regexp => "REGEXP",
-            };
+            let name = pattern_operator_name(*op);
             let mut args = vec![pattern.as_ref().clone(), expr.as_ref().clone()];
             if let Some(escape) = escape {
                 args.push(escape.as_ref().clone());
@@ -214404,22 +214433,38 @@ impl<'a> SelectStructureResolver<'a> {
         if self.view_definition_mode {
             return validate_function_call_parse_header(name, args, distinct, order_by, over, span);
         }
-        if let Err(err) =
-            validate_function_call_header(name, args, distinct, order_by, filter, over, span)
-        {
-            // bd-zki6v: when column-reference preflight was skipped for a
-            // simple SELECT, resolve table and column names on the cold error
-            // path before surfacing a function error so e.g. `SELECT nosuchfn(d)`
-            // and `SELECT abs(d, 1)` report `no such column: d`.
-            if !self.column_reference_preflight_completed
-                && let Some(root) = self.enclosing_selects.first()
-            {
-                SelectRelationResolver::new(self.connection).validate_select(root)?;
-                self.connection.validate_select_column_references(root)?;
-            }
-            return Err(err);
+        validate_function_call_header(name, args, distinct, order_by, filter, over, span)
+            .map_err(|err| self.name_error_before(err))
+    }
+
+    /// [`validate_pattern_operator`], which a view body leaves to its use like
+    /// the calls above.
+    fn pattern_operator(&self, op: LikeOp, has_escape: bool) -> Result<()> {
+        if self.view_definition_mode {
+            Ok(())
+        } else {
+            validate_pattern_operator(op, has_escape)
         }
-        Ok(())
+    }
+
+    /// The error SQLite reports where a call is refused with `err`.
+    ///
+    /// bd-zki6v: when column-reference preflight was skipped for a simple
+    /// SELECT, resolve table and column names on the cold error path before
+    /// surfacing a function error so e.g. `SELECT nosuchfn(d)` and
+    /// `SELECT abs(d, 1)` report `no such column: d`.
+    fn name_error_before(&self, err: FrankenError) -> FrankenError {
+        if self.column_reference_preflight_completed {
+            return err;
+        }
+        let Some(root) = self.enclosing_selects.first() else {
+            return err;
+        };
+        SelectRelationResolver::new(self.connection)
+            .validate_select(root)
+            .and_then(|()| self.connection.validate_select_column_references(root))
+            .err()
+            .unwrap_or(err)
     }
 
     fn operand_vector_width(&self, operand: &Expr) -> usize {
@@ -222501,12 +222546,7 @@ fn emit_like_expr(
     target_reg: i32,
     bind_state: &mut BindParamState,
 ) -> Result<()> {
-    let func_name = match op {
-        LikeOp::Like => "LIKE",
-        LikeOp::Glob => "GLOB",
-        LikeOp::Match => "MATCH",
-        LikeOp::Regexp => "REGEXP",
-    };
+    let func_name = pattern_operator_name(op);
 
     let has_escape = escape.is_some();
     let arg_count: i32 = if has_escape { 3 } else { 2 };
@@ -227431,10 +227471,6 @@ fn error_is_prepare_time(error: &FrankenError) -> bool {
                             })
                     })
         }
-        // An UPDATE's SET calling an unknown function reaches here as
-        // "internal error: no such function: NOFUNC/1"; stock refuses it at
-        // prepare as "no such function: nofunc".
-        FrankenError::Internal(message) => message.starts_with("no such function: "),
         _ => false,
     }
 }

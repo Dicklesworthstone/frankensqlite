@@ -6418,6 +6418,7 @@ enum FnModTask<'a> {
         over: Option<&'a WindowSpec>,
         span: Span,
     },
+    Refuse(FrankenError),
 }
 
 fn validate_fn_modifiers_walk(root: FnModTask<'_>) -> Result<()> {
@@ -6519,6 +6520,7 @@ fn validate_fn_modifiers_walk(root: FnModTask<'_>) -> Result<()> {
             } => {
                 validate_function_call_header(name, args, distinct, order_by, filter, over, span)?;
             }
+            FnModTask::Refuse(error) => return Err(error),
             FnModTask::Expr(expr) => match expr {
                 Expr::BoundOuterValue { .. }
                 | Expr::Literal(_, _)
@@ -6576,13 +6578,22 @@ fn validate_fn_modifiers_walk(root: FnModTask<'_>) -> Result<()> {
                     expr: inner,
                     pattern,
                     escape,
+                    op,
                     ..
                 } => {
-                    if let Some(esc) = escape.as_deref() {
-                        stack.push(FnModTask::Expr(esc));
+                    // SQLite resolves a call like(pattern, value, escape). A
+                    // refused operator reads its pattern and stops; otherwise
+                    // the last operand with an error gives the message.
+                    if let Err(error) = validate_pattern_operator(*op, escape.is_some()) {
+                        stack.push(FnModTask::Refuse(error));
+                        stack.push(FnModTask::Expr(pattern));
+                    } else {
+                        stack.push(FnModTask::Expr(pattern));
+                        stack.push(FnModTask::Expr(inner));
+                        if let Some(esc) = escape.as_deref() {
+                            stack.push(FnModTask::Expr(esc));
+                        }
                     }
-                    stack.push(FnModTask::Expr(pattern));
-                    stack.push(FnModTask::Expr(inner));
                 }
                 Expr::Case {
                     operand,
