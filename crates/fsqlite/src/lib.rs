@@ -21,7 +21,6 @@ pub use fsqlite_core::connection::{
     DatabaseBuilderReservation, DatabaseImagePublication, OnlineBackup,
     PendingDatabaseImagePublication,
 };
-pub use fsqlite_core::connection::{InterruptHandle, InterruptibleStatement};
 /// Whole-database-image capture, bounded structural proof, and publication.
 ///
 /// These name the guards and proof counters returned by
@@ -34,9 +33,10 @@ pub use fsqlite_core::connection::{
 pub use fsqlite_core::connection::{
     CommitExecutionRecord, CommitExecutionSnapshot, Connection, ConnectionEnv,
     DatabaseImageReceipt, FallbackExecutionRecord, FallbackExecutionSnapshot, IoPollStrategy,
-    PagerBackend, PreparedStatement, Row, RuntimeConfig, RuntimeContext, TraceEvent, TraceMask,
-    WriteMergeMode, WriteMergeStats, init_global_runtime,
+    OpenAccess, OpenOptions, PagerBackend, PreparedStatement, Row, RuntimeConfig, RuntimeContext,
+    TraceEvent, TraceMask, WriteMergeMode, WriteMergeStats, init_global_runtime,
 };
+pub use fsqlite_core::connection::{InterruptHandle, InterruptibleStatement};
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 pub use fsqlite_core::native_ecs::{
     NATIVE_ECS_CAP_AUTHENTICATED_SYMBOLS, NATIVE_ECS_CAP_ENCRYPTED_XCHACHA20_POLY1305,

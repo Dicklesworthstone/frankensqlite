@@ -34,6 +34,8 @@
 mod bounded_stacks;
 mod conformal_retry;
 mod cte_cursor_budget;
+mod database_name;
+pub use database_name::{OpenAccess, OpenOptions};
 #[cfg(all(test, feature = "native", unix))]
 mod hole_reclaim_tests;
 mod insert_batch;
@@ -4357,6 +4359,13 @@ pub struct ConnectionEnv {
     /// bd-tv006: the URI parameter `readonly_shm=1` on a read-only open. The
     /// connection never writes the `-shm`, as stock's never-write mode.
     readonly_shm: bool,
+    /// How `ATTACH` reads a database name: under the options its connection
+    /// was opened with. A connection opened by a path alone has none, and
+    /// attaches by path.
+    open_options: Option<OpenOptions>,
+    /// Whether the database is one in memory that other connections of the
+    /// process can open too. Its pager runs on a VFS of its own.
+    shared_memory: bool,
 }
 
 impl ConnectionEnv {
@@ -4373,6 +4382,8 @@ impl ConnectionEnv {
             strict_multi_process: false,
             schema_only_write_set_page_limit: None,
             readonly_shm: false,
+            open_options: None,
+            shared_memory: false,
         }
     }
 
@@ -4576,6 +4587,8 @@ impl Default for ConnectionEnv {
             strict_multi_process: false,
             schema_only_write_set_page_limit: None,
             readonly_shm: false,
+            open_options: None,
+            shared_memory: false,
         }
     }
 }
@@ -24112,7 +24125,7 @@ impl Connection {
         }
         #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
         {
-            if self.pager.is_memory() || self.path == ":memory:" {
+            if self.database_file().is_empty() {
                 return Err(FrankenError::Unsupported);
             }
             if self.in_transaction.get() || !self.savepoints.borrow().is_empty() {
@@ -24312,7 +24325,7 @@ impl Connection {
         }
         #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
         {
-            if self.pager.is_memory() || self.path == ":memory:" {
+            if self.database_file().is_empty() {
                 return Err(FrankenError::Unsupported);
             }
             if self.is_encryption_locked() {
@@ -37066,7 +37079,7 @@ impl Connection {
     /// this connection (`None` resets to the OS default temporary directory).
     pub fn set_temp_store_directory(&self, dir: Option<PathBuf>) -> Result<()> {
         if let Some(ref path) = dir {
-            if self.pager.uses_host_filesystem() || self.pager.is_memory() {
+            if self.caller_vfs().is_none_or(|vfs| vfs.uses_host_filesystem()) {
                 let meta = std::fs::metadata(path).map_err(|err| {
                     FrankenError::FunctionError(format!(
                         "temp_store_directory '{}' is not accessible: {err}",
@@ -37117,7 +37130,7 @@ impl Connection {
             .is_none_or(|cached| cached.encrypt_temp_files != encrypt_temp_files);
         if needs_init {
             let dir = self.temp_store_directory.borrow().clone();
-            let backend = if let Some(vfs) = self.pager.custom_vfs() {
+            let backend = if let Some(vfs) = self.caller_vfs() {
                 caller_vfs_temp_file_backend(vfs, dir, encrypt_temp_files)
             } else {
                 default_vfs_temp_file_backend(dir, encrypt_temp_files)
@@ -61958,13 +61971,6 @@ impl Connection {
                     .await?;
                 // Before the file is opened, which may create it.
                 self.attached_schemas.borrow().check_attach(&schema_name)?;
-                // An empty name asks for a private database that ends with the
-                // connection.
-                let path = if path.is_empty() {
-                    ":memory:".to_owned()
-                } else {
-                    path
-                };
                 tracing::debug!(
                     schema = %schema_name,
                     path = %path,
@@ -61972,48 +61978,11 @@ impl Connection {
                     memory_vfs_config = ?self.attach_env.memory_vfs_config(),
                     "opening attached database with inherited connection environment"
                 );
-                // A read-only / schema-only main connection opens attached
-                // databases read-only too, so writes through the attached schema
-                // surface as `ReadOnly` rather than mutating a file the parent
-                // was never granted write access to. A writable main opens the
-                // attached database read-write as usual.
                 let cx = self.op_cx()?;
                 let mut attach_env = self.attach_env.clone().with_bootstrap_cx(cx.clone());
                 attach_env.attached_as = Some(Arc::from(schema_name.as_str()));
-                let attached_connection = if let Some(vfs) = self.pager.custom_vfs() {
-                    if path == ":memory:" && !self.pager.is_readonly() {
-                        Box::new(
-                            boxed_future(|| Self::open_with_env(path.clone(), attach_env)).await?,
-                        )
-                    } else if self.pager.is_readonly() {
-                        Box::new(
-                            boxed_future(|| {
-                                Self::open_schema_only_with_vfs_and_env(
-                                    path.clone(),
-                                    vfs,
-                                    attach_env,
-                                )
-                            })
-                            .await?,
-                        )
-                    } else {
-                        Box::new(
-                            boxed_future(|| {
-                                Self::open_with_vfs_and_env(path.clone(), vfs, attach_env)
-                            })
-                            .await?,
-                        )
-                    }
-                } else if self.pager.is_readonly() {
-                    Box::new(
-                        boxed_future(|| Self::open_schema_only_with_env(path.clone(), attach_env))
-                            .await?,
-                    )
-                } else {
-                    Box::new(
-                        boxed_future(|| Self::open_with_env(path.clone(), attach_env)).await?,
-                    )
-                };
+                let attached_connection =
+                    Box::new(boxed_future(|| self.open_attached(&path, attach_env)).await?);
                 // bd-6n5cy stock-fidelity: SQLite refuses to attach a database
                 // whose text encoding differs from the main database ("attached
                 // databases must use the same text encoding as main database",
@@ -62083,7 +62052,7 @@ impl Connection {
                 // shows as it does main's.
                 self.attached_schemas
                     .borrow_mut()
-                    .attach(schema_name, attached_connection.path().to_owned())?;
+                    .attach(schema_name, attached_connection.database_file().to_owned())?;
                 self.attached_connections
                     .borrow_mut()
                     .insert(key, attached_connection);
@@ -122160,6 +122129,13 @@ impl Connection {
                 values: vec![SqliteValue::Text("native_ecs".into())],
             }]);
         }
+        // SQLite's answer for a database in memory, whatever mode is asked
+        // for. This one keeps its WAL, which lets its writers run side by side.
+        if pragma_name == "journal_mode" && self.is_shared_memory() {
+            return Ok(vec![Row {
+                values: vec![SqliteValue::Text("memory".into())],
+            }]);
+        }
         if matches!(pragma_schema.as_deref(), None | Some("fsqlite"))
             && matches!(
                 pragma_name.as_str(),
@@ -125429,19 +125405,11 @@ impl Connection {
             "database_list" => {
                 // bd-c2387: SQLite renders an in-memory / temp database's file as
                 // "" (empty), not ":memory:".
-                let render_path = |p: &str| -> SqliteValue {
-                    let s = if p.is_empty() || p.eq_ignore_ascii_case(":memory:") {
-                        String::new()
-                    } else {
-                        p.to_owned()
-                    };
-                    SqliteValue::Text(s.into())
-                };
                 let mut rows = vec![Row {
                     values: vec![
                         SqliteValue::Integer(0),
                         SqliteValue::Text("main".into()),
-                        render_path(&self.path),
+                        SqliteValue::Text(self.database_file().into()),
                     ],
                 }];
                 // bd-c2387: SQLite lists the `temp` database only once a
@@ -125469,7 +125437,7 @@ impl Connection {
                         values: vec![
                             SqliteValue::Integer(seq),
                             SqliteValue::Text(schema_name.into()),
-                            render_path(&path),
+                            SqliteValue::Text(path.into()),
                         ],
                     });
                     seq += 1;

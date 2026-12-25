@@ -864,6 +864,20 @@ where
     run_with_shell_options(args, input, out, err, ShellOptions::interactive()).await
 }
 
+/// Open the database `name`. As in SQLite's shell, a name that starts with
+/// `file:` is a URI, here and in `ATTACH`.
+async fn open_database(
+    name: &str,
+    env: fsqlite::ConnectionEnv,
+) -> Result<Connection, FrankenError> {
+    let options = fsqlite::OpenOptions {
+        access: fsqlite::OpenAccess::ReadWriteCreate,
+        uri: true,
+        shared_cache: false,
+    };
+    Connection::open_with_options_and_env(name, options, env).await
+}
+
 async fn run_with_shell_options<I, R, W, E>(
     args: I,
     input: &mut R,
@@ -933,14 +947,13 @@ where
     // and it took each 1 MiB WAL commit chunk with a copy of the chunk. The
     // pool still serves WAL-FEC encoding.
     cli_runtime_env.mark_blocking_io_inline_safe();
-    let mut connection =
-        match Connection::open_with_env(&options.db_path, cli_runtime_env.clone()).await {
-            Ok(connection) => connection,
-            Err(error) => {
-                let _ = writeln!(err, "error: {error}");
-                return 1;
-            }
-        };
+    let mut connection = match open_database(&options.db_path, cli_runtime_env.clone()).await {
+        Ok(connection) => connection,
+        Err(error) => {
+            let _ = writeln!(err, "error: {error}");
+            return 1;
+        }
+    };
     let mut output_options = OutputOptions {
         bail: options.bail,
         ..OutputOptions::default()
@@ -3848,7 +3861,7 @@ where
             return DotCommandResult::Continue;
         };
 
-        match Connection::open(&path).await {
+        match open_database(&path, fsqlite::ConnectionEnv::default()).await {
             Ok(new_connection) => {
                 if let Err(error) = connection.close_in_place().await {
                     let _ = writeln!(err, "error: closing current database: {error}");
@@ -8062,6 +8075,39 @@ INSERT INTO r VALUES(9e999), (-9e999), (1.5);\n\
                 stdout.contains('0'),
                 "expected .open to switch to a fresh database, got: {stdout}",
             );
+        });
+    }
+
+    /// bd-aturi: as in SQLite's shell, `file:` names are URIs.
+    #[test]
+    fn test_database_names_can_be_uris() {
+        asupersync::test_utils::run_test(|| async {
+            let folder = tempfile::tempdir().expect("tempdir");
+            let uri = |name: &str| format!("file:{}/{name}", folder.path().display());
+            let script = format!(
+                "CREATE TABLE t(a);\nINSERT INTO t VALUES (7);\n\
+                 ATTACH '{}' AS two;\nCREATE TABLE two.u(a);\n\
+                 .open {}?mode=ro\nSELECT 'row ' || a FROM t;\nINSERT INTO t VALUES (8);\n",
+                uri("t%77o.db"),
+                uri("one.db"),
+            );
+            let mut input = Cursor::new(script.into_bytes());
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let args = vec![OsString::from("fsqlite"), OsString::from(uri("one.db"))];
+
+            run(args, &mut input, &mut out, &mut err).await;
+
+            let (out, err) = (String::from_utf8_lossy(&out), String::from_utf8_lossy(&err));
+            assert!(out.contains("row 7"), "{out}\n{err}");
+            assert_eq!(err.lines().count(), 1, "{err}");
+            assert!(
+                err.contains("attempt to write a readonly database"),
+                "{err}"
+            );
+            for name in ["one.db", "two.db"] {
+                assert!(folder.path().join(name).is_file(), "{name}");
+            }
         });
     }
 

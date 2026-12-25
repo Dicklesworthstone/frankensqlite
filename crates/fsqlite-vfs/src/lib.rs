@@ -1148,7 +1148,7 @@ pub(crate) fn block_on_test_io<F: std::future::Future>(
     })
 }
 
-pub use dyn_vfs::{DynVfs, DynVfsFile};
+pub use dyn_vfs::{DynVfs, DynVfsFile, WeakDynVfs};
 pub use memory::{
     MemoryFile, MemoryFileReader, MemoryFileVersion, MemoryVfs, MemoryVfsConfig,
     MemoryVfsUsageSnapshot,

@@ -21,8 +21,8 @@ use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_types::LockLevel;
@@ -792,6 +792,41 @@ impl DynVfs {
     pub fn scope_id(&self) -> u64 {
         self.scope_id
     }
+
+    /// A handle on this VFS that does not keep it alive.
+    #[must_use]
+    pub fn downgrade(&self) -> WeakDynVfs {
+        WeakDynVfs {
+            inner: Arc::downgrade(&self.inner),
+            scope_id: self.scope_id,
+        }
+    }
+}
+
+/// A [`DynVfs`] that is gone once every owning handle on it is.
+#[derive(Clone)]
+pub struct WeakDynVfs {
+    inner: Weak<dyn ErasedVfs>,
+    scope_id: u64,
+}
+
+impl WeakDynVfs {
+    /// The VFS itself, scope ID included, while something still owns it.
+    #[must_use]
+    pub fn upgrade(&self) -> Option<DynVfs> {
+        self.inner.upgrade().map(|inner| DynVfs {
+            inner,
+            scope_id: self.scope_id,
+        })
+    }
+}
+
+impl fmt::Debug for WeakDynVfs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WeakDynVfs")
+            .field("scope_id", &self.scope_id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for DynVfs {
@@ -1410,7 +1445,7 @@ impl VfsFile for DynVfsFile {
 #[cfg(test)]
 mod tests {
     use super::DynVfs;
-    use crate::memory::MemoryVfs;
+    use crate::memory::{MemoryVfs, MemoryVfsConfig};
     use crate::traits::{Vfs, VfsFile};
     use fsqlite_types::cx::Cx;
     use fsqlite_types::flags::{AccessFlags, SyncFlags, VfsOpenFlags};
@@ -1429,6 +1464,28 @@ mod tests {
 
         let via_arc = DynVfs::from_arc(Arc::new(base.clone()));
         assert_eq!(base.scope_id(), via_arc.scope_id());
+    }
+
+    #[test]
+    fn a_weak_handle_neither_changes_nor_keeps_a_vfs() {
+        let cx = Cx::new();
+        let vfs = DynVfs::new(MemoryVfs::for_shared_database(MemoryVfsConfig::default()));
+        let weak = vfs.downgrade();
+        assert!(!vfs.is_memory());
+        assert!(!vfs.uses_host_filesystem());
+
+        let path = Path::new("a name, not a path");
+        assert_eq!(vfs.full_pathname(&cx, path).unwrap(), path);
+        let flags = VfsOpenFlags::MAIN_DB | VfsOpenFlags::READWRITE | VfsOpenFlags::CREATE;
+        drop(vfs.open(&cx, Some(path), flags).unwrap());
+        let again = weak.upgrade().expect("the VFS has an owner");
+        assert_eq!(again.scope_id(), vfs.scope_id());
+        assert!(again.access(&cx, path, AccessFlags::EXISTS).unwrap());
+
+        drop(vfs);
+        assert!(weak.upgrade().is_some());
+        drop(again);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

@@ -82,7 +82,12 @@ modules, and the page-encryption keys.
   database. SQLite does that when the first statement runs.
 - `sqlite3_close_v2` rolls back and closes the files of a database at once. The
   statements that remain keep the rows they have but do not run again. With
-  SQLite, and here for `:memory:`, the connection lasts until the last of them.
+  SQLite, and here for a database in memory, the connection lasts until the last
+  of them.
+- Connections that share a memory database (`file:NAME?mode=memory&cache=shared`)
+  read and write beside each other. With SQLite, one that writes locks the
+  others out (`SQLITE_LOCKED_SHAREDCACHE`).
+- The only VFS names are `unix` (`win32` on Windows) and, in a URI, `memdb`.
 - A callback of a running statement cannot use that statement's transaction. In
   one, it may not write, commit, roll back or use savepoints, and outside of one
   it may not begin one: `SQLITE_BUSY`. SQLite allows most of that.

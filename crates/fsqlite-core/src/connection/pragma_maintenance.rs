@@ -387,8 +387,9 @@ impl Connection {
 
     async fn pragma_wal_checkpoint_database(&self, mode: CheckpointMode) -> Result<[i64; 3]> {
         // SQLite returns the sentinel tuple instead of erroring when the
-        // database is not in WAL mode.
-        if self.pager.journal_mode() != JournalMode::Wal {
+        // database is not in WAL mode, as none in memory is. The WAL behind a
+        // shared one is this engine's own affair, checkpointed as it grows.
+        if self.pager.journal_mode() != JournalMode::Wal || self.is_shared_memory() {
             return Ok([0, -1, -1]);
         }
         let cx = self.op_cx()?;

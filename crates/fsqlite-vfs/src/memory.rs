@@ -376,6 +376,8 @@ fn sqlite_shm_path(path: &Path) -> PathBuf {
 #[derive(Debug, Clone)]
 pub struct MemoryVfs {
     inner: Arc<Mutex<MemoryVfsInner>>,
+    /// Made by [`Self::for_shared_database`].
+    shared_database: bool,
 }
 
 impl Default for MemoryVfs {
@@ -401,6 +403,21 @@ impl MemoryVfs {
                 config,
                 usage: MemoryVfsUsageState::default(),
             })),
+            shared_database: false,
+        }
+    }
+
+    /// Create an empty in-memory VFS for a database that several connections
+    /// open at once.
+    ///
+    /// [`Vfs::is_memory`] is `false` here. The pager's shortcuts for memory
+    /// rest on one connection having the database to itself; without them it
+    /// treats this database as a file, with a WAL and snapshots. Paths are
+    /// plain names, whatever the current directory is.
+    pub fn for_shared_database(config: MemoryVfsConfig) -> Self {
+        Self {
+            shared_database: true,
+            ..Self::new_with_config(config)
         }
     }
 
@@ -672,7 +689,7 @@ impl Vfs for MemoryVfs {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if path.is_absolute() {
+            if self.shared_database || path.is_absolute() {
                 Ok(path.to_path_buf())
             } else {
                 Ok(env::current_dir()?.join(path))
@@ -681,7 +698,7 @@ impl Vfs for MemoryVfs {
     }
 
     fn is_memory(&self) -> bool {
-        true
+        !self.shared_database
     }
 }
 

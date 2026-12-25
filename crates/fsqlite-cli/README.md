@@ -94,7 +94,7 @@ fsqlite --help
 | Command | Description |
 |---------|-------------|
 | `.help` | Show shell help |
-| `.open <path>` | Re-open the shell against another database |
+| `.open <path>` | Re-open the shell against another database. Here, on the command line and in `ATTACH`, a name that starts with `file:` is a URI (`file:my.db?mode=ro`) |
 | `.tables [pattern]` | List tables and views, optionally filtered by `LIKE` pattern |
 | `.schema [pattern]` | Print schema SQL, optionally filtered by `LIKE` pattern |
 | `.dump [pattern]` | Emit schema and table contents as SQL text |

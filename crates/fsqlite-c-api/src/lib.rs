@@ -32,8 +32,7 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use backup::*;
-use fsqlite::compat::{OpenFlags, open_with_flags};
-use fsqlite::{Connection, InterruptHandle};
+use fsqlite::{Connection, ConnectionEnv, InterruptHandle, OpenAccess, OpenOptions};
 // The C ABI is a hard synchronous boundary: `extern "C"` functions cannot be
 // `async`, and a C caller has no `Cx` to hand down, so the shim drives each
 // engine future itself. It uses the driver of `fsqlite::blocking`, which polls
@@ -1312,6 +1311,8 @@ pub const SQLITE_OPEN_READWRITE: c_int = 0x02;
 pub const SQLITE_OPEN_CREATE: c_int = 0x04;
 pub const SQLITE_OPEN_URI: c_int = 0x40;
 pub const SQLITE_OPEN_MEMORY: c_int = 0x80;
+pub const SQLITE_OPEN_SHAREDCACHE: c_int = 0x0002_0000;
+pub const SQLITE_OPEN_PRIVATECACHE: c_int = 0x0004_0000;
 pub const SQLITE_OPEN_NOFOLLOW: c_int = 0x0100_0000;
 pub const SQLITE_OPEN_EXRESCODE: c_int = 0x0200_0000;
 const SQLITE_CANTOPEN_SYMLINK: c_int = SQLITE_CANTOPEN | (6 << 8);
@@ -1356,12 +1357,18 @@ unsafe fn open_handle(
     vfs: *const c_char,
 ) -> Result<Sqlite3, FrankenError> {
     let access = match flags & (SQLITE_OPEN_READONLY | SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) {
-        SQLITE_OPEN_READONLY => OpenFlags::SQLITE_OPEN_READ_ONLY,
-        SQLITE_OPEN_READWRITE => OpenFlags::SQLITE_OPEN_READ_WRITE,
+        SQLITE_OPEN_READONLY => OpenAccess::ReadOnly,
+        SQLITE_OPEN_READWRITE => OpenAccess::ReadWrite,
         access if access == SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE => {
-            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE
+            OpenAccess::ReadWriteCreate
         }
         _ => return Err(coded_error(SQLITE_MISUSE)),
+    };
+    let cache = flags & (SQLITE_OPEN_SHAREDCACHE | SQLITE_OPEN_PRIVATECACHE);
+    let options = OpenOptions {
+        access,
+        uri: flags & SQLITE_OPEN_URI != 0,
+        shared_cache: cache == SQLITE_OPEN_SHAREDCACHE,
     };
     if !vfs.is_null() {
         let name = CStr::from_ptr(vfs).to_string_lossy();
@@ -1384,12 +1391,12 @@ unsafe fn open_handle(
     }
 
     tracing::info!(target: "fsqlite.compat", path = %path, "sqlite3_open");
-    let flags = if flags & SQLITE_OPEN_URI == 0 {
-        access
-    } else {
-        access | OpenFlags::SQLITE_OPEN_URI
-    };
-    Ok(Sqlite3::new(block_on(open_with_flags(path, flags))?, None))
+    let connection = block_on(Connection::open_with_options_and_env(
+        path,
+        options,
+        ConnectionEnv::default(),
+    ))?;
+    Ok(Sqlite3::new(connection, None))
 }
 
 /// Open the private file database that an empty filename asks for. Its files
@@ -1478,7 +1485,7 @@ unsafe fn close_database(db: *mut Sqlite3, defer: bool) -> c_int {
 /// `db` must be a live handle.
 unsafe fn close_ahead_of_statements(db: *mut Sqlite3) {
     let handle = &*db;
-    let has_files = connection_of(db).is_some_and(|conn| conn.path() != ":memory:");
+    let has_files = connection_of(db).is_some_and(|conn| !conn.database_file().is_empty());
     if !has_files
         || handle.executing.get() != 0
         || handle.statements().count() != handle.active_use_count()
@@ -5612,6 +5619,47 @@ mod tests {
     }
 
     #[test]
+    fn test_connections_share_a_named_memory_database() {
+        let shared = c"file:capi_shared?mode=memory&cache=shared";
+        let named = c"file:capi_shared?mode=memory";
+        unsafe {
+            let open = |name: &CStr, cache| {
+                let mut db = ptr::null_mut();
+                let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI | cache;
+                let rc = sqlite3_open_v2(name.as_ptr(), &raw mut db, flags, ptr::null());
+                assert_eq!(rc, SQLITE_OK);
+                db
+            };
+            let tables = |db| schema_query_int(db, "SELECT count(*) FROM sqlite_master");
+            let first = open(shared, 0);
+            assert_eq!(run(first, c"CREATE TABLE t(a)"), SQLITE_OK);
+            assert_eq!(run(first, c"INSERT INTO t VALUES (1)"), SQLITE_OK);
+            for (name, cache, expected) in [
+                (shared, 0, 1),
+                (shared, SQLITE_OPEN_PRIVATECACHE, 1),
+                (named, SQLITE_OPEN_SHAREDCACHE, 1),
+                (named, 0, 0),
+                (named, SQLITE_OPEN_SHAREDCACHE | SQLITE_OPEN_PRIVATECACHE, 0),
+            ] {
+                let db = open(name, cache);
+                assert_eq!(tables(db), expected, "{name:?}, {cache:#x}");
+                assert_eq!(sqlite3_close(db), SQLITE_OK);
+            }
+
+            // It is there while a statement of its last connection is.
+            let rows = prepare(first, "SELECT a FROM t");
+            assert_eq!(sqlite3_close_v2(first), SQLITE_OK);
+            let next = open(shared, 0);
+            assert_eq!(tables(next), 1);
+            assert_eq!(sqlite3_finalize(rows), SQLITE_OK);
+            assert_eq!(sqlite3_close(next), SQLITE_OK);
+            let empty = open(shared, 0);
+            assert_eq!(tables(empty), 0);
+            assert_eq!(sqlite3_close(empty), SQLITE_OK);
+        }
+    }
+
+    #[test]
     fn test_next_stmt_lists_the_newest_first() {
         unsafe {
             let db = open_memory();
@@ -5622,7 +5670,8 @@ mod tests {
                     .take_while(|stmt| !stmt.is_null())
                     .collect::<Vec<_>>()
             };
-            assert!(list().is_empty());
+            let none: [*mut Sqlite3Stmt; 0] = [];
+            assert_eq!(list(), none);
             let [a, b, c] = ["SELECT 1", "SELECT 2", "SELECT 3"].map(|sql| prepare(db, sql));
             assert_eq!(list(), [c, b, a]);
             assert_eq!(sqlite3_finalize(b), SQLITE_OK);
@@ -5630,7 +5679,7 @@ mod tests {
             assert_eq!(sqlite3_finalize(c), SQLITE_OK);
             assert_eq!(list(), [a]);
             assert_eq!(sqlite3_finalize(a), SQLITE_OK);
-            assert!(list().is_empty());
+            assert_eq!(list(), none);
             assert!(sqlite3_next_stmt(ptr::null_mut(), ptr::null_mut()).is_null());
             assert_eq!(sqlite3_close(db), SQLITE_OK);
         }

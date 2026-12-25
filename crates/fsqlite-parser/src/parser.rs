@@ -11572,7 +11572,7 @@ mod tests {
         // Runtime SQLITE_MAX_ATTACHED enforcement is in the engine.
         let stmt = parse_one("ATTACH 'db11.sqlite' AS db11");
         if let Statement::Attach(a) = stmt {
-            assert_eq!(a.schema, "db11");
+            assert_eq!(string_operand(&a.schema), Some("db11"));
         } else {
             unreachable!("expected Attach");
         }
