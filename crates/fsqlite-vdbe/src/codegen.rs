@@ -970,6 +970,26 @@ impl TableSchema {
         self.without_rowid || !self.without_rowid_pk_terms.is_empty()
     }
 
+    /// The index that holds the PRIMARY KEY of a TEMP table declared WITHOUT
+    /// ROWID ([`Self::declared_without_rowid`]). To SQL that key is the table
+    /// itself, so no catalog may show it as an index of its own.
+    #[must_use]
+    pub fn stand_in_primary_key_index(&self) -> Option<&IndexSchema> {
+        let terms = &self.without_rowid_pk_terms;
+        if self.without_rowid || terms.is_empty() {
+            return None;
+        }
+        let columns = self.primary_key_constraints.first()?;
+        self.indexes.iter().find(|index| {
+            parse_autoindex_ordinal(&index.name, &self.name).is_some()
+                && index.columns == *columns
+                && index
+                    .key_collations
+                    .iter()
+                    .eq(terms.iter().map(|(collation, _)| collation))
+        })
+    }
+
     /// Compare a clustered key using the COLLATE attached to its PRIMARY KEY term.
     #[must_use]
     pub fn without_rowid_pk_collation(&self, slot: usize, column: usize) -> Option<&str> {
@@ -1004,18 +1024,23 @@ impl TableSchema {
             .collect()
     }
 
-    /// Whether `index` implements this rowid table's PRIMARY KEY (stock
+    /// Whether `index` implements this table's PRIMARY KEY (stock
     /// `IsPrimaryKeyIndex`), so a conflict in it is SQLITE_CONSTRAINT_PRIMARYKEY
     /// rather than _UNIQUE. An INTEGER PRIMARY KEY is the rowid and a WITHOUT
     /// ROWID PRIMARY KEY is the table B-tree itself, so neither has such an
-    /// index. Only an automatic index implements a PRIMARY KEY: a later
-    /// `CREATE UNIQUE INDEX` over the same columns is still a UNIQUE index, and
-    /// stock reports its conflict as one.
+    /// index, save for the one that stands in for it in a TEMP table. Only an
+    /// automatic index implements a PRIMARY KEY: a later `CREATE UNIQUE INDEX`
+    /// over the same columns is still a UNIQUE index, and stock reports its
+    /// conflict as one.
     #[must_use]
     pub fn index_is_primary_key(&self, index: &IndexSchema) -> bool {
         const AUTOINDEX_PREFIX: &str = "sqlite_autoindex_";
-        if self.without_rowid
-            || !index.is_unique
+        if self.declared_without_rowid() {
+            return self
+                .stand_in_primary_key_index()
+                .is_some_and(|key| key.name == index.name);
+        }
+        if !index.is_unique
             || index.where_clause.is_some()
             || self.columns.iter().any(|column| column.is_ipk)
         {

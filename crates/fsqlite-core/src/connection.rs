@@ -118793,47 +118793,22 @@ impl Connection {
             .ok_or_else(|| FrankenError::DatabaseCorrupt {
                 detail: format!("WITHOUT ROWID table `{}` has no primary key", table.name),
             })?
-            .definition;
-        // SQLite's WITHOUT ROWID conversion removes repeated key terms with
-        // the same column and effective collation, regardless of direction.
-        // Keep the first term's direction, and retain repeated columns when
-        // their collations differ: those occupy distinct record fields.
-        let mut primary_columns = Vec::<String>::new();
-        let mut key_sort_directions = Vec::new();
-        let mut key_collations = Vec::<Option<String>>::new();
-        for ((column, direction), collation) in primary
-            .columns
-            .into_iter()
-            .zip(primary.key_sort_directions)
-            .zip(primary.key_collations)
-        {
-            if primary_columns
-                .iter()
-                .zip(&key_collations)
-                .any(|(existing_column, existing_collation)| {
-                    existing_column.eq_ignore_ascii_case(&column)
-                        && implicit_autoindex_collations_match(
-                            existing_collation.as_deref(),
-                            collation.as_deref(),
-                        )
-                })
-            {
-                continue;
-            }
-            primary_columns.push(column);
-            key_sort_directions.push(direction);
-            // The layout has already inherited column collations unless a
-            // PK term overrides them. Make its remaining default explicit so
-            // root execution metadata cannot override the PK declaration.
-            key_collations.push(Some(collation.unwrap_or_else(|| "BINARY".to_owned())));
-        }
+            .definition
+            .without_repeated_terms();
         Ok(IndexSchema {
             name: table.name.clone(),
             root_page: table.root_page,
-            columns: primary_columns,
+            columns: primary.columns,
             key_expressions: primary.key_expressions,
-            key_sort_directions,
-            key_collations,
+            key_sort_directions: primary.key_sort_directions,
+            // The layout has already inherited column collations unless a
+            // PK term overrides them. Make its remaining default explicit so
+            // root execution metadata cannot override the PK declaration.
+            key_collations: primary
+                .key_collations
+                .into_iter()
+                .map(|collation| Some(collation.unwrap_or_else(|| "BINARY".to_owned())))
+                .collect(),
             where_clause: None,
             is_unique: true,
             conflict_action: primary.conflict_action,
@@ -123692,14 +123667,11 @@ impl Connection {
                             .map(|idx| {
                                 let origin = if self.index_is_implicit_autoindex(&idx.name, &t.name)
                                 {
-                                    let is_pk = t.primary_key_constraints.iter().any(|pk_cols| {
-                                        pk_cols.len() == idx.columns.len()
-                                            && pk_cols
-                                                .iter()
-                                                .zip(&idx.columns)
-                                                .all(|(pk, ic)| pk.eq_ignore_ascii_case(ic))
-                                    });
-                                    if is_pk { "pk" } else { "u" }
+                                    if t.index_is_primary_key(idx) {
+                                        "pk"
+                                    } else {
+                                        "u"
+                                    }
                                 } else {
                                     "c"
                                 };
@@ -123786,7 +123758,11 @@ impl Connection {
                 let is_xinfo = full_name == "index_xinfo";
                 let tables = self.pragma_table_schemas_for_scope(pragma_schema_scope(pragma));
                 for table in &tables {
+                    let stand_in = table.stand_in_primary_key_index();
                     for idx in &table.indexes {
+                        if stand_in.is_some_and(|key| key.name == idx.name) {
+                            continue; // the table itself, listed below
+                        }
                         if idx.name.eq_ignore_ascii_case(&index_name) {
                             // GH #245/#246: iterate the logical key TERMS, not
                             // idx.columns (which is empty for any index carrying
@@ -123827,7 +123803,7 @@ impl Connection {
                                     }
                                 })
                                 .collect();
-                            if is_xinfo && table.without_rowid {
+                            if is_xinfo && table.declared_without_rowid() {
                                 let primary = self.integrity_without_rowid_primary_key(table)?;
                                 let pk = primary.columns.iter().map(|name| {
                                     table.column_index(name).ok_or_else(|| FrankenError::DatabaseCorrupt {
@@ -123891,7 +123867,7 @@ impl Connection {
                 // `PRIMARY KEY(x DESC)` key term reports desc=1; collation comes
                 // from each column's declared COLLATE. bd-ttof2-adjacent.
                 for table in &tables {
-                    if !table.without_rowid {
+                    if !table.declared_without_rowid() {
                         continue;
                     }
                     let Some(pk_cols) = table.primary_key_constraints.first() else {
@@ -123902,10 +123878,14 @@ impl Connection {
                     }
                     // The PK auto-index ordinal is the one number missing from the
                     // persisted auto-index set — the same choice index_list makes.
-                    let Some(pk_ordinal) = without_rowid_pk_ordinal(table) else {
+                    // A TEMP table has the index (bd-tmpwr).
+                    let pk_name = if let Some(index) = table.stand_in_primary_key_index() {
+                        index.name.clone()
+                    } else if let Some(pk_ordinal) = without_rowid_pk_ordinal(table) {
+                        format!("sqlite_autoindex_{}_{pk_ordinal}", table.name)
+                    } else {
                         continue;
                     };
-                    let pk_name = format!("sqlite_autoindex_{}_{pk_ordinal}", table.name);
                     if !pk_name.eq_ignore_ascii_case(&index_name)
                         && !table.name.eq_ignore_ascii_case(&index_name)
                     {
@@ -124077,7 +124057,7 @@ impl Connection {
                             if parent_missing {
                                 checks.push(FkCheck {
                                     child_table: t.name.clone(),
-                                    child_without_rowid: t.without_rowid,
+                                    child_without_rowid: t.declared_without_rowid(),
                                     parent_table: fk.parent_table.clone(),
                                     fkid,
                                     child_cols,
@@ -124103,7 +124083,7 @@ impl Connection {
                             }
                             checks.push(FkCheck {
                                 child_table: t.name.clone(),
-                                child_without_rowid: t.without_rowid,
+                                child_without_rowid: t.declared_without_rowid(),
                                 parent_table: fk.parent_table.clone(),
                                 fkid,
                                 child_cols,
@@ -185219,6 +185199,46 @@ struct ReconstructedIndexDefinition {
     conflict_action: Option<fsqlite_ast::ConflictAction>,
 }
 
+impl ReconstructedIndexDefinition {
+    /// This key as SQLite's WITHOUT ROWID conversion stores it: a term that
+    /// repeats an earlier one's column and collation is dropped, whatever its
+    /// direction. A column repeated under another collation stays, as it takes
+    /// its own field in the record.
+    fn without_repeated_terms(&self) -> Self {
+        let mut columns = Vec::<String>::new();
+        let mut key_sort_directions = Vec::new();
+        let mut key_collations = Vec::<Option<String>>::new();
+        for ((column, &direction), collation) in self
+            .columns
+            .iter()
+            .zip(&self.key_sort_directions)
+            .zip(&self.key_collations)
+        {
+            let repeats = columns
+                .iter()
+                .zip(&key_collations)
+                .any(|(kept, kept_collation)| {
+                    kept.eq_ignore_ascii_case(column)
+                        && implicit_autoindex_collations_match(
+                            kept_collation.as_deref(),
+                            collation.as_deref(),
+                        )
+                });
+            if !repeats {
+                columns.push(column.clone());
+                key_sort_directions.push(direction);
+                key_collations.push(collation.clone());
+            }
+        }
+        Self {
+            columns,
+            key_sort_directions,
+            key_collations,
+            ..self.clone()
+        }
+    }
+}
+
 /// One declaration-order slot in SQLite's implicit autoindex layout.
 ///
 /// WITHOUT ROWID primary keys retain their slot/name for schema semantics but
@@ -185259,22 +185279,14 @@ impl ImplicitAutoindexSlot {
             return None;
         }
         let columns = primary_keys.first_mut()?;
-        let mut physical = Vec::<String>::new();
-        let mut terms = Vec::<(Option<String>, SortDirection)>::new();
-        for ((name, collation), &direction) in self.definition.columns.iter()
-            .zip(&self.definition.key_collations).zip(&self.definition.key_sort_directions)
-        {
-            if physical.iter().zip(&terms).any(|(other, (previous, _))| {
-                other.eq_ignore_ascii_case(name)
-                    && implicit_autoindex_collations_match(previous.as_deref(), collation.as_deref())
-            }) {
-                continue;
-            }
-            physical.push(name.clone());
-            terms.push((collation.clone(), direction));
-        }
-        *columns = physical;
-        Some(terms)
+        let key = self.definition.without_repeated_terms();
+        *columns = key.columns;
+        Some(
+            key.key_collations
+                .into_iter()
+                .zip(key.key_sort_directions)
+                .collect(),
+        )
     }
 
     #[must_use]
@@ -185305,16 +185317,23 @@ impl ImplicitAutoindexSlot {
         ordinal: usize,
         root_page: i32,
     ) -> IndexSchema {
+        // Only a TEMP table has an index for such a key. It holds the terms the
+        // clustered key would.
+        let definition = if self.hidden_without_rowid_primary_key {
+            self.definition.without_repeated_terms()
+        } else {
+            self.definition
+        };
         IndexSchema {
             name: format!("sqlite_autoindex_{table_name}_{ordinal}"),
             root_page,
-            columns: self.definition.columns,
-            key_expressions: self.definition.key_expressions,
-            key_sort_directions: self.definition.key_sort_directions,
-            key_collations: self.definition.key_collations,
-            where_clause: self.definition.where_clause,
-            is_unique: self.definition.is_unique,
-            conflict_action: self.definition.conflict_action,
+            columns: definition.columns,
+            key_expressions: definition.key_expressions,
+            key_sort_directions: definition.key_sort_directions,
+            key_collations: definition.key_collations,
+            where_clause: definition.where_clause,
+            is_unique: definition.is_unique,
+            conflict_action: definition.conflict_action,
         }
     }
 }

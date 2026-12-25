@@ -580,6 +580,105 @@ fn temp_without_rowid_tables_hold_their_rows() {
     ]);
 }
 
+/// bd-temp-wr-order-593sn: the key of a TEMP table WITHOUT ROWID is held in an
+/// index of its own, and the catalog showed it: `index_xinfo` listed a rowid
+/// and nothing under the table's name, `foreign_key_check` gave rowids, and a
+/// key that repeats a term was an index in `sqlite_temp_schema`.
+#[test]
+fn a_temp_without_rowid_key_is_the_table_in_the_catalog() {
+    assert_scripts_match_stock(&[
+        (
+            "beside other keys and indexes",
+            &[
+                "CREATE TEMP TABLE a(v TEXT, k TEXT COLLATE NOCASE, id INTEGER, g AS (id + 1), UNIQUE(k), PRIMARY KEY(k, id DESC), UNIQUE(id)) WITHOUT ROWID",
+                "CREATE INDEX temp.ax ON a(v DESC) WHERE v > 'a'",
+                "CREATE INDEX temp.ay ON a(lower(v), id)",
+                "PRAGMA temp.index_list(a)",
+                "PRAGMA temp.index_info(a)",
+                "PRAGMA temp.index_xinfo(a)",
+                "PRAGMA index_xinfo(a)",
+                "PRAGMA temp.index_xinfo(sqlite_autoindex_a_1)",
+                "PRAGMA temp.index_xinfo(sqlite_autoindex_a_2)",
+                "PRAGMA temp.index_info(sqlite_autoindex_a_2)",
+                "PRAGMA temp.index_xinfo(sqlite_autoindex_a_3)",
+                "PRAGMA temp.index_xinfo(ax)",
+                "PRAGMA temp.index_xinfo(ay)",
+                "PRAGMA temp.table_xinfo(a)",
+                "ALTER TABLE temp.a RENAME TO renamed",
+                "ALTER TABLE temp.renamed RENAME COLUMN k TO kk",
+                "PRAGMA temp.index_list(renamed)",
+                "PRAGMA temp.index_xinfo(renamed)",
+                "PRAGMA temp.index_xinfo(sqlite_autoindex_renamed_2)",
+                "SELECT type, name, tbl_name FROM sqlite_temp_schema ORDER BY name",
+            ],
+        ),
+        (
+            "one column under two collations",
+            &[
+                "CREATE TEMP TABLE u(k TEXT, v, UNIQUE(k COLLATE BINARY), PRIMARY KEY(k COLLATE NOCASE)) WITHOUT ROWID",
+                "PRAGMA temp.index_list(u)",
+                "PRAGMA temp.index_xinfo(u)",
+                "PRAGMA temp.index_xinfo(sqlite_autoindex_u_1)",
+                "PRAGMA temp.index_xinfo(sqlite_autoindex_u_2)",
+                "SELECT type, name FROM sqlite_temp_schema ORDER BY name",
+                "INSERT INTO u VALUES ('a', 1)",
+                "INSERT INTO u VALUES ('A', 2)",
+                "CREATE TABLE m(k TEXT, v, UNIQUE(k COLLATE BINARY), PRIMARY KEY(k COLLATE NOCASE)) WITHOUT ROWID",
+                "PRAGMA index_list(m)",
+                "PRAGMA index_xinfo(m)",
+            ],
+        ),
+        (
+            "a term repeated",
+            &[
+                "CREATE TEMP TABLE c(k TEXT, v, PRIMARY KEY(k, k COLLATE NOCASE, v, k DESC)) WITHOUT ROWID",
+                "CREATE UNIQUE INDEX temp.cu ON c(k, v)",
+                "PRAGMA temp.index_list(c)",
+                "PRAGMA temp.index_info(c)",
+                "PRAGMA temp.index_xinfo(sqlite_autoindex_c_1)",
+                "PRAGMA temp.index_xinfo(cu)",
+                "SELECT type, name FROM sqlite_temp_schema ORDER BY name",
+                "INSERT INTO c VALUES ('a', 1), ('A', 1), ('b', 2)",
+                "INSERT OR IGNORE INTO c VALUES ('a', 1), ('c', 3)",
+                "INSERT INTO c VALUES ('b', 2)",
+                "INSERT OR REPLACE INTO c VALUES ('b', 2), ('B', 2)",
+                "SELECT k, v FROM c ORDER BY k, v",
+                "DELETE FROM c WHERE k = 'a' AND v = 1",
+                "SELECT k, v FROM c ORDER BY k, v",
+            ],
+        ),
+        (
+            "foreign keys",
+            &[
+                "PRAGMA foreign_keys = OFF",
+                "CREATE TEMP TABLE p(k TEXT PRIMARY KEY, v) WITHOUT ROWID",
+                "CREATE TEMP TABLE ch(a INTEGER, b TEXT, p TEXT REFERENCES p(k), PRIMARY KEY(b, a)) WITHOUT ROWID",
+                "CREATE TEMP TABLE lost(a INTEGER PRIMARY KEY, p REFERENCES nowhere(k)) WITHOUT ROWID",
+                "INSERT INTO p VALUES ('one', 1)",
+                "INSERT INTO ch VALUES (1, 'x', 'one'), (2, 'y', 'two')",
+                "INSERT INTO lost VALUES (5, 'three'), (6, NULL)",
+                "PRAGMA temp.foreign_key_check(ch)",
+                "PRAGMA temp.foreign_key_check(lost)",
+            ],
+        ),
+        (
+            "tables with a rowid",
+            &[
+                "CREATE TEMP TABLE r(k TEXT PRIMARY KEY, v UNIQUE)",
+                "PRAGMA temp.index_list(r)",
+                "PRAGMA temp.index_xinfo(r)",
+                "PRAGMA temp.index_xinfo(sqlite_autoindex_r_1)",
+                "SELECT type, name FROM sqlite_temp_schema ORDER BY name",
+                "CREATE TABLE i(id INTEGER PRIMARY KEY, v, UNIQUE(id))",
+                "PRAGMA index_list(i)",
+                "CREATE TABLE j(a, b, PRIMARY KEY(a, b), UNIQUE(a, b))",
+                "CREATE UNIQUE INDEX jx ON j(a, b)",
+                "PRAGMA index_list(j)",
+            ],
+        ),
+    ]);
+}
+
 /// bd-cdvz7: a TEMP table's rows hold NULL where its INTEGER PRIMARY KEY
 /// belongs, and grouping one in a `:memory:` database read that NULL.
 #[test]
