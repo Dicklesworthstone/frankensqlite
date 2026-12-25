@@ -17795,11 +17795,7 @@ impl VdbeEngine {
         let pk_root_page = new_inserts[0].0;
         for (cid, key) in entries.into_iter().rev() {
             if self
-                .storage_cursor_find_exact_index_key(
-                    cid,
-                    &key,
-                    "stash_staged_replace_write: missing collation registry for WITHOUT ROWID unwind",
-                )
+                .storage_cursor_find_exact_index_key(cid, &key)
                 .await?
                 && let Some(sc) = self.storage_cursors.get_mut(&cid)
             {
@@ -17917,11 +17913,7 @@ impl VdbeEngine {
                             )
                             .await?;
                         if self
-                            .storage_cursor_find_exact_index_key(
-                                idx_cid,
-                                &old_key,
-                                "apply_staged_replace_write: missing collation registry for UPDATE old index delete",
-                            )
+                            .storage_cursor_find_exact_index_key(idx_cid, &old_key)
                             .await?
                             && let Some(isc) = self.storage_cursors.get_mut(&idx_cid)
                         {
@@ -17986,11 +17978,7 @@ impl VdbeEngine {
                         )
                         .await?;
                     if self
-                        .storage_cursor_find_exact_index_key(
-                            idx_cid,
-                            &new_key,
-                            "apply_staged_replace_write: missing collation registry for index insert",
-                        )
+                        .storage_cursor_find_exact_index_key(idx_cid, &new_key)
                         .await?
                         && let Some(isc) = self.storage_cursors.get_mut(&idx_cid)
                     {
@@ -18024,11 +18012,7 @@ impl VdbeEngine {
                             )
                             .await?;
                         let found = self
-                            .storage_cursor_find_exact_index_key(
-                                pk_cid,
-                                old_pk_key,
-                                "apply_staged_replace_write: missing collation registry for WITHOUT ROWID PK check",
-                            )
+                            .storage_cursor_find_exact_index_key(pk_cid, old_pk_key)
                             .await?;
                         if !found {
                             return Ok((0, None));
@@ -18043,11 +18027,7 @@ impl VdbeEngine {
                             )
                             .await?;
                         if self
-                            .storage_cursor_find_exact_index_key(
-                                cid,
-                                &old_key,
-                                "apply_staged_replace_write: missing collation registry for WITHOUT ROWID old delete",
-                            )
+                            .storage_cursor_find_exact_index_key(cid, &old_key)
                             .await?
                             && let Some(sc) = self.storage_cursors.get_mut(&cid)
                         {
@@ -18069,11 +18049,7 @@ impl VdbeEngine {
                         )
                         .await?;
                     if self
-                        .storage_cursor_find_exact_index_key(
-                            cid,
-                            &new_key,
-                            "apply_staged_replace_write: missing collation registry for WITHOUT ROWID insert",
-                        )
+                        .storage_cursor_find_exact_index_key(cid, &new_key)
                         .await?
                         && let Some(sc) = self.storage_cursors.get_mut(&cid)
                     {
@@ -18595,11 +18571,7 @@ impl VdbeEngine {
             }
         }
         let exists = self
-            .storage_cursor_find_exact_index_key(
-                cursor_id,
-                key_bytes,
-                "Found: missing collation registry for collated probe",
-            )
+            .storage_cursor_find_exact_index_key(cursor_id, key_bytes)
             .await?;
         if let Some(cursor) = self.storage_cursors.get_mut(&cursor_id) {
             let epoch = cursor.cursor.row_image_epoch();
@@ -18885,50 +18857,22 @@ impl VdbeEngine {
         Ok(())
     }
 
+    /// Seeks an index cursor to `key_bytes` and returns whether that key is
+    /// there. The cursor compares keys under its index's own directions and
+    /// collations, so a collated index is searched like any other.
     async fn storage_cursor_find_exact_index_key(
         &mut self,
         cursor_id: i32,
         key_bytes: &[u8],
-        missing_registry_detail: &'static str,
     ) -> Result<bool> {
-        let index_desc_flags = self.index_desc_flags_for_cursor(cursor_id);
-        let index_collations = self.index_collations_for_cursor(cursor_id);
-        let uses_collated_probe = index_collations.iter().any(|collation| {
-            collation
-                .as_deref()
-                .is_some_and(|name| !name.eq_ignore_ascii_case("BINARY"))
-        });
-        let collated_probe_registry = uses_collated_probe.then(|| {
-            self.collation_registry
-                .lock()
-                .unwrap_or_else(|err| err.into_inner())
-                .clone()
-        });
-
         let Some(cursor) = self.storage_cursors.get_mut(&cursor_id) else {
             return Ok(false);
         };
-
-        if uses_collated_probe {
-            let Some(collation_registry) = collated_probe_registry.as_ref() else {
-                return Err(FrankenError::internal(missing_registry_detail));
-            };
-            storage_cursor_exact_match_collated(
-                cursor_id,
-                cursor,
-                key_bytes,
-                &index_desc_flags,
-                &index_collations,
-                collation_registry,
-            )
+        cursor
+            .cursor
+            .index_move_to(&cursor.cx, key_bytes)
             .await
-        } else {
-            cursor
-                .cursor
-                .index_move_to(&cursor.cx, key_bytes)
-                .await
-                .map(|seek| seek.is_found())
-        }
+            .map(|seek| seek.is_found())
     }
 
     fn table_root_page_for_cursor(&self, cursor_id: i32) -> Option<i32> {
@@ -19218,12 +19162,8 @@ impl VdbeEngine {
                 let key_bytes = encode_record_with_encoding(&key_values, self.text_encoding);
 
                 // Seek to the key in the index cursor and delete it.
-                let found =
-                    self.storage_cursor_find_exact_index_key(
-                        meta.cursor_id,
-                        &key_bytes,
-                        "delete_secondary_index_entries: missing collation registry for collated exact probe",
-                    )
+                let found = self
+                    .storage_cursor_find_exact_index_key(meta.cursor_id, &key_bytes)
                     .await?;
                 if found
                     && let Some(sc) = self.storage_cursors.get_mut(&meta.cursor_id)
@@ -19291,12 +19231,9 @@ impl VdbeEngine {
         let entries = self.take_pending_idx_entries();
         for (idx_cid, idx_key) in entries {
             if self.storage_cursors.contains_key(&idx_cid) {
-                if self.storage_cursor_find_exact_index_key(
-                    idx_cid,
-                    &idx_key,
-                    "rollback_pending_insert_after_index_conflict: missing collation registry for collated exact probe",
-                )
-                .await?
+                if self
+                    .storage_cursor_find_exact_index_key(idx_cid, &idx_key)
+                    .await?
                     && let Some(isc) = self.storage_cursors.get_mut(&idx_cid)
                 {
                     isc.cursor.delete(&isc.cx).await?;
@@ -22983,11 +22920,7 @@ impl VdbeEngine {
                         // (from MakeRecord). Use index_move_to to find the key.
                         let key_bytes = record_blob_bytes(&key_val);
                         lean_future(|| {
-                            self.storage_cursor_find_exact_index_key(
-                                cursor_id,
-                                key_bytes,
-                                "NotFound: missing collation registry for collated probe",
-                            )
+                            self.storage_cursor_find_exact_index_key(cursor_id, key_bytes)
                         })
                         .await?
                     } else {
@@ -23050,11 +22983,7 @@ impl VdbeEngine {
                             .await?
                         } else {
                             lean_future(|| {
-                                self.storage_cursor_find_exact_index_key(
-                                    cursor_id,
-                                    key_bytes,
-                                    "Found: missing collation registry for collated probe",
-                                )
+                                self.storage_cursor_find_exact_index_key(cursor_id, key_bytes)
                             })
                             .await?
                         }
@@ -25027,11 +24956,7 @@ impl VdbeEngine {
                             .unwrap_or(false);
                         if writable
                             && lean_future(|| {
-                                self.storage_cursor_find_exact_index_key(
-                                    cursor_id,
-                                    key,
-                                    "IdxDelete: missing collation registry for collated exact probe",
-                                )
+                                self.storage_cursor_find_exact_index_key(cursor_id, key)
                             })
                             .await?
                         {
@@ -29129,9 +29054,8 @@ impl VdbeEngine {
     /// an UPDATE's old entry, whose stored entry the arm captures first, or a
     /// counted WITHOUT ROWID row delete, which codegen emits at the cursor's
     /// position anyway), a WITHOUT ROWID old-entry capture, a delete at the
-    /// cursor's position (P3 = 0), an index with a non-BINARY collation (the
-    /// arm probes those with the collation registry), a read-only cursor, or
-    /// a delete the b-tree declines.
+    /// cursor's position (P3 = 0), a read-only cursor, or a delete the b-tree
+    /// declines.
     #[inline(never)]
     fn execute_idx_delete_hot(&mut self, op: &VdbeOp) -> Result<bool> {
         let cursor_id = op.p1;
@@ -29143,15 +29067,10 @@ impl VdbeEngine {
         {
             return Ok(false);
         }
-        let Some(sc) = self.storage_cursors.get(&cursor_id) else {
-            return Ok(false);
-        };
-        if !sc.writable
-            || sc.cursor.index_collations().iter().any(|collation| {
-                collation
-                    .as_deref()
-                    .is_some_and(|name| !name.eq_ignore_ascii_case("BINARY"))
-            })
+        if !self
+            .storage_cursors
+            .get(&cursor_id)
+            .is_some_and(|sc| sc.writable)
         {
             return Ok(false);
         }
@@ -34548,19 +34467,15 @@ async fn storage_cursor_no_conflict_prefix_match_collated(
     if !try_decode_storage_cursor_target_index_record(cursor, key_bytes) {
         return Ok(false);
     }
-    let prefix_len = cursor.target_vals_buf.len();
-    if !cursor.cursor.first(&cursor.cx).await? {
+    cursor.cursor.index_move_to(&cursor.cx, key_bytes).await?;
+    if cursor.cursor.eof()
+        || !try_decode_storage_cursor_current_index_record(cursor_id, cursor).await?
+    {
         return Ok(false);
     }
-    if prefix_len == 0 {
-        return Ok(true);
-    }
-
-    loop {
-        if !try_decode_storage_cursor_current_index_record(cursor_id, cursor).await? {
-            return Ok(false);
-        }
-        if cursor.cur_vals_buf.len() >= prefix_len
+    let prefix_len = cursor.target_vals_buf.len();
+    Ok(prefix_len == 0
+        || (cursor.cur_vals_buf.len() >= prefix_len
             && compare_index_prefix_keys(
                 &cursor.cur_vals_buf,
                 &cursor.target_vals_buf,
@@ -34569,57 +34484,7 @@ async fn storage_cursor_no_conflict_prefix_match_collated(
                 collations,
                 collation_registry,
                 cursor.text_encoding,
-            ) == Ordering::Equal
-        {
-            return Ok(true);
-        }
-        if !cursor.cursor.next(&cursor.cx).await? {
-            break;
-        }
-    }
-
-    Ok(false)
-}
-
-async fn storage_cursor_exact_match_collated(
-    cursor_id: i32,
-    cursor: &mut StorageCursor,
-    key_bytes: &[u8],
-    desc_flags: &[bool],
-    collations: &[Option<String>],
-    collation_registry: &CollationRegistry,
-) -> Result<bool> {
-    if !try_decode_storage_cursor_target_index_record(cursor, key_bytes) {
-        return Ok(false);
-    }
-    let key_len = cursor.target_vals_buf.len();
-    if !cursor.cursor.first(&cursor.cx).await? {
-        return Ok(false);
-    }
-
-    loop {
-        if !try_decode_storage_cursor_current_index_record(cursor_id, cursor).await? {
-            return Ok(false);
-        }
-        if cursor.cur_vals_buf.len() == key_len
-            && compare_index_prefix_keys(
-                &cursor.cur_vals_buf,
-                &cursor.target_vals_buf,
-                key_len,
-                desc_flags,
-                collations,
-                collation_registry,
-                cursor.text_encoding,
-            ) == Ordering::Equal
-        {
-            return Ok(true);
-        }
-        if !cursor.cursor.next(&cursor.cx).await? {
-            break;
-        }
-    }
-
-    Ok(false)
+            ) == Ordering::Equal))
 }
 
 async fn storage_cursor_current_first_index_key_equals(
@@ -52204,8 +52069,12 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let (mut engine, conflict_key, miss_key) =
             build_storage_index_engine_with_nocase_prefixes();
-        let coll_arc = Arc::clone(&engine.collation_registry);
-        let coll_guard = coll_arc.lock().unwrap_or_else(|e| e.into_inner());
+        // A copy, as the interpreter passes: the seek takes the registry's lock.
+        let registry = engine
+            .collation_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let root_page = engine
             .cursor_root_pages
             .get(&0)
@@ -52225,7 +52094,7 @@ mod tests {
                 &conflict_key,
                 &desc_flags,
                 &collations,
-                &coll_guard,
+                &registry,
             ))
             .expect("collated conflict probe should succeed"),
             "NOCASE-equivalent text must be treated as a duplicate prefix"
@@ -52237,11 +52106,92 @@ mod tests {
                 &miss_key,
                 &desc_flags,
                 &collations,
-                &coll_guard,
+                &registry,
             ))
             .expect("collated miss probe should succeed"),
             "distinct NOCASE text must remain insertable"
         );
+    }
+
+    /// Both key lookups in an index with a NOCASE column walked it from its
+    /// first entry, decoding each: a DELETE by rowid read the whole index per
+    /// row. They seek now, and find and miss the same keys.
+    #[test]
+    fn test_collated_index_key_lookups_seek() {
+        const ENTRIES: i64 = 3_000;
+        const MOST_DECODES: u64 = 64;
+        let _guard = VDBE_OBSERVABILITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut engine = VdbeEngine::new(8);
+        let mut db = MemDatabase::new();
+        let index_root = db.allocate_root_page();
+        engine.enable_storage_cursors(true);
+        engine.set_database(db);
+        engine.set_reject_mem_fallback(false);
+        engine.set_index_collations_by_root_page(HashMap::from([(
+            index_root,
+            vec![Some("NOCASE".to_owned())],
+        )]));
+        assert!(
+            run_async(engine.open_storage_cursor(0, index_root, true))
+                .expect("storage cursor open should not error"),
+            "NOCASE index storage cursor should open"
+        );
+        let text = |i: i64| SqliteValue::Text(format!("k{i:05}").into());
+        let upper = |i: i64| SqliteValue::Text(format!("K{i:05}").into());
+        {
+            let sc = engine.storage_cursors.get_mut(&0).expect("cursor");
+            for i in 0..ENTRIES {
+                // Every other key is upper case, which BINARY order puts first.
+                let key = if i % 2 == 0 { text(i) } else { upper(i) };
+                let record = encode_record(&[key, SqliteValue::Integer(i)]);
+                run_async(sc.cursor.index_insert(&sc.cx, &record)).expect("insert");
+            }
+        }
+        let registry = engine
+            .collation_registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let _profile = RecordProfileThreadOverrideGuard::enabled();
+        let decodes = |lookup: &str, i: i64| {
+            let profile = fsqlite_types::record::record_profile_snapshot();
+            let calls = profile.parse_record_calls + profile.parse_record_into_calls;
+            assert!(calls <= MOST_DECODES, "{lookup} of {i} decoded {calls} records");
+        };
+        for i in [0, 1, ENTRIES / 2, ENTRIES - 1] {
+            for (record, there) in [
+                (encode_record(&[text(i), SqliteValue::Integer(i)]), true),
+                (encode_record(&[upper(i), SqliteValue::Integer(i)]), true),
+                (encode_record(&[text(i), SqliteValue::Integer(-1)]), false),
+                (encode_record(&[text(i + ENTRIES), SqliteValue::Integer(i)]), false),
+            ] {
+                fsqlite_types::record::reset_record_profile();
+                let found = run_async(engine.storage_cursor_find_exact_index_key(0, &record))
+                    .expect("exact lookup should succeed");
+                assert_eq!(found, there, "exact lookup of entry {i}");
+                decodes("the exact lookup", i);
+            }
+            for (record, there) in [
+                (encode_record(&[upper(i)]), true),
+                (encode_record(&[text(i + ENTRIES)]), false),
+            ] {
+                let cursor = engine.storage_cursors.get_mut(&0).expect("cursor");
+                fsqlite_types::record::reset_record_profile();
+                let found = run_async(storage_cursor_no_conflict_prefix_match_collated(
+                    0,
+                    cursor,
+                    &record,
+                    &[false],
+                    &[Some("NOCASE".to_owned())],
+                    &registry,
+                ))
+                .expect("prefix lookup should succeed");
+                assert_eq!(found, there, "prefix lookup of entry {i}");
+                decodes("the prefix lookup", i);
+            }
+        }
     }
 
     #[test]

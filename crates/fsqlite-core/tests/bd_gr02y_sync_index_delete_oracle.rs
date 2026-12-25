@@ -11,8 +11,8 @@
 //!    prepared deletes by rowid and by an indexed column, with reinserts in
 //!    between (which leave leaves out of pointer order), over committed
 //!    leaves touched first and leaves already staged, with keys that spill
-//!    (those decline) and a NOCASE index (declines), and probes for rows that
-//!    are not there.
+//!    (those decline) and a NOCASE index whose equal keys differ in case, and
+//!    probes for rows that are not there.
 //! 2. A sync delete whose page write escapes the statement or savepoint
 //!    journal: `ROLLBACK TO`, `ROLLBACK`, and a multi-row DELETE that a
 //!    foreign key refuses after its first rows went must leave every entry.
@@ -50,14 +50,16 @@ const DELETE_T_A: &str = "DELETE FROM t WHERE a = ?1";
 const DELETE_W_K: &str = "DELETE FROM w WHERE k = ?1";
 
 /// One row of `t`: the key of `t_a` repeats about three times in 3,000 rows,
-/// and every 97th `b` is long enough that its `t_bc` and `t_bn` keys spill to
-/// overflow pages.
+/// every 97th `b` is long enough that its `t_bc` and `t_bn` keys spill to
+/// overflow pages, and the rows `id` and `id + 2500` have the same `b`, two
+/// times in three with its first letter in another case.
 fn t_row(id: i64) -> (i64, i64, String, String) {
     let a = (id * 7_919) % 1_000 - 500;
     let b = if id % 97 == 0 {
         format!("B{id}-{}", "x".repeat(3_000))
     } else {
-        format!("b{:05}", (id * 31) % 2_500)
+        let first = if id % 3 == 0 { 'B' } else { 'b' };
+        format!("{first}{:05}", (id * 31) % 2_500)
     };
     (id, a, b, format!("c{id}"))
 }
@@ -134,15 +136,24 @@ fn script(begin: &str) -> Vec<Op> {
         Op::DeleteT { ids: scattered(2_001, 2_600), reinsert: true },
         Op::DeleteA((500..560).collect()),
         sql("COMMIT"),
+        // An UPDATE and a REPLACE whose new `t_bn` key equals the old one but
+        // for its case, then deletes over the replaced entries.
+        sql("UPDATE t SET b = upper(b) WHERE id % 7 = 0"),
+        sql("INSERT OR REPLACE INTO t SELECT id, a, lower(b), c FROM t WHERE id % 11 = 0"),
+        sql(begin),
+        Op::DeleteT { ids: scattered(2_601, 2_800), reinsert: false },
+        sql("COMMIT"),
     ]
 }
 
-const DIGESTS: [&str; 9] = [
+const DIGESTS: [&str; 11] = [
     "SELECT count(*), sum(id), sum(a), sum(length(b)), sum(length(c)) FROM t",
     "SELECT count(*), sum(a), sum(id) FROM t INDEXED BY t_a WHERE a >= -100000",
     "SELECT count(*), sum(length(b)), sum(id) FROM t INDEXED BY t_bc WHERE b >= ''",
     "SELECT count(*), sum(id) FROM t INDEXED BY t_c WHERE c >= ''",
     "SELECT count(*), sum(id) FROM t INDEXED BY t_bn WHERE b >= ''",
+    "SELECT count(*), sum(unicode(b)), sum(length(b)) FROM (SELECT b FROM t INDEXED BY t_bn ORDER BY b COLLATE NOCASE)",
+    "SELECT group_concat(id) FROM (SELECT id FROM t ORDER BY b COLLATE NOCASE, id)",
     "SELECT group_concat(id) FROM (SELECT id FROM t ORDER BY a, id)",
     "SELECT count(*), sum(v), group_concat(k) FROM (SELECT k, v FROM w INDEXED BY w_v WHERE v >= 0 ORDER BY v, k)",
     "SELECT count(*), sum(id), sum(a) FROM p INDEXED BY p_a WHERE a >= 0",
