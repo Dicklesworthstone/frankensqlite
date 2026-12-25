@@ -3521,6 +3521,9 @@ fn statement_reuse_log_context_from_env() -> (String, String) {
 
 const STATEMENT_REUSE_TRACE_CAPACITY: usize = 1_024;
 
+/// How many statements a connection keeps an [`ExecutionRouteReport`] of.
+const EXECUTION_ROUTE_HISTORY_LEN: usize = 1_024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StatementReuseLaneContext {
     worker_id: String,
@@ -19292,11 +19295,10 @@ pub struct Connection {
     /// fsqlite.vectorized_execution`, `operator_memory_limit_bytes`,
     /// `operator_spill_enabled`).
     execution_route_policy: Cell<ExecutionRoutePolicy>,
-    /// Inspectable route report for the most recently executed SQL statement
-    /// (`PRAGMA fsqlite.execution_route`, [`Self::last_execution_route`]).
-    last_execution_route: RefCell<Option<ExecutionRouteReport>>,
-    /// Bounded per-connection history of executed statement route reports.
-    execution_route_history: RefCell<Vec<ExecutionRouteReport>>,
+    /// Route reports of the last [`EXECUTION_ROUTE_HISTORY_LEN`] statements,
+    /// newest at the back (`PRAGMA fsqlite.execution_route`,
+    /// [`Self::last_execution_route`]).
+    execution_route_history: RefCell<VecDeque<ExecutionRouteReport>>,
     /// Has the LAB_UNSAFE startup warning been emitted on this
     /// connection yet? We warn exactly once per activation.
     write_merge_lab_unsafe_warned: Cell<bool>,
@@ -22082,8 +22084,7 @@ impl Connection {
             write_merge_max_intents: Cell::new(ConcurrentHandle::DEFAULT_INTENT_BUDGET),
             write_merge_stats: RefCell::new(WriteMergeStats::default()),
             execution_route_policy: Cell::new(ExecutionRoutePolicy::default()),
-            last_execution_route: RefCell::new(None),
-            execution_route_history: RefCell::new(Vec::new()),
+            execution_route_history: RefCell::new(VecDeque::new()),
             write_merge_lab_unsafe_warned: Cell::new(false),
             fused_lane_tracing_suppression_warned: Cell::new(false),
             ssi_e_process_gate: RefCell::new(SsiEProcessGate::new(SsiEProcessConfig::default())),
@@ -23388,8 +23389,7 @@ impl Connection {
             write_merge_max_intents: Cell::new(ConcurrentHandle::DEFAULT_INTENT_BUDGET),
             write_merge_stats: RefCell::new(WriteMergeStats::default()),
             execution_route_policy: Cell::new(ExecutionRoutePolicy::default()),
-            last_execution_route: RefCell::new(None),
-            execution_route_history: RefCell::new(Vec::new()),
+            execution_route_history: RefCell::new(VecDeque::new()),
             write_merge_lab_unsafe_warned: Cell::new(false),
             fused_lane_tracing_suppression_warned: Cell::new(false),
             ssi_e_process_gate: RefCell::new(SsiEProcessGate::new(SsiEProcessConfig::default())),
@@ -58542,12 +58542,11 @@ impl Connection {
         if let Some(scope) = route_scope {
             let report = scope.finish();
             if active_route_depth() == 0 {
-                *self.last_execution_route.borrow_mut() = Some(report.clone());
                 let mut history = self.execution_route_history.borrow_mut();
-                if history.len() >= 1024 {
-                    history.remove(0);
+                if history.len() >= EXECUTION_ROUTE_HISTORY_LEN {
+                    history.pop_front();
                 }
-                history.push(report);
+                history.push_back(report);
             }
         }
         outcome
@@ -125470,18 +125469,22 @@ impl Connection {
     /// executed SQL statement (`PRAGMA fsqlite.execution_route`).
     #[must_use]
     pub fn last_execution_route(&self) -> Option<ExecutionRouteReport> {
-        self.last_execution_route.borrow().clone()
+        self.execution_route_history.borrow().back().cloned()
     }
 
-    /// Returns the bounded history of inspectable statement execution-route reports.
+    /// Returns the execution-route reports of the last 1,024 statements, oldest
+    /// first.
     #[must_use]
     pub fn execution_route_history(&self) -> Vec<ExecutionRouteReport> {
-        self.execution_route_history.borrow().clone()
+        self.execution_route_history
+            .borrow()
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// Clears the recorded execution-route history on this connection.
     pub fn clear_execution_route_history(&self) {
-        *self.last_execution_route.borrow_mut() = None;
         self.execution_route_history.borrow_mut().clear();
     }
 

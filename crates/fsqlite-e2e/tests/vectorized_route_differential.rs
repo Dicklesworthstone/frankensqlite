@@ -549,9 +549,7 @@ fn group_order_and_late_overflows_match_sqlite() {
                             .vectorized_operators
                             .iter()
                             .any(|ran| ran == operator),
-                        Route::Declined(reason) => {
-                            report.fallback_reason.as_deref() == Some(reason)
-                        }
+                        Route::Declined(reason) => report.fallback_reason == Some(reason),
                     };
                     if !taken {
                         failures.push(format!("{sql}: another route ran: {report:?}"));

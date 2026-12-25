@@ -61,23 +61,26 @@ impl Default for ExecutionRoutePolicy {
 }
 
 /// Inspectable execution-route telemetry recorded per executed SQL statement.
+///
+/// Every statement makes one, so the labels it always has are literals and a
+/// statement no vectorized operator served allocates nothing for it.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ExecutionRouteReport {
     /// Coarse SQL statement category (`select`, `join`, `aggregate`, `sort`,
     /// `cte`, `window`, `insert_select`, `dml`, `ddl`, `pragma`).
-    pub statement_kind: String,
+    pub statement_kind: &'static str,
     /// Whether `fsqlite-planner` participated in access-path or join-order
     /// planning for this statement.
     pub planner_used: bool,
     /// Primary physical operator that served the statement.
-    pub physical_operator: String,
+    pub physical_operator: &'static str,
     /// Distinct `fsqlite-vdbe::vectorized_*` operators that processed input rows.
     pub vectorized_operators: Vec<String>,
     /// Total input rows actually processed by `fsqlite-vdbe::vectorized_*` kernels.
     pub vectorized_rows_processed: u64,
     /// Explicit machine-readable reason when a vectorized/optimized path was
     /// disabled or declined in favor of the scalar/compatibility path.
-    pub fallback_reason: Option<String>,
+    pub fallback_reason: Option<&'static str>,
     /// Number of external spill runs written to temp storage (0 if in-memory).
     pub spilled_runs: u64,
     /// Total bytes written to temporary spill files (0 if in-memory).
@@ -133,8 +136,8 @@ impl ExecutionRouteScope {
         ACTIVE_ROUTE_STACK.with(|stack| {
             stack.borrow_mut().push(ActiveRouteFrame {
                 report: ExecutionRouteReport {
-                    statement_kind: statement_kind.to_owned(),
-                    physical_operator: "unclassified".to_owned(),
+                    statement_kind,
+                    physical_operator: "unclassified",
                     ..ExecutionRouteReport::default()
                 },
                 policy,
@@ -206,19 +209,11 @@ fn pop_and_merge_route_frame() -> ExecutionRouteReport {
                 .report
                 .peak_operator_bytes
                 .max(frame.report.peak_operator_bytes);
-            if parent.report.physical_operator == "unclassified"
-                && frame.report.physical_operator != "unclassified"
-            {
-                parent
-                    .report
-                    .physical_operator
-                    .clone_from(&frame.report.physical_operator);
+            if parent.report.physical_operator == "unclassified" {
+                parent.report.physical_operator = frame.report.physical_operator;
             }
-            if parent.report.fallback_reason.is_none() && frame.report.fallback_reason.is_some() {
-                parent
-                    .report
-                    .fallback_reason
-                    .clone_from(&frame.report.fallback_reason);
+            if parent.report.fallback_reason.is_none() {
+                parent.report.fallback_reason = frame.report.fallback_reason;
             }
         }
         frame.report
@@ -260,7 +255,7 @@ pub fn record_planner_activity(planning_ns: u64) {
 }
 
 /// Record the primary physical operator label for the current statement.
-pub fn record_physical_operator(op: &str) {
+pub fn record_physical_operator(op: &'static str) {
     ACTIVE_ROUTE_STACK.with(|stack| {
         if let Some(frame) = stack.borrow_mut().last_mut() {
             // Do not overwrite a concrete vectorized operator with a generic wrapper label.
@@ -268,7 +263,7 @@ pub fn record_physical_operator(op: &str) {
                 || frame.report.physical_operator == "vdbe_table_program"
                 || op.starts_with("vectorized_")
             {
-                op.clone_into(&mut frame.report.physical_operator);
+                frame.report.physical_operator = op;
             }
         }
     });
@@ -278,7 +273,7 @@ pub fn record_physical_operator(op: &str) {
 /// processed row count, conversion/execution timings, peak bytes, and optional
 /// spill stats.
 pub fn record_vectorized_operator(
-    operator_name: &str,
+    operator_name: &'static str,
     rows_processed: u64,
     conversion_ns: u64,
     execution_ns: u64,
@@ -288,11 +283,11 @@ pub fn record_vectorized_operator(
 ) {
     ACTIVE_ROUTE_STACK.with(|stack| {
         if let Some(frame) = stack.borrow_mut().last_mut() {
-            let op = operator_name.to_owned();
-            if !frame.report.vectorized_operators.contains(&op) {
-                frame.report.vectorized_operators.push(op.clone());
+            let known = &mut frame.report.vectorized_operators;
+            if !known.iter().any(|name| name == operator_name) {
+                known.push(operator_name.to_owned());
             }
-            frame.report.physical_operator = op;
+            frame.report.physical_operator = operator_name;
             frame.report.vectorized_rows_processed = frame
                 .report
                 .vectorized_rows_processed
@@ -308,15 +303,13 @@ pub fn record_vectorized_operator(
 
 /// Record an explicit fallback reason when an optimized/vectorized path was
 /// bypassed or declined.
-pub fn record_route_fallback(operator_label: &str, reason: &str) {
+pub fn record_route_fallback(operator_label: &'static str, reason: &'static str) {
     ACTIVE_ROUTE_STACK.with(|stack| {
         if let Some(frame) = stack.borrow_mut().last_mut() {
             if frame.report.physical_operator == "unclassified" {
-                operator_label.clone_into(&mut frame.report.physical_operator);
+                frame.report.physical_operator = operator_label;
             }
-            if frame.report.fallback_reason.is_none() {
-                frame.report.fallback_reason = Some(reason.to_owned());
-            }
+            frame.report.fallback_reason.get_or_insert(reason);
         }
     });
 }

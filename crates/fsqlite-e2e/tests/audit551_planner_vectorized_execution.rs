@@ -208,10 +208,7 @@ fn acceptance_1_joins_ctes_windows_aggregates_insert_select_route_disable_and_re
                 && join_off_route.vectorized_rows_processed == 0,
             "disabling vectorized execution must fail optimized route assertion: {join_off_route:?}"
         );
-        assert_eq!(
-            join_off_route.fallback_reason.as_deref(),
-            Some("vectorized_disabled")
-        );
+        assert_eq!(join_off_route.fallback_reason, Some("vectorized_disabled"));
         assert_rows_approx_equal("inner_join_scalar_vs_vec", &join_scalar, &join_vec);
         fsql.execute("PRAGMA fsqlite.vectorized_execution = ON")
             .await
@@ -415,7 +412,7 @@ fn acceptance_2_collations_nulls_errors_txns_spill_oom_and_cancellation() {
         let nocase_fsql = rows_to_vecs(fsql.query(nocase_sql).await.expect("nocase query"));
         let nocase_route = fsql.last_execution_route().expect("nocase route");
         assert_eq!(
-            nocase_route.fallback_reason.as_deref(),
+            nocase_route.fallback_reason,
             Some("non_binary_collation"),
             "NOCASE ORDER BY must report non_binary_collation fallback: {nocase_route:?}"
         );
@@ -606,7 +603,7 @@ fn acceptance_3_end_to_end_latency_peak_memory_and_all_fallback_rejection() {
             !off_route.has_vectorized_coverage()
                 && off_route.vectorized_operators.is_empty()
                 && off_route.vectorized_rows_processed == 0
-                && off_route.fallback_reason.as_deref() == Some("vectorized_disabled"),
+                && off_route.fallback_reason == Some("vectorized_disabled"),
             "all-fallback run must NOT satisfy optimized coverage: {off_route:?}"
         );
 
@@ -625,5 +622,44 @@ fn acceptance_3_end_to_end_latency_peak_memory_and_all_fallback_rejection() {
             off_route.vectorized_rows_processed,
             off_route.fallback_reason,
         );
+    });
+}
+
+/// bd-w4pr1.45: the history holds the newest 1,024 statements, oldest first,
+/// and the last report is its newest entry.
+#[test]
+fn route_history_holds_the_newest_statements_in_order() {
+    const KEPT: usize = 1024;
+    const DROPPED: usize = 75;
+    // Which of the two comes next follows no period, so a history that is off
+    // by any number of statements reads differently.
+    let statement = |number: usize| {
+        if number.count_ones() & 1 == 0 {
+            ("pragma", "PRAGMA user_version")
+        } else {
+            ("cte", "WITH n(i) AS (SELECT 1) SELECT i FROM n")
+        }
+    };
+    block_on(async {
+        let conn = Connection::open(":memory:").await.expect("open mem");
+        conn.clear_execution_route_history();
+        assert!(conn.last_execution_route().is_none());
+        for number in 0..KEPT + DROPPED {
+            let (kind, sql) = statement(number);
+            conn.query(sql).await.expect(sql);
+            let last = conn.last_execution_route().expect("a report");
+            assert_eq!(last.statement_kind, kind, "statement {number}");
+        }
+        let history = conn.execution_route_history();
+        let kinds: Vec<_> = history.iter().map(|report| report.statement_kind).collect();
+        let newest: Vec<_> = (DROPPED..KEPT + DROPPED)
+            .map(|number| statement(number).0)
+            .collect();
+        assert_eq!(kinds, newest);
+        assert_eq!(history.last(), conn.last_execution_route().as_ref());
+
+        conn.clear_execution_route_history();
+        assert!(conn.last_execution_route().is_none());
+        assert!(conn.execution_route_history().is_empty());
     });
 }
