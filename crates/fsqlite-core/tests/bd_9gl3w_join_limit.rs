@@ -1539,6 +1539,11 @@ const ORD_TAILS: &[&str] = &[
     "ORDER BY o.prio DESC, o.day",
     "ORDER BY o.prio, o.day DESC",
     "ORDER BY o.prio, o.day",
+    "ORDER BY o.prio",
+    "ORDER BY o.prio DESC",
+    "ORDER BY o.status",
+    "ORDER BY o.status DESC",
+    "ORDER BY o.status DESC, o.amount",
     "ORDER BY o.amount DESC",
     "ORDER BY o.amount DESC, o.id",
     "ORDER BY o.day + 0",
@@ -1562,7 +1567,12 @@ const ORD_TAILS: &[&str] = &[
     "WHERE o.day = 5 ORDER BY o.id DESC",
     "WHERE o.day = 5 ORDER BY o.status DESC",
     "WHERE o.day IS NULL ORDER BY o.id DESC",
+    // One end of a range makes a walk cheaper to stock, not better than one
+    // that delivers the order.
     "WHERE o.id > 30 ORDER BY o.day",
+    "WHERE o.id > 30 ORDER BY o.day DESC",
+    "WHERE o.prio > 1 ORDER BY o.prio",
+    "WHERE o.prio > 1 ORDER BY o.day",
     "WHERE o.id > 30 AND o.id < 90 ORDER BY o.day",
     "WHERE o.id > 30 ORDER BY o.id DESC",
     "WHERE o.id >= 30 AND o.id < 60 ORDER BY o.id DESC",
@@ -1589,6 +1599,9 @@ const CUST_TAILS: &[&str] = &[
     "ORDER BY c.id, o.id DESC",
     "ORDER BY c.id DESC, o.day",
     "WHERE c.id = 5 ORDER BY o.day DESC",
+    "WHERE c.id > 30 ORDER BY o.day",
+    "WHERE c.id > 30 ORDER BY c.id",
+    "WHERE c.region > 'a' ORDER BY o.day DESC",
     "WHERE c.region = 'east' ORDER BY o.day DESC",
     "WHERE c.region = 'east' ORDER BY o.id DESC",
     "WHERE o.status = 'open' ORDER BY o.day DESC, c.name",
@@ -1629,9 +1642,33 @@ const TIES_APART: &[(&[usize], &[&str])] = &[
     // in a sorter; fsqlite walks the index for any limit.
     (
         &[0, 1, 2, 3, 4],
-        &["ORDER BY o.status, o.amount", "ORDER BY o.prio, o.day"],
+        &[
+            "ORDER BY o.status, o.amount",
+            "ORDER BY o.status DESC, o.amount",
+            "ORDER BY o.prio, o.day",
+            "WHERE o.id > 30 ORDER BY o.day DESC",
+            "WHERE c.id > 30 ORDER BY o.day",
+        ],
     ),
-    (&[5], &["ORDER BY o.day", "ORDER BY o.id, i.qty"]),
+    (
+        &[5],
+        &[
+            "ORDER BY o.day",
+            "ORDER BY o.id, i.qty",
+            "ORDER BY o.status DESC",
+        ],
+    ),
+    (
+        &[5, 7],
+        &[
+            "ORDER BY o.prio",
+            "ORDER BY o.prio DESC",
+            "ORDER BY o.status",
+        ],
+    ),
+    // For the larger ones it walks the index here, where fsqlite reads the
+    // range of rowids and sorts, as stock does for the joins above.
+    (&[5, 7], &["WHERE o.id > 30 ORDER BY o.day DESC"]),
     // Stock seeks the members of an IN list in the driving table's index
     // (bd-w4pr1.38.6).
     (
@@ -1668,8 +1705,16 @@ const TIES_APART: &[(&[usize], &[&str])] = &[
             "ORDER BY o.day DESC",
             "ORDER BY o.day DESC NULLS LAST",
             "ORDER BY o.status, o.amount",
+            "ORDER BY o.status DESC, o.amount",
             "ORDER BY o.prio, o.day DESC",
             "ORDER BY o.prio, o.day",
+            "ORDER BY o.prio",
+            "ORDER BY o.prio DESC",
+            "ORDER BY o.status",
+            "ORDER BY o.status DESC",
+            "WHERE o.id > 30 ORDER BY o.day DESC",
+            "WHERE o.prio > 1 ORDER BY o.prio",
+            "WHERE c.region > 'a' ORDER BY o.day DESC",
             "WHERE o.status = 'open' ORDER BY o.day DESC",
             "WHERE o.status = 'open' ORDER BY o.amount",
             "WHERE o.status = 'open' AND o.day < 12 ORDER BY o.day DESC",
@@ -2034,12 +2079,164 @@ fn an_ordered_join_reads_only_the_rows_a_limit_needs() {
     });
 }
 
+/// bd-w4pr1.38.9: a walk of an index that does not hold what the statement
+/// reads looks up each driving row by its rowid, in the order of the key.
+/// Reading the table and sorting costs a fraction of that, so only a join that
+/// ends early, or whose walk a key pins or bounds, makes it. The rows are
+/// those of [`an_ordered_join_delivers_the_rows_of_stock_in_order`].
+#[test]
+fn an_ordered_join_read_to_its_end_sorts_a_scan() {
+    let _serial = serial();
+    asupersync::test_utils::run_test(|| async {
+        let o_c = "SELECT o.id, c.name FROM ord o JOIN cust c ON c.id = o.cust_id";
+        let c_o = "SELECT o.id, c.name FROM cust c JOIN ord o ON c.id = o.cust_id";
+        let o_i = "SELECT o.id, i.id FROM ord o LEFT JOIN item i ON i.ord_id = o.id";
+        let o_c_i = "SELECT o.id, i.id FROM ord o JOIN cust c ON c.id = o.cust_id \
+                     JOIN item i ON i.ord_id = o.id";
+        let day_alone = "SELECT o.id, o.day, c.name FROM ord o JOIN cust c ON c.id = o.id";
+        // Whether the program sorts, and whether it seeks the driving table.
+        let (sorts, walks, index_alone) = ((true, false), (false, true), (false, false));
+        let expected = [
+            (format!("{o_c} ORDER BY o.day"), sorts),
+            (format!("{o_c} ORDER BY o.day DESC"), sorts),
+            (format!("{o_c} ORDER BY o.status, o.day"), sorts),
+            (format!("{o_c} WHERE o.amount > 20 ORDER BY o.day"), sorts),
+            (format!("{c_o} ORDER BY o.day DESC"), sorts),
+            (format!("{o_i} WHERE o.amount > 20 ORDER BY o.day"), sorts),
+            (format!("{o_c_i} ORDER BY o.day DESC"), sorts),
+            (format!("{o_c} ORDER BY o.day LIMIT 1000"), walks),
+            (format!("{o_c} ORDER BY o.day DESC LIMIT 5"), walks),
+            (format!("{o_c_i} ORDER BY o.day DESC LIMIT 5"), walks),
+            (
+                format!("{o_c} WHERE o.status = 'open' ORDER BY o.day"),
+                walks,
+            ),
+            (format!("{o_c} WHERE o.day > 8 ORDER BY o.day DESC"), walks),
+            (format!("{day_alone} ORDER BY o.day"), index_alone),
+            (format!("{o_i} ORDER BY o.day"), index_alone),
+            (format!("{o_c} ORDER BY o.id DESC"), index_alone),
+        ];
+        for file_backed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (conn, _stock) = open_pair_with(file_backed, &dir, WALK_SCHEMA).await;
+            for (sql, how) in &expected {
+                let program = conn.query(&format!("EXPLAIN {sql}")).await.expect(sql);
+                let has = |opcode: &str, cursor: Option<i64>| {
+                    program.iter().any(|row| {
+                        let values = row.values();
+                        values[1] == SqliteValue::Text(opcode.into())
+                            && cursor.is_none_or(|p1| values[2] == SqliteValue::Integer(p1))
+                    })
+                };
+                let got = (has("SorterOpen", None), has("SeekRowid", Some(0)));
+                assert_eq!(
+                    got, *how,
+                    "`{sql}` (file={file_backed}): (sorts, seeks the driving table)"
+                );
+            }
+            conn.close().await.unwrap();
+        }
+    });
+}
+
+/// bd-w4pr1.38.9: two indexes pin the same column, and one of them delivers the
+/// ORDER BY while the other gives its next column a range. As in stock the
+/// range wins where the joined table's rows complete the order, although the
+/// rows are then sorted, since the join looks up a fiftieth of them. An order
+/// the driving table settles by itself is worth more than the range, and so is
+/// one a LIMIT may end early beside a range with one end.
+#[test]
+fn an_ordered_join_prefers_the_range_of_a_pinned_index() {
+    const SETUP: &str = "\
+        CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c INTEGER, pad TEXT);\
+        CREATE TABLE p(id INTEGER PRIMARY KEY, tid INTEGER, val INTEGER);\
+        CREATE INDEX t_a ON t(a);\
+        CREATE INDEX t_ab ON t(a, b);\
+        CREATE INDEX t_ac ON t(a, c);\
+        CREATE INDEX p_tid ON p(tid);\
+        INSERT INTO t WITH RECURSIVE s(i) AS \
+          (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 20000) \
+          SELECT i, i % 4, (i / 4) * 37 % 1000, i % 7, 'x' || i FROM s;\
+        INSERT INTO p SELECT id, 1 + id * 3 % 20000, id % 25 FROM t;";
+    // The hundred rows of the range, looked up and sorted, against at least
+    // four opcodes for each of the 5,000 rows that `a` alone leaves.
+    const MAX_OPCODES: u64 = 6_000;
+    let narrow = "t.a = 1 AND t.b >= 980";
+    let bounded = "t.a = 1 AND t.b BETWEEN 980 AND 999";
+    // Whether the statement reads the range and sorts, or walks in order.
+    let (range, walk) = (true, false);
+    let tails = [
+        (narrow, "ORDER BY t.id, p.id", range),
+        (narrow, "ORDER BY t.id DESC, p.id DESC", range),
+        (narrow, "ORDER BY t.id, p.val", range),
+        (narrow, "ORDER BY t.c, t.id, p.id", range),
+        (bounded, "ORDER BY t.id, p.id", range),
+        (bounded, "ORDER BY t.id, p.id LIMIT 5", range),
+        (bounded, "ORDER BY t.id, p.id LIMIT 500 OFFSET 7", range),
+        (narrow, "ORDER BY t.id, p.id LIMIT 50", walk),
+        (narrow, "ORDER BY t.id", walk),
+        (bounded, "ORDER BY t.id", walk),
+        (narrow, "ORDER BY t.id DESC LIMIT 30", walk),
+        (narrow, "ORDER BY t.c", walk),
+        ("t.a = 1 AND t.b IN (980, 990)", "ORDER BY t.id, p.id", walk),
+        ("t.a = 1 AND t.id > 19000", "ORDER BY t.id, p.id", walk),
+        // The equality seeks more than any range narrows.
+        ("t.a = 1 AND t.b = 980", "ORDER BY t.id, p.id", walk),
+    ];
+    let joins = [
+        "SELECT t.id, t.b, p.val FROM t JOIN p ON p.tid = t.id",
+        "SELECT t.id, t.pad, p.id FROM t JOIN p ON p.tid = t.id",
+        "SELECT t.id, t.b, p.id FROM t LEFT JOIN p ON p.tid = t.id AND p.val > 3",
+    ];
+    let _serial = serial();
+    asupersync::test_utils::run_test(|| async {
+        for file_backed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (conn, stock) = open_pair_with(file_backed, &dir, SETUP).await;
+            for join in joins {
+                for (filter, tail, reads_range) in tails {
+                    let sql = format!("{join} WHERE {filter} {tail}");
+                    let program = conn.query(&format!("EXPLAIN {sql}")).await.expect(&sql);
+                    let sorts = program
+                        .iter()
+                        .any(|row| row.values()[1] == SqliteValue::Text("SorterOpen".into()));
+                    assert_eq!(sorts, reads_range, "`{sql}` (file={file_backed}): sorts");
+                    let (rows, opcodes) = count_opcodes(&conn, &sql).await;
+                    let expected = rq(&stock, &sql, &[]).expect(&sql);
+                    assert!(!expected.is_empty(), "`{sql}` has no rows");
+                    assert_eq!(rows, expected, "`{sql}` (file={file_backed})");
+                    // A file's join executor still takes a join with an IN list
+                    // (bd-w4pr1.38.53), and it runs no opcodes.
+                    let compiled = opcodes > 0 || (file_backed && filter.contains(" IN ("));
+                    assert!(
+                        compiled && (!reads_range || opcodes <= MAX_OPCODES),
+                        "`{sql}` (file={file_backed}) ran {opcodes} opcodes; it must read the \
+                         range alone (at most {MAX_OPCODES})"
+                    );
+                }
+            }
+            // Read to its end, the walk is the control the bound is held to.
+            let control = format!("{} WHERE {narrow} ORDER BY t.id", joins[0]);
+            let (_, opcodes) = count_opcodes(&conn, &control).await;
+            assert!(
+                opcodes > 2 * MAX_OPCODES,
+                "`{control}` ran {opcodes} opcodes; the counter does not see the rows it skips"
+            );
+            conn.close().await.unwrap();
+        }
+    });
+}
+
 /// bd-w4pr1.38.9: a join that stops early is still serialized with a write
 /// into what it read. One transaction reads the last days' orders and logs
 /// that it did; the other, which sees no such log entry, adds an order. If
 /// that order belongs among the ones read, no serial order explains both and
 /// one of them must fail. If it lies far from them, both commit, which reading
 /// every order would not allow.
+///
+/// Reads are witnessed by page. The orders around the far one are deleted
+/// first, so that it fits into its leaf: in the full pages of a bulk load it
+/// would split the leaf, and so write the root every reader descends through.
 #[test]
 fn an_ordered_join_is_serialized_with_writes_into_what_it_read() {
     let _serial = serial();
@@ -2058,7 +2255,8 @@ fn an_ordered_join_is_serialized_with_writes_into_what_it_read() {
                      INSERT INTO cust VALUES (1, 'a'), (2, 'b');\
                      INSERT INTO ord WITH RECURSIVE s(i) AS \
                        (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 20000) \
-                       SELECT i * 2, 1 + i % 2, i * 2 FROM s;",
+                       SELECT i * 2, 1 + i % 2, i * 2 FROM s;\
+                     DELETE FROM ord WHERE id BETWEEN 9980 AND 10020;",
                 )
                 .await
                 .expect("schema");

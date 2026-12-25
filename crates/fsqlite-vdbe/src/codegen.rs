@@ -16809,24 +16809,33 @@ fn join_output_slot_collation<'a>(
     None
 }
 
-/// The SorterOpen P4 of a join: one direction character per ORDER BY key and,
-/// when any key sorts under a non-BINARY collation, `|` plus the per-key
-/// collation names (the same encoding as the single-table ordered scan).
+/// The SorterOpen P4 of a join: one direction character per key, of the ORDER
+/// BY and then of the `ties`, and, when any key sorts under a non-BINARY
+/// collation, `|` plus the per-key collation names (the same encoding as the
+/// single-table ordered scan).
 fn join_sorter_open_p4(
     order_by: &[OrderingTerm],
+    ties: &[StockKeyTerm<'_>],
     columns: &[ResultColumn],
     out_col_count: usize,
     tables: &[(&TableSchema, Option<&str>)],
 ) -> P4 {
-    let sort_order: String = order_by.iter().map(sorter_order_char).collect();
+    let sort_order: String = order_by
+        .iter()
+        .map(sorter_order_char)
+        .chain(ties.iter().map(|tie| direction_char(tie.descending)))
+        .collect();
     let collations: Vec<&str> = order_by
         .iter()
-        .map(
-            |term| match join_order_term_collation(term, columns, out_col_count, tables) {
-                collation if collation.eq_ignore_ascii_case("BINARY") => "",
-                collation => collation,
-            },
-        )
+        .map(|term| join_order_term_collation(term, columns, out_col_count, tables))
+        .chain(ties.iter().map(|tie| tie.collation))
+        .map(|collation| {
+            if collation.eq_ignore_ascii_case("BINARY") {
+                ""
+            } else {
+                collation
+            }
+        })
         .collect();
     if collations.iter().all(|collation| collation.is_empty()) {
         P4::Str(sort_order)
@@ -16890,11 +16899,15 @@ struct JoinOutputLimit {
 }
 
 /// The sorter that orders a join's rows by the ORDER BY terms its loops do
-/// not deliver. A record holds a value for each term, then the result columns.
+/// not deliver. A record holds a value for each term and each tie key, then
+/// the result columns.
 #[derive(Clone, Copy)]
 struct JoinSorter<'a> {
     cursor: i32,
     terms: &'a [OrderingTerm],
+    /// The keys of the driving table that order the rows the terms tie
+    /// ([`join_order::OrderedJoin::tie_keys`]).
+    ties: &'a [StockKeyTerm<'a>],
     /// The registers a record is built from, and the record.
     regs: i32,
     record_reg: i32,
@@ -16902,13 +16915,21 @@ struct JoinSorter<'a> {
     top_n: bool,
 }
 
-/// Open the sorter of a join for `terms` on `cursor`; without terms the join
-/// needs none.
+impl JoinSorter<'_> {
+    /// The number of keys, which a record leads with.
+    const fn key_count(&self) -> usize {
+        self.terms.len() + self.ties.len()
+    }
+}
+
+/// Open the sorter of a join for `terms`, then `ties`, on `cursor`; without
+/// terms the join needs none.
 #[allow(clippy::too_many_arguments)]
 fn emit_join_sorter_open<'a>(
     b: &mut ProgramBuilder,
     cursor: i32,
     terms: &'a [OrderingTerm],
+    ties: &'a [StockKeyTerm<'a>],
     columns: &[ResultColumn],
     out_col_count: usize,
     tables: &[(&TableSchema, Option<&str>)],
@@ -16918,7 +16939,8 @@ fn emit_join_sorter_open<'a>(
     if terms.is_empty() {
         return None;
     }
-    let regs = b.alloc_regs((terms.len() + out_col_count) as i32);
+    let key_count = terms.len() + ties.len();
+    let regs = b.alloc_regs((key_count + out_col_count) as i32);
     let record_reg = b.alloc_reg();
     let bound_reg = limit
         .filter(|_| limit_clause_can_enable_top_n(limit_clause))
@@ -16927,14 +16949,15 @@ fn emit_join_sorter_open<'a>(
     b.emit_op(
         Opcode::SorterOpen,
         cursor,
-        terms.len() as i32,
+        key_count as i32,
         bound_reg.unwrap_or(0),
-        join_sorter_open_p4(terms, columns, out_col_count, tables),
+        join_sorter_open_p4(terms, ties, columns, out_col_count, tables),
         bound_reg.map_or(0, |_| SORTER_OPEN_TOP_N_REGISTER),
     );
     Some(JoinSorter {
         cursor,
         terms,
+        ties,
         regs,
         record_reg,
         top_n: bound_reg.is_some(),
@@ -17001,7 +17024,7 @@ fn emit_join_sorter_output(
         b.emit_op(
             Opcode::Column,
             sorter.cursor,
-            (sorter.terms.len() + i) as i32,
+            (sorter.key_count() + i) as i32,
             dst,
             P4::None,
             0,
@@ -17073,13 +17096,19 @@ fn emit_join_output_or_sort(
                 outer_row,
             )?;
         }
+        // The loops read the driving table, the first, on cursor 0.
+        let (driver, driver_alias) = tables[0];
+        for (i, tie) in sorter.ties.iter().enumerate() {
+            let target = sorter.regs + (sorter.terms.len() + i) as i32;
+            emit_join_probe_source(b, 0, driver, driver_alias, &tie.key, target, outer_row);
+        }
         if sorter.top_n {
             b.emit_jump_to_label(
                 Opcode::SorterCompare,
                 sorter.cursor,
                 sorter.regs,
                 skip_row,
-                P4::Int(sorter.terms.len() as i32),
+                P4::Int(sorter.key_count() as i32),
                 SORTER_COMPARE_TOP_N_PREFLIGHT,
             );
         }
@@ -17088,13 +17117,13 @@ fn emit_join_output_or_sort(
         }
         for i in 0..out_col_count {
             let src = out_regs + i as i32;
-            let dst = sorter.regs + (sorter.terms.len() + i) as i32;
+            let dst = sorter.regs + (sorter.key_count() + i) as i32;
             b.emit_op(Opcode::SCopy, src, dst, 0, P4::None, 0);
         }
         b.emit_op(
             Opcode::MakeRecord,
             sorter.regs,
-            (sorter.terms.len() + out_col_count) as i32,
+            (sorter.key_count() + out_col_count) as i32,
             sorter.record_reg,
             P4::None,
             0,
@@ -17498,12 +17527,13 @@ pub fn join_select_seeks_outer_table(stmt: &SelectStatement, schema: &[TableSche
     })
 }
 
-/// bd-w4pr1.38.9: whether `codegen_join_select` walks the driving table of a
-/// two-table join in the order of its ORDER BY, or of the first terms of it.
+/// bd-w4pr1.38.9: whether stock walks the driving table of a two-table join in
+/// the order of its first ORDER BY terms.
 ///
-/// A LIMIT then ends the join after the rows it asks for (and the ones they
-/// tie with on those terms), so a strategy that reads the tables in full and
-/// sorts should leave such a join to it.
+/// `codegen_join_select` then puts the rows out as stock does, those the ORDER
+/// BY ties too. With a LIMIT it makes that walk and ends after the rows asked
+/// for (and the ones they tie with on those terms), so a strategy that reads
+/// the tables in full and sorts should leave such a join to it.
 #[must_use]
 pub fn join_select_walks_in_order(stmt: &SelectStatement, schema: &[TableSchema]) -> bool {
     if stmt.order_by.is_empty() {
@@ -18443,6 +18473,7 @@ fn codegen_single_join_lookup_select(
         b,
         if index_cursor.is_some() { 3 } else { 2 },
         sort_terms,
+        &ordered.tie_keys,
         columns,
         out_col_count,
         &tables,
@@ -20501,6 +20532,7 @@ fn codegen_multi_join_lookup_select(
         b,
         next_aux_cursor,
         sort_terms,
+        &ordered.tie_keys,
         columns,
         out_col_count,
         &all_tables,
@@ -21329,6 +21361,7 @@ fn codegen_join_select(
         b,
         (join_tables.len() + 1) as i32,
         &stmt.order_by,
+        &[],
         columns,
         out_col_count,
         &all_tables,

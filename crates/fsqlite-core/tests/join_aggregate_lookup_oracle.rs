@@ -3080,7 +3080,6 @@ fn bd_obpoh_covering_outer_index_join_oracle() {
                 "SELECT count(*), count(p.id), sum(t.id) FROM t LEFT JOIN p ON p.tid = t.id WHERE t.a = 5",
                 "SELECT t.id, t.a, p.id FROM t LEFT JOIN p ON p.tid = t.id WHERE t.a = 5 ORDER BY t.id, p.id",
                 "SELECT t.id, t.a FROM t LEFT JOIN p ON p.tid = t.id WHERE t.a = 5 AND p.id IS NULL ORDER BY t.id",
-                "SELECT t2.id, t2.b, p.id FROM t2 LEFT JOIN p ON p.tid = t2.id AND t2.b > 3 WHERE t2.a = 5 ORDER BY t2.id, p.id",
                 "SELECT t2.id, t2.b, p.id FROM t2 LEFT JOIN p ON p.tid = t2.id AND p.val > 12 WHERE t2.a = 5 AND t2.b >= 2 ORDER BY t2.id, p.id",
             ];
             for sql in covered_outer_queries {
@@ -3091,6 +3090,17 @@ fn bd_obpoh_covering_outer_index_join_oracle() {
                     "analyzed={analyzed} file={file_backed} `{sql}` expected covering outer index (no OpenRead/SeekRowid on cursor 0): {ops:?}"
                 );
             }
+            // bd-w4pr1.38.9: here nothing narrows t2_ab, the covering index, further than t2_a, whose
+            // entries for one `a` come in the order of the ORDER BY. SQLite walks t2_a and sorts
+            // nothing, and so do we: the rows it looks up cost less than the sort.
+            let ordered = "SELECT t2.id, t2.b, p.id FROM t2 LEFT JOIN p ON p.tid = t2.id AND t2.b > 3 WHERE t2.a = 5 ORDER BY t2.id, p.id";
+            assert_agree(&f, &r, ordered, &[], &[]).await;
+            let ops = program(&f, ordered).await;
+            assert!(
+                has_seek_rowid_cursor(&ops, 0)
+                    && !ops.iter().any(|(_, op, _, _)| op == "SorterOpen"),
+                "analyzed={analyzed} file={file_backed} `{ordered}` expected a walk of t2_a without a sort: {ops:?}"
+            );
             // Outer-only WHERE `t2.a = 5 AND t2.b >= 3` must not re-run inside inner p_tid loop.
             let comp_ops = program(
                 &f,

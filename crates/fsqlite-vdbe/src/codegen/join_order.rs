@@ -12,9 +12,12 @@
 //!
 //! The walk decides which of several rows an ORDER BY ties comes first, so
 //! the choice among walks follows the one stock's planner makes without
-//! sqlite_stat1 data.
+//! sqlite_stat1 data. Where that is a walk of a whole index that looks every
+//! row of the table up, one by one, the table is read as it is stored and the
+//! joined rows are sorted, with the index's other key terms for tie keys: the
+//! rows come in the same order several times sooner.
 
-use std::cmp::Reverse;
+use std::cmp::{Ordering, Reverse};
 
 use fsqlite_ast::{
     BinaryOp, Expr, JoinConstraint, JoinKind, NullsOrder, OrderingTerm, ResultColumn, SelectCore,
@@ -32,15 +35,12 @@ use super::{
     index_column_position, index_partial_predicate_is_covered_by_query_conjuncts,
     index_stores_every_column, index_stores_expr_columns, join_order_output_slot,
     join_order_term_collation, join_outer_filter_terms, join_qualifier_matches,
-    resolve_join_column_ref, resolve_join_output_count, resolve_outer_equality_seek_terms,
-    resolve_single_join_lookup_plan, stock_index_full_scan_cost, stock_index_terms, stock_key_seek,
+    ordered_scan_key_bounds, outer_index_covering_columns, resolve_join_column_ref,
+    resolve_join_output_count, resolve_outer_equality_seek_terms, resolve_single_join_lookup_plan,
+    stock_index_scan_cost, stock_index_terms, stock_key_seek, stock_table_scan_cost,
     strip_collate_wrappers,
 };
 use crate::{Label, ProgramBuilder};
-
-/// What stock's planner charges for reading the 2^20 rows it assumes a table
-/// has.
-const TABLE_SCAN_COST: i16 = 216;
 
 /// How the two-table lookup join `plan` delivers the ORDER BY of `stmt`, with
 /// `tables` in loop order.
@@ -74,10 +74,24 @@ pub(super) fn order_lookup_join<'t>(
         None,
     )
     .is_some();
+    let out_col_count = resolve_join_output_count(columns, tables);
     JoinLoops {
         tables,
         driver_filter: driver_filter.as_ref(),
         driver_is_sought,
+        reads_index_alone: &|index| {
+            outer_index_covering_columns(
+                stmt,
+                columns,
+                out_col_count,
+                where_clause,
+                tables,
+                plan,
+                &[],
+                index,
+            )
+            .is_some()
+        },
         row_terms: &row_terms,
         inner: vec![inner_rows],
     }
@@ -123,6 +137,7 @@ pub(super) fn order_lookup_chain<'t>(
         tables,
         driver_filter: driver_filter.as_ref(),
         driver_is_sought,
+        reads_index_alone: &|_| false,
         row_terms: &row_terms,
         inner,
     }
@@ -133,7 +148,9 @@ pub(super) fn order_lookup_chain<'t>(
 /// written order would sort every joined row and the other delivers at least
 /// the first terms of the ORDER BY: `FROM cust c JOIN ord o ON c.id =
 /// o.cust_id ORDER BY o.day DESC LIMIT 20` walks `ord` by an index on `day`
-/// and looks the customer of each row up, as stock does.
+/// and looks the customer of each row up, as stock does. Without the LIMIT it
+/// scans `ord` and sorts, which reads the tables no slower and leaves the rows
+/// in stock's order.
 ///
 /// Only where each row of the second table has at most one match, so the join
 /// reads no more rows than in the written order, and where the WHERE does not
@@ -171,7 +188,7 @@ pub(super) fn swapped_lookup_plan_in_order<'t>(
         return None;
     }
     let as_written = order_lookup_join(stmt, columns, where_clause, &[left, right], written);
-    if as_written.delivered > 0 {
+    if as_written.delivered > 0 || as_written.driver.is_some() {
         return None;
     }
     let as_swapped = order_lookup_join(stmt, columns, where_clause, &[right, left], &swapped);
@@ -490,6 +507,9 @@ impl<'t> OrderTerm<'t> {
 struct Delivery {
     /// The leading ORDER BY terms the rows come in the order of.
     terms: usize,
+    /// How many of them the driving table's rows deliver where the loops inside
+    /// it add none; 0 where these go on.
+    settled: usize,
     /// The terms among them, by position, that the walk of the driving table
     /// orders: rows that agree on these are one run.
     run_terms: Vec<usize>,
@@ -504,6 +524,7 @@ impl Delivery {
     ) -> Self {
         let mut delivery = Self {
             terms: 0,
+            settled: 0,
             run_terms: Vec::new(),
             backwards: Vec::new(),
         };
@@ -514,6 +535,9 @@ impl Delivery {
                 continue;
             }
             every_row_told_apart = delivery.extend(order, level, rows);
+            if level == 0 && (!every_row_told_apart || delivery.terms == order.len()) {
+                delivery.settled = delivery.terms;
+            }
         }
         if every_row_told_apart {
             // No two rows tie on the terms so far, so the rest cannot
@@ -581,6 +605,42 @@ impl Delivery {
     }
 }
 
+/// What decides between two ways to read the driving table of a join.
+struct WalkRank {
+    /// What the WHERE seeks the walk's leading term with.
+    leading: StockKeySeek,
+    /// The leading terms it holds to one value each.
+    sought: usize,
+    /// Whether it gives the term after these a range, so that the walk reads
+    /// fewer rows than one with the same terms sought.
+    narrowed: bool,
+    /// [`Delivery::settled`].
+    settled: usize,
+    /// [`Delivery::terms`].
+    terms: usize,
+    /// What the walk costs, as stock counts it.
+    cost: i16,
+}
+
+impl WalkRank {
+    /// Whether stock takes this walk rather than `other`.
+    ///
+    /// A range past the sought terms counts for more than an order the inner
+    /// loops have to complete, since the join then looks up fewer rows, and
+    /// for less than one the driving table's rows settle by themselves.
+    fn beats(&self, other: &Self) -> bool {
+        let sought = |rank: &Self| (rank.leading.rank(), rank.sought);
+        sought(self)
+            .cmp(&sought(other))
+            .then_with(|| match (self.narrowed, other.narrowed) {
+                (true, false) if other.settled <= self.settled => Ordering::Greater,
+                (false, true) if self.settled <= other.settled => Ordering::Less,
+                _ => (self.terms, Reverse(self.cost)).cmp(&(other.terms, Reverse(other.cost))),
+            })
+            .is_gt()
+    }
+}
+
 /// How the driving table of a join is walked.
 pub(super) struct DriverWalk<'t> {
     /// The index walked, with the number of its leading key terms the WHERE
@@ -591,8 +651,9 @@ pub(super) struct DriverWalk<'t> {
 
 /// What a join's loops deliver of its ORDER BY, and how.
 pub(super) struct OrderedJoin<'t> {
-    /// The walk that delivers it; without one, the driving table is read as
-    /// it is for a join with no ORDER BY.
+    /// The walk that delivers it, or that leaves the rows a sorter ties in the
+    /// order stock has them in; without one, the driving table is read as it
+    /// is for a join with no ORDER BY.
     pub(super) driver: Option<DriverWalk<'t>>,
     /// The leading ORDER BY terms the rows come in the order of. A sorter
     /// orders them by the rest.
@@ -600,6 +661,9 @@ pub(super) struct OrderedJoin<'t> {
     /// The driving table's columns that tell the runs apart that a sorter
     /// orders one by one, each with the P4 it is compared under.
     pub(super) run_keys: Vec<(SortKeySource, P4)>,
+    /// The driving table's columns that a sorter orders the rows by which the
+    /// ORDER BY ties, in the directions given here.
+    pub(super) tie_keys: Vec<StockKeyTerm<'t>>,
     /// Whether the innermost loop of a two-table join walks backwards.
     pub(super) inner_backwards: bool,
     /// The strongest seek the WHERE offers into the driving table.
@@ -613,6 +677,7 @@ impl OrderedJoin<'_> {
             driver: None,
             delivered: 0,
             run_keys: Vec::new(),
+            tie_keys: Vec::new(),
             inner_backwards: false,
             driver_seek,
         }
@@ -636,6 +701,9 @@ struct JoinLoops<'a, 't> {
     /// Whether an equality among them seeks the driving table where no walk is
     /// taken. If none does, its rows are scanned.
     driver_is_sought: bool,
+    /// Whether a walk of an index takes the driving rows from its entries and
+    /// does not read the table.
+    reads_index_alone: &'a dyn Fn(&IndexSchema) -> bool,
     /// Conjuncts that hold for every joined row.
     row_terms: &'a [&'a Expr],
     /// What the loops over the other tables visit.
@@ -650,7 +718,9 @@ impl<'t> JoinLoops<'_, 't> {
     /// before what it delivers does, as in stock: an equality, then an IN
     /// list or a range with both ends. With none of these, any walk that
     /// delivers more of the ORDER BY beats one that delivers less, and among
-    /// equals the cheapest and then the newest index is taken.
+    /// equals the cheapest, which one end of a range helps an index to be, and
+    /// then the newest index is taken. [`WalkRank::beats`] says what a range
+    /// past the equalities counts for.
     fn deliver(&self, stmt: &'t SelectStatement, columns: &'t [ResultColumn]) -> OrderedJoin<'t> {
         let (table, alias) = self.tables[0];
         if table.without_rowid {
@@ -681,10 +751,21 @@ impl<'t> JoinLoops<'_, 't> {
             return self.taken(None, &delivery(&LevelRows::One), &order, rowid_seek);
         }
         let by_rowid = delivery(&LevelRows::of_rowids(table, true));
-        let rank = |seek, sought: usize, delivery: &Delivery, cost| {
-            (seek, sought, delivery.terms, Reverse(cost))
+        // Under a LIMIT a walk in order may end long before it has read the
+        // rows one end of a range would spare it.
+        let narrows = |seek: StockKeySeek| match seek {
+            StockKeySeek::Range => true,
+            StockKeySeek::HalfRange => stmt.limit.is_none(),
+            _ => false,
         };
-        let mut best_rank = rank(rowid_seek, 0, &by_rowid, TABLE_SCAN_COST);
+        let mut best_rank = WalkRank {
+            leading: rowid_seek,
+            sought: 0,
+            narrowed: false,
+            settled: by_rowid.settled,
+            terms: by_rowid.terms,
+            cost: stock_table_scan_cost(rowid_seek.rows_read()),
+        };
         // `None` for an index this join cannot walk as stock would.
         let mut best: Option<(&'t IndexSchema, usize, Option<Delivery>)> = None;
         for index in table.indexes.iter().rev() {
@@ -706,13 +787,15 @@ impl<'t> JoinLoops<'_, 't> {
             let rows = LevelRows::of_index(index, table, pinned, true);
             let delivery = delivery(&rows);
             let covering = stock_index_covers_join(index, stmt, columns, (table, alias));
-            let rank = rank(
+            let rank = WalkRank {
                 leading,
                 sought,
-                &delivery,
-                stock_index_full_scan_cost(table, index, covering),
-            );
-            if rank > best_rank {
+                narrowed: sought > 0 && terms.get(sought).is_some_and(|term| narrows(seek(term))),
+                settled: delivery.settled,
+                terms: delivery.terms,
+                cost: stock_index_scan_cost(table, index, covering, leading.rows_read()),
+            };
+            if rank.beats(&best_rank) {
                 best_rank = rank;
                 let walkable = index.has_plain_column_key()
                     && pinned >= sought
@@ -721,10 +804,34 @@ impl<'t> JoinLoops<'_, 't> {
             }
         }
 
-        let driver_seek = best_rank.0;
+        let driver_seek = best_rank.leading.rank();
+        if let Some((index, pinned, Some(delivery))) = &best
+            && delivery.run_terms.is_empty()
+            && delivery.terms < order.len()
+            && best_rank.narrowed
+        {
+            // Nothing is delivered, but the range spares the join its rows.
+            return OrderedJoin {
+                driver: Some(DriverWalk {
+                    index: Some((index, *pinned)),
+                    backwards: false,
+                }),
+                ..OrderedJoin::unordered(driver_seek)
+            };
+        }
         if let Some((index, pinned, Some(delivery))) = &best
             && (!delivery.run_terms.is_empty() || delivery.terms == order.len())
         {
+            // Looking up a whole table's rows in an index's order costs
+            // several times what a scan and a sort do.
+            let looks_every_row_up = stmt.limit.is_none()
+                && *pinned == 0
+                && index.where_clause.is_none()
+                && ordered_scan_key_bounds(self.driver_filter, table, alias, index, 0).is_none()
+                && !(self.reads_index_alone)(index);
+            if looks_every_row_up && !self.driver_is_sought {
+                return self.sorted(index, delivery, driver_seek);
+            }
             let walk = DriverWalk {
                 index: Some((index, *pinned)),
                 backwards: delivery.backwards[0],
@@ -783,9 +890,54 @@ impl<'t> JoinLoops<'_, 't> {
             driver,
             delivered,
             run_keys,
-            inner_backwards: self.inner.len() == 1 && delivery.backwards[1],
+            tie_keys: Vec::new(),
+            inner_backwards: self.walks_inner_backwards(delivery),
             driver_seek,
         }
+    }
+
+    /// The plan that scans the driving table and sorts every joined row, to
+    /// the order of a walk of all of `index`, whose `delivery` it is.
+    ///
+    /// The rows of one run of that walk come by the index's other key terms
+    /// and then by rowid. A sorter keeps the rows its keys tie as they came,
+    /// so the direction of the scan settles the rowids, and the rows of one
+    /// driving row stay in the order of the loops inside it.
+    fn sorted(
+        &self,
+        index: &'t IndexSchema,
+        delivery: &Delivery,
+        driver_seek: StockKeySeek,
+    ) -> OrderedJoin<'t> {
+        let (table, _) = self.tables[0];
+        let mut tie_keys = Vec::new();
+        let mut scans_backwards = false;
+        let terms = stock_index_terms(index, table).unwrap_or_default();
+        for term in terms.into_iter().skip(delivery.run_terms.len()) {
+            let descending = term.descending != delivery.backwards[0];
+            if matches!(term.key, SortKeySource::Rowid) {
+                scans_backwards = descending;
+                break;
+            }
+            tie_keys.push(StockKeyTerm { descending, ..term });
+        }
+        OrderedJoin {
+            driver: Some(DriverWalk {
+                index: None,
+                backwards: scans_backwards,
+            }),
+            delivered: 0,
+            run_keys: Vec::new(),
+            tie_keys,
+            inner_backwards: self.walks_inner_backwards(delivery),
+            driver_seek,
+        }
+    }
+
+    /// Whether `delivery` has the innermost loop of a two-table join walk
+    /// backwards.
+    fn walks_inner_backwards(&self, delivery: &Delivery) -> bool {
+        self.inner.len() == 1 && delivery.backwards[1]
     }
 }
 
