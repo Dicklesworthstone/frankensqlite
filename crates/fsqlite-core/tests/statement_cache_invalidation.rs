@@ -770,3 +770,177 @@ fn test_reprepare_after_schema_changed_returns_correct_results() {
         }
     });
 }
+
+const PEER_DATABASE: &str = "FSQLITE_CORE_TEST_PEER_DATABASE";
+const PEER_SQL: &str = "FSQLITE_CORE_TEST_PEER_SQL";
+
+/// SQLite in a process of its own, for the test below. By itself it does
+/// nothing.
+#[test]
+fn a_stock_peer_in_a_process_of_its_own() {
+    let Ok(database) = std::env::var(PEER_DATABASE) else {
+        return;
+    };
+    let sql = std::env::var(PEER_SQL).expect("SQL for the peer");
+    rusqlite::Connection::open(database)
+        .and_then(|peer| peer.execute_batch(&sql))
+        .expect("the stock peer runs its SQL");
+}
+
+/// bd-roots: after somebody else moved the root pages, by VACUUM or by making
+/// tables anew, a statement run before finds its own table, not whichever table
+/// has the old page now.
+#[test]
+fn a_statement_run_before_finds_its_table_after_the_root_pages_moved() {
+    const TABLES: &str = "CREATE TABLE gone(a); CREATE TABLE first(a); CREATE TABLE second(a);
+        CREATE TABLE third(a); INSERT INTO first VALUES('first');
+        INSERT INTO second VALUES('second'); INSERT INTO third VALUES('third');
+        DROP TABLE gone;";
+    // VACUUM fills the hole `gone` left. Which freed page a new table gets
+    // first is the engine's affair, so the tables are made in either order.
+    const CHANGES: [&[&str]; 2] = [
+        &["VACUUM"],
+        &[
+            "DROP TABLE first; DROP TABLE second; CREATE TABLE first(a); CREATE TABLE second(a);
+             INSERT INTO first VALUES('first'); INSERT INTO second VALUES('second');",
+            "DROP TABLE first; DROP TABLE second; CREATE TABLE second(a); CREATE TABLE first(a);
+             INSERT INTO first VALUES('first'); INSERT INTO second VALUES('second');",
+        ],
+    ];
+    // Each with what the three tables hold afterwards.
+    const STATEMENTS: [(&str, &str); 4] = [
+        ("SELECT a FROM {q}second", "first|second|third"),
+        (
+            "INSERT INTO {q}second VALUES('new')",
+            "first|second,new|third",
+        ),
+        ("UPDATE {q}second SET a = a || '!'", "first|second!|third"),
+        ("DELETE FROM {q}second WHERE a <> 'x'", "first||third"),
+    ];
+    let ask_stock = |database: &std::path::Path, sql: &str| -> String {
+        rusqlite::Connection::open(database)
+            .and_then(|stock| stock.query_row(sql, [], |row| row.get(0)))
+            .expect("read with stock")
+    };
+    let root_of_second = "SELECT CAST(rootpage AS TEXT) FROM sqlite_schema WHERE name = 'second'";
+
+    // The other tests count statements in counters of the whole process.
+    let _lock = lock_profile_test_mutex();
+    asupersync::test_utils::run_test(|| async {
+        let mut wrong = Vec::new();
+        for (mode, attached, sibling, held) in [
+            ("WAL", false, false, false),
+            ("WAL", true, false, false),
+            ("WAL", false, true, false),
+            ("WAL", true, true, false),
+            ("WAL", false, false, true),
+            ("WAL", true, false, true),
+            ("WAL", true, true, true),
+            ("DELETE", false, false, false),
+            ("DELETE", true, false, false),
+        ] {
+            for (statement, expected) in STATEMENTS {
+                let sql = statement.replace("{q}", if attached { "aux." } else { "" });
+                for changes in CHANGES {
+                    let mut moved = false;
+                    for change in changes {
+                        let case = format!(
+                            "{sql}, {mode}, sibling: {sibling}, held: {held}, after {change}"
+                        );
+                        let folder = tempfile::tempdir().expect("tempdir");
+                        let main = folder.path().join("main.db");
+                        let other = folder.path().join("other.db");
+                        let (changed, plain) = if attached {
+                            (&other, &main)
+                        } else {
+                            (&main, &other)
+                        };
+                        for (path, tables) in [(changed, TABLES), (plain, "CREATE TABLE x(a);")] {
+                            rusqlite::Connection::open(path)
+                                .and_then(|stock| {
+                                    stock.execute_batch(&format!(
+                                        "PRAGMA journal_mode = {mode}; {tables}"
+                                    ))
+                                })
+                                .expect("set up with stock");
+                        }
+                        let old_root = ask_stock(changed, root_of_second);
+
+                        let connection = Connection::open(main.to_str().expect("UTF-8 path"))
+                            .await
+                            .expect("open");
+                        connection
+                            .execute(&format!("ATTACH '{}' AS aux", other.display()))
+                            .await
+                            .expect("attach");
+                        let prepared = if held {
+                            Some(connection.prepare(&sql).await.expect("prepare"))
+                        } else {
+                            None
+                        };
+                        // Once to compile it, once more from the caches.
+                        for _ in 0..2 {
+                            connection.execute("BEGIN").await.expect("BEGIN");
+                            match &prepared {
+                                Some(statement) => statement.query().await,
+                                None => connection.query(&sql).await,
+                            }
+                            .expect("run before the change");
+                            connection.execute("ROLLBACK").await.expect("ROLLBACK");
+                        }
+
+                        if sibling {
+                            let peer = Connection::open(changed.to_str().expect("UTF-8 path"))
+                                .await
+                                .expect("open the sibling");
+                            peer.execute_batch(change).await.expect("the sibling's SQL");
+                            peer.close().await.expect("close the sibling");
+                        } else {
+                            let peer = std::process::Command::new(
+                                std::env::current_exe().expect("this test's program"),
+                            )
+                            .args(["--exact", "a_stock_peer_in_a_process_of_its_own"])
+                            .env(PEER_DATABASE, changed)
+                            .env(PEER_SQL, change)
+                            .output()
+                            .expect("start the stock peer");
+                            assert!(peer.status.success(), "{case}: {peer:?}");
+                        }
+
+                        let answer = match &prepared {
+                            Some(statement) => statement.query().await,
+                            None => connection.query(&sql).await,
+                        };
+                        drop(prepared);
+                        connection.close().await.expect("close");
+                        moved |= ask_stock(changed, root_of_second) != old_root;
+                        let answer = match answer {
+                            Ok(rows) => rows
+                                .iter()
+                                .map(|row| format!("{:?}", row.values()))
+                                .collect::<Vec<_>>()
+                                .concat(),
+                            Err(error) => format!("error: {error}"),
+                        };
+                        let tables = ask_stock(
+                            changed,
+                            "SELECT (SELECT coalesce(group_concat(a), '') FROM first) || '|'
+                                 || (SELECT coalesce(group_concat(a), '') FROM second) || '|'
+                                 || (SELECT coalesce(group_concat(a), '') FROM third)",
+                        );
+                        let own_answer = if sql.starts_with("SELECT") {
+                            format!("{:?}", [fsqlite_types::SqliteValue::Text("second".into())])
+                        } else {
+                            String::new()
+                        };
+                        if tables != expected || answer != own_answer {
+                            wrong.push(format!("{case}: answered {answer:?}, left {tables}"));
+                        }
+                    }
+                    assert!(moved, "{sql}, {mode}: {changes:?} moved no root page");
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    });
+}

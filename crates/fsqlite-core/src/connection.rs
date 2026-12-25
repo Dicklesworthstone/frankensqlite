@@ -55006,10 +55006,8 @@ impl Connection {
         let current_cookie = *self.schema_cookie.borrow();
         let cached_cookie = *self.parse_cache_cookie.borrow();
         if cached_cookie != current_cookie {
-            self.parse_cache.borrow_mut().clear();
-            self.clear_compilation_reuse_caches();
-            self.table_execution_metadata_cache.borrow_mut().take();
-            *self.parse_cache_cookie.borrow_mut() = current_cookie;
+            self.forget_statements_of_replaced_schema();
+            self.reset_statement_lookaside();
             self.log_statement_reuse_event(
                 "schema_invalidation",
                 sql,
@@ -55020,6 +55018,22 @@ impl Connection {
                 "none",
             );
         }
+    }
+
+    /// Empty every cache that was filled under another schema than the one
+    /// `schema_cookie` now stands for.
+    ///
+    /// bd-roots: a compiled program names its tables by root page. Once a
+    /// VACUUM or a table made anew has moved them, a program of the replaced
+    /// schema reads and writes whichever table has that page now.
+    ///
+    /// The scratch buffers stay: they hold nothing of a schema, and a running
+    /// statement may have borrowed them.
+    fn forget_statements_of_replaced_schema(&self) {
+        self.parse_cache.borrow_mut().clear();
+        self.clear_statement_caches();
+        self.table_execution_metadata_cache.borrow_mut().take();
+        *self.parse_cache_cookie.borrow_mut() = *self.schema_cookie.borrow();
     }
 
     fn lookup_parse_cache(&self, key: u64, sql: &str) -> Option<Arc<ParseCacheEntry>> {
@@ -55811,6 +55825,13 @@ impl Connection {
     /// downstream callers (notably `beads_rust`) had to wrap re-read paths in
     /// CTEs to force dispatch through the uncached slow path. See issue #72.
     pub fn clear_compilation_reuse_caches(&self) {
+        self.clear_statement_caches();
+        self.reset_statement_lookaside();
+    }
+
+    /// The caches of [`Self::clear_compilation_reuse_caches`], without the
+    /// scratch buffers.
+    fn clear_statement_caches(&self) {
         self.compiled_cache.borrow_mut().clear();
         self.bump_compiled_cache_mutation_epoch();
         self.prepared_cache.borrow_mut().clear();
@@ -55824,7 +55845,6 @@ impl Connection {
         self.clear_prepared_indexed_equality_caches();
         *self.group_by_bucket_fast_memo.borrow_mut() = None;
         self.discard_cached_vdbe_engine();
-        self.reset_statement_lookaside();
     }
 
     /// Drop the version-scoped prepared indexed-equality caches (the
@@ -153811,9 +153831,12 @@ impl Connection {
         self.live_vtab_registry_undo.borrow_mut().clear();
         self.live_vtab_failed_begin_cleanup.borrow_mut().clear();
         *self.next_master_rowid.borrow_mut() = 1;
-        *self.schema_cookie.borrow_mut() = 0;
+        let old_schema_cookie = self.schema_cookie.replace(0);
         self.schema_generation
             .set(self.schema_generation.get().wrapping_add(1));
+        if old_schema_cookie != 0 || force_full_schema_reload {
+            self.forget_statements_of_replaced_schema();
+        }
         *self.change_counter.borrow_mut() = 0;
         // bd-#70 wedge extension: raise the finalized commit clock floor.
         self.set_memdb_visible_commit_seq_from_publication(bound_visible_commit_seq);
@@ -155490,6 +155513,11 @@ impl Connection {
                          SQLITE_SCHEMA errors during batched operations"
                     );
                 }
+            }
+            // The statement this reload serves is compiled next. It must not
+            // find a program of the schema just replaced (bd-roots).
+            if old_schema_cookie != schema_cookie || force_full_schema_reload {
+                self.forget_statements_of_replaced_schema();
             }
             *self.change_counter.borrow_mut() = change_counter;
             // bd-#70 wedge extension: raise the finalized commit clock floor.
