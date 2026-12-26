@@ -36843,20 +36843,12 @@ pub const RANDOM_ROWID_ATTEMPTS: usize = 100;
 
 /// bd-6i9c5: one candidate for that random rowid search, in `1..=2^62`.
 ///
-/// Stock takes `(random & (MAX_ROWID >> 1)) + 1` from `sqlite3_randomness`;
-/// nothing depends on the sequence, so this is splitmix64 over a process-wide
-/// counter.
+/// Stock takes `(random & (MAX_ROWID >> 1)) + 1` from `sqlite3_randomness`.
+/// The sequence must differ between processes (bd-rndid): one that repeated
+/// another's found its first 100 candidates taken and the table full.
 #[must_use]
-#[allow(clippy::cast_possible_wrap)]
 pub fn random_rowid_candidate() -> i64 {
-    static STATE: AtomicU64 = AtomicU64::new(0x2545_F491_4F6C_DD1D);
-    let mut x = STATE.fetch_add(0x9E37_79B9_7F4A_7C15, AtomicOrdering::Relaxed);
-    x ^= x >> 30;
-    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x ^= x >> 27;
-    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^= x >> 31;
-    ((x as i64) & (i64::MAX >> 1)) + 1
+    (fsqlite_func::random_i64() & (i64::MAX >> 1)) + 1
 }
 
 fn invalidate_storage_cursor_row_cache_with_reason(

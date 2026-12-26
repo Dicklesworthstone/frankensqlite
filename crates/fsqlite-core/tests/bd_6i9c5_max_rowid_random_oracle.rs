@@ -216,6 +216,73 @@ async fn run_insert(
     Ok(())
 }
 
+const PEER_DB: &str = "FSQLITE_MAX_ROWID_PEER_DB";
+const PEER_ROWS: usize = 120;
+
+/// The other processes of `every_process_draws_its_own_random_rowids`; does
+/// nothing in an ordinary run.
+#[test]
+fn a_peer_inserts_past_the_max_rowid() {
+    let Ok(db) = std::env::var(PEER_DB) else {
+        return;
+    };
+    asupersync::test_utils::run_test(|| async move {
+        let conn = Connection::open(db).await.unwrap();
+        for prepared in [false, true] {
+            run_insert(
+                &conn,
+                "INSERT INTO t(v) VALUES ('a')",
+                PEER_ROWS / 2,
+                prepared,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("prepared {prepared}: {error}"));
+        }
+        conn.close().await.unwrap();
+    });
+}
+
+/// bd-rndid: the random rowids came from a fixed seed. A second process drew
+/// those of the first again, found the 100 it may try all taken, and failed
+/// SQLITE_FULL.
+#[test]
+fn every_process_draws_its_own_random_rowids() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("peers.db");
+    let stock = rusqlite::Connection::open(&db).unwrap();
+    stock
+        .execute_batch(&format!(
+            "PRAGMA journal_mode = WAL; CREATE TABLE t (id INTEGER PRIMARY KEY, v); \
+             INSERT INTO t VALUES ({MAX}, 'max')"
+        ))
+        .unwrap();
+    drop(stock);
+    for peer in 1..=2 {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "a_peer_inserts_past_the_max_rowid",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(PEER_DB, &db)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "process {peer}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stock = rusqlite::Connection::open(&db).unwrap();
+        assert_eq!(
+            rows_r(&stock, "SELECT count(*), min(id) > 0 FROM t"),
+            [[(peer * PEER_ROWS + 1).to_string(), "1".to_owned()]],
+            "after process {peer}"
+        );
+        assert_eq!(rows_r(&stock, "PRAGMA integrity_check"), [["'ok'"]]);
+    }
+}
+
 #[test]
 fn automatic_rowids_past_the_max_rowid_match_sqlite() {
     for file_backed in [false, true] {
@@ -231,8 +298,9 @@ fn automatic_rowids_past_the_max_rowid_match_sqlite() {
             for case in CASES {
                 for prepared in [false, true] {
                     let what = format!("{} (prepared {prepared}, file {file_backed})", case.name);
-                    let (f, r) = open_pair(&target(format!("{}_{prepared}.db", case.name)), case.setup)
-                        .await;
+                    let (f, r) =
+                        open_pair(&target(format!("{}_{prepared}.db", case.name)), case.setup)
+                            .await;
                     for sql in case.before {
                         r.execute(sql, []).unwrap();
                         run_insert(&f, sql, 1, prepared)

@@ -1312,10 +1312,7 @@ pub struct RandomFunc;
 
 impl ScalarFunction for RandomFunc {
     fn invoke(&self, _args: &[SqliteValue]) -> Result<SqliteValue> {
-        // Simple PRNG using thread_rng is fine for SQLite's random()
-        // which is explicitly non-cryptographic.
-        let val = simple_random_i64();
-        Ok(SqliteValue::Integer(val))
+        Ok(SqliteValue::Integer(random_i64()))
     }
 
     fn is_deterministic(&self) -> bool {
@@ -1331,13 +1328,15 @@ impl ScalarFunction for RandomFunc {
     }
 }
 
-/// Simple PRNG for SQLite's random() and randomblob().
+/// The numbers of SQLite's `sqlite3_randomness`: for `random()`,
+/// `randomblob()` and the random rowids of a table that holds the largest one.
 ///
 /// Not cryptographic, matching SQLite's semantics, but seeded once per process
 /// the way C SQLite seeds its PRNG from the VFS: with a fixed seed every
 /// process produced the same sequence, so `hex(randomblob(16))` keys repeated
 /// across processes.
-fn simple_random_i64() -> i64 {
+#[must_use]
+pub fn random_i64() -> i64 {
     // splitmix64: fast, decent statistical properties, and requires only a u64 state.
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1388,7 +1387,7 @@ impl ScalarFunction for RandomblobFunc {
         let mut buf = vec![0u8; n];
         let mut i = 0;
         while i < n {
-            let rnd = simple_random_i64().to_ne_bytes();
+            let rnd = random_i64().to_ne_bytes();
             let to_copy = (n - i).min(8);
             buf[i..i + to_copy].copy_from_slice(&rnd[..to_copy]);
             i += to_copy;
