@@ -70179,7 +70179,7 @@ impl Connection {
                     .map(|skip| JoinUsingSkipGuard::push_shared(Arc::clone(skip)));
                 if let Some(JoinConstraint::On(on_expr)) = effective_constraint.as_ref()
                     && let Some(equi_pairs) =
-                        try_extract_equi_join_indices(on_expr, &col_map, left_width)
+                        try_extract_equi_join_indices(on_expr, &col_map, left_width, right_width)
                     && join_hash_pairs_are_binary(&equi_pairs, left_width)
                     && let Some(hash_pairs) = hash_join_pairs_with_modes(&equi_pairs, left_width)
                 {
@@ -70707,13 +70707,14 @@ impl Connection {
                     .iter()
                     .map(JoinTableSource::scan_width)
                     .sum();
+                let right_width = table_sources[join_idx + 1].scan_width();
                 let mut matched = false;
                 for (on_idx, on_expr) in on_exprs.iter().enumerate() {
                     if used[on_idx] {
                         continue;
                     }
                     let Some(equi_pairs) =
-                        try_extract_equi_join_indices(on_expr, &col_map, left_width)
+                        try_extract_equi_join_indices(on_expr, &col_map, left_width, right_width)
                     else {
                         continue;
                     };
@@ -70728,7 +70729,7 @@ impl Connection {
                     let right_rows = &table_rows[join_idx + 1];
                     join_plans.push(StreamingHashJoinPlan {
                         left_width,
-                        right_width: table_sources[join_idx + 1].scan_width(),
+                        right_width,
                         kind: JoinKind::Inner,
                         hash_pairs: hash_pairs.clone(),
                         predicate: (*on_expr).clone(),
@@ -70750,7 +70751,9 @@ impl Connection {
                     .iter()
                     .map(JoinTableSource::scan_width)
                     .sum();
-                let Some(equi_pairs) = try_extract_equi_join_indices(expr, &col_map, left_width)
+                let right_width = table_sources[join_idx + 1].scan_width();
+                let Some(equi_pairs) =
+                    try_extract_equi_join_indices(expr, &col_map, left_width, right_width)
                 else {
                     return Ok(None);
                 };
@@ -70763,7 +70766,7 @@ impl Connection {
                 let right_rows = &table_rows[join_idx + 1];
                 join_plans.push(StreamingHashJoinPlan {
                     left_width,
-                    right_width: table_sources[join_idx + 1].scan_width(),
+                    right_width,
                     kind: join.join_type.kind,
                     hash_pairs: hash_pairs.clone(),
                     predicate: expr.clone(),
@@ -161321,8 +161324,9 @@ where
                     let right_collation = lookup.collations.get(right_idx).cloned().flatten();
                     let output_collation = match join.join_type.kind {
                         JoinKind::Right => right_collation,
-                        JoinKind::Full => None,
-                        JoinKind::Cross | JoinKind::Inner | JoinKind::Left => left_collation,
+                        JoinKind::Cross | JoinKind::Inner | JoinKind::Left | JoinKind::Full => {
+                            left_collation
+                        }
                     };
                     if matches!(join.join_type.kind, JoinKind::Right) {
                         left_meta.visible_indices[left_position] = right_idx;
@@ -161534,11 +161538,15 @@ fn read_with_real_affinity(row: &mut [SqliteValue], real_columns: &[bool]) {
 }
 
 /// The columns [`read_with_real_affinity`] converts in a materialized result,
-/// or `None` when none has REAL affinity.
+/// or `None` when none has REAL affinity. A plain SELECT's column of a FULL
+/// JOIN's merged one is read as it is ([`FullJoinUsing::Selected`]).
 fn real_affinity_columns(columns: &[MaterializedResultColumnMetadata]) -> Option<Vec<bool>> {
     let real: Vec<bool> = columns
         .iter()
-        .map(|column| column.affinity == Some(TypeAffinity::Real))
+        .map(|column| {
+            column.affinity == Some(TypeAffinity::Real)
+                && column.full_join_using == FullJoinUsing::No
+        })
         .collect();
     real.contains(&true).then_some(real)
 }
@@ -161591,6 +161599,33 @@ fn select_result_affinities(
 struct MaterializedResultColumnMetadata {
     affinity: Option<TypeAffinity>,
     collation: Option<String>,
+    full_join_using: FullJoinUsing,
+}
+
+/// Whether a column is the one a FULL JOIN's USING or NATURAL merges. SQLite
+/// makes it a coalesce() with the affinity of its first term (bd-fjcol), whose
+/// value may still come from the other side and have another type.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum FullJoinUsing {
+    #[default]
+    No,
+    /// The coalesce() itself: a compound SELECT takes it for a value of any
+    /// type (`sqlite3ExprDataType`).
+    Merged,
+    /// The column of a plain SELECT that reads one. It counts as an ordinary
+    /// column of its affinity, but its values are read as they are: stock
+    /// flattens such a view or CTE into the outer query.
+    Selected,
+}
+
+impl FullJoinUsing {
+    /// The mark of a plain SELECT's column that reads a column marked so.
+    const fn selected(self) -> Self {
+        match self {
+            Self::No => Self::No,
+            Self::Merged | Self::Selected => Self::Selected,
+        }
+    }
 }
 
 fn materialized_result_column_info(
@@ -161636,6 +161671,7 @@ struct MaterializedCteResultMetadata {
 struct CteAffinityTerm {
     affinity: Option<TypeAffinity>,
     possible_types: u8,
+    full_join_using: FullJoinUsing,
 }
 
 struct CteCoreResultMetadata {
@@ -161650,9 +161686,28 @@ struct CteFromMetadataLookup {
     columns: Vec<MaterializedResultColumnMetadata>,
     hidden_indices: HashSet<usize>,
     using_skip_indices: HashSet<usize>,
-    using_output_columns: HashMap<String, MaterializedResultColumnMetadata>,
+    merged_columns: HashMap<String, MergedColumn>,
     visible_names: Vec<String>,
     visible_indices: Vec<usize>,
+}
+
+/// The one column that USING or NATURAL makes of two with the same name.
+#[derive(Clone, Copy)]
+struct MergedColumn {
+    /// The lookup's column whose affinity and collation it has.
+    slot: usize,
+    /// It is a FULL JOIN's coalesce().
+    by_full_join: bool,
+}
+
+impl CteFromMetadataLookup {
+    fn merged_metadata(&self, merged: MergedColumn) -> Option<MaterializedResultColumnMetadata> {
+        let mut column = self.columns.get(merged.slot)?.clone();
+        if merged.by_full_join {
+            column.full_join_using = FullJoinUsing::Merged;
+        }
+        Some(column)
+    }
 }
 
 #[derive(Clone)]
@@ -161804,6 +161859,12 @@ impl<'a> CteResultMetadataResolver<'a> {
                     .cloned()
                     .unwrap_or(CollationCandidate::Absent)
                     .normalize(),
+                full_join_using: match affinity_rows.as_slice() {
+                    [row] => row
+                        .get(index)
+                        .map_or(FullJoinUsing::No, |term| term.full_join_using.selected()),
+                    _ => FullJoinUsing::No,
+                },
             })
             .collect();
 
@@ -161913,6 +161974,7 @@ impl<'a> CteResultMetadataResolver<'a> {
                     .cloned()
                     .unwrap_or(CollationCandidate::Absent)
                     .normalize(),
+                full_join_using: FullJoinUsing::No,
             })
             .collect();
         self.scopes.truncate(scope_depth);
@@ -161938,6 +162000,7 @@ impl<'a> CteResultMetadataResolver<'a> {
                     .copied()
                     .unwrap_or(if index == typed.len() { current } else { None }),
                 collation: None,
+                full_join_using: FullJoinUsing::No,
             })
             .collect();
         self.recursive_self_state.insert(
@@ -162019,6 +162082,7 @@ impl<'a> CteResultMetadataResolver<'a> {
                     .cloned()
                     .unwrap_or(CollationCandidate::Absent)
                     .normalize(),
+                full_join_using: FullJoinUsing::No,
             })
             .collect();
 
@@ -162184,7 +162248,8 @@ impl<'a> CteResultMetadataResolver<'a> {
         let mut left_meta = primary_meta.clone();
         let mut per_source_visible: Vec<Vec<(String, usize)>> = Vec::new();
         let mut step_using_cols: Vec<Vec<String>> = Vec::new();
-        let mut using_slot_by_key: HashMap<String, usize> = HashMap::new();
+        // This join's own: one in parentheses behind another source has its own.
+        let mut merged_columns: HashMap<String, MergedColumn> = HashMap::new();
         if nested_from {
             per_source_visible.push(
                 primary_meta
@@ -162249,20 +162314,14 @@ impl<'a> CteResultMetadataResolver<'a> {
                     {
                         let key = right_name.to_ascii_lowercase();
                         let left_index = left_meta.all_indices[left_position];
-                        let left_column = lookup
-                            .using_output_columns
-                            .get(&key)
-                            .cloned()
-                            .or_else(|| lookup.columns.get(left_index).cloned())
-                            .unwrap_or_default();
-                        let right_column =
-                            lookup.columns.get(right_index).cloned().unwrap_or_default();
-                        let output_column = match join.join_type.kind {
-                            JoinKind::Right => right_column,
-                            JoinKind::Full => MaterializedResultColumnMetadata::default(),
-                            JoinKind::Cross | JoinKind::Inner | JoinKind::Left => left_column,
+                        let by_full_join = match join.join_type.kind {
+                            JoinKind::Right => false,
+                            JoinKind::Full => true,
+                            JoinKind::Cross | JoinKind::Inner | JoinKind::Left => merged_columns
+                                .get(&key)
+                                .is_some_and(|merged| merged.by_full_join),
                         };
-                        let chosen_slot = if matches!(join.join_type.kind, JoinKind::Right) {
+                        let slot = if matches!(join.join_type.kind, JoinKind::Right) {
                             left_meta.all_indices[left_position] = right_index;
                             if let Some(vis_pos) = left_meta
                                 .visible_indices
@@ -162275,8 +162334,7 @@ impl<'a> CteResultMetadataResolver<'a> {
                         } else {
                             left_index
                         };
-                        using_slot_by_key.insert(key.clone(), chosen_slot);
-                        lookup.using_output_columns.insert(key, output_column);
+                        merged_columns.insert(key, MergedColumn { slot, by_full_join });
                     }
                 } else {
                     left_meta.all_names.push(right_name.clone());
@@ -162304,9 +162362,9 @@ impl<'a> CteResultMetadataResolver<'a> {
                     {
                         emitted_using_terms.push(u_name.clone());
                         let key = u_name.to_ascii_lowercase();
-                        if let Some(&slot) = using_slot_by_key.get(&key) {
+                        if let Some(merged) = merged_columns.get(&key) {
                             out_names.push(u_name.clone());
-                            out_indices.push(slot);
+                            out_indices.push(merged.slot);
                         }
                     }
                 }
@@ -162337,6 +162395,13 @@ impl<'a> CteResultMetadataResolver<'a> {
             }
             left_meta.visible_names = out_names;
             left_meta.visible_indices = out_indices;
+        }
+        for (key, mut merged) in merged_columns {
+            // Stock makes a join in parentheses behind another source a
+            // subquery (`SF_NestedFrom`): outside it, its merged columns are
+            // ordinary ones.
+            merged.by_full_join &= !nested_from;
+            lookup.merged_columns.insert(key, merged);
         }
         left_meta
     }
@@ -162384,6 +162449,7 @@ impl<'a> CteResultMetadataResolver<'a> {
                 lookup.columns.push(MaterializedResultColumnMetadata {
                     affinity: Some(affinity),
                     collation: None,
+                    full_join_using: FullJoinUsing::No,
                 });
                 all_indices.push(slot);
                 if hidden_names.contains(&col_name.to_ascii_lowercase()) {
@@ -162481,6 +162547,7 @@ impl<'a> CteResultMetadataResolver<'a> {
                                     .has_affinity()
                                     .then(|| affinity_char_to_type(column.affinity)),
                                 collation: normalize_column_collation(column.collation.as_deref()),
+                                full_join_using: FullJoinUsing::No,
                             })
                             .collect(),
                     };
@@ -162526,6 +162593,7 @@ impl<'a> CteResultMetadataResolver<'a> {
                                             collation: normalize_column_collation(
                                                 column.collation.as_deref(),
                                             ),
+                                            full_join_using: FullJoinUsing::No,
                                         })
                                         .collect(),
                                 }))
@@ -162554,6 +162622,7 @@ impl<'a> CteResultMetadataResolver<'a> {
                             columns.push(MaterializedResultColumnMetadata {
                                 affinity: Some(affinity),
                                 collation: None,
+                                full_join_using: FullJoinUsing::No,
                             });
                         }
                     }
@@ -162798,11 +162867,11 @@ fn cte_lookup_column_metadata(
     )
     .ok()?;
     if column.table.is_none()
-        && let Some(metadata) = lookup
-            .using_output_columns
+        && let Some(&merged) = lookup
+            .merged_columns
             .get(&column.column.to_ascii_lowercase())
     {
-        return Some(metadata.clone());
+        return lookup.merged_metadata(merged);
     }
     lookup.columns.get(index).cloned()
 }
@@ -162816,9 +162885,10 @@ fn cte_visible_projection_metadata(
         .zip(lookup.visible_indices.iter().copied())
         .map(|(name, index)| {
             lookup
-                .using_output_columns
+                .merged_columns
                 .get(&name.to_ascii_lowercase())
-                .cloned()
+                .filter(|merged| merged.slot == index)
+                .and_then(|&merged| lookup.merged_metadata(merged))
                 .or_else(|| lookup.columns.get(index).cloned())
                 .unwrap_or_default()
         })
@@ -162845,7 +162915,12 @@ fn cte_extend_projected_metadata(
         ));
         affinity_terms.push(CteAffinityTerm {
             affinity: column.affinity,
-            possible_types: cte_affinity_possible_types(column.affinity),
+            possible_types: if column.full_join_using == FullJoinUsing::Merged {
+                CTE_TYPE_ANY
+            } else {
+                cte_affinity_possible_types(column.affinity)
+            },
+            full_join_using: column.full_join_using,
         });
     }
 }
@@ -162968,8 +163043,9 @@ fn collect_from_clause_affinity_lookup(
                         .unwrap_or(TypeAffinity::Blob);
                     let output_affinity = match join.join_type.kind {
                         JoinKind::Right => right_affinity,
-                        JoinKind::Full => TypeAffinity::Blob,
-                        JoinKind::Cross | JoinKind::Inner | JoinKind::Left => left_affinity,
+                        JoinKind::Cross | JoinKind::Inner | JoinKind::Left | JoinKind::Full => {
+                            left_affinity
+                        }
                     };
                     if matches!(join.join_type.kind, JoinKind::Right) {
                         left_meta.visible_indices[left_position] = right_idx;
@@ -163095,12 +163171,9 @@ fn from_clause_result_affinities(from: &FromClause, schemas: &[TableSchema]) -> 
                 if let Some(left_position) = names
                     .iter()
                     .position(|left_name| left_name.eq_ignore_ascii_case(&right_name))
+                    && join.join_type.kind == JoinKind::Right
                 {
-                    match join.join_type.kind {
-                        JoinKind::Right => affinities[left_position] = right_affinity,
-                        JoinKind::Full => affinities[left_position] = TypeAffinity::Blob,
-                        JoinKind::Cross | JoinKind::Inner | JoinKind::Left => {}
-                    }
+                    affinities[left_position] = right_affinity;
                 }
             } else {
                 names.push(right_name);
@@ -163189,12 +163262,9 @@ fn from_clause_result_collations(
                 if let Some(left_position) = names
                     .iter()
                     .position(|left_name| left_name.eq_ignore_ascii_case(&right_name))
+                    && join.join_type.kind == JoinKind::Right
                 {
-                    match join.join_type.kind {
-                        JoinKind::Right => collations[left_position] = right_collation,
-                        JoinKind::Full => collations[left_position] = None,
-                        JoinKind::Cross | JoinKind::Inner | JoinKind::Left => {}
-                    }
+                    collations[left_position] = right_collation;
                 }
             } else {
                 names.push(right_name);
@@ -186936,10 +187006,18 @@ fn resolve_outer_column_expr(
         if lookup.column_collations.is_none() {
             return Some(materialized_expr(sqlite_value_to_literal(&value), span));
         }
+        // As below: a computed column has no affinity, a declared BLOB one does.
+        let has_affinity = projection.affinity != TypeAffinity::Blob
+            || lookup.declared_blob_columns.is_none_or(|declared| {
+                projection
+                    .value_indices
+                    .first()
+                    .is_some_and(|first| declared.contains(first))
+            });
         return Some(Expr::BoundOuterValue {
             value,
             collation: projection.collation,
-            affinity: Some(projection.affinity),
+            affinity: has_affinity.then_some(projection.affinity),
             span,
         });
     }
@@ -226360,13 +226438,13 @@ fn build_join_using_column_projections_from_sources(
             let projection = match join.join_type.kind {
                 JoinKind::Right => right_projection,
                 JoinKind::Full => {
-                    let mut value_indices = left_projection.value_indices.clone();
-                    value_indices.extend(right_projection.value_indices);
-                    JoinUsingProjection {
-                        value_indices,
-                        collation: BoundCollation::Unspecified,
-                        affinity: TypeAffinity::Blob,
-                    }
+                    // bd-fjcol: SQLite's coalesce() over the sides compares
+                    // with the collation and affinity of its first term.
+                    let mut projection = left_projection;
+                    projection
+                        .value_indices
+                        .extend(right_projection.value_indices);
+                    projection
                 }
                 JoinKind::Cross | JoinKind::Inner | JoinKind::Left => left_projection,
             };
@@ -226491,8 +226569,10 @@ fn finalize_nested_from_layout(
             out_col_map.push((String::new(), u_name.to_owned(), false));
             out_col_collations.push(collation);
             out_col_affinities.push(proj.affinity);
-            if proj.value_indices.len() == 1
-                && inner_declared_blob_columns.contains(&proj.value_indices[0])
+            if proj
+                .value_indices
+                .first()
+                .is_some_and(|first| inner_declared_blob_columns.contains(first))
             {
                 out_declared_blob_columns.insert(out_idx);
             }
@@ -226582,6 +226662,15 @@ fn finalize_nested_from_layout(
     }
 
     if let Some(ref mut row_vec) = rows {
+        // Stock reads a subquery's REAL column as floats, and this is one: the
+        // other side of a merged one may have been an integer.
+        let real_slots: Vec<bool> = slot_sources
+            .iter()
+            .map(|source| match source {
+                SlotSource::Copy(_) => false,
+                SlotSource::Projection(merged) => merged.affinity == TypeAffinity::Real,
+            })
+            .collect();
         let mut rebuilt = Vec::with_capacity(row_vec.len());
         for inner_row in row_vec.drain(..) {
             let mut out_row = Vec::with_capacity(slot_sources.len());
@@ -226595,6 +226684,7 @@ fn finalize_nested_from_layout(
                     }
                 }
             }
+            read_with_real_affinity(&mut out_row, &real_slots);
             rebuilt.push(out_row);
         }
         *row_vec = rebuilt;
@@ -229586,14 +229676,20 @@ fn build_canonical_hash_join_key_with<'a>(
         .map(CanonicalHashJoinKey)
 }
 
-fn resolve_hash_join_column_index(
+/// The slots of a joined row whose first non-NULL value is the column `expr`:
+/// one, but for a column that USING or NATURAL merged. After a FULL JOIN that
+/// column is the coalesce() of both sides, after a RIGHT JOIN the right one's
+/// (bd-fjcol). `width` is the joined row's width at this step; the slots of
+/// tables joined later do not count yet.
+fn hash_join_column_slots(
     expr: &Expr,
     col_map: &[(String, String, bool)],
-) -> Option<usize> {
+    width: usize,
+) -> Option<SmallVec<[usize; 4]>> {
     let Expr::Column(col_ref, _) = expr else {
         return None;
     };
-    with_current_join_using_skip_indices(|using_skip| {
+    let index = with_current_join_using_skip_indices(|using_skip| {
         find_col_in_map(
             col_map,
             col_ref.table.as_deref(),
@@ -229601,14 +229697,28 @@ fn resolve_hash_join_column_index(
             using_skip,
         )
         .ok()
-    })
+    })?;
+    if col_ref.table.is_none()
+        && let Some(projection) = current_join_using_column_projection(&col_ref.column)
+    {
+        let mut slots = projection.value_indices;
+        slots.retain(|slot| *slot < width);
+        if !slots.is_empty() {
+            return Some(slots);
+        }
+    }
+    Some(smallvec::smallvec![index])
 }
 
+/// The operands of an equality between a column of the tables joined so far
+/// (`..left_width`) and one of the table this step adds: the slots of the left
+/// column's value and the right column's index in the right row.
 fn try_extract_equi_join_pair(
     term: &Expr,
     col_map: &[(String, String, bool)],
     left_width: usize,
-) -> Option<(usize, usize)> {
+    right_width: usize,
+) -> Option<(SmallVec<[usize; 4]>, usize)> {
     let Expr::BinaryOp {
         left,
         op: BinaryOp::Eq,
@@ -229618,14 +229728,36 @@ fn try_extract_equi_join_pair(
     else {
         return None;
     };
-    let left_idx = resolve_hash_join_column_index(left, col_map)?;
-    let right_idx = resolve_hash_join_column_index(right, col_map)?;
-    if left_idx < left_width && right_idx >= left_width {
-        Some((left_idx, right_idx - left_width))
-    } else if right_idx < left_width && left_idx >= left_width {
-        Some((right_idx, left_idx - left_width))
+    let width = left_width + right_width;
+    let left_slots = hash_join_column_slots(left, col_map, width)?;
+    let right_slots = hash_join_column_slots(right, col_map, width)?;
+    let is_left = |slots: &[usize]| slots.iter().all(|slot| *slot < left_width);
+    let right_index = |slots: &[usize]| match slots {
+        [slot] if (left_width..width).contains(slot) => Some(*slot - left_width),
+        _ => None,
+    };
+    if is_left(&left_slots) {
+        right_index(&right_slots).map(|right_idx| (left_slots, right_idx))
+    } else if is_left(&right_slots) {
+        right_index(&left_slots).map(|right_idx| (right_slots, right_idx))
     } else {
         None
+    }
+}
+
+/// [`try_extract_equi_join_pair`] as two indices, for a lane that reads a
+/// single slot of the left row. Refuses the merged column of a FULL JOIN.
+fn try_extract_equi_join_index_pair(
+    term: &Expr,
+    col_map: &[(String, String, bool)],
+    left_width: usize,
+    right_width: usize,
+) -> Option<(usize, usize)> {
+    let (left_slots, right_idx) =
+        try_extract_equi_join_pair(term, col_map, left_width, right_width)?;
+    match left_slots.as_slice() {
+        [left_idx] => Some((*left_idx, right_idx)),
+        _ => None,
     }
 }
 
@@ -229644,29 +229776,12 @@ fn where_equi_terms_for_join_step(
     left_width: usize,
     right_width: usize,
 ) -> Vec<Expr> {
-    let right_range = left_width..left_width + right_width;
     let mut terms = Vec::new();
     flatten_and_terms(where_expr, &mut terms);
     terms
         .into_iter()
         .filter(|term| {
-            let Expr::BinaryOp {
-                left,
-                op: BinaryOp::Eq,
-                right,
-                ..
-            } = term
-            else {
-                return false;
-            };
-            let (Some(a), Some(b)) = (
-                resolve_hash_join_column_index(left, col_map),
-                resolve_hash_join_column_index(right, col_map),
-            ) else {
-                return false;
-            };
-            (a < left_width && right_range.contains(&b))
-                || (b < left_width && right_range.contains(&a))
+            try_extract_equi_join_index_pair(term, col_map, left_width, right_width).is_some()
         })
         .cloned()
         .collect()
@@ -229678,6 +229793,7 @@ fn try_extract_equi_join_indices(
     expr: &Expr,
     col_map: &[(String, String, bool)],
     left_width: usize,
+    right_width: usize,
 ) -> Option<Vec<(usize, usize)>> {
     let mut terms = Vec::new();
     flatten_and_terms(expr, &mut terms);
@@ -229686,7 +229802,7 @@ fn try_extract_equi_join_indices(
     }
     terms
         .into_iter()
-        .map(|term| try_extract_equi_join_pair(term, col_map, left_width))
+        .map(|term| try_extract_equi_join_index_pair(term, col_map, left_width, right_width))
         .collect()
 }
 
@@ -230073,7 +230189,12 @@ fn join_hash_pairs_are_binary(equi_pairs: &[(usize, usize)], left_width: usize) 
 }
 
 struct HashJoinPredicatePlan {
+    /// The left column's (first) slot and the right column's index per key
+    /// term; both columns' affinity and collation decide the comparison.
     equi_pairs: Vec<(usize, usize)>,
+    /// The slots of each key term's left value, when some term names a column
+    /// that a FULL JOIN's USING merged.
+    left_slots: Option<Vec<SmallVec<[usize; 4]>>>,
     residual: Option<Expr>,
 }
 
@@ -230088,30 +230209,40 @@ fn plan_hash_join_predicate(
     expr: &Expr,
     col_map: &[(String, String, bool)],
     left_width: usize,
+    right_width: usize,
 ) -> Option<HashJoinPredicatePlan> {
     let mut terms = Vec::new();
     flatten_and_terms(expr, &mut terms);
 
-    let mut equi_pairs = Vec::new();
+    let mut pairs = Vec::new();
     let mut residual_terms = Vec::new();
     for term in terms {
-        if let Some(pair) = try_extract_equi_join_pair(term, col_map, left_width)
-            && join_hash_pairs_are_binary(std::slice::from_ref(&pair), left_width)
+        if let Some(pair) = try_extract_equi_join_pair(term, col_map, left_width, right_width)
+            && join_hash_pairs_are_binary(&[(pair.0[0], pair.1)], left_width)
         {
-            if !equi_pairs.contains(&pair) {
-                equi_pairs.push(pair);
+            if !pairs.contains(&pair) {
+                pairs.push(pair);
             }
         } else {
             residual_terms.push(term.clone());
         }
     }
 
-    if equi_pairs.is_empty() {
+    if pairs.is_empty() {
         return None;
     }
 
+    let equi_pairs = pairs
+        .iter()
+        .map(|(slots, right_idx)| (slots[0], *right_idx))
+        .collect();
+    let left_slots = pairs
+        .iter()
+        .any(|(slots, _)| slots.len() > 1)
+        .then(|| pairs.into_iter().map(|(slots, _)| slots).collect());
     Some(HashJoinPredicatePlan {
         equi_pairs,
+        left_slots,
         residual: rebuild_and_terms(residual_terms),
     })
 }
@@ -230334,7 +230465,7 @@ fn execute_single_join(
 
     // ── Hash-join fast path for equi-joins (O(n+m) vs O(n*m)) ──
     if let Some(JoinConstraint::On(expr)) = constraint
-        && let Some(plan) = plan_hash_join_predicate(expr, col_map, left_width)
+        && let Some(plan) = plan_hash_join_predicate(expr, col_map, left_width, right_width)
         && let Some(hash_pairs) = hash_join_pairs_with_modes(&plan.equi_pairs, left_width)
     {
         #[cfg(test)]
@@ -230345,6 +230476,7 @@ fn execute_single_join(
                 .with(|counter| counter.set(counter.get().wrapping_add(1)));
         }
         if plan.residual.is_none()
+            && plan.left_slots.is_none()
             && effective_row_limit.is_none()
             && join_hash_pairs_are_binary(&plan.equi_pairs, left_width)
         {
@@ -230380,7 +230512,7 @@ fn execute_single_join(
             track_right,
             plan.residual.as_ref(),
             None,
-            None,
+            plan.left_slots.as_deref(),
             col_map,
             effective_row_limit,
         );
@@ -230538,9 +230670,8 @@ fn is_left_only_affinityless_key_expr(
     fn operand(expr: &Expr, col_map: &[(String, String, bool)], left_width: usize) -> bool {
         match expr {
             Expr::Literal(..) => true,
-            Expr::Column(..) => {
-                resolve_hash_join_column_index(expr, col_map).is_some_and(|index| index < left_width)
-            }
+            Expr::Column(..) => hash_join_column_slots(expr, col_map, left_width)
+                .is_some_and(|slots| slots.iter().all(|slot| *slot < left_width)),
             _ => is_left_only_affinityless_key_expr(expr, col_map, left_width),
         }
     }
@@ -230597,13 +230728,14 @@ fn find_expression_keyed_join_term<'a>(
         [(left.as_ref(), right.as_ref()), (right.as_ref(), left.as_ref())]
             .into_iter()
             .find_map(|(column, key)| {
-                let index = resolve_hash_join_column_index(column, col_map)?;
-                if right_range.contains(&index)
-                    && is_left_only_affinityless_key_expr(key, col_map, left_width)
-                {
-                    Some((index - left_width, key))
-                } else {
-                    None
+                match hash_join_column_slots(column, col_map, right_range.end)?.as_slice() {
+                    [index]
+                        if right_range.contains(index)
+                            && is_left_only_affinityless_key_expr(key, col_map, left_width) =>
+                    {
+                        Some((*index - left_width, key))
+                    }
+                    _ => None,
                 }
             })
     })

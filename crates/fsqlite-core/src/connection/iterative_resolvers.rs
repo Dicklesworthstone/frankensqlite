@@ -6682,9 +6682,16 @@ impl<'a> CteResultMetadataResolver<'a> {
         let affinity = self.resolve_expr_affinity_only_iter(root_expr, from_lookup, outer_lookup);
         let possible_types =
             self.resolve_expr_possible_types_iter(root_expr, affinity, from_lookup, outer_lookup);
+        let full_join_using = match root_expr {
+            Expr::Column(column, _) => cte_lookup_column_metadata(from_lookup, column)
+                .or_else(|| cte_lookup_column_metadata(outer_lookup, column))
+                .map_or(FullJoinUsing::No, |metadata| metadata.full_join_using),
+            _ => FullJoinUsing::No,
+        };
         CteAffinityTerm {
             affinity,
             possible_types,
+            full_join_using,
         }
     }
 
@@ -6868,6 +6875,15 @@ impl<'a> CteResultMetadataResolver<'a> {
                     op: BinaryOp::Concat,
                     ..
                 } => acc |= CTE_TYPE_TEXT | CTE_TYPE_BLOB,
+                Expr::Column(column, _)
+                    if cte_lookup_column_metadata(from_lookup, column)
+                        .or_else(|| cte_lookup_column_metadata(outer_lookup, column))
+                        .is_some_and(|metadata| {
+                            metadata.full_join_using == FullJoinUsing::Merged
+                        }) =>
+                {
+                    acc |= CTE_TYPE_ANY;
+                }
                 Expr::Case {
                     whens, else_expr, ..
                 } => {
