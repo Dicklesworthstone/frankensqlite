@@ -58489,12 +58489,27 @@ impl Connection {
         // At execution the same missing list means every slot reads SQL NULL.
         // Give the rewrite and any deferred row evaluator the same bindings.
         let skip_rewrite = statement_skips_subquery_rewrite(statement);
-        let unbound = if params.is_none() && !skip_rewrite {
+        let runs_subqueries = !skip_rewrite && statement_contains_rewritable_subquery(statement);
+        let unbound = if params.is_none() && runs_subqueries {
             unbound_subquery_parameters(statement)?
         } else {
             None
         };
         let params = params.or(unbound.as_deref());
+        // bd-uaq43: the rewrite runs the statement's own subqueries. As in
+        // stock, the implicit transaction opens before that: in one of their
+        // own, a peer's commit in between was seen by the statement and not by
+        // the subquery, so a SELECT mixed two states of the database, and a
+        // write lost the peer's update without a conflict, since its own
+        // transaction had not made the read. The names in a statement that
+        // opens it here are judged against the schema it reads (bd-peert), as
+        // everywhere. A `:memory:` database has no peers.
+        let opened_first =
+            if runs_subqueries && !self.pager.is_memory() && !self.autocommit_begin_is_noop() {
+                Some(boxed_future(|| self.plan_statement_execution_inner(statement, false)).await?)
+            } else {
+                None
+            };
         let statement = if skip_rewrite {
             RewrittenStatement::Borrowed(statement)
         } else {
@@ -58511,9 +58526,23 @@ impl Connection {
                 span
             });
             let _parse_guard = parse_span.as_ref().map(tracing::Span::enter);
-            match self.rewrite_subquery_statement(statement, params).await? {
-                Cow::Borrowed(borrowed) => RewrittenStatement::Borrowed(borrowed),
-                Cow::Owned(owned) => RewrittenStatement::Owned(Box::new(owned)),
+            match self.rewrite_subquery_statement(statement, params).await {
+                Ok(Cow::Borrowed(borrowed)) => RewrittenStatement::Borrowed(borrowed),
+                Ok(Cow::Owned(owned)) => RewrittenStatement::Owned(Box::new(owned)),
+                Err(error) => {
+                    if let Some(plan) = &opened_first {
+                        boxed_future(|| {
+                            self.resolve_autocommit_txn_with_capture_and_cx(
+                                plan.was_auto,
+                                false,
+                                false,
+                                &plan.op_cx,
+                            )
+                        })
+                        .await?;
+                    }
+                    return Err(error);
+                }
             }
         };
         let skip_active_txn_memdb_reload = matches!(statement, RewrittenStatement::Borrowed(_))
@@ -58531,9 +58560,16 @@ impl Connection {
             writable_schema_dml,
             schema_change_boundary,
             was_auto,
-        } = self
-            .plan_statement_execution_inner(statement.as_ref(), skip_active_txn_memdb_reload)
-            .await?;
+        } = match opened_first {
+            Some(plan) => plan,
+            None => {
+                self.plan_statement_execution_inner(
+                    statement.as_ref(),
+                    skip_active_txn_memdb_reload,
+                )
+                .await?
+            }
+        };
         // Includes RETURNING and programless DML. Their trace callbacks run
         // before opening the writer, just as for the direct prepared paths.
         if let Some(stmt) = prepared {
