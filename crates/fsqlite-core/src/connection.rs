@@ -149943,7 +149943,7 @@ impl Connection {
                 let include_hidden_rowid = table_sources[join_idx + 1]
                     .hidden_rowid_projection
                     .is_some();
-                combined = lean_future(|| {
+                let (rows, outcome) = lean_future(|| {
                     self.execute_lateral_table_function_join(
                         &combined,
                         tvf_name,
@@ -149955,9 +149955,16 @@ impl Connection {
                         effective_constraint,
                         &col_map,
                         using_left_slots.as_deref(),
+                        using_skip,
+                        params,
+                        &[],
+                        &[],
+                        None,
                     )
                 })
-                .await?;
+                .await;
+                outcome?;
+                combined = rows;
                 continue;
             }
 
@@ -151422,6 +151429,12 @@ impl Connection {
                 &mut table_rows,
             )?;
         }
+        // The WHERE terms tested where a table function ran; the filter after
+        // the joins leaves them out.
+        let mut tested_where_terms: Vec<&Expr> = Vec::new();
+        // What a table function or its conditions failed with after the rows
+        // in `combined`, under a LIMIT that these may fill.
+        let mut error_after_rows = None;
         for (join_idx, join) in from.joins.iter().enumerate() {
             if keyset_stream_active || limit_is_zero {
                 // GH#386 / bd-ct8zm: join already applied by the streaming
@@ -151560,7 +151573,43 @@ impl Connection {
                 let include_hidden_rowid = table_sources[join_idx + 1]
                     .hidden_rowid_projection
                     .is_some();
-                combined = lean_future(|| {
+                // bd-tvfwh: a row the WHERE refuses by its left columns alone
+                // never reaches the function
+                // (`WHERE json_valid(t.tags) AND j.value = 5`), and after the
+                // last join the rest of the WHERE is tested at once. A RIGHT
+                // or FULL join from here on would find a refused row's
+                // partners unmatched and add them, so there the WHERE waits.
+                let is_last_join = join_idx + 1 == from.joins.len();
+                let adds_unmatched_right_rows = from.joins[join_idx..].iter().any(|later| {
+                    matches!(later.join_type.kind, JoinKind::Right | JoinKind::Full)
+                });
+                let mut first_terms = Vec::new();
+                let mut last_terms = Vec::new();
+                if let Some(where_expr) = effective_where_clause_for_eval
+                    && !adds_unmatched_right_rows
+                {
+                    (first_terms, last_terms) = self.split_left_only_terms(
+                        where_expr,
+                        &col_map,
+                        current_width,
+                        using_skip,
+                    );
+                    if !is_last_join {
+                        last_terms.clear();
+                    }
+                    for terms in [&mut first_terms, &mut last_terms] {
+                        terms.retain(|term| {
+                            !tested_where_terms.iter().any(|tested| std::ptr::eq(*tested, *term))
+                        });
+                        tested_where_terms.extend(terms.iter());
+                    }
+                }
+                let rows_wanted = (select.order_by.is_empty()
+                    && !is_distinct
+                    && !adds_unmatched_right_rows)
+                    .then_some(row_budget)
+                    .flatten();
+                let (rows, outcome) = lean_future(|| {
                     self.execute_lateral_table_function_join(
                         &combined,
                         tvf_name,
@@ -151572,9 +151621,22 @@ impl Connection {
                         effective_constraint,
                         &col_map,
                         using_left_slots.as_deref(),
+                        using_skip,
+                        params,
+                        &first_terms,
+                        &last_terms,
+                        rows_wanted.filter(|_| is_last_join),
                     )
                 })
-                .await?;
+                .await;
+                combined = rows;
+                match outcome {
+                    // The rows before the one that failed may be all the LIMIT
+                    // asks for; SQLite stops before it then. An earlier
+                    // function's error came at a later row than this one.
+                    Err(error) if rows_wanted.is_some() => error_after_rows = Some(error),
+                    outcome => outcome?,
+                }
                 continue;
             }
 
@@ -151937,9 +151999,23 @@ impl Connection {
         }
 
         // ── 5. Apply WHERE filter ──
+        let untested_where = effective_where_clause_for_eval
+            .filter(|_| !tested_where_terms.is_empty())
+            .map(|where_expr| {
+                let mut terms = Vec::new();
+                flatten_and_terms(where_expr, &mut terms);
+                terms.retain(|term| {
+                    !tested_where_terms.iter().any(|tested| std::ptr::eq(*tested, *term))
+                });
+                rebuild_and_terms(terms.into_iter().cloned().collect())
+            });
+        let where_after_joins = match &untested_where {
+            Some(untested) => untested.as_ref(),
+            None => effective_where_clause_for_eval,
+        };
         if !where_already_applied
             && !limit_is_zero
-            && let Some(where_expr) = effective_where_clause_for_eval
+            && let Some(where_expr) = where_after_joins
         {
             let where_row_limit = (select.order_by.is_empty() && !is_distinct)
                 .then_some(row_budget)
@@ -152013,6 +152089,11 @@ impl Connection {
                     }),
                 )
                 .await?;
+        }
+        if let Some(error) = error_after_rows
+            && row_budget.is_none_or(|budget| combined.len() < budget)
+        {
+            return Err(error);
         }
 
         // ── 5b. Build set of col_map indices to skip for SELECT * ──
@@ -152684,6 +152765,15 @@ impl Connection {
     /// cross the left row with the resulting rows — honoring the join constraint
     /// and null-extending for LEFT/FULL when the TVF produces nothing (matching
     /// stock SQLite's `LEFT JOIN` over an empty lateral).
+    ///
+    /// bd-tvfwh: `first_terms` of the WHERE and the terms of an inner join's ON
+    /// that read only left columns are tested before the function, as SQLite
+    /// does, so it never runs for a left row they refuse. `last_terms` of the
+    /// WHERE are tested on each row that is made.
+    ///
+    /// The left rows are taken one after the other until `row_limit` rows are
+    /// there, so nothing is evaluated for a left row SQLite would not reach.
+    /// An error comes beside the rows made before it.
     #[allow(clippy::too_many_arguments)]
     async fn execute_lateral_table_function_join(
         &self,
@@ -152697,7 +152787,12 @@ impl Connection {
         constraint: Option<&JoinConstraint>,
         col_map: &[(String, String, bool)],
         using_left_slots: Option<&[SmallVec<[usize; 4]>]>,
-    ) -> Result<Vec<Vec<SqliteValue>>> {
+        using_skip: Option<&HashSet<usize>>,
+        params: Option<&[SqliteValue]>,
+        first_terms: &[&Expr],
+        last_terms: &[&Expr],
+        row_limit: Option<usize>,
+    ) -> (Vec<Vec<SqliteValue>>, Result<()>) {
         use fsqlite_ast::JoinKind;
 
         let combined_width = left_width + right_width;
@@ -152705,65 +152800,244 @@ impl Connection {
         // the TVF's own output columns occupy col_map indices >= left_width and
         // are not yet materialized when the arguments are evaluated.
         let left_col_map = &col_map[..left_width];
+        let mut first_terms = first_terms.to_vec();
+        let mut last_terms = last_terms.to_vec();
+        // An inner join's ON is more WHERE.
+        let constraint = match constraint {
+            Some(JoinConstraint::On(on_expr))
+                if matches!(kind, JoinKind::Inner | JoinKind::Cross) =>
+            {
+                let (left_only, later) =
+                    self.split_left_only_terms(on_expr, col_map, left_width, using_skip);
+                first_terms.extend(left_only);
+                last_terms.extend(later);
+                None
+            }
+            constraint => constraint,
+        };
+        let first = self.joined_row_test(&first_terms, left_col_map, using_skip);
+        let last = self.joined_row_test(&last_terms, col_map, using_skip);
+        let tests = || first.iter().chain(&last);
+        let _exists_memo_guards: SmallVec<[ExistsProbeMemoGuard<'_>; 2]> = tests()
+            .map(|test| self.arm_exists_probe_memo_pinned(&test.condition, test.col_map))
+            .collect();
+
         let mut result = Vec::new();
-        let mut scratch: Vec<SqliteValue> = Vec::with_capacity(combined_width);
-
-        for left_row in left {
-            // Bind this left row's columns into the TVF arguments (constant
-            // arguments evaluate identically each iteration), then run the TVF.
-            let mut bound_args = Vec::with_capacity(args.len());
-            for arg in args {
-                let value = self
-                    .eval_expr_with_subqueries(arg, left_row, left_col_map, None)
-                    .await?;
-                bound_args.push(Expr::BoundOuterValue {
-                    value,
-                    collation: BoundCollation::Unspecified,
-                    affinity: None,
-                    span: Span::ZERO,
-                });
-            }
-            let right_rows = self
-                .execute_table_function_rows(name, &bound_args, None, include_hidden_rowid)
-                .await?;
-
-            let mut matched = false;
-            for right_row in &right_rows {
-                scratch.clear();
-                scratch.extend_from_slice(left_row);
-                scratch.extend_from_slice(&right_row[..right_width]);
-                let passes = match constraint {
-                    None => true,
-                    Some(JoinConstraint::On(expr)) => eval_join_predicate(expr, &scratch, col_map)?,
-                    Some(JoinConstraint::Using(cols)) => with_current_join_using_skip_indices(
-                        |left_skip| {
-                            eval_using_constraint(
-                                cols,
-                                &scratch,
-                                col_map,
-                                left_width,
-                                using_left_slots,
-                                left_skip,
+        let outcome = self
+            .with_subquery_memo(
+                tests().map(|test| &test.condition),
+                Box::pin(async {
+                    let mut scratch: Vec<SqliteValue> = Vec::with_capacity(combined_width);
+                    let mut work = 0;
+                    for left_row in left {
+                        if row_limit.is_some_and(|cap| result.len() >= cap) {
+                            break;
+                        }
+                        self.checkpoint_bounded_work(&mut work)?;
+                        if let Some(first) = &first
+                            && !self.joined_row_passes(first, left_row, params).await?
+                        {
+                            continue;
+                        }
+                        // Bind this left row's columns into the TVF arguments
+                        // (constant arguments evaluate identically each
+                        // iteration), then run the TVF.
+                        let mut bound_args = Vec::with_capacity(args.len());
+                        for arg in args {
+                            let value = self
+                                .eval_expr_with_subqueries(arg, left_row, left_col_map, None)
+                                .await?;
+                            bound_args.push(Expr::BoundOuterValue {
+                                value,
+                                collation: BoundCollation::Unspecified,
+                                affinity: None,
+                                span: Span::ZERO,
+                            });
+                        }
+                        let right_rows = self
+                            .execute_table_function_rows(
+                                name,
+                                &bound_args,
                                 None,
+                                include_hidden_rowid,
                             )
-                        },
-                    ),
-                };
-                if passes {
-                    matched = true;
-                    result.push(scratch.clone());
-                }
-            }
+                            .await?;
 
-            if !matched && matches!(kind, JoinKind::Left | JoinKind::Full) {
-                let mut combined = Vec::with_capacity(combined_width);
-                combined.extend_from_slice(left_row);
-                combined.extend(std::iter::repeat_n(SqliteValue::Null, right_width));
-                result.push(combined);
-            }
+                        let mut matched = false;
+                        for right_row in &right_rows {
+                            scratch.clear();
+                            scratch.extend_from_slice(left_row);
+                            scratch.extend_from_slice(&right_row[..right_width]);
+                            let joins = match constraint {
+                                None => true,
+                                Some(JoinConstraint::On(expr)) => {
+                                    eval_join_predicate(expr, &scratch, col_map)?
+                                }
+                                Some(JoinConstraint::Using(cols)) => {
+                                    with_current_join_using_skip_indices(|left_skip| {
+                                        eval_using_constraint(
+                                            cols,
+                                            &scratch,
+                                            col_map,
+                                            left_width,
+                                            using_left_slots,
+                                            left_skip,
+                                            None,
+                                        )
+                                    })
+                                }
+                            };
+                            if !joins {
+                                continue;
+                            }
+                            matched = true;
+                            if let Some(last) = &last
+                                && !self.joined_row_passes(last, &scratch, params).await?
+                            {
+                                continue;
+                            }
+                            result.push(scratch.clone());
+                            if row_limit.is_some_and(|cap| result.len() >= cap) {
+                                return Ok(());
+                            }
+                        }
+
+                        if !matched && matches!(kind, JoinKind::Left | JoinKind::Full) {
+                            let mut combined = Vec::with_capacity(combined_width);
+                            combined.extend_from_slice(left_row);
+                            combined.extend(std::iter::repeat_n(SqliteValue::Null, right_width));
+                            if let Some(last) = &last
+                                && !self.joined_row_passes(last, &combined, params).await?
+                            {
+                                continue;
+                            }
+                            result.push(combined);
+                        }
+                    }
+                    Ok::<_, FrankenError>(())
+                }),
+            )
+            .await;
+        (result, outcome)
+    }
+
+    /// The AND of `terms`, ready to be tested on rows with the columns
+    /// `col_map`.
+    fn joined_row_test<'c>(
+        &self,
+        terms: &[&Expr],
+        col_map: &'c [(String, String, bool)],
+        using_skip: Option<&HashSet<usize>>,
+    ) -> Option<JoinedRowTest<'c>> {
+        let condition = rebuild_and_terms(terms.iter().map(|term| (*term).clone()).collect())?;
+        let condition = self
+            .lower_json_key_exists_where(&condition, col_map)
+            .unwrap_or(condition);
+        let bindings = (!expr_has_any_subquery(&condition)).then(|| {
+            let mut bindings = JoinExprBindings::default();
+            bindings.bind_expr(&condition, col_map, using_skip);
+            Arc::new(bindings)
+        });
+        Some(JoinedRowTest {
+            condition,
+            col_map,
+            bindings,
+        })
+    }
+
+    /// Whether `test` holds on `row`, evaluated as the WHERE of a join is.
+    async fn joined_row_passes(
+        &self,
+        test: &JoinedRowTest<'_>,
+        row: &[SqliteValue],
+        params: Option<&[SqliteValue]>,
+    ) -> Result<bool> {
+        let JoinedRowTest {
+            condition, col_map, ..
+        } = test;
+        // Only around the test: between two of them the function's arguments
+        // are evaluated, whose subqueries have columns of their own.
+        let _bindings_guard = test
+            .bindings
+            .as_ref()
+            .map(|bindings| JoinExprBindingsGuard::push_shared(Arc::clone(bindings)));
+        let truth = if params.is_none()
+            && let Some(truth) = self.try_eval_expr_truthiness_sync(condition, true, row, col_map)
+        {
+            truth?
+        } else {
+            lean_future(|| self.eval_expr_truthiness(condition, true, row, col_map, params)).await?
+        };
+        Ok(truth.unwrap_or(false))
+    }
+
+    /// The top-level AND terms of `expr` that read nothing but the first
+    /// `left_width` columns of `col_map`, and the terms that read more.
+    fn split_left_only_terms<'e>(
+        &self,
+        expr: &'e Expr,
+        col_map: &[(String, String, bool)],
+        left_width: usize,
+        using_skip: Option<&HashSet<usize>>,
+    ) -> (Vec<&'e Expr>, Vec<&'e Expr>) {
+        let mut terms = Vec::new();
+        flatten_and_terms(expr, &mut terms);
+        terms
+            .into_iter()
+            .partition(|term| self.reads_only_left_columns(term, col_map, left_width, using_skip))
+    }
+
+    /// Whether `term` can be tested on a row of the first `left_width` columns
+    /// of `col_map` alone, with the answer it has on the whole joined row.
+    /// A term whose value may change from one evaluation to the next cannot,
+    /// nor can an FTS5 MATCH, which is resolved for the whole join.
+    fn reads_only_left_columns(
+        &self,
+        term: &Expr,
+        col_map: &[(String, String, bool)],
+        left_width: usize,
+        using_skip: Option<&HashSet<usize>>,
+    ) -> bool {
+        let mut left_only = true;
+        for_each_column_ref_in_expr(term, &mut |column| {
+            left_only &= (column.table.is_some()
+                || current_join_using_column_projection(&column.column).is_none())
+                && find_col_in_map(col_map, column.table.as_deref(), &column.column, using_skip)
+                    .is_ok_and(|slot| slot < left_width);
+        });
+        if !left_only
+            || self.expr_is_volatile(term)
+            || expr_contains_deep_iter(term, self, &|node| {
+                matches!(
+                    node,
+                    Expr::Like {
+                        op: LikeOp::Match,
+                        ..
+                    }
+                )
+            })
+        {
+            return false;
         }
-
-        Ok(result)
+        let nulls = vec![SqliteValue::Null; col_map.len()];
+        let is_bound_by = |subquery: &SelectStatement, width: usize| {
+            let mut bound = subquery.clone();
+            self.substitute_outer_refs_for_current_schema(
+                &mut bound,
+                &nulls[..width],
+                &col_map[..width],
+                using_skip,
+            );
+            !rewrite_probe_is_correlated(self, &bound)
+        };
+        !expr_contains_subquery_match(term, &mut |subquery| {
+            let (SubqueryExprRef::Scalar(select)
+            | SubqueryExprRef::Exists(select)
+            | SubqueryExprRef::In(select)) = subquery;
+            // The whole join has to bind it too: a name that is ambiguous
+            // there must stay the error it is.
+            !(is_bound_by(select, left_width) && is_bound_by(select, col_map.len()))
+        })
     }
 
     /// Walk an expression tree and pre-evaluate any non-correlated subqueries,
@@ -228538,6 +228812,15 @@ impl Drop for JoinExprBindingsGuard {
         let popped = CURRENT_JOIN_EXPR_BINDINGS.with(|stack| stack.borrow_mut().pop());
         drop(popped);
     }
+}
+
+/// A condition that is tested on one row of a join after another; see
+/// `Connection::joined_row_test`.
+struct JoinedRowTest<'c> {
+    condition: Expr,
+    col_map: &'c [(String, String, bool)],
+    /// `None` when a subquery's columns could be taken for the row's.
+    bindings: Option<Arc<JoinExprBindings>>,
 }
 
 fn current_join_expr_column_index(col_ref: &ColumnRef) -> Option<usize> {
