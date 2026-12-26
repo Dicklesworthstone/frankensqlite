@@ -31,6 +31,7 @@
     )
 )]
 
+mod authorizer;
 mod blob_io;
 pub use blob_io::BlobHandle;
 mod bounded_stacks;
@@ -12901,7 +12902,7 @@ impl<'conn> PreparedStatement<'conn> {
             )
             .as_str(),
         );
-        conn.prepare_after_background_status(&self.original_sql)
+        conn.prepare_asking(&self.original_sql, conn.has_authorizer())
             .await
     }
 
@@ -14403,6 +14404,12 @@ impl PreparedStatement<'_> {
     where
         F: FnMut(&Row) -> Result<()>,
     {
+        if let Some(unasked) = self.conn.unasked() {
+            // What `f` runs is the user's again.
+            let rows = self.query_with_params_unrecorded(params).await?;
+            drop(unasked);
+            return rows.iter().try_for_each(f);
+        }
         self.conn.background_status()?;
         self.conn.settle_pending_transaction_cleanup().await?;
         // The same-connection schema guard normally re-prepares transparently on
@@ -20436,6 +20443,8 @@ pub struct Connection {
     row_events: OnceCell<Arc<hooks::RowEvents>>,
     transaction_numbers: blob_io::TransactionNumbers,
     transaction_hooks: hooks::TransactionHooks,
+    /// Who is asked what the statements prepared here may do, if anybody.
+    authorizer: RefCell<Option<Arc<dyn fsqlite_func::Authorizer>>>,
     /// Connection-scoped e-process oracle for adaptive cancellation decisions.
     eprocess_oracle: Arc<EProcessOracle>,
     /// Counter for throttling e-process oracle refresh (every 64 statements).
@@ -22891,6 +22900,7 @@ impl Connection {
             row_events: OnceCell::new(),
             transaction_numbers: blob_io::TransactionNumbers::default(),
             transaction_hooks: hooks::TransactionHooks::default(),
+            authorizer: RefCell::new(None),
             eprocess_oracle,
             statement_count_since_oracle_refresh: Cell::new(0),
             version_store: OnceCell::new(),
@@ -24219,6 +24229,7 @@ impl Connection {
             row_events: OnceCell::new(),
             transaction_numbers: blob_io::TransactionNumbers::default(),
             transaction_hooks: hooks::TransactionHooks::default(),
+            authorizer: RefCell::new(None),
             eprocess_oracle,
             statement_count_since_oracle_refresh: Cell::new(0),
             // MVCC version-chain reclamation (bd-3wop3.5)
@@ -25372,8 +25383,10 @@ impl Connection {
         let target_text = target.to_string_lossy().into_owned();
         // The shared VACUUM engine runs quick_check + integrity_check on the
         // output before it is finalized; a failure leaves the source untouched.
+        let unasked = self.unasked();
         self.execute_with_params("VACUUM INTO ?1;", &[SqliteValue::Text(target_text.into())])
             .await?;
+        drop(unasked);
         let cx = self.op_cx()?;
         let compacted = self
             .pager
@@ -42572,10 +42585,29 @@ impl Connection {
         let _replay = self.txn_replay_enter_neutral();
         self.background_status()?;
         self.settle_pending_transaction_cleanup().await?;
-        Box::pin(self.prepare_after_background_status(sql)).await
+        // The engine never prepares its own statements here, so also one that
+        // a callback of the application prepares is asked about.
+        Box::pin(self.prepare_asking(sql, self.has_authorizer())).await
     }
 
-    async fn prepare_after_background_status(&self, sql: &str) -> Result<PreparedStatement<'_>> {
+    /// Prepare a statement of the engine's own, or one the authorizer has
+    /// already been asked about.
+    fn prepare_after_background_status(
+        &self,
+        sql: &str,
+    ) -> impl Future<Output = Result<PreparedStatement<'_>>> {
+        self.prepare_asking(sql, false)
+    }
+
+    /// Prepare `sql`; with `asks_authorizer`, for the connection's user, whose
+    /// authorizer is asked about it first. SQLite asks at every prepare, so
+    /// such a statement is not taken from the cache of prepared ones, nor put
+    /// there: what its authorizer allowed and hid says nothing about the next.
+    async fn prepare_asking(
+        &self,
+        sql: &str,
+        asks_authorizer: bool,
+    ) -> Result<PreparedStatement<'_>> {
         if self.is_encryption_locked() {
             return Err(FrankenError::NotADatabase {
                 path: PathBuf::from(&self.path),
@@ -42657,16 +42689,18 @@ impl Connection {
         let profile_enabled = hot_path_profile_enabled();
         let lookup_start = profile_enabled.then(Instant::now);
         self.refresh_parse_cache_if_needed(sql);
-        let key = self.prepared_cache_key(sql);
-        if let Some(cached) = self.lookup_prepared_cache(key, sql) {
-            if profile_enabled {
-                FSQLITE_PREPARED_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+        if !asks_authorizer {
+            let key = self.prepared_cache_key(sql);
+            if let Some(cached) = self.lookup_prepared_cache(key, sql) {
+                if profile_enabled {
+                    FSQLITE_PREPARED_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                self.log_statement_reuse_event("prepared", sql, true, "none", 0, 0, "none");
+                let prepared = cached.template.instantiate(self);
+                record_hot_path_duration(&FSQLITE_PREPARED_LOOKUP_TIME_NS, lookup_start);
+                self.note_connection_prepare_call();
+                return Ok(prepared);
             }
-            self.log_statement_reuse_event("prepared", sql, true, "none", 0, 0, "none");
-            let prepared = cached.template.instantiate(self);
-            record_hot_path_duration(&FSQLITE_PREPARED_LOOKUP_TIME_NS, lookup_start);
-            self.note_connection_prepare_call();
-            return Ok(prepared);
         }
         if profile_enabled {
             FSQLITE_PREPARED_CACHE_MISSES.fetch_add(1, AtomicOrdering::Relaxed);
@@ -42675,7 +42709,10 @@ impl Connection {
         let mut effective_sql = Cow::Borrowed(sql);
         let mut rewritten_names = HashSet::new();
         let prepared = loop {
-            match self.prepare_uncached(&effective_sql, sql).await {
+            match self
+                .prepare_uncached(&effective_sql, sql, asks_authorizer)
+                .await
+            {
                 Ok(prepared) => break prepared,
                 Err(error) => {
                     if self.dqs_enabled.get()
@@ -42711,7 +42748,7 @@ impl Connection {
         // bd-nnnd8: a schema or control statement is checked against the
         // schema at every prepare, as stock's parser checks it, so it is
         // never served from the cache.
-        if prepared.prepared_schema_statement().is_none() {
+        if !asks_authorizer && prepared.prepared_schema_statement().is_none() {
             let insert_key = self.prepared_cache_key(sql);
             self.insert_prepared_cache(insert_key, sql, &prepared);
         }
@@ -42721,7 +42758,12 @@ impl Connection {
         Ok(prepared)
     }
 
-    async fn prepare_uncached(&self, sql: &str, original_sql: &str) -> Result<PreparedStatement<'_>> {
+    async fn prepare_uncached(
+        &self,
+        sql: &str,
+        original_sql: &str,
+        asks_authorizer: bool,
+    ) -> Result<PreparedStatement<'_>> {
         let _source_sql = self.enter_source_sql(Arc::from(sql));
         let name_source = if sql == original_sql {
             None
@@ -42729,7 +42771,16 @@ impl Connection {
             Some(self.cached_parse_single(original_sql)?)
         };
         let first_parse = self.parse_for_prepare(sql);
-        Box::pin(self.prepare_parsed(sql, original_sql, name_source, first_parse)).await
+        if asks_authorizer {
+            return Box::pin(self.prepare_if_authorized(
+                sql,
+                original_sql,
+                name_source,
+                first_parse?,
+            ))
+            .await;
+        }
+        Box::pin(self.prepare_parsed(sql, original_sql, name_source, first_parse, true)).await
     }
 
     /// Parse `sql` for [`Self::prepare_uncached`], through the parse cache.
@@ -42750,20 +42801,26 @@ impl Connection {
     }
 
     /// [`Self::prepare_uncached`] after its first parse, `first_parse`.
-    /// A later attempt of the registry-stability loop parses again.
+    /// A later attempt of the registry-stability loop parses again, or, unless
+    /// `parses_again`, takes the same statement: one that its authorizer
+    /// changed is not what `sql` says.
     async fn prepare_parsed(
         &self,
         sql: &str,
         original_sql: &str,
         name_source: Option<Arc<Statement>>,
         first_parse: Result<Arc<Statement>>,
+        parses_again: bool,
     ) -> Result<PreparedStatement<'_>> {
-        let mut first_parse = Some(first_parse);
+        let mut next_parse = Some(first_parse);
         for attempt in 0..FUNCTION_REGISTRY_STABILITY_ATTEMPTS {
-            let parsed = match first_parse.take() {
+            let parsed = match next_parse.take() {
                 Some(parsed) => parsed?,
                 None => self.parse_for_prepare(sql)?,
             };
+            if !parses_again {
+                next_parse = Some(Ok(Arc::clone(&parsed)));
+            }
             // bd-temp-hides-vtab-wv3xs: validation and compile see main's
             // virtual table for `main.<name>` a TEMP table hides.
             let _hidden_main_vtabs = self.install_hidden_main_vtab_guard(parsed.as_ref())?;
@@ -43210,7 +43267,13 @@ impl Connection {
     /// discarded. This matches common SQL driver semantics (last statement wins).
     pub async fn query(&self, sql: &str) -> Result<Vec<Row>> {
         let replay = self.txn_replay_enter(ReplayCallKind::Query, sql);
-        let result = self.query_unrecorded(sql).await;
+        let result = if replay.is_outermost() && self.has_authorizer() {
+            Box::pin(self.run_authorized(sql, &[]))
+                .await
+                .map(|(rows, _)| rows)
+        } else {
+            self.query_unrecorded(sql).await
+        };
         match self.txn_replay_leave(replay, sql, &[], result) {
             ReplayLeave::Done(result) => result,
             ReplayLeave::Replay(replayed) => replayed.await,
@@ -45643,7 +45706,7 @@ impl Connection {
         let prepared = if let Some(cached) = cached {
             cached.template.instantiate(self)
         } else {
-            let Ok(prepared) = Box::pin(self.prepare_uncached(sql, sql)).await else {
+            let Ok(prepared) = Box::pin(self.prepare_uncached(sql, sql, false)).await else {
                 return Ok(None);
             };
             if prepared.prepared_schema_statement().is_none() {
@@ -45885,7 +45948,13 @@ impl Connection {
     /// Prepare and execute SQL as a query with bound SQL parameters.
     pub async fn query_with_params(&self, sql: &str, params: &[SqliteValue]) -> Result<Vec<Row>> {
         let replay = self.txn_replay_enter(ReplayCallKind::QueryWithParams, sql);
-        let result = self.query_with_params_unrecorded(sql, params).await;
+        let result = if replay.is_outermost() && self.has_authorizer() {
+            Box::pin(self.run_authorized(sql, params))
+                .await
+                .map(|(rows, _)| rows)
+        } else {
+            self.query_with_params_unrecorded(sql, params).await
+        };
         match self.txn_replay_leave(replay, sql, params, result) {
             ReplayLeave::Done(result) => result,
             ReplayLeave::Replay(replayed) => replayed.await,
@@ -45990,6 +46059,11 @@ impl Connection {
     where
         F: FnMut(&Row) -> Result<()>,
     {
+        if let Some(unasked) = self.unasked() {
+            let (rows, _) = Box::pin(self.run_authorized(sql, params)).await?;
+            drop(unasked);
+            return rows.iter().try_for_each(f);
+        }
         self.background_status()?;
         self.settle_pending_transaction_cleanup().await?;
         let statements = {
@@ -46050,7 +46124,13 @@ impl Connection {
     /// Prepare and execute SQL as a query, returning exactly one row.
     pub async fn query_row(&self, sql: &str) -> Result<Row> {
         let replay = self.txn_replay_enter(ReplayCallKind::QueryRow, sql);
-        let result = self.query_row_unrecorded(sql).await;
+        let result = if replay.is_outermost() && self.has_authorizer() {
+            Box::pin(self.run_authorized(sql, &[]))
+                .await
+                .and_then(|(rows, _)| exactly_one_row_or_error(rows))
+        } else {
+            self.query_row_unrecorded(sql).await
+        };
         match self.txn_replay_leave(replay, sql, &[], result) {
             ReplayLeave::Done(result) => result,
             ReplayLeave::Replay(replayed) => replayed.await,
@@ -46104,7 +46184,13 @@ impl Connection {
     /// Prepare and execute SQL as a query with bound SQL parameters, returning exactly one row.
     pub async fn query_row_with_params(&self, sql: &str, params: &[SqliteValue]) -> Result<Row> {
         let replay = self.txn_replay_enter(ReplayCallKind::QueryRowWithParams, sql);
-        let result = self.query_row_with_params_unrecorded(sql, params).await;
+        let result = if replay.is_outermost() && self.has_authorizer() {
+            Box::pin(self.run_authorized(sql, params))
+                .await
+                .and_then(|(rows, _)| exactly_one_row_or_error(rows))
+        } else {
+            self.query_row_with_params_unrecorded(sql, params).await
+        };
         match self.txn_replay_leave(replay, sql, params, result) {
             ReplayLeave::Done(result) => result,
             ReplayLeave::Replay(replayed) => replayed.await,
@@ -46170,7 +46256,13 @@ impl Connection {
     /// result rows.
     pub async fn execute(&self, sql: &str) -> Result<usize> {
         let replay = self.txn_replay_enter(ReplayCallKind::Execute, sql);
-        let result = self.execute_unrecorded(sql).await;
+        let result = if replay.is_outermost() && self.has_authorizer() {
+            Box::pin(self.run_authorized(sql, &[]))
+                .await
+                .map(|(_, count)| count)
+        } else {
+            self.execute_unrecorded(sql).await
+        };
         match self.txn_replay_leave(replay, sql, &[], result) {
             ReplayLeave::Done(result) => result,
             ReplayLeave::Replay(replayed) => replayed.await,
@@ -46564,7 +46656,17 @@ impl Connection {
     /// SQL comments are treated as a no-op, matching SQLite batch semantics.
     pub async fn execute_batch(&self, sql: &str) -> Result<()> {
         let replay = self.txn_replay_enter(ReplayCallKind::ExecuteBatch, sql);
-        let result = self.execute_batch_unrecorded(sql).await;
+        let result = if replay.is_outermost() && self.has_authorizer() {
+            // A batch without a statement does nothing, as without an
+            // authorizer.
+            match batch_is_noop(sql) {
+                Ok(true) => Ok(()),
+                Ok(false) => Box::pin(self.run_authorized(sql, &[])).await.map(|_| ()),
+                Err(error) => Err(error),
+            }
+        } else {
+            self.execute_batch_unrecorded(sql).await
+        };
         match self.txn_replay_leave(replay, sql, &[], result) {
             ReplayLeave::Done(result) => result,
             ReplayLeave::Replay(replayed) => replayed.await,
@@ -46587,7 +46689,12 @@ impl Connection {
     /// transaction auto-promotes to concurrent mode.
     pub async fn begin_transaction(&self) -> Result<()> {
         let replay = self.txn_replay_enter(ReplayCallKind::BeginTransaction, "");
-        let result = self.begin_transaction_unrecorded().await;
+        let begin = Statement::Begin(fsqlite_ast::BeginStatement { mode: None });
+        let result = if !replay.is_outermost() || self.may_run(&begin)? {
+            self.begin_transaction_unrecorded().await
+        } else {
+            Ok(())
+        };
         match self.txn_replay_leave(replay, "", &[], result) {
             ReplayLeave::Done(result) => result,
             ReplayLeave::Replay(replayed) => replayed.await,
@@ -46615,7 +46722,11 @@ impl Connection {
     /// Commit the active transaction without reparsing a `COMMIT` statement.
     pub async fn commit_transaction(&self) -> Result<()> {
         let replay = self.txn_replay_enter(ReplayCallKind::CommitTransaction, "");
-        let result = self.commit_transaction_unrecorded().await;
+        let result = if !replay.is_outermost() || self.may_run(&Statement::Commit)? {
+            self.commit_transaction_unrecorded().await
+        } else {
+            Ok(())
+        };
         match self.txn_replay_leave(replay, "", &[], result) {
             ReplayLeave::Done(result) => result,
             ReplayLeave::Replay(replayed) => replayed.await,
@@ -46650,6 +46761,11 @@ impl Connection {
 
     /// Roll back the active transaction without reparsing a `ROLLBACK` statement.
     pub async fn rollback_transaction(&self) -> Result<()> {
+        let rollback = fsqlite_ast::RollbackStatement { to_savepoint: None };
+        let unasked = self.unasked();
+        if unasked.is_some() && !self.may_run(&Statement::Rollback(rollback))? {
+            return Ok(());
+        }
         self.background_status()?;
         self.pending_transaction_cleanup.set(false);
         if self.in_blob_transaction() {
@@ -46733,7 +46849,13 @@ impl Connection {
     /// Prepare and execute SQL with bound SQL parameters.
     pub async fn execute_with_params(&self, sql: &str, params: &[SqliteValue]) -> Result<usize> {
         let replay = self.txn_replay_enter(ReplayCallKind::ExecuteWithParams, sql);
-        let result = self.execute_with_params_unrecorded(sql, params).await;
+        let result = if replay.is_outermost() && self.has_authorizer() {
+            Box::pin(self.run_authorized(sql, params))
+                .await
+                .map(|(_, count)| count)
+        } else {
+            self.execute_with_params_unrecorded(sql, params).await
+        };
         match self.txn_replay_leave(replay, sql, params, result) {
             ReplayLeave::Done(result) => result,
             ReplayLeave::Replay(replayed) => replayed.await,
@@ -46797,6 +46919,11 @@ impl Connection {
         sql: &str,
         params: &[SqliteValue],
     ) -> Result<usize> {
+        if let Some(_unasked) = self.unasked() {
+            return Box::pin(self.run_authorized(sql, params))
+                .await
+                .map(|(_, count)| count);
+        }
         self.execute_with_params_with_statement_savepoint_policy(sql, params, true)
             .await
     }
@@ -46815,6 +46942,7 @@ impl Connection {
         sql: &str,
         parameter_sets: &[Vec<SqliteValue>],
     ) -> Result<usize> {
+        let unasked = self.unasked();
         self.background_status()?;
         // bd-wymdl gap 2: this route bypasses the public prepare()/execute()
         // settle points (it calls the *_after_background_status internals
@@ -46827,7 +46955,10 @@ impl Connection {
                 "batched parameter execution requires an explicit transaction",
             ));
         }
-        let prepared = self.prepare_after_background_status(sql).await?;
+        let prepared = self.prepare_asking(sql, unasked.is_some()).await?;
+        if prepared.is_ignored() {
+            return Ok(0);
+        }
         let mut affected = 0_usize;
         for params in parameter_sets {
             let next = self
@@ -47686,7 +47817,14 @@ impl Connection {
         stmt: &PreparedStatement<'_>,
         params: Option<&[SqliteValue]>,
     ) -> Result<Vec<Row>> {
-        let sql = stmt.original_sql.as_ref();
+        // The authorizer was asked about the schema of then. After a change,
+        // or with an authorizer set since, the statement is prepared again.
+        if self.has_authorizer() {
+            let op_cx = self.op_cx_after_background_status();
+            boxed_future(|| stmt.ensure_schema_unchanged(&op_cx)).await?;
+        }
+        // The user's own text, but for a statement the authorizer changed.
+        let sql = stmt.sql.as_ref();
         match params {
             Some(params) if !params.is_empty() => {
                 boxed_future(|| self.query_with_params_unrecorded(sql, params)).await

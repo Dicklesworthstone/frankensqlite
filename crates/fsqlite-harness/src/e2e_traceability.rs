@@ -2391,8 +2391,8 @@ fn build_gap_annotations() -> Vec<GapAnnotation> {
         },
         GapAnnotation {
             area: "AUTH-*".to_owned(),
-            rationale: "sqlite3_set_authorizer callback not yet implemented in \
-                        FrankenSQLite connection API"
+            rationale: "SQLite's own auth tests are not run; unit tests of the crate \
+                        fsqlite compare the authorizer with rusqlite's"
                 .to_owned(),
             intentional: true,
         },

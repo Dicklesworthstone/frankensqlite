@@ -139,6 +139,7 @@ impl InterruptibleStatement<'_> {
             })
         {
             // As in SQLite, the statement's own error is the one reported.
+            let _unasked = conn.unasked();
             if let Err(error) = boxed_future(|| conn.execute("ROLLBACK")).await {
                 tracing::warn!(%error, "rolling back an interrupted transaction failed");
             }

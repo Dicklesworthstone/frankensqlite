@@ -1993,6 +1993,316 @@ pub mod hooks {
             }
         }
     }
+
+    /// What an authorizer is asked: see
+    /// [`Connection::authorizer`](super::Connection::authorizer).
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct AuthContext<'c> {
+        /// The action to be authorized.
+        pub action: AuthAction<'c>,
+        /// The database name, if applicable.
+        pub database_name: Option<&'c str>,
+        /// The innermost trigger or view the access comes from. `None` if it
+        /// is the statement itself.
+        pub accessor: Option<&'c str>,
+    }
+
+    /// An action of a statement, and what it acts on.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[non_exhaustive]
+    #[allow(missing_docs)]
+    pub enum AuthAction<'c> {
+        /// An action without the names that belong to it.
+        Unknown {
+            code: i32,
+            arg1: Option<&'c str>,
+            arg2: Option<&'c str>,
+        },
+        CreateIndex {
+            index_name: &'c str,
+            table_name: &'c str,
+        },
+        CreateTable {
+            table_name: &'c str,
+        },
+        CreateTempIndex {
+            index_name: &'c str,
+            table_name: &'c str,
+        },
+        CreateTempTable {
+            table_name: &'c str,
+        },
+        CreateTempTrigger {
+            trigger_name: &'c str,
+            table_name: &'c str,
+        },
+        CreateTempView {
+            view_name: &'c str,
+        },
+        CreateTrigger {
+            trigger_name: &'c str,
+            table_name: &'c str,
+        },
+        CreateView {
+            view_name: &'c str,
+        },
+        Delete {
+            table_name: &'c str,
+        },
+        DropIndex {
+            index_name: &'c str,
+            table_name: &'c str,
+        },
+        DropTable {
+            table_name: &'c str,
+        },
+        DropTempIndex {
+            index_name: &'c str,
+            table_name: &'c str,
+        },
+        DropTempTable {
+            table_name: &'c str,
+        },
+        DropTempTrigger {
+            trigger_name: &'c str,
+            table_name: &'c str,
+        },
+        DropTempView {
+            view_name: &'c str,
+        },
+        DropTrigger {
+            trigger_name: &'c str,
+            table_name: &'c str,
+        },
+        DropView {
+            view_name: &'c str,
+        },
+        Insert {
+            table_name: &'c str,
+        },
+        Pragma {
+            pragma_name: &'c str,
+            /// The value it is given, if any.
+            pragma_value: Option<&'c str>,
+        },
+        Read {
+            table_name: &'c str,
+            column_name: &'c str,
+        },
+        Select,
+        Transaction {
+            operation: TransactionOperation,
+        },
+        Update {
+            table_name: &'c str,
+            column_name: &'c str,
+        },
+        Attach {
+            filename: &'c str,
+        },
+        Detach {
+            database_name: &'c str,
+        },
+        AlterTable {
+            database_name: &'c str,
+            table_name: &'c str,
+        },
+        Reindex {
+            index_name: &'c str,
+        },
+        Analyze {
+            table_name: &'c str,
+        },
+        CreateVtable {
+            table_name: &'c str,
+            module_name: &'c str,
+        },
+        DropVtable {
+            table_name: &'c str,
+            module_name: &'c str,
+        },
+        Function {
+            function_name: &'c str,
+        },
+        Savepoint {
+            operation: TransactionOperation,
+            savepoint_name: &'c str,
+        },
+        Recursive,
+    }
+
+    impl<'c> AuthAction<'c> {
+        pub(super) fn of(
+            action: fsqlite_func::AuthAction,
+            arg1: Option<&'c str>,
+            arg2: Option<&'c str>,
+        ) -> Self {
+            use fsqlite_func::AuthAction as Asked;
+            match (action, arg1, arg2) {
+                (Asked::CreateIndex, Some(index_name), Some(table_name)) => Self::CreateIndex {
+                    index_name,
+                    table_name,
+                },
+                (Asked::CreateTable, Some(table_name), _) => Self::CreateTable { table_name },
+                (Asked::CreateTempIndex, Some(index_name), Some(table_name)) => {
+                    Self::CreateTempIndex {
+                        index_name,
+                        table_name,
+                    }
+                }
+                (Asked::CreateTempTable, Some(table_name), _) => {
+                    Self::CreateTempTable { table_name }
+                }
+                (Asked::CreateTempTrigger, Some(trigger_name), Some(table_name)) => {
+                    Self::CreateTempTrigger {
+                        trigger_name,
+                        table_name,
+                    }
+                }
+                (Asked::CreateTempView, Some(view_name), _) => Self::CreateTempView { view_name },
+                (Asked::CreateTrigger, Some(trigger_name), Some(table_name)) => {
+                    Self::CreateTrigger {
+                        trigger_name,
+                        table_name,
+                    }
+                }
+                (Asked::CreateView, Some(view_name), _) => Self::CreateView { view_name },
+                (Asked::Delete, Some(table_name), _) => Self::Delete { table_name },
+                (Asked::DropIndex, Some(index_name), Some(table_name)) => Self::DropIndex {
+                    index_name,
+                    table_name,
+                },
+                (Asked::DropTable, Some(table_name), _) => Self::DropTable { table_name },
+                (Asked::DropTempIndex, Some(index_name), Some(table_name)) => Self::DropTempIndex {
+                    index_name,
+                    table_name,
+                },
+                (Asked::DropTempTable, Some(table_name), _) => Self::DropTempTable { table_name },
+                (Asked::DropTempTrigger, Some(trigger_name), Some(table_name)) => {
+                    Self::DropTempTrigger {
+                        trigger_name,
+                        table_name,
+                    }
+                }
+                (Asked::DropTempView, Some(view_name), _) => Self::DropTempView { view_name },
+                (Asked::DropTrigger, Some(trigger_name), Some(table_name)) => Self::DropTrigger {
+                    trigger_name,
+                    table_name,
+                },
+                (Asked::DropView, Some(view_name), _) => Self::DropView { view_name },
+                (Asked::Insert, Some(table_name), _) => Self::Insert { table_name },
+                (Asked::Pragma, Some(pragma_name), pragma_value) => Self::Pragma {
+                    pragma_name,
+                    pragma_value,
+                },
+                (Asked::Read, Some(table_name), Some(column_name)) => Self::Read {
+                    table_name,
+                    column_name,
+                },
+                (Asked::Select, ..) => Self::Select,
+                (Asked::Transaction, Some(operation), _) => Self::Transaction {
+                    operation: TransactionOperation::of(operation),
+                },
+                (Asked::Update, Some(table_name), Some(column_name)) => Self::Update {
+                    table_name,
+                    column_name,
+                },
+                (Asked::Attach, Some(filename), _) => Self::Attach { filename },
+                (Asked::Detach, Some(database_name), _) => Self::Detach { database_name },
+                (Asked::AlterTable, Some(database_name), Some(table_name)) => Self::AlterTable {
+                    database_name,
+                    table_name,
+                },
+                (Asked::Reindex, Some(index_name), _) => Self::Reindex { index_name },
+                (Asked::Analyze, Some(table_name), _) => Self::Analyze { table_name },
+                (Asked::CreateVtable, Some(table_name), Some(module_name)) => Self::CreateVtable {
+                    table_name,
+                    module_name,
+                },
+                (Asked::DropVtable, Some(table_name), Some(module_name)) => Self::DropVtable {
+                    table_name,
+                    module_name,
+                },
+                (Asked::Function, _, Some(function_name)) => Self::Function { function_name },
+                (Asked::Savepoint, Some(operation), Some(savepoint_name)) => Self::Savepoint {
+                    operation: TransactionOperation::of(operation),
+                    savepoint_name,
+                },
+                (Asked::Recursive, ..) => Self::Recursive,
+                (action, arg1, arg2) => Self::Unknown {
+                    code: action.code(),
+                    arg1,
+                    arg2,
+                },
+            }
+        }
+    }
+
+    /// What a transaction statement does. COMMIT is `Unknown`, as in rusqlite.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[non_exhaustive]
+    #[allow(missing_docs)]
+    pub enum TransactionOperation {
+        Unknown,
+        Begin,
+        Release,
+        Rollback,
+    }
+
+    impl TransactionOperation {
+        fn of(name: &str) -> Self {
+            match name {
+                "BEGIN" => Self::Begin,
+                "RELEASE" => Self::Release,
+                "ROLLBACK" => Self::Rollback,
+                _ => Self::Unknown,
+            }
+        }
+    }
+
+    /// An authorizer's answer.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub enum Authorization {
+        /// Authorize the action.
+        Allow,
+        /// Leave the thing out, but without an error.
+        Ignore,
+        /// Refuse the statement.
+        Deny,
+    }
+
+    /// A closure as the engine's authorizer.
+    pub(super) struct AuthorizerClosure<F>(pub(super) std::sync::Mutex<F>);
+
+    impl<F> fsqlite_func::Authorizer for AuthorizerClosure<F>
+    where
+        F: for<'r> FnMut(AuthContext<'r>) -> Authorization + Send,
+    {
+        fn authorize(
+            &self,
+            action: fsqlite_func::AuthAction,
+            arg1: Option<&str>,
+            arg2: Option<&str>,
+            database_name: Option<&str>,
+            accessor: Option<&str>,
+        ) -> fsqlite_func::AuthResult {
+            // Locked already: the closure prepares a statement itself. After a
+            // panic its state is not to be trusted.
+            let Ok(mut closure) = self.0.try_lock() else {
+                return fsqlite_func::AuthResult::Deny;
+            };
+            match (*closure)(AuthContext {
+                action: AuthAction::of(action, arg1, arg2),
+                database_name,
+                accessor,
+            }) {
+                Authorization::Allow => fsqlite_func::AuthResult::Ok,
+                Authorization::Ignore => fsqlite_func::AuthResult::Ignore,
+                Authorization::Deny => fsqlite_func::AuthResult::Deny,
+            }
+        }
+    }
 }
 
 /// Parameters for a statement, positional or named.
@@ -2564,6 +2874,24 @@ impl Connection {
     {
         let hook = hook.map(|hook| Box::new(hook) as Box<dyn FnMut() + Send>);
         self.as_async().set_rollback_hook(hook);
+        Ok(())
+    }
+
+    /// Ask `hook` about everything a statement does, each time one is
+    /// prepared. `None` asks no one any more.
+    ///
+    /// The engine's [`set_authorizer`](crate::Connection::set_authorizer) says
+    /// what the answers do. A hook that panics refuses the statement, and all
+    /// that follow until another one is set.
+    pub fn authorizer<F>(&mut self, hook: Option<F>) -> Result<()>
+    where
+        F: for<'r> FnMut(hooks::AuthContext<'r>) -> hooks::Authorization + Send + 'static,
+    {
+        let hook = hook.map(|hook| {
+            Arc::new(hooks::AuthorizerClosure(std::sync::Mutex::new(hook)))
+                as Arc<dyn fsqlite_func::Authorizer>
+        });
+        self.as_async().set_authorizer(hook);
         Ok(())
     }
 
@@ -6911,6 +7239,709 @@ mod tests {
             trace.push(format!("no hook: {result} [{}] {}", take(), state(&conn)));
             trace
         }};
+    }
+
+    const AUTHORIZER_SCHEMA: &[&str] = &[
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b TEXT)",
+        "CREATE TABLE u(k TEXT PRIMARY KEY, a, c) WITHOUT ROWID",
+        "CREATE TABLE plain(x, y)",
+        "CREATE TABLE log(msg)",
+        "CREATE TABLE deep(msg)",
+        "CREATE TABLE p(k PRIMARY KEY, w UNIQUE)",
+        "CREATE TABLE c(pid REFERENCES p(k) ON DELETE CASCADE ON UPDATE CASCADE, x)",
+        "CREATE TABLE g(a, s AS (upper(a)), CHECK (length(a) > 0))",
+        "CREATE INDEX gs ON g(lower(a))",
+        "CREATE VIEW v(vid, n) AS SELECT id, a + 1 FROM t WHERE b IS NOT NULL",
+        "CREATE VIEW agg AS SELECT b, count(*) AS n FROM t GROUP BY b",
+        "CREATE VIEW inner_select AS SELECT s.a FROM (SELECT a FROM t) AS s",
+        "CREATE TRIGGER lt AFTER INSERT ON log
+         BEGIN INSERT INTO deep SELECT new.msg || c FROM u; END",
+        "CREATE TRIGGER t1 BEFORE UPDATE OF a ON t WHEN new.a <> old.a
+         BEGIN INSERT INTO log VALUES (old.rowid); END",
+        "CREATE TRIGGER t2 AFTER DELETE ON t BEGIN DELETE FROM plain WHERE x = old.a; END",
+        "CREATE TRIGGER vu INSTEAD OF UPDATE ON v
+         BEGIN UPDATE t SET a = new.n WHERE id = old.vid; END",
+        "CREATE TEMP TRIGGER tmpt AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a); END",
+        "INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y')",
+        "INSERT INTO u VALUES ('k', 10, 'c')",
+        "INSERT INTO plain VALUES (1, 2)",
+        "INSERT INTO p VALUES (1, 1), (2, 2)",
+        "INSERT INTO c VALUES (1, 1)",
+        "ATTACH ':memory:' AS other",
+        "CREATE TABLE other.o(q, r)",
+        "CREATE VIEW other.ov AS SELECT q, r FROM o",
+        "CREATE TEMP TABLE tt(z)",
+    ];
+
+    /// The tables of [`AUTHORIZER_SCHEMA`] that queries read.
+    const AUTHORIZER_TABLES: &[&str] = &["t", "u", "plain", "p", "c", "g", "o", "tt"];
+
+    /// Run one after the other, each on what the ones before left.
+    const AUTHORIZED_STATEMENTS: &[&str] = &[
+        "SELECT 1",
+        "SELECT * FROM t",
+        "SELECT t.*, u.c FROM t, u WHERE t.a = u.a",
+        "SELECT rowid, id, oid FROM t",
+        "SELECT rowid FROM plain",
+        "SELECT count(*) FROM t",
+        "SELECT count(*), max(a) FROM t GROUP BY b HAVING min(id) > 0 ORDER BY b",
+        "SELECT vid FROM v",
+        "SELECT * FROM agg WHERE n > 1",
+        "SELECT a FROM inner_select",
+        "SELECT n FROM (SELECT a AS n FROM t) AS s",
+        "SELECT a FROM t UNION SELECT c FROM u ORDER BY 1",
+        "SELECT (SELECT c FROM u WHERE u.a = t.a) FROM t",
+        "SELECT * FROM t JOIN u USING (a)",
+        "SELECT a FROM t FULL JOIN u USING (a)",
+        "SELECT a FROM t RIGHT JOIN u USING (a)",
+        "SELECT * FROM t WHERE (a, b) IN (SELECT a, c FROM u)",
+        "SELECT a FROM t WHERE a IN log",
+        "SELECT a FROM t WHERE a IN (SELECT n FROM v)",
+        "WITH q(n) AS (SELECT a FROM t) SELECT n FROM q",
+        "WITH a1 AS (SELECT a FROM t), b1 AS (SELECT a FROM a1) SELECT * FROM b1",
+        "WITH a1 AS (SELECT a FROM t) SELECT (SELECT max(a) FROM a1) FROM u",
+        "WITH RECURSIVE w(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM w WHERE n < 3) SELECT n FROM w",
+        "SELECT a AS x FROM t WHERE (SELECT y FROM plain WHERE y = x) IS NULL",
+        "SELECT a FROM t WHERE a = \"b\"",
+        "SELECT a FROM t WHERE a = \"nocolumn\"",
+        "SELECT b LIKE 'x', b NOT GLOB 'x*', Total(a), If(1, 2, 3) FROM t",
+        "SELECT sum(a) OVER (PARTITION BY b ORDER BY id) FROM t",
+        "SELECT key, value FROM json_each('[1]')",
+        "SELECT x.value FROM json_each('[1]') AS x WHERE x.root = '$'",
+        "SELECT name FROM pragma_table_info('t')",
+        "SELECT * FROM other.ov",
+        "SELECT q FROM ov",
+        "SELECT z FROM tt",
+        "SELECT name FROM sqlite_schema WHERE type = 'view'",
+        "SELECT name FROM temp.sqlite_schema",
+        "SELECT name FROM other.sqlite_master",
+        "SELECT nosuch FROM t",
+        "SELECT 1 FROM nosuch",
+        "SELECT nosuch(1)",
+        "INSERT INTO plain VALUES (1, 1)",
+        "INSERT INTO plain SELECT vid, n FROM v",
+        "INSERT INTO t VALUES (7, 1, 'r')",
+        "INSERT INTO other.o VALUES (1, 2)",
+        "INSERT INTO t(id, a) VALUES (1, 2) ON CONFLICT(id) DO UPDATE
+         SET a = excluded.a, b = (SELECT max(c) FROM u)",
+        "INSERT INTO c VALUES (2, 2)",
+        "INSERT INTO c VALUES (99, 2)",
+        "INSERT INTO g(a) VALUES ('x')",
+        "REPLACE INTO p VALUES (3, 3)",
+        "UPDATE t SET a = 11",
+        "UPDATE t SET b = 'q'",
+        "UPDATE v SET n = 3 WHERE vid = 1",
+        "UPDATE p SET k = 5 WHERE k = 1",
+        "UPDATE plain SET x = 1 RETURNING rowid, x + y",
+        "UPDATE plain SET x = u.a FROM u WHERE u.k = plain.y",
+        "DELETE FROM p WHERE k = 5",
+        "DELETE FROM t WHERE id = 77",
+        "DELETE FROM plain AS pp WHERE pp.x = 1 RETURNING y",
+        "WITH d AS (SELECT a FROM t) DELETE FROM u WHERE a IN (SELECT a FROM d)",
+        "CREATE TABLE n1(a, b)",
+        "CREATE TABLE n2(a PRIMARY KEY, b UNIQUE)",
+        "CREATE TABLE IF NOT EXISTS n1(a)",
+        "CREATE TABLE n3(id INTEGER PRIMARY KEY AUTOINCREMENT)",
+        "CREATE TABLE n4 AS SELECT a FROM t",
+        "CREATE TABLE n5(a, b AS (abs(a)), CHECK (b > 0), pid REFERENCES p)",
+        "CREATE TEMP TABLE n6(z)",
+        "CREATE TABLE other.n7(z)",
+        "CREATE INDEX i1 ON n1(a)",
+        "CREATE INDEX i2 ON n1(lower(b)) WHERE a > 1",
+        "CREATE INDEX temp.i3 ON n6(z)",
+        "CREATE INDEX other.i4 ON o(q)",
+        "CREATE VIEW w AS SELECT a FROM t",
+        "CREATE TEMP VIEW tw AS SELECT a FROM t",
+        "CREATE TRIGGER g1 AFTER INSERT ON n1 BEGIN DELETE FROM u WHERE a = new.a; END",
+        "CREATE TEMP TRIGGER g2 AFTER INSERT ON n1 BEGIN DELETE FROM u WHERE a = new.a; END",
+        "DROP TRIGGER g1",
+        "DROP TRIGGER g2",
+        "DROP INDEX i1",
+        "DROP INDEX temp.i3",
+        "DROP VIEW w",
+        "DROP VIEW tw",
+        "DROP TABLE n1",
+        "DROP TABLE n6",
+        "DROP TABLE n3",
+        "DROP TABLE IF EXISTS nosuch",
+        "REINDEX",
+        "REINDEX n2",
+        "REINDEX main.gs",
+        "ANALYZE t",
+        "ANALYZE",
+        "BEGIN IMMEDIATE",
+        "SAVEPOINT s",
+        "ROLLBACK TO s",
+        "RELEASE s",
+        "COMMIT",
+        "BEGIN",
+        "ROLLBACK",
+        "PRAGMA user_version",
+        "PRAGMA main.user_version = 3",
+        "PRAGMA table_info(t)",
+        "ATTACH ':memory:' AS more",
+        "DETACH more",
+        "ALTER TABLE n2 RENAME TO n9",
+        "ALTER TABLE n9 RENAME COLUMN b TO d",
+        "ALTER TABLE n9 ADD COLUMN e DEFAULT 5",
+    ];
+
+    /// What an authorizer singles out, with `*` for anything: the action, the
+    /// two names it is asked about, and the trigger or view. Then the
+    /// statement, a query that shows its effect, and, where the engine leaves
+    /// out more than SQLite for an ignored part, its own answer.
+    type AuthorizerCase = (
+        [&'static str; 4],
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+    );
+    const AUTHORIZER_CASES: &[AuthorizerCase] = &[
+        (["Select", "*", "*", "*"], "SELECT a FROM t", "", None),
+        // SQLite makes the view a part of the statement and asks in vain.
+        (["Select", "*", "*", "v"], "SELECT n FROM v", "", Some("n")),
+        (
+            ["Select", "*", "*", "c"],
+            "WITH c AS (SELECT max(a) AS m FROM t) SELECT m FROM c",
+            "",
+            None,
+        ),
+        (["Read", "t", "a", "*"], "SELECT * FROM t", "", None),
+        (["Read", "t", "a", "*"], "SELECT t.* FROM t", "", None),
+        (
+            ["Read", "t", "a", "*"],
+            "SELECT a + 1, id FROM t WHERE a IS NULL",
+            "",
+            None,
+        ),
+        (
+            ["Read", "t", "a", "*"],
+            "SELECT a AS z FROM t WHERE z IS NULL",
+            "",
+            None,
+        ),
+        (
+            ["Read", "t", "a", "*"],
+            "SELECT max(a), count(*) FROM t",
+            "",
+            None,
+        ),
+        (
+            ["Read", "t", "a", "*"],
+            "SELECT t.a, count(*) FROM t GROUP BY a",
+            "",
+            None,
+        ),
+        (["Read", "t", "a", "v"], "SELECT * FROM v", "", None),
+        (["Read", "v", "n", "*"], "SELECT * FROM v", "", None),
+        (
+            ["Read", "t", "a", "*"],
+            "SELECT s.a FROM (SELECT * FROM t) AS s",
+            "",
+            None,
+        ),
+        (
+            ["Read", "t", "a", "*"],
+            "WITH c AS (SELECT * FROM t) SELECT * FROM c",
+            "",
+            None,
+        ),
+        (
+            ["Read", "t", "id", "*"],
+            "SELECT rowid, * FROM t WHERE id = 1",
+            "",
+            None,
+        ),
+        (["Read", "t", "", "*"], "SELECT count(*) FROM t", "", None),
+        (
+            ["Read", "t", "a", "*"],
+            "SELECT x FROM plain UNION SELECT a FROM t",
+            "",
+            None,
+        ),
+        (
+            ["Read", "t", "a", "*"],
+            "SELECT p.x, t.a FROM plain AS p JOIN t ON t.id = p.x",
+            "",
+            None,
+        ),
+        (
+            ["Read", "t", "a", "*"],
+            "UPDATE plain SET x = (SELECT a FROM t WHERE id = 1)",
+            "SELECT * FROM plain",
+            None,
+        ),
+        (
+            ["Read", "t", "a", "*"],
+            "DELETE FROM t WHERE a = 10",
+            "SELECT * FROM t",
+            None,
+        ),
+        (
+            ["Read", "t", "a", "*"],
+            "INSERT INTO plain SELECT a, id FROM t",
+            "SELECT * FROM plain",
+            None,
+        ),
+        // SQLite returns the value all the same.
+        (
+            ["Read", "t", "a", "*"],
+            "INSERT INTO t VALUES (3, 30, 'z') RETURNING a, b",
+            "SELECT * FROM t",
+            Some("a,b | Null,Text(\"z\")"),
+        ),
+        (
+            ["Read", "t", "a", "*"],
+            "CREATE TABLE copy AS SELECT a, b FROM t",
+            "SELECT * FROM copy",
+            None,
+        ),
+        // A trigger's program is not rewritten.
+        (
+            ["Read", "t", "a", "tr"],
+            "UPDATE t SET a = 5 WHERE id = 1",
+            "SELECT * FROM log",
+            Some("23 access to t.a is prohibited"),
+        ),
+        (
+            ["Insert", "log", "*", "*"],
+            "UPDATE t SET a = 5 WHERE id = 1",
+            "SELECT * FROM log",
+            Some("23 not authorized"),
+        ),
+        (
+            ["Insert", "plain", "*", "vi"],
+            "INSERT INTO v VALUES (3, 4)",
+            "SELECT * FROM plain",
+            Some("23 not authorized"),
+        ),
+        (
+            ["Insert", "plain", "*", "*"],
+            "INSERT INTO plain VALUES (3, 4)",
+            "SELECT * FROM plain",
+            None,
+        ),
+        (
+            ["Insert", "plain", "*", "*"],
+            "INSERT INTO plain VALUES (3, 4) RETURNING x",
+            "SELECT * FROM plain",
+            None,
+        ),
+        (
+            ["Update", "t", "a", "*"],
+            "UPDATE t SET a = 5, b = 'q' WHERE id = 1",
+            "SELECT * FROM t",
+            None,
+        ),
+        (
+            ["Update", "t", "a", "*"],
+            "UPDATE t SET a = 5",
+            "SELECT * FROM t, log",
+            None,
+        ),
+        (
+            ["Delete", "t", "*", "*"],
+            "DELETE FROM t WHERE id = 1",
+            "SELECT * FROM t",
+            None,
+        ),
+        (
+            ["Function", "*", "upper", "*"],
+            "SELECT upper(b), b FROM t",
+            "",
+            None,
+        ),
+        (
+            ["Function", "*", "upper", "*"],
+            "SELECT id FROM t WHERE upper(b) = 'X' OR id = 2",
+            "",
+            None,
+        ),
+        (
+            ["Function", "*", "count", "*"],
+            "SELECT count(*), 1 FROM t",
+            "",
+            None,
+        ),
+        (
+            ["Function", "*", "like", "*"],
+            "SELECT b FROM t WHERE b LIKE 'x'",
+            "",
+            None,
+        ),
+        (
+            ["Recursive", "*", "*", "*"],
+            "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3) SELECT n FROM c",
+            "",
+            None,
+        ),
+        (
+            ["Pragma", "user_version", "*", "*"],
+            "PRAGMA user_version = 3",
+            "PRAGMA user_version",
+            None,
+        ),
+        (
+            ["Pragma", "table_info", "*", "*"],
+            "SELECT name FROM pragma_table_info('t')",
+            "",
+            None,
+        ),
+        (["Transaction", "Begin", "*", "*"], "BEGIN", "", None),
+        (["Savepoint", "Begin", "s", "*"], "SAVEPOINT s", "", None),
+        (
+            ["Attach", "*", "*", "*"],
+            "ATTACH ':memory:' AS o",
+            "SELECT name FROM pragma_database_list",
+            None,
+        ),
+        (
+            ["CreateTable", "n", "*", "*"],
+            "CREATE TABLE n(a)",
+            "SELECT * FROM n",
+            None,
+        ),
+        (
+            ["Insert", "sqlite_master", "*", "*"],
+            "CREATE TABLE n(a)",
+            "SELECT * FROM n",
+            None,
+        ),
+        (
+            ["CreateView", "n", "*", "*"],
+            "CREATE VIEW n AS SELECT 1",
+            "SELECT * FROM n",
+            None,
+        ),
+        (
+            ["CreateIndex", "n", "t", "*"],
+            "CREATE INDEX n ON t(a)",
+            "SELECT count(*) FROM sqlite_master WHERE name = 'n'",
+            None,
+        ),
+        (
+            ["CreateTrigger", "n", "t", "*"],
+            "CREATE TRIGGER n AFTER DELETE ON t BEGIN SELECT 1; END",
+            "SELECT count(*) FROM sqlite_master WHERE name = 'n'",
+            None,
+        ),
+        (
+            ["DropTable", "plain", "*", "*"],
+            "DROP TABLE plain",
+            "SELECT * FROM plain",
+            None,
+        ),
+        (
+            ["Delete", "plain", "*", "*"],
+            "DROP TABLE plain",
+            "SELECT * FROM plain",
+            None,
+        ),
+        (
+            ["DropView", "v", "*", "*"],
+            "DROP VIEW v",
+            "SELECT * FROM v",
+            None,
+        ),
+        (
+            ["AlterTable", "main", "plain", "*"],
+            "ALTER TABLE plain RENAME TO q",
+            "SELECT * FROM plain",
+            None,
+        ),
+    ];
+
+    /// For each statement its outcome and what the authorizer was asked, for
+    /// each case the outcomes of refusing and of ignoring what it singles
+    /// out, and the outcome beside an authorizer that panics.
+    macro_rules! authorizer_scenario {
+        ($m:ident) => {{
+            use $m::Connection;
+            use $m::hooks::{AuthAction, AuthContext, Authorization};
+
+            /// The columns and rows of a statement, or its error.
+            fn answer(conn: &Connection, sql: &str) -> String {
+                let run = || -> $m::Result<String> {
+                    let mut stmt = conn.prepare(sql)?;
+                    let width = stmt.column_count();
+                    let mut lines = vec![stmt.column_names().join(",")];
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        let values: Vec<String> = (0..width)
+                            .map(|index| {
+                                format!("{:?}", row.get::<_, $m::types::Value>(index).unwrap())
+                            })
+                            .collect();
+                        lines.push(values.join(","));
+                    }
+                    Ok(lines.join(" | "))
+                };
+                run().unwrap_or_else(|error| match error {
+                    // rusqlite's for an error with a place in the text. This
+                    // module gives it only for those of a token.
+                    $m::Error::SqlInputError { error, msg, .. } => {
+                        format!("{} {msg}", error.extended_code)
+                    }
+                    error => {
+                        let code = error.sqlite_error().map(|error| error.extended_code);
+                        format!("{} {error}", code.unwrap_or_default())
+                    }
+                })
+            }
+
+            /// What is asked, without the statistics only rusqlite's build of
+            /// SQLite takes. A table none of whose columns is used is named
+            /// alone: SQLite says where from only for some, and names views
+            /// and common table expressions too.
+            fn described(context: &AuthContext<'_>) -> Option<String> {
+                match context.action {
+                    AuthAction::Read {
+                        table_name,
+                        column_name: "",
+                    } => AUTHORIZER_TABLES
+                        .contains(&table_name)
+                        .then(|| format!("nothing of {table_name}")),
+                    _ => {
+                        let text = format!(
+                            "{:?} in {:?} from {:?}",
+                            context.action, context.database_name, context.accessor
+                        );
+                        (!text.contains("sqlite_stat4")).then_some(text)
+                    }
+                }
+            }
+
+            /// Whether `context` is what a case singles out.
+            fn singled_out(case: [&str; 4], context: &AuthContext<'_>) -> bool {
+                let [action, first, second, accessor] = case;
+                let operation;
+                let (name, names) = match context.action {
+                    AuthAction::Select => ("Select", ["", ""]),
+                    AuthAction::Recursive => ("Recursive", ["", ""]),
+                    AuthAction::Read {
+                        table_name,
+                        column_name,
+                    } => ("Read", [table_name, column_name]),
+                    AuthAction::Insert { table_name } => ("Insert", [table_name, ""]),
+                    AuthAction::Update {
+                        table_name,
+                        column_name,
+                    } => ("Update", [table_name, column_name]),
+                    AuthAction::Delete { table_name } => ("Delete", [table_name, ""]),
+                    AuthAction::Function { function_name } => ("Function", ["", function_name]),
+                    AuthAction::Pragma { pragma_name, .. } => ("Pragma", [pragma_name, ""]),
+                    AuthAction::Transaction { operation: begins } => {
+                        operation = format!("{begins:?}");
+                        ("Transaction", [operation.as_str(), ""])
+                    }
+                    AuthAction::Savepoint {
+                        operation: begins,
+                        savepoint_name,
+                    } => {
+                        operation = format!("{begins:?}");
+                        ("Savepoint", [operation.as_str(), savepoint_name])
+                    }
+                    AuthAction::Attach { filename } => ("Attach", [filename, ""]),
+                    AuthAction::CreateTable { table_name } => ("CreateTable", [table_name, ""]),
+                    AuthAction::CreateView { view_name } => ("CreateView", [view_name, ""]),
+                    AuthAction::CreateIndex {
+                        index_name,
+                        table_name,
+                    } => ("CreateIndex", [index_name, table_name]),
+                    AuthAction::CreateTrigger {
+                        trigger_name,
+                        table_name,
+                    } => ("CreateTrigger", [trigger_name, table_name]),
+                    AuthAction::DropTable { table_name } => ("DropTable", [table_name, ""]),
+                    AuthAction::DropView { view_name } => ("DropView", [view_name, ""]),
+                    AuthAction::AlterTable {
+                        database_name,
+                        table_name,
+                    } => ("AlterTable", [database_name, table_name]),
+                    _ => return false,
+                };
+                let fits = |wanted: &str, name: &str| wanted == "*" || wanted == name;
+                action == name
+                    && fits(first, names[0])
+                    && fits(second, names[1])
+                    && fits(accessor, context.accessor.unwrap_or_default())
+            }
+
+            let mut conn = Connection::open_in_memory().unwrap();
+            for sql in AUTHORIZER_SCHEMA {
+                conn.execute_batch(sql).unwrap();
+            }
+            let asked: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>> = Arc::default();
+            let listener = Arc::clone(&asked);
+            conn.authorizer(Some(move |context: AuthContext<'_>| {
+                listener.lock().unwrap().extend(described(&context));
+                Authorization::Allow
+            }))
+            .unwrap();
+            let mut trace = Vec::new();
+            for sql in AUTHORIZED_STATEMENTS {
+                let outcome = answer(&conn, sql);
+                trace.push((outcome, std::mem::take(&mut *asked.lock().unwrap())));
+            }
+
+            // It is asked when a statement is prepared, not when it runs.
+            let mut prepared = conn.prepare("SELECT max(id) FROM t").unwrap();
+            assert!(!asked.lock().unwrap().is_empty());
+            asked.lock().unwrap().clear();
+            drop(prepared.query([]).unwrap());
+            assert!(asked.lock().unwrap().is_empty());
+            drop(prepared);
+            conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+                .unwrap();
+            conn.execute_batch("SELECT 1").unwrap();
+            assert!(asked.lock().unwrap().is_empty());
+
+            let mut answers = Vec::new();
+            for &(case, sql, effect, _) in AUTHORIZER_CASES {
+                answers.push([Authorization::Deny, Authorization::Ignore].map(|refusal| {
+                    let mut conn = Connection::open_in_memory().unwrap();
+                    conn.execute_batch(
+                        "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b TEXT);
+                             CREATE TABLE plain(x, y);
+                             CREATE TABLE log(msg);
+                             CREATE VIEW v AS SELECT id, a AS n FROM t;
+                             CREATE TRIGGER tr AFTER UPDATE OF a ON t
+                             BEGIN INSERT INTO log VALUES (old.a || '>' || new.a); END;
+                             CREATE TRIGGER vi INSTEAD OF INSERT ON v
+                             BEGIN INSERT INTO plain VALUES (new.id, new.n); END;
+                             INSERT INTO t VALUES (1, 10, 'x'), (2, 20, 'y');
+                             INSERT INTO plain VALUES (1, 2);",
+                    )
+                    .unwrap();
+                    conn.authorizer(Some(move |context: AuthContext<'_>| {
+                        if singled_out(case, &context) {
+                            refusal
+                        } else {
+                            Authorization::Allow
+                        }
+                    }))
+                    .unwrap();
+                    let outcome = answer(&conn, sql);
+                    conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>)
+                        .unwrap();
+                    let effect = if effect.is_empty() {
+                        String::new()
+                    } else {
+                        answer(&conn, effect)
+                    };
+                    (outcome, effect, conn.is_autocommit())
+                }));
+            }
+
+            // A callback that panics refuses.
+            conn.authorizer(Some(|_: AuthContext<'_>| -> Authorization {
+                std::panic::resume_unwind(Box::new("from an authorizer"))
+            }))
+            .unwrap();
+            let panicked = answer(&conn, "SELECT 1");
+            (trace, answers, panicked)
+        }};
+    }
+
+    #[test]
+    fn an_authorizer_is_asked_and_obeyed_as_rusqlites_is() {
+        let (stock_trace, stock_answers, stock_panicked) = authorizer_scenario!(stock);
+        let (trace, answers, panicked) = authorizer_scenario!(ours);
+        let questions: usize = stock_trace.iter().map(|(_, asked)| asked.len()).sum();
+        assert!(questions > 200, "SQLite asked only {questions} times");
+        let mut differences = Vec::new();
+        for (sql, (theirs, mine)) in AUTHORIZED_STATEMENTS
+            .iter()
+            .zip(stock_trace.iter().zip(&trace))
+        {
+            let unasked: Vec<_> = theirs.1.difference(&mine.1).collect();
+            let invented: Vec<_> = mine.1.difference(&theirs.1).collect();
+            // SQLite runs statements of its own to alter a table.
+            let alters = sql.starts_with("ALTER TABLE");
+            if theirs.0 != mine.0
+                || !invented.is_empty()
+                || mine.1.is_empty() != theirs.1.is_empty()
+                || !(alters || unasked.is_empty())
+            {
+                differences.push(format!(
+                    "{sql}\n  SQLite: {}\n  here:   {}\n  not asked: {unasked:#?}\n  invented: {invented:#?}",
+                    theirs.0, mine.0
+                ));
+            }
+        }
+        for (&(case, sql, _, stricter), (theirs, mine)) in AUTHORIZER_CASES
+            .iter()
+            .zip(stock_answers.iter().zip(&answers))
+        {
+            let [denied, ignored] = theirs;
+            if denied != &mine[0] {
+                differences.push(format!(
+                    "{case:?} denied, {sql}\n  SQLite: {denied:?}\n  here:   {:?}",
+                    mine[0]
+                ));
+            }
+            if let Some(stricter) = stricter {
+                assert_ne!(ignored.0, stricter, "{case:?} ignored, {sql}");
+                // Refused, it has had no effect: that of a denied one.
+                let refused = stricter.starts_with("23 ");
+                let effect = if refused { &denied.1 } else { &ignored.1 };
+                if mine[1].0 != stricter || &mine[1].1 != effect {
+                    differences.push(format!(
+                        "{case:?} ignored, {sql}\n  documented: {stricter}, {effect}\n  here: {:?}",
+                        mine[1]
+                    ));
+                }
+            } else if ignored != &mine[1] {
+                differences.push(format!(
+                    "{case:?} ignored, {sql}\n  SQLite: {ignored:?}\n  here:   {:?}",
+                    mine[1]
+                ));
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+        assert_eq!(panicked, stock_panicked);
+        assert!(panicked.contains("not authorized"), "{panicked}");
+    }
+
+    /// An ignored INSERT does nothing through every way to run one, and one
+    /// that was cached before the authorizer was taken away works again.
+    #[test]
+    fn an_ignored_insert_does_nothing_however_it_is_run() {
+        let mut conn = ours::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES (1), (2)")
+            .unwrap();
+        let mut insert = conn.prepare("INSERT INTO t VALUES (?1)").unwrap();
+        assert_eq!(insert.execute([3]).unwrap(), 1);
+        drop(insert);
+        conn.authorizer(Some(|context: ours::hooks::AuthContext<'_>| {
+            if matches!(context.action, ours::hooks::AuthAction::Insert { .. }) {
+                ours::hooks::Authorization::Ignore
+            } else {
+                ours::hooks::Authorization::Allow
+            }
+        }))
+        .unwrap();
+        {
+            let mut insert = conn.prepare_cached("INSERT INTO t VALUES (?1)").unwrap();
+            insert.execute([4]).unwrap();
+            insert.execute([5]).unwrap();
+        }
+        conn.execute("INSERT INTO t VALUES (?1)", [6]).unwrap();
+        conn.execute_batch("BEGIN; INSERT INTO t VALUES (7); COMMIT")
+            .unwrap();
+        let count = |conn: &ours::Connection| {
+            conn.query_row("SELECT count(*) FROM t", [], |row| row.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!(count(&conn), 3);
+        conn.authorizer(None::<fn(ours::hooks::AuthContext<'_>) -> ours::hooks::Authorization>)
+            .unwrap();
+        conn.prepare_cached("INSERT INTO t VALUES (?1)")
+            .unwrap()
+            .execute([8])
+            .unwrap();
+        assert_eq!(count(&conn), 4);
     }
 
     /// Closing a connection rolls back what is open, and the rollback hook

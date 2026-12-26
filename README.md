@@ -1580,15 +1580,15 @@ name with `FromSql`/`ToSql`, positional and named parameters (`params!`,
 savepoints, scalar, aggregate and window user-defined functions
 (`create_scalar_function` also serves the `REGEXP` operator), collations, online
 backup, incremental BLOB I/O (`blob_open`), interrupts, progress handlers, the
-update, commit and rollback hooks, and an `Error` with rusqlite's variants and
-`ErrorCode`s. Unit tests
+update, commit and rollback hooks, the authorizer, and an `Error` with rusqlite's
+variants and `ErrorCode`s. Unit tests
 run the same rusqlite-style code, including user-defined
 functions, against rusqlite and against `fsqlite::blocking` and require identical
 results, and another moves a database file between the two. As with rusqlite, a
 `Connection` is `Send` and not `Sync`: it can move to another thread between
 calls (a pool, `spawn_blocking`, `Mutex<Connection>`), which a unit test checks
-mid-transaction against rusqlite. Differences: the authorizer and the
-`chrono`/`uuid`/`serde_json` conversions are not there yet.
+mid-transaction against rusqlite. Difference: the `chrono`/`uuid`/`serde_json`
+conversions are not there yet.
 
 Unoptimized, the engine can use about 2 MiB of stack for one statement, as much
 as Rust gives spawned and test threads; release builds need under 512 KiB. A

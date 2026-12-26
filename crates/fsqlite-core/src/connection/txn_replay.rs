@@ -474,6 +474,13 @@ pub(super) struct ReplayCallScope<'a> {
     started: Option<Instant>,
 }
 
+impl ReplayCallScope<'_> {
+    /// Whether the caller is the connection's user, not the engine.
+    pub(super) const fn is_outermost(&self) -> bool {
+        self.guard.is_some()
+    }
+}
+
 impl Drop for OutermostCallGuard<'_> {
     fn drop(&mut self) {
         self.0.txn_replay.call_depth.set(0);
@@ -597,7 +604,9 @@ impl Connection {
             .set(self.txn_replay.begin_generation.get().wrapping_add(1));
         let mode = if !promoted_plain {
             TxnReplayMode::Idle
-        } else if self.func_registry.borrow().has_application_functions() {
+        } else if self.func_registry.borrow().has_application_functions() || self.has_authorizer() {
+            // Either is code of the application, which a replay would call
+            // again.
             TxnReplayMode::Poisoned
         } else {
             self.txn_replay.log.borrow_mut().start_recording(self);

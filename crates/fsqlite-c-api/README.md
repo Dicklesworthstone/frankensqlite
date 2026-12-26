@@ -62,11 +62,12 @@ for it, except as listed under "Differences from SQLite".
 | Formatted strings | `mprintf`, `vmprintf`, `snprintf`, `vsnprintf`, `str_new`, `str_appendf`, `str_vappendf`, `str_append`, `str_appendall`, `str_appendchar`, `str_reset`, `str_truncate`, `str_errcode`, `str_length`, `str_value`, `str_finish`, `str_free`, `result_str` |
 | Library | `initialize`, `shutdown`, `libversion`, `libversion_number`, `threadsafe`, `sleep`, `complete`, `stricmp`, `strnicmp` |
 | Memory | `malloc`, `malloc64`, `realloc`, `realloc64`, `msize`, `free`, `release_memory`, `db_release_memory` |
-| Always refused | `set_authorizer`, `enable_load_extension`, `load_extension` |
+| What statements may do | `set_authorizer` |
+| Always refused | `enable_load_extension`, `load_extension` |
 
 The functions in the last row exist so that programs load, and fail with
-`SQLITE_ERROR` and the text "... is not supported". Switching the authorizer or
-extension loading off succeeds.
+`SQLITE_ERROR` and the text "... is not supported". Switching extension loading
+off succeeds.
 
 Not there yet: the UTF-16 functions, `sqlite3_column_value`,
 `sqlite3_bind_value`, `sqlite3_wal_hook`, virtual-table modules, and the
@@ -122,6 +123,14 @@ page-encryption keys.
   `sqlite3_rollback_hook` are called for each try. A hook that refuses the
   `RELEASE` of the outermost savepoint ends the transaction for good; SQLite then
   still waits for a `COMMIT` or `ROLLBACK`.
+- An authorizer (`sqlite3_set_authorizer`) that answers `SQLITE_IGNORE` hides
+  more than with SQLite: a nested `SELECT` has no rows even where SQLite makes it
+  a part of the outer one, and a column in `RETURNING` is NULL. Where the engine
+  cannot leave the thing out, it refuses the statement with `SQLITE_AUTH`: in a
+  trigger, in a view of an attached database or one that is written to, in an
+  index, and for a column that a foreign key compares. The authorizer is not
+  asked about the statements that SQLite runs for itself in `ALTER TABLE` and
+  `VACUUM` and for the tables behind a virtual table.
 - `sqlite3_db_config` cannot switch off what the engine always does (triggers,
   views, double-quoted strings, comments), nor on what it does not have. Asking
   for that fails; asking for the current state succeeds.

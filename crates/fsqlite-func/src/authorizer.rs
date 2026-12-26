@@ -90,6 +90,49 @@ pub enum AuthAction {
     Recursive,
 }
 
+impl AuthAction {
+    /// The number SQLite's C interface has for the action, such as
+    /// `SQLITE_READ`.
+    #[must_use]
+    pub const fn code(self) -> i32 {
+        match self {
+            Self::CreateIndex => 1,
+            Self::CreateTable => 2,
+            Self::CreateTempIndex => 3,
+            Self::CreateTempTable => 4,
+            Self::CreateTempTrigger => 5,
+            Self::CreateTempView => 6,
+            Self::CreateTrigger => 7,
+            Self::CreateView => 8,
+            Self::Delete => 9,
+            Self::DropIndex => 10,
+            Self::DropTable => 11,
+            Self::DropTempIndex => 12,
+            Self::DropTempTable => 13,
+            Self::DropTempTrigger => 14,
+            Self::DropTempView => 15,
+            Self::DropTrigger => 16,
+            Self::DropView => 17,
+            Self::Insert => 18,
+            Self::Pragma => 19,
+            Self::Read => 20,
+            Self::Select => 21,
+            Self::Transaction => 22,
+            Self::Update => 23,
+            Self::Attach => 24,
+            Self::Detach => 25,
+            Self::AlterTable => 26,
+            Self::Reindex => 27,
+            Self::Analyze => 28,
+            Self::CreateVtable => 29,
+            Self::DropVtable => 30,
+            Self::Function => 31,
+            Self::Savepoint => 32,
+            Self::Recursive => 33,
+        }
+    }
+}
+
 /// Result of an authorization check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthResult {
@@ -100,6 +143,9 @@ pub enum AuthResult {
     /// Silently replace the result with NULL (for Read) or skip the
     /// operation where semantics permit.
     Ignore,
+    /// The authorizer failed or gave no valid answer. The statement is
+    /// refused with "authorizer malfunction".
+    Malfunction,
 }
 
 /// Statement authorizer callback (§9.4).

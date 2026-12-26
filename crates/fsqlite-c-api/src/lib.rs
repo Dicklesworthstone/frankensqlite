@@ -33,7 +33,7 @@ use std::os::raw::{c_char, c_double, c_int, c_uint, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use backup::*;
@@ -51,6 +51,7 @@ use fsqlite::{
 use fsqlite::blocking::block_on;
 use fsqlite_ast::{PragmaStatement, Statement, TransactionMode};
 use fsqlite_error::{ErrorCode, FrankenError};
+use fsqlite_func::{AuthAction, AuthResult, Authorizer};
 use fsqlite_parser::{Lexer, Parser, TokenKind};
 use fsqlite_types::SmallText;
 use fsqlite_types::limits;
@@ -3398,22 +3399,86 @@ pub unsafe extern "C" fn sqlite3_load_extension(
     code
 }
 
-/// Remove the authorizer. Setting one fails, because the engine would not ask
-/// it: a program must not rely on a check that never happens.
+pub const SQLITE_DENY: c_int = 1;
+pub const SQLITE_IGNORE: c_int = 2;
+
+type AuthorizerCallback = unsafe extern "C" fn(
+    context: *mut c_void,
+    action: c_int,
+    first: *const c_char,
+    second: *const c_char,
+    database: *const c_char,
+    trigger_or_view: *const c_char,
+) -> c_int;
+
+struct CAuthorizer {
+    callback: AuthorizerCallback,
+    context: AppPointer,
+}
+
+impl Authorizer for CAuthorizer {
+    fn authorize(
+        &self,
+        action: AuthAction,
+        first: Option<&str>,
+        second: Option<&str>,
+        database: Option<&str>,
+        trigger_or_view: Option<&str>,
+    ) -> AuthResult {
+        let texts = [first, second, database, trigger_or_view]
+            .map(|text| text.map(c_string_truncate_on_nul));
+        let [first, second, database, trigger_or_view] = texts
+            .each_ref()
+            .map(|text| text.as_deref().map_or(std::ptr::null(), CStr::as_ptr));
+        // SAFETY: the caller of `sqlite3_set_authorizer` vouches for the
+        // callback and its context. The texts live until it has returned.
+        let answer = unsafe {
+            (self.callback)(
+                self.context.get(),
+                action.code(),
+                first,
+                second,
+                database,
+                trigger_or_view,
+            )
+        };
+        match answer {
+            SQLITE_OK => AuthResult::Ok,
+            SQLITE_DENY => AuthResult::Deny,
+            SQLITE_IGNORE => AuthResult::Ignore,
+            _ => AuthResult::Malfunction,
+        }
+    }
+}
+
+/// Ask `callback` about everything that a statement prepared from now on does:
+/// the tables and columns it reads and changes, the functions it calls, and so
+/// on. A null callback asks no one any more.
+///
+/// The callback answers `SQLITE_OK`, `SQLITE_DENY`, which fails the prepare, or
+/// `SQLITE_IGNORE`, which leaves the thing out. [`Connection::set_authorizer`]
+/// says where that differs from SQLite.
 ///
 /// # Safety
-/// `db` must be null or a valid handle.
+/// `db` must be null or a valid handle. `callback` must be safe to call with
+/// `context` until it is replaced or the connection is closed. It must not use
+/// the connection.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_set_authorizer(
     db: *mut Sqlite3,
-    authorizer: Option<unsafe extern "C" fn()>,
-    _context: *mut c_void,
+    callback: Option<AuthorizerCallback>,
+    context: *mut c_void,
 ) -> c_int {
-    match db.as_ref() {
-        None => SQLITE_MISUSE,
-        Some(_) if authorizer.is_none() => SQLITE_OK,
-        Some(handle) => handle.refuse("an authorizer"),
-    }
+    let Some(conn) = connection_of(db) else {
+        return SQLITE_MISUSE;
+    };
+    conn.set_authorizer(callback.map(|callback| {
+        Arc::new(CAuthorizer {
+            callback,
+            context: AppPointer(context),
+        }) as Arc<dyn Authorizer>
+    }));
+    SQLITE_OK
 }
 
 // ── Library functions ───────────────────────────────────────────────
@@ -6187,14 +6252,104 @@ mod tests {
     }
 
     #[test]
-    fn test_unsupported_requests_are_refused() {
-        unsafe extern "C" fn authorizer() {}
+    fn test_authorizer_is_asked_and_obeyed() {
+        type Asked = (c_int, Vec<(c_int, [Option<String>; 4])>);
+
+        /// Answers what it is told to about column `b`, and allows the rest.
+        unsafe extern "C" fn authorizer(
+            context: *mut c_void,
+            action: c_int,
+            first: *const c_char,
+            second: *const c_char,
+            database: *const c_char,
+            trigger_or_view: *const c_char,
+        ) -> c_int {
+            let texts = [first, second, database, trigger_or_view].map(|text| {
+                (!text.is_null()).then(|| CStr::from_ptr(text).to_str().unwrap().to_owned())
+            });
+            let (answer, asked) = &mut *context.cast::<Asked>();
+            let is_b = texts[1].as_deref() == Some("b");
+            asked.push((action, texts));
+            if is_b { *answer } else { SQLITE_OK }
+        }
+
         unsafe {
             let db = open_memory();
+            let exec = |sql: &CStr| assert_eq!(run(db, sql), SQLITE_OK, "{:?}", last_error(db));
+            exec(c"CREATE TABLE t(a, b); INSERT INTO t VALUES (1, 2)");
+            exec(c"CREATE VIEW v AS SELECT b FROM t");
+            let before = prepare(db, "SELECT a, b FROM t");
+            let mut asked: Asked = (SQLITE_OK, Vec::new());
+            let context = (&raw mut asked).cast::<c_void>();
+            assert_eq!(
+                sqlite3_set_authorizer(db, Some(authorizer), context),
+                SQLITE_OK
+            );
+
+            // A statement prepared earlier is asked about when it runs.
+            (*context.cast::<Asked>()).0 = SQLITE_IGNORE;
+            assert_eq!(sqlite3_step(before), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int(before, 0), 1);
+            assert_eq!(sqlite3_column_type(before, 1), SQLITE_NULL);
+            assert_eq!(sqlite3_finalize(before), SQLITE_OK);
+            let text = |text: &str| Some(text.to_owned());
+            let main = || text("main");
+            assert_eq!(
+                std::mem::take(&mut (*context.cast::<Asked>()).1),
+                [
+                    (21, [None, None, None, None]),
+                    (20, [text("t"), text("a"), main(), None]),
+                    (20, [text("t"), text("b"), main(), None]),
+                ]
+            );
+
+            // An ignored column keeps its value, and the others change.
+            exec(c"UPDATE t SET a = 7, b = 8");
+            assert_eq!(
+                std::mem::take(&mut (*context.cast::<Asked>()).1),
+                [
+                    (SQLITE_UPDATE, [text("t"), text("a"), main(), None]),
+                    (SQLITE_UPDATE, [text("t"), text("b"), main(), None]),
+                ]
+            );
+
+            for (answer, code, message) in [
+                (SQLITE_DENY, SQLITE_AUTH, "access to t.b is prohibited"),
+                (77, SQLITE_ERROR, "authorizer malfunction"),
+            ] {
+                (*context.cast::<Asked>()).0 = answer;
+                let mut stmt = ptr::null_mut();
+                let sql = c"SELECT b FROM v".as_ptr();
+                let rc = sqlite3_prepare_v2(db, sql, -1, &raw mut stmt, ptr::null_mut());
+                assert_eq!(rc, code, "{answer}");
+                assert!(stmt.is_null());
+                assert_eq!(last_error(db), (code, message.to_owned()));
+                assert!(
+                    std::mem::take(&mut (*context.cast::<Asked>()).1)
+                        .contains(&(20, [text("t"), text("b"), main(), text("v")]))
+                );
+            }
+
+            // Taken away, it is not asked again, and all columns are there.
             assert_eq!(sqlite3_set_authorizer(db, None, ptr::null_mut()), SQLITE_OK);
-            let rc = sqlite3_set_authorizer(db, Some(authorizer), ptr::null_mut());
-            assert_eq!(rc, SQLITE_ERROR);
-            assert_eq!(last_error(db).1, "an authorizer is not supported");
+            let after = prepare(db, "SELECT a, b FROM v, t");
+            assert_eq!(sqlite3_step(after), SQLITE_ROW);
+            assert_eq!(sqlite3_column_int(after, 0), 7);
+            assert_eq!(sqlite3_column_int(after, 1), 2);
+            assert_eq!(sqlite3_finalize(after), SQLITE_OK);
+            assert_eq!((*context.cast::<Asked>()).1, []);
+            assert_eq!(
+                sqlite3_set_authorizer(ptr::null_mut(), None, ptr::null_mut()),
+                SQLITE_MISUSE
+            );
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn test_unsupported_requests_are_refused() {
+        unsafe {
+            let db = open_memory();
             assert_eq!(sqlite3_enable_load_extension(db, 0), SQLITE_OK);
             assert_eq!(sqlite3_enable_load_extension(db, 1), SQLITE_ERROR);
             let mut message = ptr::null_mut();
