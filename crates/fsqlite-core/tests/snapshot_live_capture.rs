@@ -186,3 +186,25 @@ fn capture_refuses_existing_namespaces_and_pre_cancelled_or_invalid_requests() {
         conn.close().await.unwrap();
     });
 }
+
+/// bd-vcenc: `backup_exact_to` copies an encrypted database, but a receiver
+/// could not open it.
+#[test]
+fn capture_refuses_an_encrypted_database_before_it_writes() {
+    run(async {
+        let dir = tempfile::tempdir().unwrap(); let cx = cx();
+        let source = dir.path().join("source.db");
+        let conn = Connection::open(&*source.to_string_lossy()).await.unwrap();
+        for statement in [
+            "PRAGMA fsqlite.cipher_argon2_m_cost = 1024", "PRAGMA fsqlite.cipher_argon2_t_cost = 1",
+            "PRAGMA key = 'lock'", "CREATE TABLE items(id INTEGER PRIMARY KEY)",
+        ] {
+            conn.query(statement).await.unwrap();
+        }
+        let destination = dir.path().join("never-created.db");
+        let refused = conn.capture_snapshot_transfer(&cx, &destination, config(), limits()).await;
+        assert!(matches!(refused, Err(FrankenError::NotImplemented(_))), "{:?}", refused.err());
+        assert!(!destination.exists() && !sidecar(&destination, "-key").exists());
+        conn.close().await.unwrap();
+    });
+}

@@ -2129,6 +2129,8 @@ FrankenSQLite provides page-level encryption as a built-in feature, replacing th
 | Reserved bytes | `reserved_bytes >= 40` (24B nonce + 16B tag) |
 | Key management API | `PRAGMA key`/`hexkey` and `PRAGMA rekey`/`hexrekey` on `Connection` (not yet exposed in `fsqlite-c-api`) |
 
+`VACUUM` keeps a database encrypted, with its page size and its key file. A copy made with `VACUUM INTO`, `backup_exact_to` or `compact_verified_into` is encrypted with the same DEK and gets its own `<copy>-key`, so the passphrase of the source opens it; a `<copy>-key` that already exists is refused, not replaced. The online backup API and snapshot transfer refuse encrypted databases.
+
 Envelope encryption encrypts pages with the DEK and wraps the DEK with the KEK derived from the passphrase. Random per-write nonces eliminate global counters and remain safe under VM snapshot reverts, crashes, forks, and concurrent MVCC writers.
 
 The Native-mode design applies encryption before RaptorQ encoding (encrypt-then-code); that ECS pipeline remains design-only today.

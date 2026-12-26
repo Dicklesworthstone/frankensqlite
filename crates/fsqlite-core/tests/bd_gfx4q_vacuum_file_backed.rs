@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use fsqlite_core::connection::Connection;
 use fsqlite_error::FrankenError;
-use fsqlite_pager::SimplePager;
+use fsqlite_pager::{PageCipherSlot, SimplePager};
 use fsqlite_types::PageSize;
 use fsqlite_types::cx::Cx;
 use fsqlite_types::value::SqliteValue;
@@ -252,6 +252,7 @@ async fn guard(image: &Path) -> Result<(), FrankenError> {
         &UnixVfs::new(),
         &cx,
         image,
+        &PageCipherSlot::default(),
         PageSize::DEFAULT,
     )
     .await

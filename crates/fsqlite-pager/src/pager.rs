@@ -22006,6 +22006,19 @@ enum DatabaseImageExtentPolicy {
     AllowTrailingPages,
 }
 
+/// What `rewrite_candidate_page_one` puts into a private candidate.
+#[derive(Clone, Copy)]
+enum CandidatePageOne<'a> {
+    /// The page that is there, with this in both of its counters.
+    ChangeCounter(u32),
+    /// The bytes that were there when the candidate had the receipt
+    /// `provisional`.
+    AsItWas {
+        page_one: &'a [u8],
+        provisional: &'a DatabaseImageReceipt,
+    },
+}
+
 /// `page_cipher` is the one the image is encrypted with; the header is read
 /// through it. The digest covers the bytes as they are in the file.
 async fn database_image_receipt_for_open_file_with_extent<F: VfsFile>(
@@ -25789,6 +25802,9 @@ where
     /// Inspect a fully-written candidate database image without creating any
     /// SQLite sidecars. Callers should perform semantic validation first, then
     /// retain this receipt for identity/hash verification at publication.
+    ///
+    /// An image of an encrypted database is encrypted with the same data key:
+    /// one that is plain, or has another key, is refused.
     pub async fn inspect_database_image(
         &self,
         cx: &Cx,
@@ -25804,13 +25820,8 @@ where
         image_path: &Path,
         expected_page_size: Option<PageSize>,
     ) -> Result<DatabaseImageReceipt> {
-        self.inspect_image_through_cipher(
-            cx,
-            image_path,
-            &PageCipherSlot::default(),
-            expected_page_size,
-        )
-        .await
+        self.inspect_image_through_cipher(cx, image_path, &self.page_cipher, expected_page_size)
+            .await
     }
 
     async fn inspect_image_through_cipher(
@@ -25848,6 +25859,7 @@ where
             &self.vfs,
             cx,
             image_path,
+            &self.page_cipher,
             self.page_size(),
         )
         .await
@@ -25858,23 +25870,21 @@ where
     ///
     /// Used when the live pager is `:memory:` (`MemoryVfs`) while the
     /// `VACUUM INTO '<file>'` / backup target resides on the host OS VFS.
+    /// `page_cipher` is the one the image is encrypted with.
     pub async fn inspect_self_contained_database_image_in_vfs(
         vfs: &V,
         cx: &Cx,
         image_path: &Path,
+        page_cipher: &PageCipherSlot,
         expected_page_size: PageSize,
     ) -> Result<DatabaseImageReceipt> {
         let full_path = vfs.full_pathname(cx, image_path)?;
         Self::ensure_vacuum_candidate_is_self_contained_in_vfs(vfs, cx, &full_path)?;
         let flags = VfsOpenFlags::READONLY | VfsOpenFlags::MAIN_DB;
         let (mut file, _) = vfs.open(cx, Some(&full_path), flags)?;
-        let result = database_image_receipt_for_open_file(
-            cx,
-            &file,
-            &PageCipherSlot::default(),
-            Some(expected_page_size),
-        )
-        .await;
+        let result =
+            database_image_receipt_for_open_file(cx, &file, page_cipher, Some(expected_page_size))
+                .await;
         let close_result = file.close(cx);
         let receipt = result?;
         close_result?;
@@ -25897,63 +25907,91 @@ where
         provisional: &DatabaseImageReceipt,
         change_counter: u32,
     ) -> Result<DatabaseImageReceipt> {
-        self.restore_vacuum_candidate_header_counters(
+        self.rewrite_candidate_page_one(
             cx,
             image_path,
             provisional,
-            change_counter,
-            change_counter,
+            CandidatePageOne::ChangeCounter(change_counter),
+            &self.page_cipher,
         )
         .await
     }
 
-    /// Restore both mutable database-header counters on an identity-bound
-    /// private candidate.
+    /// Page 1 of a private candidate as it lies in the file, encrypted or not,
+    /// for [`Self::put_back_candidate_page_one`].
+    pub async fn read_candidate_page_one(
+        &self,
+        cx: &Cx,
+        image_path: &Path,
+        candidate: &DatabaseImageReceipt,
+    ) -> Result<Vec<u8>> {
+        let full_path = self.vfs.full_pathname(cx, image_path)?;
+        let flags = VfsOpenFlags::READONLY | VfsOpenFlags::MAIN_DB;
+        let (mut file, _) =
+            self.vfs
+                .open_with_expected_identity(cx, &full_path, flags, candidate.identity)?;
+        let mut page_one = vec![0_u8; candidate.header.page_size.as_usize()];
+        let read = file.read_fully(cx, &mut page_one, 0).await;
+        let closed = file.close(cx);
+        if read? != page_one.len() {
+            return Err(FrankenError::DatabaseCorrupt {
+                detail: "database candidate page 1 is truncated".to_owned(),
+            });
+        }
+        closed?;
+        Ok(page_one)
+    }
+
+    /// Undo [`Self::restore_vacuum_candidate_change_counter`] on an
+    /// identity-bound private candidate.
     ///
     /// Whole-image publication uses this after a precommit validation refusal
     /// so the caller-owned candidate returns to its exact provisional receipt
     /// rather than retaining source-derived provenance from an image that was
-    /// never published. That rollback is the reason the two counters must be
-    /// settable independently: the provisional image may legitimately carry
-    /// `change_counter != version_valid_for`, and forcing them equal would
-    /// leave a receipt the caller cannot match.
+    /// never published. `page_one` is what
+    /// [`Self::read_candidate_page_one`] gave before: page 1 of an encrypted
+    /// image cannot be made again, since every encryption takes a new nonce.
     ///
-    /// The same identity, exclusive-lock, full-page write, durable sync, and
-    /// byte-for-byte verification discipline as
-    /// [`Self::restore_vacuum_candidate_change_counter`] applies.
-    pub async fn restore_vacuum_candidate_header_counters(
+    /// The same identity, exclusive-lock, full-page write and durable sync
+    /// discipline applies, and the receipt of the result has to be
+    /// `provisional`.
+    pub async fn put_back_candidate_page_one(
         &self,
         cx: &Cx,
         image_path: &Path,
+        repaired: &DatabaseImageReceipt,
         provisional: &DatabaseImageReceipt,
-        change_counter: u32,
-        version_valid_for: u32,
-    ) -> Result<DatabaseImageReceipt> {
-        self.restore_candidate_header_counters_through_cipher(
+        page_one: &[u8],
+    ) -> Result<()> {
+        self.rewrite_candidate_page_one(
             cx,
             image_path,
-            provisional,
-            change_counter,
-            version_valid_for,
-            &PageCipherSlot::default(),
+            repaired,
+            CandidatePageOne::AsItWas {
+                page_one,
+                provisional,
+            },
+            &self.page_cipher,
         )
         .await
+        .map(|_| ())
     }
 
-    async fn restore_candidate_header_counters_through_cipher(
+    /// Replace page 1 of the candidate that has the receipt `present`, and
+    /// return the receipt it has then.
+    async fn rewrite_candidate_page_one(
         &self,
         cx: &Cx,
         image_path: &Path,
-        provisional: &DatabaseImageReceipt,
-        change_counter: u32,
-        version_valid_for: u32,
+        present: &DatabaseImageReceipt,
+        new_page_one: CandidatePageOne<'_>,
         page_cipher: &PageCipherSlot,
     ) -> Result<DatabaseImageReceipt> {
         let full_path = self.vfs.full_pathname(cx, image_path)?;
         let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_DB;
         let (mut file, _) =
             self.vfs
-                .open_with_expected_identity(cx, &full_path, flags, provisional.identity)?;
+                .open_with_expected_identity(cx, &full_path, flags, present.identity)?;
 
         let mut lock_held = false;
         let update_result = async {
@@ -25964,10 +26002,10 @@ where
                 cx,
                 &file,
                 page_cipher,
-                Some(provisional.header.page_size),
+                Some(present.header.page_size),
             )
             .await?;
-            if current != *provisional {
+            if current != *present {
                 return Err(FrankenError::BusySnapshot {
                     conflicting_pages:
                         "VACUUM candidate changed before change-counter provenance repair"
@@ -25975,7 +26013,37 @@ where
                 });
             }
 
-            let page_size = provisional.header.page_size.as_usize();
+            let page_size = present.header.page_size.as_usize();
+            let change_counter = match new_page_one {
+                CandidatePageOne::ChangeCounter(change_counter) => change_counter,
+                CandidatePageOne::AsItWas {
+                    page_one,
+                    provisional,
+                } => {
+                    if page_one.len() != page_size {
+                        return Err(FrankenError::internal(
+                            "the kept page 1 of a database candidate has another length",
+                        ));
+                    }
+                    file.write(cx, page_one, 0).await?;
+                    file.durable_sync(cx, SyncKind::FullDurable)?;
+                    let restored = database_image_receipt_for_open_file(
+                        cx,
+                        &file,
+                        page_cipher,
+                        Some(present.header.page_size),
+                    )
+                    .await?;
+                    if restored != *provisional {
+                        return Err(FrankenError::DatabaseCorrupt {
+                            detail: "database candidate provisional receipt restoration could not be proven exact"
+                                .to_owned(),
+                        });
+                    }
+                    return Ok(restored);
+                }
+            };
+
             let mut page_one = vec![0_u8; page_size];
             let bytes_read = cipher_read_page(cx, &file, page_cipher, 1, &mut page_one).await?;
             if bytes_read != page_size {
@@ -25987,7 +26055,7 @@ where
             }
             let mut expected_page_one = page_one.clone();
             expected_page_one[24..28].copy_from_slice(&change_counter.to_be_bytes());
-            expected_page_one[92..96].copy_from_slice(&version_valid_for.to_be_bytes());
+            expected_page_one[92..96].copy_from_slice(&change_counter.to_be_bytes());
 
             cipher_write_page(cx, &file, page_cipher, 1, &expected_page_one).await?;
             file.durable_sync(cx, SyncKind::FullDurable)?;
@@ -26006,14 +26074,14 @@ where
                 cx,
                 &file,
                 page_cipher,
-                Some(provisional.header.page_size),
+                Some(present.header.page_size),
             )
             .await?;
-            let mut expected_header = provisional.header.clone();
+            let mut expected_header = present.header.clone();
             expected_header.change_counter = change_counter;
-            expected_header.version_valid_for = version_valid_for;
-            if final_receipt.identity != provisional.identity
-                || final_receipt.file_size != provisional.file_size
+            expected_header.version_valid_for = change_counter;
+            if final_receipt.identity != present.identity
+                || final_receipt.file_size != present.file_size
                 || final_receipt.header != expected_header
             {
                 return Err(FrankenError::DatabaseCorrupt {
@@ -26053,8 +26121,9 @@ where
         }
     }
 
-    /// Capture the post-checkpoint source image used to build VACUUM's
-    /// candidate. The header defines the logical page extent, while any
+    /// Capture the post-checkpoint source image used to build the candidate of
+    /// a VACUUM, or of a conversion between plain and encrypted (`PRAGMA
+    /// rekey`). The header defines the logical page extent, while any
     /// whole-page trailing slack remains covered by the receipt digest and
     /// file size. Publication later recomputes the same receipt under the
     /// exclusive maintenance protocol and aborts if any byte changed.
@@ -26069,31 +26138,20 @@ where
         if self.is_readonly() {
             return self.capture_vacuum_source_image_readonly(cx).await;
         }
-        // An encrypted source is refused here: page 1 has no plain header.
-        // VACUUM and the backup would write its pages out as plain ones.
-        self.capture_source_image_through_cipher(cx, PageCipherSlot::default())
-            .await
-    }
-
-    async fn capture_source_image_through_cipher(
-        &self,
-        cx: &Cx,
-        mut page_cipher: PageCipherSlot,
-    ) -> Result<DatabaseImageReceipt> {
         // GH#442: the capture only reads the image, so it must not need the
         // whole-image EXCLUSIVE fence that an idle peer's WAL-lifetime SHARED
         // claim refuses. Publication recomputes this receipt under that fence.
         self.with_maintenance_fence(
             cx,
             MaintenanceFence::ImageRead,
-            &mut page_cipher,
-            |_, cx, inner, page_cipher| {
+            &mut (),
+            |pager, cx, inner, ()| {
                 Box::pin(async move {
                     let db_file = shared_db_file_read(&inner.db_file, cx).await?;
                     vacuum_source_receipt_for_open_file(
                         cx,
                         &*db_file,
-                        page_cipher,
+                        &pager.page_cipher,
                         inner.page_size,
                     )
                     .await
@@ -26131,7 +26189,7 @@ where
                     let mut receipt = vacuum_source_receipt_for_open_file(
                         cx,
                         &*db_file,
-                        &PageCipherSlot::default(),
+                        &pager.page_cipher,
                         inner.page_size,
                     )
                     .await?;
@@ -26178,8 +26236,7 @@ where
             (Arc::clone(&inner.db_file), inner.page_size)
         };
         let db_file = shared_db_file_read(&db_file, cx).await?;
-        vacuum_source_receipt_for_open_file(cx, &*db_file, &PageCipherSlot::default(), page_size)
-            .await
+        vacuum_source_receipt_for_open_file(cx, &*db_file, &self.page_cipher, page_size).await
     }
 
     /// Minimum bytes required for a SQLite WAL to carry one complete frame:
@@ -26276,15 +26333,6 @@ where
         .await
     }
 
-    /// Capture the database that a conversion between plain and encrypted
-    /// (`PRAGMA rekey`) starts from, encrypted or not. See
-    /// [`Self::capture_vacuum_source_image`].
-    #[cfg(all(feature = "encryption", not(target_arch = "wasm32")))]
-    pub async fn capture_rekey_source_image(&self, cx: &Cx) -> Result<DatabaseImageReceipt> {
-        self.capture_source_image_through_cipher(cx, self.page_cipher.clone())
-            .await
-    }
-
     /// Give the image built for a conversion the change counter that follows
     /// the source's, and take its receipt.
     #[cfg(all(feature = "encryption", not(target_arch = "wasm32")))]
@@ -26305,12 +26353,11 @@ where
             )
             .await?;
         let change_counter = source.header.change_counter.wrapping_add(1).max(1);
-        self.restore_candidate_header_counters_through_cipher(
+        self.rewrite_candidate_page_one(
             cx,
             image_path,
             &provisional,
-            change_counter,
-            change_counter,
+            CandidatePageOne::ChangeCounter(change_counter),
             &page_cipher,
         )
         .await
@@ -27082,7 +27129,7 @@ where
             let current_candidate = database_image_receipt_for_open_file(
                 cx,
                 &candidate_file,
-                &PageCipherSlot::default(),
+                &self.page_cipher,
                 Some(expected_page_size),
             )
             .await?;
@@ -27127,7 +27174,6 @@ where
                 });
             }
             let page_size = candidate.header.page_size;
-            let page_size_bytes = u64::from(page_size.get());
             let page_size_usize = page_size.as_usize();
             let rebuilt_freelist = load_freelist_from_disk(
                 cx,
@@ -27183,7 +27229,7 @@ where
                     let mut receipt = vacuum_source_receipt_for_open_file(
                         cx,
                         &*db_file,
-                        &PageCipherSlot::default(),
+                        &self.page_cipher,
                         live_page_size,
                     )
                     .await?;
@@ -27219,13 +27265,15 @@ where
                     let page_no = PageNumber::new(raw_page_no).ok_or_else(|| {
                         FrankenError::internal("VACUUM WAL candidate produced page 0")
                     })?;
-                    let offset = u64::from(raw_page_no - 1)
-                        .checked_mul(page_size_bytes)
-                        .ok_or_else(|| FrankenError::OutOfRange {
-                            what: "VACUUM candidate page offset".to_owned(),
-                            value: raw_page_no.to_string(),
-                        })?;
-                    let bytes_read = candidate_file.read_fully(cx, &mut page_buf, offset).await?;
+                    // The WAL encrypts what is staged, so it is staged plain.
+                    let bytes_read = cipher_read_page(
+                        cx,
+                        &candidate_file,
+                        &self.page_cipher,
+                        raw_page_no,
+                        &mut page_buf,
+                    )
+                    .await?;
                     if bytes_read != page_size_usize {
                         return Err(FrankenError::DatabaseCorrupt {
                             detail: format!(
@@ -32172,7 +32220,14 @@ where
             }
         };
 
-        let journal_mode = Self::journal_mode_from_database_header(&header)?;
+        let journal_mode = if is_readonly && !has_wal_backend(&self.wal_backend)? {
+            // As after a read-only open without a cipher: the main file is
+            // read by itself until a WAL has been found and installed. A
+            // database closed cleanly, or a private image, has none.
+            JournalMode::Delete
+        } else {
+            Self::journal_mode_from_database_header(&header)?
+        };
         let commit_seq = CommitSeq::new(u64::from(header.change_counter));
         let next_page = if db_size >= 2 {
             db_size.saturating_add(1)

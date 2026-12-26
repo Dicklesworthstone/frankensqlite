@@ -5328,6 +5328,7 @@ impl PagerBackend {
                     &vfs,
                     cx,
                     path,
+                    &p.page_cipher_slot(),
                     p.page_size(),
                 )
                 .await
@@ -5339,6 +5340,7 @@ impl PagerBackend {
                     &vfs,
                     cx,
                     path,
+                    &p.page_cipher_slot(),
                     p.page_size(),
                 )
                 .await
@@ -5410,73 +5412,64 @@ impl PagerBackend {
         }
     }
 
-    /// Set both mutable header counters independently.
-    ///
-    /// Whole-image publication uses this to undo its own change-counter repair
-    /// when validation refuses a candidate, restoring the caller's image to its
-    /// exact provisional receipt — which may legitimately carry
-    /// `change_counter != version_valid_for`.
-    async fn restore_vacuum_candidate_header_counters(
+    /// Page 1 of a candidate as it lies in the file, for
+    /// [`Self::put_back_candidate_page_one`].
+    async fn read_candidate_page_one(
         &self,
         cx: &Cx,
         path: &Path,
-        expected: &DatabaseImageReceipt,
-        change_counter: u32,
-        version_valid_for: u32,
-    ) -> Result<DatabaseImageReceipt> {
+        candidate: &DatabaseImageReceipt,
+    ) -> Result<Vec<u8>> {
+        match self {
+            Self::Memory(p) => p.read_candidate_page_one(cx, path, candidate).await,
+            #[cfg(all(feature = "native", target_os = "linux"))]
+            Self::IoUring(p) => p.read_candidate_page_one(cx, path, candidate).await,
+            #[cfg(all(feature = "native", unix))]
+            Self::Unix(p) => p.read_candidate_page_one(cx, path, candidate).await,
+            #[cfg(all(feature = "native", target_os = "windows"))]
+            Self::Windows(p) => p.read_candidate_page_one(cx, path, candidate).await,
+            Self::Custom(p) => p.read_candidate_page_one(cx, path, candidate).await,
+            #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
+            Self::Native(_) => Err(FrankenError::Unsupported),
+        }
+    }
+
+    /// Undo the change-counter repair of a candidate that is not published.
+    ///
+    /// Succeeds only when the image is *proven* byte-identical to what the
+    /// caller handed in, which had the receipt `provisional`; anything else is
+    /// a corruption report, not a partial success.
+    async fn put_back_candidate_page_one(
+        &self,
+        cx: &Cx,
+        path: &Path,
+        repaired: &DatabaseImageReceipt,
+        provisional: &DatabaseImageReceipt,
+        page_one: &[u8],
+    ) -> Result<()> {
         match self {
             Self::Memory(p) => {
-                p.restore_vacuum_candidate_header_counters(
-                    cx,
-                    path,
-                    expected,
-                    change_counter,
-                    version_valid_for,
-                )
-                .await
+                p.put_back_candidate_page_one(cx, path, repaired, provisional, page_one)
+                    .await
             }
             #[cfg(all(feature = "native", target_os = "linux"))]
             Self::IoUring(p) => {
-                p.restore_vacuum_candidate_header_counters(
-                    cx,
-                    path,
-                    expected,
-                    change_counter,
-                    version_valid_for,
-                )
-                .await
+                p.put_back_candidate_page_one(cx, path, repaired, provisional, page_one)
+                    .await
             }
             #[cfg(all(feature = "native", unix))]
             Self::Unix(p) => {
-                p.restore_vacuum_candidate_header_counters(
-                    cx,
-                    path,
-                    expected,
-                    change_counter,
-                    version_valid_for,
-                )
-                .await
+                p.put_back_candidate_page_one(cx, path, repaired, provisional, page_one)
+                    .await
             }
             #[cfg(all(feature = "native", target_os = "windows"))]
             Self::Windows(p) => {
-                p.restore_vacuum_candidate_header_counters(
-                    cx,
-                    path,
-                    expected,
-                    change_counter,
-                    version_valid_for,
-                )
-                .await
+                p.put_back_candidate_page_one(cx, path, repaired, provisional, page_one)
+                    .await
             }
             Self::Custom(p) => {
-                p.restore_vacuum_candidate_header_counters(
-                    cx,
-                    path,
-                    expected,
-                    change_counter,
-                    version_valid_for,
-                )
-                .await
+                p.put_back_candidate_page_one(cx, path, repaired, provisional, page_one)
+                    .await
             }
             #[cfg(all(feature = "native", not(target_arch = "wasm32")))]
             Self::Native(_) => Err(FrankenError::Unsupported),
@@ -6550,21 +6543,6 @@ impl PagerBackend {
             Self::Windows(p) => p.was_opened_locked(),
             Self::Custom(p) => p.was_opened_locked(),
             Self::Native(_) => false,
-        }
-    }
-
-    #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
-    async fn capture_rekey_source_image(&self, cx: &Cx) -> Result<DatabaseImageReceipt> {
-        match self {
-            Self::Memory(p) => p.capture_rekey_source_image(cx).await,
-            #[cfg(target_os = "linux")]
-            Self::IoUring(p) => p.capture_rekey_source_image(cx).await,
-            #[cfg(unix)]
-            Self::Unix(p) => p.capture_rekey_source_image(cx).await,
-            #[cfg(target_os = "windows")]
-            Self::Windows(p) => p.capture_rekey_source_image(cx).await,
-            Self::Custom(p) => p.capture_rekey_source_image(cx).await,
-            Self::Native(_) => Err(FrankenError::Unsupported),
         }
     }
 
@@ -22168,7 +22146,7 @@ impl Drop for MaterializedBindingsVisibilityGuard<'_> {
 /// exact-identity pager path, but keeps the schema-only bootstrap on page 1's
 /// rollback-format default. Ordinary new-file and public reserved opens retain
 /// their WAL default.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum SchemaOnlyPagerDisposition {
     Ordinary,
     RecoverWalIndex,
@@ -22179,7 +22157,10 @@ enum SchemaOnlyPagerDisposition {
     /// validate it before publication. Admitted like `Ordinary` read-only, but
     /// it never materializes a missing `-wal`/`-shm` pair; see
     /// `Connection::private_image_open`.
-    PrivateImage,
+    ///
+    /// The image of an encrypted database is read with that database's cipher,
+    /// whatever key file lies beside it.
+    PrivateImage(Option<ActivePageCipher>),
     #[cfg(not(target_arch = "wasm32"))]
     ReservedEmptyRollback(FileIdentity),
 }
@@ -22564,9 +22545,12 @@ impl Connection {
     /// creates both companions as stock does (bd-cf0be); this open must not,
     /// or a WAL-format candidate is refused because of its own validation and
     /// the caller's directory keeps the pair.
+    ///
+    /// `page_cipher` is that of the database the image is made for.
     async fn open_private_image_schema_only(
         path: String,
         expected_identity: Option<FileIdentity>,
+        page_cipher: Option<ActivePageCipher>,
         env: ConnectionEnv,
     ) -> Result<Self> {
         Self::open_schema_only_with_optional_expected_identity_and_env_and_disposition(
@@ -22575,7 +22559,7 @@ impl Connection {
             env,
             false,
             false,
-            SchemaOnlyPagerDisposition::PrivateImage,
+            SchemaOnlyPagerDisposition::PrivateImage(page_cipher),
             None,
         )
         .await
@@ -22598,7 +22582,7 @@ impl Connection {
                 disposition,
                 SchemaOnlyPagerDisposition::RecoverWalIndex
                     | SchemaOnlyPagerDisposition::Immutable
-                    | SchemaOnlyPagerDisposition::PrivateImage
+                    | SchemaOnlyPagerDisposition::PrivateImage(_)
             ) && path == ":memory:")
             || (expected_identity.is_some() && path == ":memory:")
         {
@@ -22619,9 +22603,7 @@ impl Connection {
         let locked_key_envelope = if custom_vfs.is_none()
             && matches!(
                 disposition,
-                SchemaOnlyPagerDisposition::Ordinary
-                    | SchemaOnlyPagerDisposition::RecoverWalIndex
-                    | SchemaOnlyPagerDisposition::PrivateImage
+                SchemaOnlyPagerDisposition::Ordinary | SchemaOnlyPagerDisposition::RecoverWalIndex
             )
         {
             detect_locked_encrypted_database(&path)
@@ -22639,7 +22621,8 @@ impl Connection {
                     ConnectionPagerOpenMode::ReadOnlyWithWalIndexRecovery(expected_identity)
                 }
                 SchemaOnlyPagerDisposition::Immutable => ConnectionPagerOpenMode::Immutable,
-                SchemaOnlyPagerDisposition::Ordinary | SchemaOnlyPagerDisposition::PrivateImage => {
+                SchemaOnlyPagerDisposition::Ordinary
+                | SchemaOnlyPagerDisposition::PrivateImage(_) => {
                     ConnectionPagerOpenMode::ReadOnly(expected_identity)
                 }
                 #[cfg(not(target_arch = "wasm32"))]
@@ -22679,6 +22662,32 @@ impl Connection {
                 let _ = locked_page_size;
                 unreachable!("locked encryption requires native")
             }
+        } else if let SchemaOnlyPagerDisposition::PrivateImage(Some(cipher)) = &disposition {
+            #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+            {
+                let page_size = u32::try_from(cipher.page_size)
+                    .ok()
+                    .and_then(PageSize::new)
+                    .ok_or_else(|| FrankenError::internal("page cipher without a page size"))?;
+                let pager = retry_busy_connection_bootstrap(&bootstrap_cx, || {
+                    PagerBackend::open_locked_with_page_buffer_max(
+                        &path,
+                        &bootstrap_cx,
+                        page_size,
+                        expected_identity,
+                        env.page_buffer_max(),
+                        true,
+                    )
+                })
+                .await?;
+                boxed_future(|| pager.unlock_with_cipher(&bootstrap_cx, cipher.clone())).await?;
+                pager
+            }
+            #[cfg(not(all(not(target_arch = "wasm32"), feature = "native")))]
+            {
+                let _ = cipher;
+                return Err(FrankenError::Unsupported);
+            }
         } else {
             match disposition {
                 SchemaOnlyPagerDisposition::Ordinary if writable => {
@@ -22695,7 +22704,7 @@ impl Connection {
                 SchemaOnlyPagerDisposition::Ordinary
                 | SchemaOnlyPagerDisposition::RecoverWalIndex
                 | SchemaOnlyPagerDisposition::Immutable
-                | SchemaOnlyPagerDisposition::PrivateImage => {
+                | SchemaOnlyPagerDisposition::PrivateImage(_) => {
                     let mode = match disposition {
                         SchemaOnlyPagerDisposition::RecoverWalIndex => {
                             ConnectionPagerOpenMode::ReadOnlyWithWalIndexRecovery(expected_identity)
@@ -23035,7 +23044,7 @@ impl Connection {
             allow_lazy_contentless_fts5: true,
             schema_only_open: true,
             readonly_shm: env.readonly_shm(),
-            private_image_open: matches!(disposition, SchemaOnlyPagerDisposition::PrivateImage),
+            private_image_open: matches!(disposition, SchemaOnlyPagerDisposition::PrivateImage(_)),
             defer_fts5_hydration,
             skip_statement_memdb_refresh: Cell::new(false),
             reject_mem_fallback_strict: RefCell::new(false),
@@ -25240,7 +25249,7 @@ impl Connection {
     async fn replace_database_with_rekeyed(&self, cx: &Cx, rekeyed: &RekeyedImage) -> Result<()> {
         // Before the rows are read: a peer's commit from here on, which they
         // might miss, makes the publication refuse.
-        let source = self.pager.capture_rekey_source_image(cx).await?;
+        let source = self.pager.capture_vacuum_source_image(cx).await?;
         let source_header = self
             .reload_memdb_from_pager_with_mode(cx, true)
             .await?
@@ -25275,7 +25284,7 @@ impl Connection {
             lock_unpoisoned(self.collation_registry.as_ref()).clone(),
         ));
         let published = async {
-            crate::vacuum::persist_compacted_database_with_cipher(
+            crate::vacuum::persist_compacted_database(
                 cx,
                 &rebuild_target,
                 &schema,
@@ -25379,8 +25388,14 @@ impl Connection {
     ///
     /// Stricter than [`Self::quiesce_pager_export_state`]: whole-image work
     /// binds a durable generation, so it additionally refuses while any local
-    /// transaction scope or live virtual-table transaction is open.
+    /// transaction scope or live virtual-table transaction is open, and as long
+    /// as an encrypted database waits for its key.
     async fn quiesce_database_image_publication_state(&self, cx: &Cx) -> Result<()> {
+        if self.is_encryption_locked() {
+            return Err(FrankenError::NotADatabase {
+                path: PathBuf::from(&self.path),
+            });
+        }
         if self.local_transaction_scope_is_active() {
             return Err(FrankenError::Busy);
         }
@@ -25390,6 +25405,31 @@ impl Connection {
         }
         self.quiesce_pager_export_state(cx).await?;
         self.play_back_journal_of_dead_peer(cx).await
+    }
+
+    /// What the key file of a copy says, if this database is encrypted: the
+    /// copy has the same data key.
+    ///
+    /// The key file beside the database counts, since a peer may have changed
+    /// the passphrase. If that is gone, or by now belongs to a database that a
+    /// peer has put in the place of this one, then what opened it here opens
+    /// the copy.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+    fn key_envelope_for_copy(&self) -> Result<Option<KeyEnvelope>> {
+        let ConnectionEncryptionState::Unlocked {
+            key_envelope_path,
+            envelope,
+            ..
+        } = &*self.encryption_state.borrow()
+        else {
+            // The view of an image that is not published yet reads it without
+            // knowing what its key file will say.
+            self.refuse_if_encrypted("copying an encrypted image before it is published")?;
+            return Ok(None);
+        };
+        let beside = read_key_envelope(key_envelope_path)?
+            .filter(|beside| beside.database_id() == envelope.database_id());
+        Ok(Some(beside.unwrap_or_else(|| envelope.clone())))
     }
 
     /// Capture an identity- and content-bound receipt for the current durable
@@ -25410,7 +25450,8 @@ impl Connection {
     /// # Errors
     ///
     /// Returns [`FrankenError::Unsupported`] for a memory-backed connection,
-    /// [`FrankenError::Busy`] when a transaction, savepoint, or live
+    /// [`FrankenError::NotADatabase`] for an encrypted database without its
+    /// key, [`FrankenError::Busy`] when a transaction, savepoint, or live
     /// virtual-table transaction is open, and any propagated checkpoint or
     /// pager error.
     pub async fn capture_database_image_receipt(&self) -> Result<DatabaseImageReceipt> {
@@ -25434,13 +25475,19 @@ impl Connection {
     /// are compared by logical image hash, byte length, and page geometry — the
     /// copy is only reported as a backup when those match exactly.
     ///
+    /// The copy of an encrypted database is encrypted as well, and gets a key
+    /// file of its own beside it: whatever opens the source opens the copy.
+    ///
     /// # Errors
     ///
     /// [`FrankenError::Unsupported`] for a memory-backed connection,
-    /// [`FrankenError::CannotOpen`] when `target_path` already exists or equals
+    /// [`FrankenError::CannotOpen`] when `target_path`, or the key file beside
+    /// it that an encrypted copy needs, already exists or `target_path` equals
     /// the source, [`FrankenError::Busy`] when a transaction or checkpoint is in
     /// flight, and any propagated pager error. Returns an internal error if the
-    /// post-copy verification finds the copy is not byte-exact.
+    /// post-copy verification finds the copy is not byte-exact. A copy that is
+    /// not reported as a backup is left where it is, with its key file if all
+    /// of it had been written.
     #[cfg(not(target_arch = "wasm32"))]
     pub async fn backup_exact_to(&self, target_path: impl AsRef<Path>) -> Result<BackupReport> {
         if !self.pager.is_file_backed() {
@@ -25451,7 +25498,21 @@ impl Connection {
         // to Truncate so the byte-exact copy is a self-contained image.
         let source = self.capture_database_image_receipt().await?;
         let cx = self.op_cx()?;
-        self.pager.copy_database_to(&cx, target).await?;
+        #[cfg(feature = "native")]
+        let key_file = self
+            .key_envelope_for_copy()?
+            .map(|envelope| {
+                crate::vacuum::VacuumTargetReservation::reserve_key_file(&cx, target, &envelope)
+            })
+            .transpose()?;
+        let written = self.pager.copy_database_to(&cx, target).await;
+        #[cfg(feature = "native")]
+        if written.is_err()
+            && let Some(key_file) = &key_file
+        {
+            key_file.discard(&cx, "the key file of a failed backup could not be removed");
+        }
+        written?;
         // Receipt the freshly written copy as a self-contained image.
         let copy = self
             .pager
@@ -25468,6 +25529,10 @@ impl Connection {
             return Err(FrankenError::internal(
                 "backup_exact_to: copy is not byte-exact with the source image",
             ));
+        }
+        #[cfg(feature = "native")]
+        if let Some(key_file) = &key_file {
+            key_file.finish_user_output(&cx)?;
         }
         Ok(BackupReport {
             page_count: copy.header().page_count,
@@ -28136,9 +28201,13 @@ impl Connection {
         // bd-1jve4: a private-image open, so a WAL-format image is validated
         // without creating `-wal`/`-shm` beside the caller's image (which
         // `finish`'s self-contained receipt would then refuse).
-        let validation =
-            Self::open_private_image_schema_only(path.to_owned(), Some(expected.identity()), env)
-                .await?;
+        let validation = Self::open_private_image_schema_only(
+            path.to_owned(),
+            Some(expected.identity()),
+            self.pager.page_cipher_slot().get(),
+            env,
+        )
+        .await?;
 
         // The spool lives beside the image, which is already a real directory
         // the caller can write; `PrivatePageOwnership` unlinks it immediately.
@@ -28350,6 +28419,10 @@ impl Connection {
             });
         }
 
+        let provisional_page_one = self
+            .pager
+            .read_candidate_page_one(&cx, candidate_path, &provisional)
+            .await?;
         let expected_change_counter = source.header().change_counter.wrapping_add(1).max(1);
         let repaired = self
             .pager
@@ -28395,6 +28468,7 @@ impl Connection {
             let validation = Self::open_private_image_schema_only(
                 path.to_owned(),
                 Some(repaired.identity()),
+                self.pager.page_cipher_slot().get(),
                 env,
             )
             .await
@@ -28450,14 +28524,16 @@ impl Connection {
         let (validation, structural_stats) = match opened {
             Ok(opened) => opened,
             Err(error) => {
-                let restore = Self::restore_provisional_candidate(
-                    &self.pager,
-                    &cx,
-                    candidate_path,
-                    &repaired,
-                    &provisional,
-                )
-                .await;
+                let restore = self
+                    .pager
+                    .put_back_candidate_page_one(
+                        &cx,
+                        candidate_path,
+                        &repaired,
+                        &provisional,
+                        &provisional_page_one,
+                    )
+                    .await;
                 return Err(Self::refusal_after_restore(error, restore));
             }
         };
@@ -28468,6 +28544,7 @@ impl Connection {
             candidate_path: candidate_path.to_owned(),
             source_receipt: source.clone(),
             provisional,
+            provisional_page_one,
             repaired,
             expected_change_counter,
             restore_hydrated_rows: self.memdb_rows_loaded.get(),
@@ -28675,37 +28752,6 @@ impl Connection {
             }
         }
         Ok(())
-    }
-
-    /// Put a candidate back to its exact provisional receipt after a refusal.
-    ///
-    /// Succeeds only when the restored image is *proven* byte-identical to what
-    /// the caller handed in; a restore that lands on anything else is a
-    /// corruption report, not a partial success.
-    #[cfg(not(target_arch = "wasm32"))]
-    async fn restore_provisional_candidate(
-        pager: &PagerBackend,
-        cx: &Cx,
-        candidate_path: &Path,
-        repaired: &DatabaseImageReceipt,
-        provisional: &DatabaseImageReceipt,
-    ) -> Result<()> {
-        let restored = pager
-            .restore_vacuum_candidate_header_counters(
-                cx,
-                candidate_path,
-                repaired,
-                provisional.header().change_counter,
-                provisional.header().version_valid_for,
-            )
-            .await?;
-        if restored == *provisional {
-            return Ok(());
-        }
-        Err(FrankenError::DatabaseCorrupt {
-            detail: "database candidate provisional receipt restoration could not be proven exact"
-                .to_owned(),
-        })
     }
 
     /// Fold a restoration result into the refusal the caller should see.
@@ -66725,6 +66771,8 @@ pub struct PendingDatabaseImagePublication<'a> {
     source_receipt: DatabaseImageReceipt,
     /// The candidate exactly as the caller handed it in, before repair.
     provisional: DatabaseImageReceipt,
+    /// Its page 1 as it lay in the file then, encrypted or not.
+    provisional_page_one: Vec<u8>,
     /// The candidate after source-derived counter repair.
     repaired: DatabaseImageReceipt,
     expected_change_counter: u32,
@@ -66778,6 +66826,20 @@ impl PendingDatabaseImagePublication<'_> {
         self.structural_stats.as_ref()
     }
 
+    /// Give the candidate the exact bytes that the caller handed in.
+    async fn put_candidate_back(&self, cx: &Cx) -> Result<()> {
+        self.source
+            .pager
+            .put_back_candidate_page_one(
+                cx,
+                &self.candidate_path,
+                &self.repaired,
+                &self.provisional,
+                &self.provisional_page_one,
+            )
+            .await
+    }
+
     /// Refuse this publication and restore the candidate's exact provisional
     /// receipt.
     ///
@@ -66797,14 +66859,7 @@ impl PendingDatabaseImagePublication<'_> {
         }
         let close_result = validation.close().await;
         let cx = self.source.op_cx()?;
-        let restore_result = Connection::restore_provisional_candidate(
-            &self.source.pager,
-            &cx,
-            &self.candidate_path,
-            &self.repaired,
-            &self.provisional,
-        )
-        .await;
+        let restore_result = self.put_candidate_back(&cx).await;
         match (restore_result, close_result) {
             (Ok(()), Ok(())) => Ok(()),
             (Ok(()), Err(error)) | (Err(error), Ok(())) => Err(error),
@@ -66885,14 +66940,7 @@ impl PendingDatabaseImagePublication<'_> {
         let validated = match precommit {
             Ok(validated) => validated,
             Err(error) => {
-                let restore = Connection::restore_provisional_candidate(
-                    &self.source.pager,
-                    &cx,
-                    &self.candidate_path,
-                    &self.repaired,
-                    &self.provisional,
-                )
-                .await;
+                let restore = self.put_candidate_back(&cx).await;
                 return Err(Connection::refusal_after_restore(error, restore));
             }
         };
@@ -103574,6 +103622,7 @@ impl Connection {
         let validation_conn = Self::open_private_image_schema_only(
             rebuild_path_text.to_owned(),
             Some(rebuild_target.identity()),
+            self.pager.page_cipher_slot().get(),
             ConnectionEnv::default(),
         )
         .await
@@ -103585,6 +103634,7 @@ impl Connection {
         #[cfg(any(target_arch = "wasm32", not(feature = "native")))]
         let validation_conn = Self::open_private_image_schema_only(
             rebuild_path_text.to_owned(),
+            None,
             None,
             ConnectionEnv::default(),
         )
@@ -103804,6 +103854,13 @@ impl Connection {
         if self.in_transaction.get() || !self.savepoints.borrow().is_empty() {
             return Err(FrankenError::VacuumWithinTransaction);
         }
+        // The dispatcher has looked at main only, and this may be an attached
+        // database.
+        if self.is_encryption_locked() {
+            return Err(FrankenError::NotADatabase {
+                path: PathBuf::from(&self.path),
+            });
+        }
         // A plain VACUUM of an attached database runs on its own connection,
         // which may be read-only while main is not (bd-mxssn).
         if vacuum_stmt.into.is_none() && self.pager.is_readonly() {
@@ -103913,12 +103970,29 @@ impl Connection {
             }
         }
         let master_entries = self.sqlite_master_entries_for_rebuild();
-        let target_reservation = target_value
-            .as_ref()
-            .map(|target_value| {
-                crate::vacuum::resolve_vacuum_into_target(&cx, &self.path, target_value)
+        // What is written is encrypted if this database is.
+        let page_cipher = self.pager.page_cipher_slot().get();
+        let target_reservation = if let Some(target_value) = target_value.as_ref() {
+            #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+            let encrypted = match (self.key_envelope_for_copy()?, target_value) {
+                (Some(envelope), SqliteValue::Text(copy)) if !copy.is_empty() => Some(
+                    crate::vacuum::VacuumTargetReservation::reserve_encrypted_output(
+                        &cx,
+                        Path::new(&**copy),
+                        &envelope,
+                    )?,
+                ),
+                _ => None,
+            };
+            #[cfg(any(target_arch = "wasm32", not(feature = "native")))]
+            let encrypted = None;
+            Some(match encrypted {
+                Some(target) => target,
+                None => crate::vacuum::resolve_vacuum_into_target(&cx, &self.path, target_value)?,
             })
-            .transpose()?;
+        } else {
+            None
+        };
         let rebuild_target = if target_reservation.is_none() && self.path != ":memory:" {
             Some(crate::vacuum::reserve_temp_rebuild_target(
                 &cx,
@@ -103928,8 +104002,10 @@ impl Connection {
             None
         };
 
+        // An encrypted database keeps its page size, which its key file names.
         let expected_rebuild_page_size = if !publish_through_wal
             && self.pager.journal_mode() != JournalMode::Wal
+            && page_cipher.is_none()
         {
             self.pending_page_size
                 .get()
@@ -103964,6 +104040,7 @@ impl Connection {
                     &into_header,
                     &master_entries,
                     &ddl,
+                    page_cipher,
                     &rebuild_collations,
                 )
                 .await
@@ -103988,6 +104065,7 @@ impl Connection {
                     &rebuilt_header,
                     &master_entries,
                     &ddl,
+                    page_cipher,
                     &rebuild_collations,
                 )
                 .await
@@ -104015,7 +104093,7 @@ impl Connection {
                     &rebuilt_header,
                     &master_entries,
                     &ddl,
-                    self.pager.page_cipher_slot().get(),
+                    page_cipher,
                     &rebuild_collations,
                 )
                 .await
@@ -267607,6 +267685,61 @@ mod tests {
             assert_eq!(rows.len(), 2);
             assert_eq!(rows[0].values()[0], SqliteValue::Text("alpha".into()));
             assert_eq!(rows[1].values()[0], SqliteValue::Text("beta".into()));
+            conn.close().await.unwrap();
+        });
+    }
+
+    /// bd-vcenc: a key file that stayed behind would keep the next copy from
+    /// getting that name.
+    #[cfg(feature = "native")]
+    #[test]
+    fn test_a_refused_vacuum_into_takes_its_key_file_along() {
+        asupersync::test_utils::run_test(|| async {
+            let _serial = super::fsqlite_core_test_serializer();
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("source.db").to_string_lossy().into_owned();
+            let copy = dir.path().join("copy.db");
+            let copy_key = super::key_envelope_path_for_db(&copy);
+            let target = [SqliteValue::Text(
+                copy.to_string_lossy().into_owned().into(),
+            )];
+
+            let conn = Connection::open(&source).await.unwrap();
+            for statement in [
+                "PRAGMA fsqlite.cipher_argon2_m_cost = 1024;",
+                "PRAGMA fsqlite.cipher_argon2_t_cost = 1;",
+                "PRAGMA fsqlite.cipher_argon2_p_cost = 1;",
+                "PRAGMA key = 'lock';",
+                "CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT);",
+                "INSERT INTO items VALUES (1, 'alpha');",
+            ] {
+                conn.query(statement).await.expect(statement);
+            }
+
+            let raced = copy.clone();
+            let raced_key = copy_key.clone();
+            *conn.vacuum_after_target_validation_once.borrow_mut() = Some(Box::new(move || {
+                assert!(raced_key.exists(), "the copy has its key file by now");
+                let mut bytes = fsqlite_vfs::host_fs::read(&raced).unwrap();
+                *bytes.last_mut().unwrap() ^= 1;
+                fsqlite_vfs::host_fs::write(&raced, &bytes).unwrap();
+            }));
+            let error = conn
+                .execute_with_params("VACUUM INTO ?1;", &target)
+                .await
+                .expect_err("the copy changed after it had been checked");
+            assert!(
+                matches!(error, FrankenError::DatabaseCorrupt { .. }),
+                "{error}"
+            );
+            assert!(!copy.exists());
+            assert!(!copy_key.exists());
+
+            conn.execute_with_params("VACUUM INTO ?1;", &target)
+                .await
+                .expect("nothing is in the way of the next one");
+            assert!(copy.exists());
+            assert!(copy_key.exists());
             conn.close().await.unwrap();
         });
     }

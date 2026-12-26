@@ -386,15 +386,18 @@ impl Connection {
         }
     }
 
+    /// Refuse `what`, which an encrypted database cannot do yet.
+    pub(crate) fn refuse_if_encrypted(&self, what: &str) -> Result<()> {
+        if self.pager.page_cipher_slot().is_enabled() {
+            return Err(FrankenError::not_implemented(what));
+        }
+        Ok(())
+    }
+
     /// A page copied out of an encrypted database would leave it in the clear,
     /// and one copied into it would never be encrypted.
     fn refuse_encrypted_backup(&self) -> Result<()> {
-        if self.pager.page_cipher_slot().is_enabled() {
-            return Err(FrankenError::not_implemented(
-                "online backup from or into an encrypted database",
-            ));
-        }
-        Ok(())
+        self.refuse_if_encrypted("online backup from or into an encrypted database")
     }
 
     fn check_backup_destination(&self) -> Result<()> {

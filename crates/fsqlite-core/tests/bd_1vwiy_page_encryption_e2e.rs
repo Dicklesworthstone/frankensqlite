@@ -1009,6 +1009,791 @@ fn test_a_new_key_does_not_replace_that_of_a_database_encrypted_anew() {
     });
 }
 
+/// bd-vcenc: `VACUUM` of an encrypted database, and copies of one.
+///
+/// These tests read the files of an open database, which drops the locks a
+/// process has on them, except those that Linux ties to the open file.
+#[cfg(target_os = "linux")]
+mod rebuilt_and_copied {
+    use std::cmp::Ordering;
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    use fsqlite_core::connection::{Connection, DatabaseImagePublication};
+    use fsqlite_error::{FrankenError, Result};
+    use fsqlite_func::collation::CollationFunction;
+    use fsqlite_pager::key_envelope_path_for_db;
+    use fsqlite_types::value::SqliteValue;
+    use tempfile::tempdir;
+
+    use super::{assert_integrity_ok, configure_fast_test_argon2, contains_subslice, run_async};
+
+    /// Every row has this in it.
+    const MARKER: &str = "FSQLITE_VACUUM_SENTINEL_27182818";
+    /// What the name of the database that `VACUUM` rebuilds has in it.
+    const REBUILT: &str = ".fsqlite-vacuum-rebuild-";
+    /// The ways to copy a database into a new file.
+    const WAYS: [&str; 3] = ["VACUUM INTO", "compact_verified_into", "backup_exact_to"];
+
+    /// The files that were in a folder, and which of them had [`MARKER`] in
+    /// them.
+    #[derive(Default)]
+    struct Seen {
+        listed: Vec<(String, u64)>,
+        names: BTreeSet<String>,
+        readable: BTreeSet<String>,
+    }
+
+    impl Seen {
+        fn look(&mut self, folder: &Path) {
+            let mut listed = Vec::new();
+            for entry in fs::read_dir(folder).expect("list the folder") {
+                let entry = entry.expect("entry of the folder");
+                let length = entry.metadata().map_or(0, |found| found.len());
+                listed.push((entry.file_name().to_string_lossy().into_owned(), length));
+            }
+            listed.sort();
+            if listed == self.listed {
+                return;
+            }
+            for (name, _) in &listed {
+                self.names.insert(name.clone());
+                if fs::read(folder.join(name))
+                    .is_ok_and(|bytes| contains_subslice(&bytes, MARKER.as_bytes()))
+                {
+                    self.readable.insert(name.clone());
+                }
+            }
+            self.listed = listed;
+        }
+
+        fn rebuilt(names: &BTreeSet<String>) -> bool {
+            names.iter().any(|name| name.contains(REBUILT))
+        }
+    }
+
+    /// A collation that looks through a folder when it compares two texts.
+    /// `VACUUM` compares the keys of an index while it checks the database
+    /// that it has rebuilt, so that one is seen too, though it is gone when
+    /// `VACUUM` ends.
+    #[derive(Clone)]
+    struct Watched {
+        folder: PathBuf,
+        seen: Arc<Mutex<Option<Seen>>>,
+    }
+
+    impl Watched {
+        fn new(folder: &Path) -> Self {
+            Self {
+                folder: folder.to_owned(),
+                seen: Arc::default(),
+            }
+        }
+
+        fn start(&self) {
+            *self.seen.lock().expect("what was seen") = Some(Seen::default());
+        }
+
+        fn stop(&self) -> Seen {
+            let seen = self.seen.lock().expect("what was seen").take();
+            seen.expect("the watch was started")
+        }
+    }
+
+    impl CollationFunction for Watched {
+        fn name(&self) -> &'static str {
+            "watched"
+        }
+
+        fn compare(&self, left: &[u8], right: &[u8]) -> Ordering {
+            if let Some(seen) = self.seen.lock().expect("what was seen").as_mut() {
+                seen.look(&self.folder);
+            }
+            left.cmp(right)
+        }
+    }
+
+    /// A database of 400 rows of which every other one is deleted again.
+    async fn half_empty_database(
+        path: &Path,
+        journal_mode: &str,
+        key: Option<&str>,
+        watched: Option<&Watched>,
+    ) -> Connection {
+        let conn = Connection::open(path.to_str().expect("utf8 path"))
+            .await
+            .expect("open new db");
+        configure_fast_test_argon2(&conn).await;
+        conn.query(&format!("PRAGMA journal_mode = {journal_mode};"))
+            .await
+            .expect("journal mode");
+        if let Some(key) = key {
+            conn.query(&format!("PRAGMA key = '{key}';"))
+                .await
+                .expect("key");
+        }
+        let index = if let Some(watched) = watched {
+            conn.register_collation_function(watched.clone());
+            "CREATE INDEX t_b ON t(b COLLATE watched);"
+        } else {
+            "CREATE INDEX t_b ON t(b);"
+        };
+        let fill = format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) \
+             INSERT INTO t SELECT i, printf('%s %04d %s', '{MARKER}', i, hex(zeroblob(100))) FROM n;"
+        );
+        for statement in [
+            "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);",
+            index,
+            fill.as_str(),
+            "DELETE FROM t WHERE a % 2 = 0;",
+        ] {
+            conn.execute(statement).await.expect(statement);
+        }
+        conn
+    }
+
+    async fn first_value(conn: &Connection, sql: &str) -> SqliteValue {
+        let rows = conn
+            .query(sql)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        rows[0].values()[0].clone()
+    }
+
+    async fn assert_half_left(conn: &Connection, case: &str) {
+        let rows = conn
+            .query("SELECT count(*), sum(a), min(substr(b, 1, 32)) FROM t;")
+            .await
+            .unwrap_or_else(|error| panic!("{case}: read the rows: {error}"));
+        assert_eq!(
+            rows[0].values(),
+            &[
+                SqliteValue::Integer(200),
+                SqliteValue::Integer(40_000),
+                SqliteValue::Text(MARKER.into())
+            ][..],
+            "{case}"
+        );
+    }
+
+    /// Open an encrypted database with its key, without which it stays shut.
+    async fn unlocked(path: &Path, key: &str, watched: &Watched, case: &str) -> Connection {
+        let conn = Connection::open(path.to_str().expect("utf8 path"))
+            .await
+            .unwrap_or_else(|error| panic!("{case}: open locked: {error}"));
+        configure_fast_test_argon2(&conn).await;
+        conn.register_collation_function(watched.clone());
+        for refused in ["SELECT count(*) FROM t;", "PRAGMA key = 'not the key';"] {
+            let refused = conn.query(refused).await;
+            assert!(
+                matches!(refused, Err(FrankenError::NotADatabase { .. })),
+                "{case}: {refused:?}"
+            );
+        }
+        conn.query(&format!("PRAGMA key = '{key}';"))
+            .await
+            .unwrap_or_else(|error| panic!("{case}: unlock with {key}: {error}"));
+        conn
+    }
+
+    async fn copy_into(conn: &Connection, way: &str, copy: &Path) -> Result<()> {
+        match way {
+            "VACUUM INTO" => conn
+                .execute(&format!("VACUUM INTO '{}';", copy.display()))
+                .await
+                .map(|_| ()),
+            "compact_verified_into" => conn.compact_verified_into(copy).await.map(|_| ()),
+            _ => conn.backup_exact_to(copy).await.map(|_| ()),
+        }
+    }
+
+    #[test]
+    fn vacuum_gives_back_the_space_and_keeps_the_encryption() {
+        run_async(async {
+            for journal_mode in ["wal", "delete"] {
+                for key in [Some("lock"), None] {
+                    let case = format!("{journal_mode}, key: {key:?}");
+                    let dir = tempdir().expect("tempdir");
+                    let db_path = dir.path().join("half.db");
+                    let watched = Watched::new(dir.path());
+                    let conn =
+                        half_empty_database(&db_path, journal_mode, key, Some(&watched)).await;
+                    let peer = if let Some(key) = key {
+                        // The key file names the page size, so that stays.
+                        conn.query("PRAGMA page_size = 8192;")
+                            .await
+                            .expect("page size");
+                        unlocked(&db_path, key, &watched, &case).await
+                    } else {
+                        let peer = Connection::open(db_path.to_str().expect("utf8 path"))
+                            .await
+                            .expect("peer open");
+                        peer.register_collation_function(watched.clone());
+                        peer
+                    };
+                    assert_half_left(&peer, &case).await;
+                    let key_file = fs::read(key_envelope_path_for_db(&db_path)).ok();
+                    assert_eq!(key_file.is_some(), key.is_some(), "{case}");
+                    let SqliteValue::Integer(pages_before) =
+                        first_value(&conn, "PRAGMA page_count;").await
+                    else {
+                        panic!("{case}: no page count");
+                    };
+
+                    watched.start();
+                    conn.execute("VACUUM;")
+                        .await
+                        .unwrap_or_else(|error| panic!("{case}: VACUUM: {error}"));
+                    let mut seen = watched.stop();
+                    assert!(Seen::rebuilt(&seen.names), "{case}: {:?}", seen.names);
+                    if key.is_some() {
+                        assert_eq!(seen.readable, BTreeSet::new(), "{case}");
+                    } else {
+                        // So the watch does find what can be read.
+                        assert!(Seen::rebuilt(&seen.readable), "{case}: {:?}", seen.readable);
+                    }
+                    seen = Seen::default();
+                    seen.look(dir.path());
+                    assert!(!Seen::rebuilt(&seen.names), "{case}: {:?}", seen.names);
+                    assert_eq!(seen.readable.is_empty(), key.is_some(), "{case}");
+                    assert_eq!(
+                        fs::read(key_envelope_path_for_db(&db_path)).ok(),
+                        key_file,
+                        "{case}"
+                    );
+
+                    let SqliteValue::Integer(pages_after) =
+                        first_value(&conn, "PRAGMA page_count;").await
+                    else {
+                        panic!("{case}: no page count");
+                    };
+                    assert!(
+                        pages_after * 3 < pages_before * 2,
+                        "{case}: {pages_before} pages, then {pages_after}"
+                    );
+                    for (pragma, expected) in [
+                        ("PRAGMA freelist_count;", SqliteValue::Integer(0)),
+                        ("PRAGMA page_size;", SqliteValue::Integer(4096)),
+                        (
+                            "PRAGMA journal_mode;",
+                            SqliteValue::Text(journal_mode.into()),
+                        ),
+                    ] {
+                        assert_eq!(first_value(&conn, pragma).await, expected, "{case}");
+                    }
+                    for conn in [&conn, &peer] {
+                        assert_half_left(conn, &case).await;
+                        assert_integrity_ok(conn).await;
+                    }
+                    conn.close().await.expect("close");
+                    peer.close().await.expect("close the peer");
+                    let length = fs::metadata(&db_path).expect("database file").len();
+                    assert!(
+                        i64::try_from(length).expect("length") < pages_before * 4096,
+                        "{case}: {length} bytes"
+                    );
+
+                    if let Some(key) = key {
+                        let conn = unlocked(&db_path, key, &watched, &case).await;
+                        assert_half_left(&conn, &case).await;
+                        assert_integrity_ok(&conn).await;
+                        conn.close().await.expect("close");
+                    }
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn what_opens_a_database_opens_its_copies() {
+        run_async(async {
+            for journal_mode in ["wal", "delete"] {
+                let dir = tempdir().expect("tempdir");
+                let db_path = dir.path().join("source.db");
+                let watched = Watched::new(dir.path());
+                let conn =
+                    half_empty_database(&db_path, journal_mode, Some("lock"), Some(&watched)).await;
+                let key_file =
+                    fs::read(key_envelope_path_for_db(&db_path)).expect("key file of the source");
+
+                for way in WAYS {
+                    let case = format!("{journal_mode}, {way}");
+                    let copy = dir.path().join(format!("{way}.db"));
+                    watched.start();
+                    copy_into(&conn, way, &copy)
+                        .await
+                        .unwrap_or_else(|error| panic!("{case}: {error}"));
+                    let mut seen = watched.stop();
+                    seen.look(dir.path());
+                    assert!(seen.names.contains(&format!("{way}.db")), "{case}");
+                    assert_eq!(seen.readable, BTreeSet::new(), "{case}");
+                    assert_eq!(
+                        fs::read(key_envelope_path_for_db(&copy)).ok().as_ref(),
+                        Some(&key_file),
+                        "{case}"
+                    );
+
+                    let copied = unlocked(&copy, "lock", &watched, &case).await;
+                    assert_half_left(&copied, &case).await;
+                    assert_integrity_ok(&copied).await;
+                    // From here on the two go their own ways.
+                    copied
+                        .execute("INSERT INTO t VALUES (2, 'only in the copy');")
+                        .await
+                        .unwrap_or_else(|error| panic!("{case}: insert: {error}"));
+                    copied
+                        .query("PRAGMA rekey = 'another';")
+                        .await
+                        .unwrap_or_else(|error| panic!("{case}: rekey: {error}"));
+                    copied.close().await.expect("close the copy");
+                    let copied = unlocked(&copy, "another", &watched, &case).await;
+                    assert_eq!(
+                        first_value(&copied, "SELECT count(*) FROM t;").await,
+                        SqliteValue::Integer(201),
+                        "{case}"
+                    );
+                    copied.close().await.expect("close the copy");
+                    assert_half_left(&conn, &case).await;
+                }
+
+                conn.close().await.expect("close");
+                let conn = unlocked(&db_path, "lock", &watched, journal_mode).await;
+                assert_half_left(&conn, journal_mode).await;
+                conn.close().await.expect("close");
+            }
+        });
+    }
+
+    /// Pages of 65536 bytes, which is a 1 in the header, take the same way.
+    #[test]
+    fn the_largest_pages_are_rebuilt_and_copied() {
+        run_async(async {
+            for journal_mode in ["wal", "delete"] {
+                let dir = tempdir().expect("tempdir");
+                let db_path = dir.path().join("large.db");
+                let watched = Watched::new(dir.path());
+                let conn = Connection::open(db_path.to_str().expect("utf8 path"))
+                    .await
+                    .expect("open new db");
+                configure_fast_test_argon2(&conn).await;
+                for statement in [
+                    "PRAGMA page_size = 65536;",
+                    &format!("PRAGMA journal_mode = {journal_mode};"),
+                    "PRAGMA key = 'lock';",
+                    "CREATE TABLE t(a INTEGER PRIMARY KEY, b);",
+                    "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) \
+                     INSERT INTO t SELECT i, zeroblob(5000) FROM n;",
+                    "DELETE FROM t WHERE a > 100;",
+                    "VACUUM;",
+                ] {
+                    conn.query(statement)
+                        .await
+                        .unwrap_or_else(|error| panic!("{journal_mode}: {statement}: {error}"));
+                }
+                let copy = dir.path().join("copy.db");
+                copy_into(&conn, "VACUUM INTO", &copy)
+                    .await
+                    .unwrap_or_else(|error| panic!("{journal_mode}: copy: {error}"));
+                conn.close().await.expect("close");
+
+                for path in [&db_path, &copy] {
+                    let case = format!("{journal_mode}, {}", path.display());
+                    let conn = unlocked(path, "lock", &watched, &case).await;
+                    for (sql, expected) in [
+                        ("PRAGMA page_size;", 65_536),
+                        ("PRAGMA freelist_count;", 0),
+                        ("SELECT count(*) FROM t;", 100),
+                        ("SELECT sum(length(b)) FROM t;", 500_000),
+                    ] {
+                        assert_eq!(
+                            first_value(&conn, sql).await,
+                            SqliteValue::Integer(expected),
+                            "{case}: {sql}"
+                        );
+                    }
+                    assert_integrity_ok(&conn).await;
+                    conn.close().await.expect("close");
+                }
+            }
+        });
+    }
+
+    /// A read-only connection finds the log only when it has the key, and if
+    /// there is none it reads the database alone.
+    #[test]
+    fn a_read_only_connection_reads_and_copies_an_encrypted_database() {
+        async fn read_only(path: &Path, case: &str) -> Connection {
+            let conn = Connection::open_schema_only(path.to_str().expect("utf8 path"))
+                .await
+                .unwrap_or_else(|error| panic!("{case}: open read-only: {error}"));
+            conn.query("PRAGMA key = 'lock';")
+                .await
+                .unwrap_or_else(|error| panic!("{case}: unlock read-only: {error}"));
+            conn
+        }
+
+        run_async(async {
+            for journal_mode in ["wal", "delete"] {
+                let dir = tempdir().expect("tempdir");
+                let db_path = dir.path().join("source.db");
+                let watched = Watched::new(dir.path());
+                let writer = half_empty_database(&db_path, journal_mode, Some("lock"), None).await;
+                writer.close().await.expect("close");
+
+                let case = format!("{journal_mode}, closed before");
+                let reader = read_only(&db_path, &case).await;
+                assert_half_left(&reader, &case).await;
+                let copy = dir.path().join("copy.db");
+                copy_into(&reader, "VACUUM INTO", &copy)
+                    .await
+                    .unwrap_or_else(|error| panic!("{case}: copy: {error}"));
+                reader.close().await.expect("close");
+                let copied = unlocked(&copy, "lock", &watched, &case).await;
+                assert_half_left(&copied, &case).await;
+                copied.close().await.expect("close the copy");
+
+                let case = format!("{journal_mode}, open elsewhere");
+                let writer = unlocked(&db_path, "lock", &watched, &case).await;
+                writer
+                    .execute("INSERT INTO t VALUES (2, 'of the writer');")
+                    .await
+                    .expect("insert");
+                let mut log = db_path.as_os_str().to_owned();
+                log.push("-wal");
+                assert_eq!(
+                    fs::metadata(&log).is_ok_and(|log| log.len() > 4096),
+                    journal_mode == "wal",
+                    "{case}: the row is in the log"
+                );
+                let reader = read_only(&db_path, &case).await;
+                let count = "SELECT count(*) FROM t;";
+                assert_eq!(
+                    first_value(&reader, count).await,
+                    SqliteValue::Integer(201),
+                    "{case}"
+                );
+                writer
+                    .execute("INSERT INTO t VALUES (4, 'of the writer');")
+                    .await
+                    .expect("insert again");
+                assert_eq!(
+                    first_value(&reader, count).await,
+                    SqliteValue::Integer(202),
+                    "{case}"
+                );
+                let refused = reader.execute("DELETE FROM t WHERE a = 1;").await;
+                assert!(
+                    matches!(refused, Err(FrankenError::ReadOnly)),
+                    "{case}: {refused:?}"
+                );
+                reader.close().await.expect("close");
+                writer.close().await.expect("close");
+            }
+        });
+    }
+
+    /// `VACUUM` of an attached database runs on a connection of its own, which
+    /// may have no key though the main one is in use.
+    #[test]
+    fn an_attached_database_is_rebuilt_and_copied_only_with_its_key() {
+        run_async(async {
+            let dir = tempdir().expect("tempdir");
+            let db_path = dir.path().join("attached.db");
+            let copy = dir.path().join("copy.db");
+            let watched = Watched::new(dir.path());
+            let conn = half_empty_database(&db_path, "delete", Some("lock"), None).await;
+            conn.close().await.expect("close");
+            let length = || fs::metadata(&db_path).expect("the database").len();
+            let length_before = length();
+
+            let main = dir.path().join("main.db");
+            let conn = Connection::open(main.to_str().expect("utf8 path"))
+                .await
+                .expect("open main");
+            conn.execute(&format!("ATTACH '{}' AS e;", db_path.display()))
+                .await
+                .expect("attach");
+            let copy_attached = format!("VACUUM e INTO '{}';", copy.display());
+            for statement in ["VACUUM e;", &copy_attached] {
+                let refused = conn.execute(statement).await;
+                assert!(
+                    matches!(refused, Err(FrankenError::NotADatabase { .. })),
+                    "{statement}: {refused:?}"
+                );
+            }
+            assert!(!copy.exists());
+            assert!(!key_envelope_path_for_db(&copy).exists());
+            assert_eq!(length(), length_before);
+
+            conn.query("PRAGMA e.key = 'lock';").await.expect("unlock");
+            for statement in ["VACUUM e;", &copy_attached] {
+                conn.execute(statement)
+                    .await
+                    .unwrap_or_else(|error| panic!("{statement}: {error}"));
+            }
+            conn.close().await.expect("close");
+            assert!(length() < length_before);
+            for path in [&db_path, &copy] {
+                let case = path.display().to_string();
+                let conn = unlocked(path, "lock", &watched, &case).await;
+                assert_half_left(&conn, &case).await;
+                assert_integrity_ok(&conn).await;
+                conn.close().await.expect("close");
+            }
+        });
+    }
+
+    /// A backup that is refused when all of it has been written stays where it
+    /// is, as one of a plain database does, and nothing else opens it.
+    #[test]
+    fn a_whole_copy_keeps_its_key_file() {
+        run_async(async {
+            let dir = tempdir().expect("tempdir");
+            let db_path = dir.path().join("source.db");
+            let watched = Watched::new(dir.path());
+            let conn = half_empty_database(&db_path, "delete", Some("lock"), None).await;
+            let copy = dir.path().join("copy.db");
+            let in_the_way = dir.path().join("copy.db-shm");
+            fs::write(&in_the_way, b"of another database").expect("put something in the way");
+
+            let refused = conn.backup_exact_to(&copy).await.map(|_| ());
+            assert!(
+                matches!(refused, Err(FrankenError::DatabaseCorrupt { .. })),
+                "{refused:?}"
+            );
+            assert_eq!(
+                fs::read(key_envelope_path_for_db(&copy)).ok(),
+                fs::read(key_envelope_path_for_db(&db_path)).ok()
+            );
+            fs::rename(&in_the_way, dir.path().join("moved")).expect("clear the way");
+            let copied = unlocked(&copy, "lock", &watched, "copy").await;
+            assert_half_left(&copied, "copy").await;
+            copied.close().await.expect("close the copy");
+            conn.close().await.expect("close");
+        });
+    }
+
+    #[test]
+    fn a_copy_takes_nothing_away_from_another_database() {
+        run_async(async {
+            let dir = tempdir().expect("tempdir");
+            let db_path = dir.path().join("source.db");
+            let watched = Watched::new(dir.path());
+            let conn = half_empty_database(&db_path, "wal", Some("lock"), Some(&watched)).await;
+
+            for way in WAYS {
+                // A key file without its database may be all that is left to
+                // open a backup of that one. A log beside it does not keep an
+                // empty copy there.
+                for log in [None, Some(b"its log")] {
+                    let copy = dir.path().join(format!("{way}, {}.db", log.is_some()));
+                    let key_path = key_envelope_path_for_db(&copy);
+                    fs::write(&key_path, b"the only key").expect("put a key file there");
+                    if let Some(log) = log {
+                        let mut path = copy.as_os_str().to_owned();
+                        path.push("-wal");
+                        fs::write(path, log).expect("put a log there");
+                    }
+                    let refused = copy_into(&conn, way, &copy).await;
+                    assert!(
+                        matches!(refused, Err(FrankenError::CannotOpen { .. })),
+                        "{way}, {log:?}: {refused:?}"
+                    );
+                    assert!(!copy.exists(), "{way}, {log:?}");
+                    assert_eq!(
+                        fs::read(&key_path).expect("the key file is still there"),
+                        b"the only key",
+                        "{way}, {log:?}"
+                    );
+                }
+
+                let copy = dir.path().join(format!("{way}, database.db"));
+                fs::write(&copy, b"another database").expect("put a database there");
+                let refused = copy_into(&conn, way, &copy).await;
+                assert!(
+                    matches!(refused, Err(FrankenError::CannotOpen { .. })),
+                    "{way}: {refused:?}"
+                );
+                assert_eq!(
+                    fs::read(&copy).expect("the database is still there"),
+                    b"another database",
+                    "{way}"
+                );
+                assert!(!key_envelope_path_for_db(&copy).exists(), "{way}");
+            }
+            assert_half_left(&conn, "after the refusals").await;
+            conn.close().await.expect("close");
+
+            // Nothing is rebuilt or copied without the key.
+            let locked = Connection::open(db_path.to_str().expect("utf8 path"))
+                .await
+                .expect("open locked");
+            let refused = locked.execute("VACUUM;").await;
+            assert!(
+                matches!(refused, Err(FrankenError::NotADatabase { .. })),
+                "{refused:?}"
+            );
+            for way in WAYS {
+                let copy = dir.path().join(format!("{way}, locked.db"));
+                let refused = copy_into(&locked, way, &copy).await;
+                assert!(
+                    matches!(refused, Err(FrankenError::NotADatabase { .. })),
+                    "{way}: {refused:?}"
+                );
+                assert!(!copy.exists(), "{way}");
+                assert!(!key_envelope_path_for_db(&copy).exists(), "{way}");
+            }
+            locked.close().await.expect("close");
+        });
+    }
+
+    #[test]
+    fn a_copy_has_the_key_that_its_source_has_now() {
+        run_async(async {
+            let dir = tempdir().expect("tempdir");
+            let db_path = dir.path().join("source.db");
+            let key_path = key_envelope_path_for_db(&db_path);
+            let watched = Watched::new(dir.path());
+            let conn = half_empty_database(&db_path, "wal", Some("lock"), Some(&watched)).await;
+
+            let peer = unlocked(&db_path, "lock", &watched, "peer").await;
+            peer.query("PRAGMA rekey = 'new lock';")
+                .await
+                .expect("the peer changes the key");
+            peer.close().await.expect("close the peer");
+            for way in WAYS {
+                let copy = dir.path().join(format!("{way}, new.db"));
+                copy_into(&conn, way, &copy)
+                    .await
+                    .unwrap_or_else(|error| panic!("{way}: {error}"));
+                let copied = unlocked(&copy, "new lock", &watched, way).await;
+                assert_half_left(&copied, way).await;
+                copied.close().await.expect("close the copy");
+            }
+
+            // A damaged key file is no key to a copy.
+            let kept = fs::read(&key_path).expect("key file");
+            fs::write(&key_path, b"rubbish").expect("damage the key file");
+            for way in WAYS {
+                let copy = dir.path().join(format!("{way}, damaged.db"));
+                let refused = copy_into(&conn, way, &copy).await;
+                assert!(
+                    matches!(refused, Err(FrankenError::DatabaseCorrupt { .. })),
+                    "{way}: {refused:?}"
+                );
+                assert!(!copy.exists(), "{way}");
+                assert!(!key_envelope_path_for_db(&copy).exists(), "{way}");
+            }
+
+            // Without a key file nothing opens the source any more, and what
+            // this connection knows is the last way to its rows.
+            fs::rename(&key_path, dir.path().join("lost")).expect("lose the key file");
+            for way in WAYS {
+                let copy = dir.path().join(format!("{way}, rescued.db"));
+                copy_into(&conn, way, &copy)
+                    .await
+                    .unwrap_or_else(|error| panic!("{way}: {error}"));
+                let copied = unlocked(&copy, "lock", &watched, way).await;
+                assert_half_left(&copied, way).await;
+                copied.close().await.expect("close the copy");
+            }
+            fs::write(&key_path, kept).expect("put the key file back");
+            conn.close().await.expect("close");
+        });
+    }
+
+    #[test]
+    fn an_image_replaces_only_a_database_with_its_data_key() {
+        run_async(async {
+            let dir = tempdir().expect("tempdir");
+            let db_path = dir.path().join("source.db");
+            let watched = Watched::new(dir.path());
+            let conn = half_empty_database(&db_path, "delete", Some("lock"), None).await;
+            let image = dir.path().join("image.db");
+            conn.compact_verified_into(&image)
+                .await
+                .expect("make an image");
+            conn.execute("DELETE FROM t WHERE a > 9;")
+                .await
+                .expect("delete");
+
+            let receipt = conn
+                .inspect_self_contained_image_receipt(&image)
+                .await
+                .expect("receipt of the image");
+            let snapshot = conn
+                .begin_bounded_structural_snapshot(&receipt, &image, 256)
+                .await
+                .expect("snapshot of the image");
+            assert_half_left(snapshot.connection(), "snapshot").await;
+            snapshot.finish().await.expect("the image is unchanged");
+
+            // The same passphrase, but another data key, and none at all.
+            for key in [Some("lock"), None] {
+                let other_path = dir.path().join(format!("other {key:?}.db"));
+                let other = half_empty_database(&other_path, "delete", key, None).await;
+                other.close().await.expect("close the other");
+                let refused = conn
+                    .inspect_self_contained_image_receipt(&other_path)
+                    .await
+                    .map(|_| ());
+                assert!(
+                    matches!(refused, Err(FrankenError::DatabaseCorrupt { .. })),
+                    "{key:?}: {refused:?}"
+                );
+            }
+
+            let source = conn
+                .capture_database_image_receipt()
+                .await
+                .expect("receipt of the source");
+            let handed_in = fs::read(&image).expect("read the image");
+            let pending = conn
+                .begin_database_image_publication(&source, &receipt, &image)
+                .await
+                .expect("begin");
+            assert_half_left(pending.candidate(), "candidate").await;
+            // The image has no key file yet, so a copy would get none either.
+            for way in WAYS {
+                let copy = dir.path().join(format!("{way}, too early.db"));
+                let refused = copy_into(pending.candidate(), way, &copy).await;
+                assert!(refused.is_err(), "{way}");
+                if way == "VACUUM INTO" {
+                    assert!(
+                        matches!(refused, Err(FrankenError::NotImplemented(_))),
+                        "{refused:?}"
+                    );
+                }
+                assert!(!copy.exists(), "{way}");
+                assert!(!key_envelope_path_for_db(&copy).exists(), "{way}");
+            }
+            // What is given up is again what it was, to the last byte.
+            assert!(fs::read(&image).expect("read the image") != handed_in);
+            pending.abandon().await.expect("abandon");
+            assert!(fs::read(&image).expect("read the image") == handed_in);
+
+            let pending = conn
+                .begin_database_image_publication(&source, &receipt, &image)
+                .await
+                .expect("begin again");
+            let published = pending.commit().await.expect("commit");
+            assert!(
+                matches!(published, DatabaseImagePublication::Rebound { .. }),
+                "{published:?}"
+            );
+            assert_half_left(&conn, "published").await;
+            assert_integrity_ok(&conn).await;
+            conn.close().await.expect("close");
+            let conn = unlocked(&db_path, "lock", &watched, "reopened").await;
+            assert_half_left(&conn, "reopened").await;
+            conn.close().await.expect("close");
+        });
+    }
+}
+
 /// bd-rkeyj: a `PRAGMA rekey` that encrypts or decrypts a database replaces
 /// all of its pages, and its key file comes or goes with them. Whatever ends
 /// that early, one of the two databases has to be left whole, with the key

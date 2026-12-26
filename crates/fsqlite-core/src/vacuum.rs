@@ -9,6 +9,8 @@ use std::{
 
 use fsqlite_error::{FrankenError, Result};
 use fsqlite_func::collation::CollationRegistry;
+#[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+use fsqlite_pager::{KeyEnvelope, key_envelope_path_for_db};
 use fsqlite_types::DatabaseHeader;
 use fsqlite_types::cx::Cx;
 use fsqlite_types::value::SqliteValue;
@@ -58,6 +60,9 @@ pub(crate) struct VacuumTargetReservation {
     identity: FileIdentity,
     reservation: File,
     kind: VacuumTargetKind,
+    /// The key file of an encrypted output, which is made durable and removed
+    /// together with it.
+    key_file: Option<Box<Self>>,
 }
 
 #[cfg(any(target_arch = "wasm32", not(feature = "native")))]
@@ -88,7 +93,64 @@ impl VacuumTargetReservation {
             identity,
             reservation,
             kind,
+            key_file: None,
         })
+    }
+
+    /// [`Self::reserve_exact`] for a name that the user has chosen.
+    fn reserve_user_output(cx: &Cx, path: &Path) -> Result<Self> {
+        Self::reserve_exact(cx, path, VacuumTargetKind::UserOutput).map_err(|error| match error {
+            FrankenError::Io(ref io_error)
+                if io_error.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                FrankenError::CannotOpen {
+                    path: path.to_owned(),
+                }
+            }
+            other => other,
+        })
+    }
+
+    /// Write `<copy>-key`, the key file of a copy that has the data key of its
+    /// source: whatever opens the source opens the copy.
+    ///
+    /// One that lies there already is the only key to some other database, so
+    /// it is refused and not replaced. Nor does one come to lie beside a
+    /// database that is there already.
+    pub(crate) fn reserve_key_file(cx: &Cx, copy: &Path, envelope: &KeyEnvelope) -> Result<Self> {
+        if PlatformVfs::new().path_entry_exists(cx, copy)? {
+            return Err(FrankenError::CannotOpen {
+                path: copy.to_owned(),
+            });
+        }
+        let key_file = Self::reserve_user_output(cx, &key_envelope_path_for_db(copy))?;
+        if let Err(error) = key_file.write_all_at(0, &envelope.to_bytes()) {
+            key_file.discard(cx, "the key file of a copy could not be removed");
+            return Err(error);
+        }
+        Ok(key_file)
+    }
+
+    /// Reserve `copy` together with the key file that opens it, or neither.
+    ///
+    /// The key file comes first since it can always be taken back. The copy
+    /// cannot, if there are files that would belong to it.
+    pub(crate) fn reserve_encrypted_output(
+        cx: &Cx,
+        copy: &Path,
+        envelope: &KeyEnvelope,
+    ) -> Result<Self> {
+        let key_file = Self::reserve_key_file(cx, copy, envelope)?;
+        match Self::reserve_user_output(cx, copy) {
+            Ok(mut output) => {
+                output.key_file = Some(Box::new(key_file));
+                Ok(output)
+            }
+            Err(error) => {
+                key_file.discard(cx, "the key file of a refused copy could not be removed");
+                Err(error)
+            }
+        }
     }
 
     fn reserve_random(
@@ -183,6 +245,9 @@ impl VacuumTargetReservation {
                 "only a user VACUUM INTO target can be finalized as output",
             ));
         }
+        if let Some(key_file) = &self.key_file {
+            key_file.finish_user_output(cx)?;
+        }
         self.reservation.sync_all()?;
         PlatformVfs::new().sync_parent_directory(cx, &self.path)?;
         if !self.current_path_has_reserved_identity()? {
@@ -253,6 +318,9 @@ impl VacuumTargetReservation {
     }
 
     pub(crate) fn cleanup_after_failure(&self, cx: &Cx, context: &'static str) {
+        if let Some(key_file) = &self.key_file {
+            key_file.discard(cx, context);
+        }
         match self.cleanup_if_owned(cx) {
             Ok(PrivateDatabaseCleanupOutcome::Complete { .. }) => {}
             Ok(outcome) => tracing::warn!(
@@ -319,35 +387,11 @@ impl VacuumTargetReservation {
     }
 }
 
+/// Write the rebuilt database into `target`, every page of it encrypted if
+/// there is a `page_cipher`.
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn persist_compacted_database(
-    cx: &Cx,
-    target: &VacuumTargetReservation,
-    schema: &[TableSchema],
-    db: &MemDatabase,
-    header: &DatabaseHeader,
-    master_rows: &[SqliteMasterEntry],
-    original_ddl: &std::collections::HashMap<String, String>,
-    collation_registry: &Arc<Mutex<CollationRegistry>>,
-) -> Result<()> {
-    persist_compacted_database_with_cipher(
-        cx,
-        target,
-        schema,
-        db,
-        header,
-        master_rows,
-        original_ddl,
-        None,
-        collation_registry,
-    )
-    .await
-}
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
-#[allow(clippy::too_many_arguments)]
-pub(crate) async fn persist_compacted_database_with_cipher(
     cx: &Cx,
     target: &VacuumTargetReservation,
     schema: &[TableSchema],
@@ -435,6 +479,7 @@ pub(crate) async fn persist_compacted_database(
     _header: &DatabaseHeader,
     _master_rows: &[SqliteMasterEntry],
     _original_ddl: &std::collections::HashMap<String, String>,
+    _page_cipher: Option<fsqlite_pager::ActivePageCipher>,
     _collation_registry: &Arc<Mutex<CollationRegistry>>,
 ) -> Result<()> {
     Err(FrankenError::not_implemented(
@@ -453,18 +498,7 @@ pub(crate) fn resolve_vacuum_into_target(
     match target_value {
         #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
         SqliteValue::Text(path) if !path.is_empty() => {
-            let requested_path = Path::new(&**path);
-            VacuumTargetReservation::reserve_exact(cx, requested_path, VacuumTargetKind::UserOutput)
-                .map_err(|error| match error {
-                    FrankenError::Io(ref io_error)
-                        if io_error.kind() == std::io::ErrorKind::AlreadyExists =>
-                    {
-                        FrankenError::CannotOpen {
-                            path: requested_path.to_owned(),
-                        }
-                    }
-                    other => other,
-                })
+            VacuumTargetReservation::reserve_user_output(cx, Path::new(&**path))
         }
         #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
         SqliteValue::Text(_) => VacuumTargetReservation::reserve_random(
@@ -1264,6 +1298,7 @@ mod tests {
                 &DatabaseHeader::default(),
                 &[],
                 &original_ddl,
+                None,
                 &Arc::new(Mutex::new(CollationRegistry::new())),
             )
             .await
@@ -1358,6 +1393,7 @@ mod tests {
                 &DatabaseHeader::default(),
                 &[],
                 &HashMap::new(),
+                None,
                 &Arc::new(Mutex::new(CollationRegistry::new())),
             )
             .await

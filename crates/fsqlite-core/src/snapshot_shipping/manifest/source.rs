@@ -481,6 +481,10 @@ mod capture {
         /// Quiesce abandoned backup I/O before reusing its namespace; retries
         /// should use a fresh private destination rather than replacing a file.
         ///
+        /// An encrypted database is refused before anything is written: the
+        /// receiver would have no key, and the manifest names what the header
+        /// of a plain page 1 says.
+        ///
         /// The original BackupReport is returned unchanged as provenance. The
         /// sender's raw image hash is a separate digest, not a reinterpretation
         /// of the backup API's logical hash. Obtain the manifest ID locally here
@@ -495,6 +499,7 @@ mod capture {
             checkpoint(cx)?;
             config.validate()?;
             limits.validate()?;
+            self.refuse_if_encrypted("a snapshot transfer of an encrypted database")?;
             let vfs = NativeVfs::new();
             // Resolve once so a process-wide cwd change across awaits cannot
             // redirect the backup, identity probe and stream to different files.
