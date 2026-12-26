@@ -2323,7 +2323,10 @@ fn upsert_scalar_function_collation<'expr>(
     table: &TableSchema,
 ) -> Option<String> {
     args.into_iter().find_map(|argument| {
-        upsert_effective_collation(argument, existing_ctx, excluded_ctx, table)
+        extract_collation(argument).map(str::to_owned).or_else(|| {
+            upsert_declared_collation(argument, existing_ctx, excluded_ctx, table)
+                .filter(|_| !carries_rowid_ctx(argument, Some(existing_ctx)))
+        })
     })
 }
 
@@ -63297,9 +63300,12 @@ fn fallback_scalar_function_collation<'expr>(
     outer_ctx: Option<&ScanCtx<'_>>,
 ) -> Option<String> {
     args.into_iter().find_map(|argument| {
-        extract_collation(argument)
-            .map(str::to_owned)
-            .or_else(|| fallback_declared_collation(argument, inner_ctx, outer_ctx))
+        let ctx = if declared_collation_ctx(argument, Some(inner_ctx)).is_some() {
+            Some(inner_ctx)
+        } else {
+            outer_ctx
+        };
+        scalar_function_argument_collation_ctx([argument], ctx)
     })
 }
 
@@ -64427,16 +64433,45 @@ fn comparison_collation_ctx(
 
 /// NULLIF and scalar MIN/MAX choose the first argument that defines a
 /// collation.  A bare BINARY column therefore stops the search before a later
-/// argument's explicit or declared named collation.
+/// argument's explicit or declared named collation.  The rowid does not: like
+/// `sqlite3ExprCollSeq`, which finds no declaration for it.
 fn scalar_function_argument_collation_ctx<'expr>(
     args: impl IntoIterator<Item = &'expr Expr>,
     ctx: Option<&ScanCtx<'_>>,
 ) -> Option<String> {
     args.into_iter().find_map(|argument| {
         extract_collation(argument)
+            .or_else(|| {
+                declared_collation_ctx(argument, ctx).filter(|_| !carries_rowid_ctx(argument, ctx))
+            })
             .map(str::to_owned)
-            .or_else(|| declared_collation_ctx(argument, ctx).map(str::to_owned))
     })
+}
+
+/// Whether `expr`, a column in the scope of `ctx`, is the rowid of its table,
+/// under a hidden name or as the INTEGER PRIMARY KEY.
+fn carries_rowid_ctx(expr: &Expr, ctx: Option<&ScanCtx<'_>>) -> bool {
+    let (Expr::Column(col_ref, _), Some(ctx)) = (declared_collation_source_expr(expr), ctx) else {
+        return false;
+    };
+    let secondaries = ctx
+        .secondaries
+        .iter()
+        .filter(|secondary| !secondary.is_excluded_row())
+        .map(|secondary| (secondary.table, secondary.table_alias));
+    std::iter::once((ctx.table, ctx.table_alias))
+        .chain(secondaries)
+        .filter(|(table, alias)| {
+            col_ref
+                .table
+                .as_deref()
+                .is_none_or(|qualifier| matches_table_or_alias(qualifier, table, *alias))
+        })
+        .find_map(|(table, _)| {
+            let index = table.column_index(&col_ref.column)?;
+            Some(table.rowid_alias_column() == Some(index))
+        })
+        .unwrap_or(true)
 }
 
 /// Reach a column whose declared collation is inherited by this expression.

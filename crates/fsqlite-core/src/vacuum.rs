@@ -30,6 +30,7 @@ use fsqlite_vfs::WindowsVfs as PlatformVfs;
 use fsqlite_vfs::{FileIdentity, Vfs, host_fs};
 
 use crate::compat_persist::SqliteMasterEntry;
+use crate::connection::FallbackFunctionRegistries;
 
 pub(crate) const NON_TEXT_FILENAME: &str = "non-text filename";
 
@@ -401,6 +402,7 @@ pub(crate) async fn persist_compacted_database(
     original_ddl: &std::collections::HashMap<String, String>,
     page_cipher: Option<fsqlite_pager::ActivePageCipher>,
     collation_registry: &Arc<Mutex<CollationRegistry>>,
+    functions: Option<&FallbackFunctionRegistries>,
 ) -> Result<()> {
     // INTO publishes a self-contained database, not the source's WAL family.
     // Preserve metadata while making the output's header describe its actual
@@ -421,6 +423,7 @@ pub(crate) async fn persist_compacted_database(
         original_ddl,
         page_cipher,
         collation_registry,
+        functions,
     )
     .await
 }
@@ -436,6 +439,7 @@ pub(crate) async fn persist_compacted_memory_database(
     original_ddl: &std::collections::HashMap<String, String>,
     page_cipher: Option<fsqlite_pager::ActivePageCipher>,
     collation_registry: &Arc<Mutex<CollationRegistry>>,
+    functions: Option<&FallbackFunctionRegistries>,
 ) -> Result<Option<(Vec<u8>, DatabaseHeader)>> {
     let mut output_header = header.clone();
     output_header.write_version = 1;
@@ -449,6 +453,7 @@ pub(crate) async fn persist_compacted_memory_database(
         original_ddl,
         page_cipher,
         collation_registry,
+        functions,
     )
     .await
     .map(Some)
@@ -465,6 +470,7 @@ pub(crate) async fn persist_compacted_memory_database(
     _original_ddl: &std::collections::HashMap<String, String>,
     _page_cipher: Option<fsqlite_pager::ActivePageCipher>,
     _collation_registry: &Arc<Mutex<CollationRegistry>>,
+    _functions: Option<&FallbackFunctionRegistries>,
 ) -> Result<Option<(Vec<u8>, DatabaseHeader)>> {
     Ok(None)
 }
@@ -481,6 +487,7 @@ pub(crate) async fn persist_compacted_database(
     _original_ddl: &std::collections::HashMap<String, String>,
     _page_cipher: Option<fsqlite_pager::ActivePageCipher>,
     _collation_registry: &Arc<Mutex<CollationRegistry>>,
+    _functions: Option<&FallbackFunctionRegistries>,
 ) -> Result<()> {
     Err(FrankenError::not_implemented(
         "VACUUM requires native file support",
@@ -1300,6 +1307,7 @@ mod tests {
                 &original_ddl,
                 None,
                 &Arc::new(Mutex::new(CollationRegistry::new())),
+                None,
             )
             .await
             .expect_err("an unresolvable index collation must fail the rebuild");
@@ -1395,6 +1403,7 @@ mod tests {
                 &HashMap::new(),
                 None,
                 &Arc::new(Mutex::new(CollationRegistry::new())),
+                None,
             )
             .await
             .expect_err("a replaced reserved output path must fail before mutation");

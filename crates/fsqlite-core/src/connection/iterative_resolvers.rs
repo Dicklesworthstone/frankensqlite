@@ -5962,7 +5962,9 @@ fn run_collation_tasks_iter<'a>(
                                 // Validate after distinct/order_by boundaries if any; when neither
                                 // is present (almost always), validate immediately.
                                 if !*distinct && (unary_min_or_max || order_by.is_empty()) {
-                                    validate_function_argument_collation(values, registry)?;
+                                    validate_function_argument_collation(
+                                        connection, values, registry,
+                                    )?;
                                 } else {
                                     // Order_by and distinct boundaries are pushed on top; validate
                                     // argument collations right before filter/args by running them
@@ -5984,7 +5986,9 @@ fn run_collation_tasks_iter<'a>(
                                             )?;
                                         }
                                     }
-                                    validate_function_argument_collation(values, registry)?;
+                                    validate_function_argument_collation(
+                                        connection, values, registry,
+                                    )?;
                                     continue;
                                 }
                             }
@@ -6026,6 +6030,7 @@ fn run_collation_tasks_iter<'a>(
                             .unwrap_or(false)
                         {
                             validate_function_argument_collation(
+                                connection,
                                 [expr.as_ref(), path.as_ref()],
                                 registry,
                             )?;

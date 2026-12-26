@@ -19247,6 +19247,9 @@ type VacuumRaceHook = Box<dyn FnOnce() + Send>;
 
 type CustomAggregateArities = HashMap<(String, i32), FunctionArity>;
 
+/// The function registries `with_sync_function_registry` makes available.
+pub(crate) type FallbackFunctionRegistries = (Arc<FunctionRegistry>, Arc<CustomAggregateArities>);
+
 /// Connection-local TEMP storage uses a deliberately disjoint numeric range.
 ///
 /// VDBE programs identify a B-tree by `(database_number, root_page)`, but the
@@ -25317,6 +25320,7 @@ impl Connection {
         }
         let master_entries = self.sqlite_master_entries_for_rebuild();
         let schema = self.tables_for_vacuum();
+        self.require_names_of_index_keys(&schema)?;
         let db = self.db.borrow().clone();
         let ddl = self.original_ddl_sql.share();
 
@@ -25349,6 +25353,7 @@ impl Connection {
                 &ddl,
                 cipher.clone(),
                 &rebuild_collations,
+                self.fallback_function_registries().as_ref(),
             )
             .await?;
             let candidate = self
@@ -26165,6 +26170,8 @@ impl Connection {
                 )
                 .await;
         }
+        let read = columns_read_by_constraints(table, &check_constraints);
+        let generated = self.generated_column_context_for(table, Some(&read));
         let mut after = None;
         while let Some((rowid, payload)) =
             Self::bounded_next_table_row(cx, txn, root_page, page_size, reserved_per_page, after)
@@ -26193,6 +26200,7 @@ impl Connection {
                 &values,
                 rowid_alias_col_idx,
                 column_defaults,
+                generated.as_ref(),
             )?;
             if !Self::inflated_row_satisfies_notnull(table, &inflated) {
                 let column =
@@ -26278,6 +26286,8 @@ impl Connection {
         // storage layout; walk it with first/payload/next (no rowid).
         let mut cursor =
             Self::new_header_btree_cursor(txn, root_page, page_size, reserved_per_page, false);
+        let read = columns_read_by_constraints(table, check_constraints);
+        let generated = self.generated_column_context_for(table, Some(&read));
         let mut position = 0_i64;
         if cursor.first(cx).await? {
             loop {
@@ -26314,6 +26324,7 @@ impl Connection {
                     &values,
                     None,
                     column_defaults,
+                    generated.as_ref(),
                 )?;
                 if !Self::inflated_row_satisfies_notnull(table, &inflated) {
                     let column =
@@ -26425,6 +26436,7 @@ impl Connection {
                 // row, never a join, so there are no USING/NATURAL coalesced
                 // columns to project here.
                 using_column_projections: HashMap::new(),
+                rowid_columns: table_row_rowid_columns(table),
                 registry: lock_unpoisoned(self.collation_registry.as_ref()).clone(),
             });
         eval_join_expr(&expression, &eval_row, &col_map)
@@ -26652,6 +26664,13 @@ impl Connection {
             .map(|position| index.key_term_collation(position).map(str::to_owned))
             .collect::<Vec<_>>();
 
+        let read = columns_read_by_index(
+            table,
+            &spec.column_positions,
+            &spec.key_expressions,
+            spec.predicate.as_ref(),
+        );
+        let generated = self.generated_column_context_for(table, Some(&read));
         let mut expected_count = 0_u64;
         let mut after = None;
         while let Some((rowid, payload)) =
@@ -26671,6 +26690,7 @@ impl Connection {
                 &payload_values,
                 rowid_alias_col_idx,
                 column_defaults,
+                generated.as_ref(),
             )?;
             counters.table_rows_checked = counters
                 .table_rows_checked
@@ -26857,6 +26877,13 @@ impl Connection {
         // expected secondary-index key for every row that satisfies the
         // (partial) index. `bounded_index_key` appends the PK columns as the
         // row locator for a WITHOUT ROWID table.
+        let read = columns_read_by_index(
+            table,
+            &spec.column_positions,
+            &spec.key_expressions,
+            spec.predicate.as_ref(),
+        );
+        let generated = self.generated_column_context_for(table, Some(&read));
         let mut expected_keys: Vec<Vec<u8>> = Vec::new();
         {
             let mut walk =
@@ -26886,6 +26913,7 @@ impl Connection {
                         &payload_values,
                         None,
                         column_defaults,
+                        generated.as_ref(),
                     )?;
                     counters.table_rows_checked = counters
                         .table_rows_checked
@@ -27086,6 +27114,7 @@ impl Connection {
             // Index key expressions are evaluated against one table's row,
             // never a join, so there are no USING/NATURAL coalesced columns.
             using_column_projections: HashMap::new(),
+            rowid_columns: table_row_rowid_columns(table),
             registry: lock_unpoisoned(self.collation_registry.as_ref()).clone(),
         });
         expressions
@@ -27466,6 +27495,8 @@ impl Connection {
         let child_root = page_number_from_schema_root(child.root_page, &child.name, "table")?;
         let child_rowid_alias = rowid_aliases.get(&child.root_page).copied();
         let child_defaults = column_defaults.get(&child.root_page).map(Vec::as_slice);
+        let read = columns_read_by_index(&child, &check.child_columns, &[], None);
+        let generated = self.generated_column_context_for(&child, Some(&read));
         if child.without_rowid {
             // A WITHOUT ROWID child's rows live in an index b-tree keyed by the
             // PRIMARY KEY, not a rowid table b-tree. The walk cursor borrows
@@ -27514,6 +27545,7 @@ impl Connection {
                             &payload_values,
                             None,
                             child_defaults,
+                            generated.as_ref(),
                         )?;
                         bounded_increment_validation_counter(
                             &mut counters.foreign_key_child_rows_checked,
@@ -27581,6 +27613,7 @@ impl Connection {
                     &payload_values,
                     child_rowid_alias,
                     child_defaults,
+                    generated.as_ref(),
                 )?;
                 bounded_increment_validation_counter(&mut counters.foreign_key_child_rows_checked)?;
                 // A rowid child cursor is opened and dropped per row by
@@ -33739,6 +33772,7 @@ impl Connection {
         if !self.memdb_rows_loaded.get()
             || self.memdb_requires_active_txn_reload.get()
             || !self.pending_memdb_direct_upserts.borrow().is_empty()
+            || !self.loaded_rows_are_complete()
         {
             return Ok(None);
         }
@@ -40011,29 +40045,39 @@ impl Connection {
         }
         let pager = SimplePager::open_with_cx(cx, vfs, path, page_size).await?;
         let mut txn: TransactionKind = pager.begin(cx, TransactionMode::ReadOnly).await?.into();
-        let decoded = Self::decode_time_travel_tables(cx, &mut txn, &header, image, &mut db).await;
+        let decoded = self
+            .decode_time_travel_tables(cx, &mut txn, &header, image, &mut db)
+            .await;
         let _ = txn.rollback(cx).await;
         decoded?;
         Ok(db)
     }
 
     async fn decode_time_travel_tables(
+        &self,
         cx: &Cx,
         txn: &mut TransactionKind,
         header: &DatabaseHeader,
         image: &TimeTravelImage,
         db: &mut MemDatabase,
     ) -> Result<()> {
+        db.clear_uncomputed_columns();
         for table in image.pager_tables.iter() {
-            let rows = Self::read_storage_table_rows_with_encoding(
-                cx,
-                txn,
-                header.page_size,
-                header.reserved_per_page,
-                table,
-                image.text_encoding,
-            )
-            .await?;
+            let generated = self.generated_columns_of_loaded_rows(table);
+            let rows = self
+                .read_storage_table_rows_with_encoding(
+                    cx,
+                    txn,
+                    header.page_size,
+                    header.reserved_per_page,
+                    table,
+                    image.text_encoding,
+                    generated.as_ref(),
+                )
+                .await?;
+            if let Some(generated) = &generated {
+                generated.note_uncomputed_in(db, table.root_page);
+            }
             if db.get_table(table.root_page).is_none() {
                 db.create_table_at(table.root_page, table.columns.len());
             }
@@ -42273,15 +42317,26 @@ impl Connection {
     /// The common case has no application registration and avoids both the
     /// `Arc` clone and thread-local stack traffic.
     fn with_fallback_function_registry<T>(&self, evaluate: impl FnOnce() -> T) -> T {
-        if !self.scalar_function_overridden.get()
-            && !self.custom_aggregate_registered.get()
-            && !self.connection_registry_differs_from_base.get()
-        {
-            return evaluate();
+        match self.fallback_function_registries() {
+            None => evaluate(),
+            Some((registry, custom_aggregate_keys)) => {
+                with_sync_function_registry(registry, custom_aggregate_keys, evaluate)
+            }
         }
-        let registry = Arc::clone(&self.func_registry.borrow());
-        let custom_aggregate_keys = Arc::clone(&self.custom_aggregate_keys.borrow());
-        with_sync_function_registry(registry, custom_aggregate_keys, evaluate)
+    }
+
+    /// The registries [`Self::with_fallback_function_registry`] makes
+    /// available, or `None` while they hold the built-in functions only.
+    fn fallback_function_registries(&self) -> Option<FallbackFunctionRegistries> {
+        (self.scalar_function_overridden.get()
+            || self.custom_aggregate_registered.get()
+            || self.connection_registry_differs_from_base.get())
+        .then(|| {
+            (
+                Arc::clone(&self.func_registry.borrow()),
+                Arc::clone(&self.custom_aggregate_keys.borrow()),
+            )
+        })
     }
 
     fn expr_contains_aggregate_with_registry(&self, expr: &Expr) -> bool {
@@ -49386,6 +49441,16 @@ impl Connection {
             // reader must seek through its pager to contribute SSI witnesses,
             // including for a missing key or the boundary of a range.
             && (self.pager.is_memory() || (allow_file_backed_memdb && !self.concurrent_txn.get()))
+            && self.loaded_rows_are_complete()
+    }
+
+    /// Whether the loaded rows hold a value for every generated column
+    /// (bd-gncol). Where they do not, the bytecode engine computes what a
+    /// statement reads, or refuses it.
+    fn loaded_rows_are_complete(&self) -> bool {
+        self.db
+            .try_borrow()
+            .is_some_and(|db| !db.has_uncomputed_columns())
     }
 
     fn prepared_memdb_query_fast_path_ready(&self, stmt: &PreparedStatement<'_>) -> bool {
@@ -49690,11 +49755,14 @@ impl Connection {
                 ),
             },
         )?;
+        // `retained_autocommit_overlay_dirty_fast_path` admits no table with a
+        // VIRTUAL column, and a record holds the STORED ones.
         Self::inflate_table_row_values_for_storage_reload(
             table,
             rowid,
             &values,
             rowid_alias_column_index,
+            None,
         )
     }
 
@@ -58390,6 +58458,21 @@ impl Connection {
         // INNOCUOUS flag away, so a persistent trigger body validated against
         // the old registry is checked again.
         self.trigger_relation_checks.borrow_mut().validated.clear();
+        // bd-gncol: the loaded rows hold the VIRTUAL columns as the functions
+        // and collations of their time computed them. The next reader of such
+        // rows loads them again, as after a commit.
+        if self.memdb_rows_loaded.get()
+            && self
+                .schema
+                .borrow()
+                .iter()
+                .any(|table| table.columns.iter().any(ColumnInfo::is_virtual_generated))
+        {
+            self.memdb_rows_loaded.set(false);
+            self.memdb_storage_count_shortcuts_safe.set(false);
+            self.memdb_rows_owed
+                .set(self.memdb_read_boundary_may_owe_rows());
+        }
     }
 
     // DO NOT DELETE AS DEAD CODE -- this is a lost call site, not vestigial.
@@ -69638,6 +69721,7 @@ impl Connection {
             column_collations: col_collations,
             column_affinities: col_affinities,
             using_column_projections,
+            rowid_columns: HashSet::new(),
             registry: lock_unpoisoned(self.collation_registry.as_ref()).clone(),
         });
         let using_skip_arc = using_skip.map(|skip| Arc::new(skip.clone()));
@@ -70047,6 +70131,7 @@ impl Connection {
         // ── Loop D: general single-table, TVF (`json_each`, etc.), and multi-table JOINs ──
         let mut scanned_cache: HashMap<String, Vec<Vec<SqliteValue>>> = HashMap::new();
         let mut table_rows: Vec<Vec<Vec<SqliteValue>>> = Vec::with_capacity(table_sources.len());
+        let reader = JoinReader::new(Some(&bound_select), &from.joins, &table_sources);
         for (i, (ast_src, src)) in all_sources.iter().zip(&table_sources).enumerate() {
             match ast_src {
                 TableOrSubquery::TableFunction { name, args, .. } => {
@@ -70068,11 +70153,13 @@ impl Connection {
                         table_rows.push(cached.clone());
                         continue;
                     }
-                    let mut row_data = if let Some(row_data) = self.try_scan_join_source_from_memdb(src)
+                    let mut row_data = if let Some(row_data) =
+                        self.try_scan_join_source_from_memdb(src, reader)
                     {
                         row_data
                     } else if let Some(result) =
-                        lean_future(|| self.try_scan_join_source_from_pager(src, None)).await
+                        lean_future(|| self.try_scan_join_source_from_pager(src, None, reader))
+                            .await
                     {
                         result?
                     } else {
@@ -70650,6 +70737,7 @@ impl Connection {
                 column_collations: col_collations.clone(),
                 column_affinities: col_affinities.clone(),
                 using_column_projections: HashMap::new(),
+                rowid_columns: HashSet::new(),
                 registry: lock_unpoisoned(self.collation_registry.as_ref()).clone(),
             });
 
@@ -70854,6 +70942,7 @@ impl Connection {
                 column_collations: prepared.column_collations.clone(),
                 column_affinities: prepared.column_affinities.clone(),
                 using_column_projections: HashMap::new(),
+                rowid_columns: HashSet::new(),
                 registry: lock_unpoisoned(self.collation_registry.as_ref()).clone(),
             });
 
@@ -70970,14 +71059,19 @@ impl Connection {
         let prep_cx = self.op_cx_after_background_status();
         self.prepare_streaming_join_select_read_boundary(select_stmt, &prep_cx)
             .await?;
+        // This lane takes no NATURAL join.
+        let reader = JoinReader::new(Some(select_stmt), &[], &[]);
         self.prepare_simple_join_select_rows_with_scanner(
             select_stmt,
             params,
             async |source| {
-                if let Some(row_data) = self.try_scan_join_source_from_memdb(source) {
+                if let Some(row_data) = self.try_scan_join_source_from_memdb(source, reader) {
                     return Ok(Some(row_data));
                 }
-                if let Some(result) = self.try_scan_join_source_from_pager(source, None).await {
+                if let Some(result) = self
+                    .try_scan_join_source_from_pager(source, None, reader)
+                    .await
+                {
                     return Ok(Some(result?));
                 }
                 let scan_sql = build_join_scan_sql(source);
@@ -84629,15 +84723,19 @@ impl Connection {
         let prep_cx = self.op_cx_after_background_status();
         self.prepare_streaming_join_select_read_boundary(select_stmt, &prep_cx)
             .await?;
+        // This lane takes no NATURAL join.
+        let reader = JoinReader::new(Some(select_stmt), &[], &[]);
         let prepared = self
             .prepare_simple_join_select_rows_with_scanner(
                 select_stmt,
                 params,
                 async |source| {
-                    if let Some(row_data) = self.try_scan_join_source_from_memdb(source) {
+                    if let Some(row_data) = self.try_scan_join_source_from_memdb(source, reader) {
                         return Ok(Some(row_data));
                     }
-                    if let Some(result) = self.try_scan_join_source_from_pager(source, None).await
+                    if let Some(result) = self
+                        .try_scan_join_source_from_pager(source, None, reader)
+                        .await
                     {
                         return Ok(Some(result?));
                     }
@@ -89416,9 +89514,9 @@ impl Connection {
             .and_then(|index| row.get(index))
             .and_then(SqliteValue::as_integer)
             .unwrap_or(-1);
-        self.with_fallback_function_registry(|| {
-            Self::fill_generated_columns(table, rowid, rowid_alias, &mut row, true)
-        })?;
+        if let Some(generated) = self.generated_column_context(table) {
+            Self::fill_generated_columns(table, &generated, rowid, rowid_alias, &mut row, true)?;
+        }
         Ok(row)
     }
 
@@ -104022,6 +104120,14 @@ impl Connection {
         // could bless an incorrectly rebuilt index or reject a correct one.
         *lock_unpoisoned(validation_conn.collation_registry.as_ref()) =
             lock_unpoisoned(collation_registry.as_ref()).clone();
+        // The same holds for the functions that an index calls. A VACUUM copies
+        // rows as they are, also one that breaks a CHECK constraint, and stock
+        // sets SQLITE_IgnoreChecks for it (bd-gncol).
+        validation_conn.inherit_function_registry(self);
+        validation_conn
+            .pragma_state
+            .borrow_mut()
+            .ignore_check_constraints = true;
         let validation_result = async {
             for pragma in ["quick_check", "integrity_check"] {
                 let rows = validation_conn.query(&format!("PRAGMA {pragma};")).await?;
@@ -104340,6 +104446,7 @@ impl Connection {
                 });
             }
         }
+        self.require_names_for_vacuum(&self.tables_for_vacuum())?;
         let master_entries = self.sqlite_master_entries_for_rebuild();
         // What is written is encrypted if this database is.
         let page_cipher = self.pager.page_cipher_slot().get();
@@ -104391,6 +104498,7 @@ impl Connection {
         let rebuild_collations = Arc::new(Mutex::new(
             lock_unpoisoned(self.collation_registry.as_ref()).clone(),
         ));
+        let rebuild_functions = self.fallback_function_registries();
         let persistence_result: Result<Option<(Vec<u8>, DatabaseHeader)>> = {
             let schema = self.tables_for_vacuum();
             let db = self.db.borrow().clone();
@@ -104413,6 +104521,7 @@ impl Connection {
                     &ddl,
                     page_cipher,
                     &rebuild_collations,
+                    rebuild_functions.as_ref(),
                 )
                 .await
                 .map(|()| None)
@@ -104438,6 +104547,7 @@ impl Connection {
                     &ddl,
                     page_cipher,
                     &rebuild_collations,
+                    rebuild_functions.as_ref(),
                 )
                 .await
                 .map(|()| None)
@@ -104466,6 +104576,7 @@ impl Connection {
                     &ddl,
                     page_cipher,
                     &rebuild_collations,
+                    rebuild_functions.as_ref(),
                 )
                 .await
             }
@@ -106916,10 +107027,15 @@ impl Connection {
                                 name: target.name.clone(),
                             })?;
                         let table_schema = &*stored;
+                        let generated =
+                            self.generated_column_context(table_schema).ok_or_else(|| {
+                                FrankenError::internal("trigger table lost its generated columns")
+                            })?;
                         let rowid = new_rowid.unwrap_or(-1);
                         match new_loaded {
                             None => Self::fill_generated_columns(
                                 table_schema,
+                                &generated,
                                 rowid,
                                 rowid_alias_col_idx,
                                 &mut row,
@@ -106939,6 +107055,7 @@ impl Connection {
                                     .collect();
                                 Self::fill_generated_columns(
                                     table_schema,
+                                    &generated,
                                     rowid,
                                     rowid_alias_col_idx,
                                     &mut partial,
@@ -122233,12 +122350,14 @@ impl Connection {
         payload_values: &[SqliteValue],
         rowid_alias_col_idx: Option<usize>,
         defaults: Option<&[Option<SqliteValue>]>,
+        generated: Option<&GeneratedColumnContext>,
     ) -> Result<Vec<SqliteValue>> {
         Self::inflate_table_row_values_from_payload_values(
             table,
             rowid,
             payload_values,
             rowid_alias_col_idx,
+            generated,
             |col_idx| {
                 Ok(defaults
                     .and_then(|entries| entries.get(col_idx))
@@ -122255,6 +122374,7 @@ impl Connection {
         rowid: i64,
         payload_values: &[SqliteValue],
         rowid_alias_col_idx: Option<usize>,
+        generated: Option<&GeneratedColumnContext>,
     ) -> Result<Vec<SqliteValue>> {
         // Defaults are only ever consulted for columns the stored payload does
         // not cover (the ALTER TABLE ADD COLUMN back-fill case), so pre-compute
@@ -122274,6 +122394,7 @@ impl Connection {
             rowid,
             payload_values,
             rowid_alias_col_idx,
+            generated,
             |col_idx| Ok(precomputed.get(col_idx).cloned().flatten()),
         )?;
         // bd-real-affinity-on-read-lsjei: stock stores an integral real of a
@@ -122298,11 +122419,21 @@ impl Connection {
         payload_values: &[SqliteValue],
         rowid_alias_col_idx: Option<usize>,
     ) -> Result<Vec<SqliteValue>> {
+        let generated =
+            generated_columns_to_compute(table, None).map(|compute| GeneratedColumnContext {
+                row: Self::table_row_eval_context_with(table, default_collation_registry()),
+                functions: None,
+                required: compute.clone(),
+                compute,
+                unknown_function: None,
+                uncomputed: RefCell::default(),
+            });
         Self::inflate_table_row_values_from_payload_values(
             table,
             rowid,
             payload_values,
             rowid_alias_col_idx,
+            generated.as_ref(),
             |col_idx| {
                 Ok(table
                     .columns
@@ -122318,6 +122449,7 @@ impl Connection {
         rowid: i64,
         payload_values: &[SqliteValue],
         rowid_alias_col_idx: Option<usize>,
+        generated: Option<&GeneratedColumnContext>,
         default_value_at: impl FnMut(usize) -> Result<Option<SqliteValue>>,
     ) -> Result<Vec<SqliteValue>> {
         // Materialize the physically stored columns (plus DEFAULT / ALTER-added
@@ -122327,7 +122459,8 @@ impl Connection {
         // source (`try_scan_join_source_from_pager`) — would otherwise leave a
         // NULL placeholder in their slot and silently drop rows whose join or
         // filter predicate references the generated column
-        // (bd-gh-virtual-generated-columns-5e0u1 / GH#227).
+        // (bd-gh-virtual-generated-columns-5e0u1 / GH#227). Those `generated`
+        // does not compute stay NULL, as the caller reads none of them.
         let has_virtual = table.columns.iter().any(ColumnInfo::is_virtual_generated);
         let mut values = Self::inflate_physical_row_values_from_payload_values(
             table,
@@ -122337,8 +122470,15 @@ impl Connection {
             has_virtual,
             default_value_at,
         )?;
-        if has_virtual {
-            Self::fill_generated_columns(table, rowid, rowid_alias_col_idx, &mut values, false)?;
+        if let Some(generated) = generated.filter(|_| has_virtual) {
+            Self::fill_generated_columns(
+                table,
+                generated,
+                rowid,
+                rowid_alias_col_idx,
+                &mut values,
+                false,
+            )?;
         }
         Ok(values)
     }
@@ -122358,9 +122498,13 @@ impl Connection {
     /// Reuses the synchronous `eval_join_expr` interpreter (the same evaluator
     /// used by `build_expected_index_key_for_integrity` for index-on-expression
     /// keys), which resolves scalar functions such as `json_extract` through the
-    /// registered/shared builtin function registry.
+    /// registered/shared builtin function registry. The collations and
+    /// affinities of `generated` decide its comparisons, whatever join or
+    /// trigger is being evaluated around it (bd-gncol), and `generated` also
+    /// tells which columns are computed at all.
     fn fill_generated_columns(
         table: &TableSchema,
+        generated: &GeneratedColumnContext,
         rowid: i64,
         rowid_alias_col_idx: Option<usize>,
         values: &mut [SqliteValue],
@@ -122369,11 +122513,11 @@ impl Connection {
         // Hot path: nothing to compute when the table has no generated column
         // to fill. `generated_stored == Some(true)` marks STORED columns, which
         // are physically present in a stored row.
-        let fills = |column: &ColumnInfo| {
-            column.generated_expr.is_some()
-                && (recompute_stored || column.generated_stored != Some(true))
+        let fills = |index: usize| {
+            generated.compute[index]
+                && (recompute_stored || table.columns[index].generated_stored != Some(true))
         };
-        if !table.columns.iter().any(fills) {
+        if !(0..table.columns.len()).any(fills) {
             return Ok(());
         }
         // Only operate on a full-width inflated row; a short row cannot resolve
@@ -122382,10 +122526,26 @@ impl Connection {
             return Ok(());
         }
 
+        // The call would evaluate to NULL.
+        if let Some(message) = &generated.unknown_function {
+            return Err(FrankenError::FunctionError(message.clone()));
+        }
+
         // Build the evaluation row + column map, mirroring
         // `build_expected_index_key_for_integrity`. Generated slots are
         // overwritten in place as they are computed.
         let mut eval_row = values.to_vec();
+        // A record may hold an integral real of a REAL column as an integer,
+        // which every read turns back into a real (`OP_RealAffinity`).
+        for (value, column) in eval_row.iter_mut().zip(&table.columns) {
+            if column.affinity == 'E'
+                && let SqliteValue::Integer(i) = *value
+            {
+                #[allow(clippy::cast_precision_loss)]
+                let real = i as f64;
+                *value = SqliteValue::Float(real);
+            }
+        }
         let mut col_map = table
             .columns
             .iter()
@@ -122398,31 +122558,24 @@ impl Connection {
         let mut inputs = vec![0_usize; table.columns.len()];
         let mut ready = VecDeque::new();
         for (col_idx, column) in table.columns.iter().enumerate() {
-            if !fills(column) {
-                // Not generated, or STORED and already materialized in the
-                // record: do not recompute.
+            if !fills(col_idx) {
+                // Not generated, not read, or STORED and already materialized
+                // in the record: do not compute.
                 continue;
             }
-            let Some(expr_sql) = column.generated_expr.as_deref() else {
+            let Some(mut expr) = parse_generated_column(table, column)? else {
                 continue;
             };
-            let mut expr =
-                fsqlite_parser::expr::parse_expr(expr_sql).map_err(|error| {
-                    FrankenError::DatabaseCorrupt {
-                        detail: format!(
-                            "table `{}` generated column `{}` has invalid expression `{expr_sql}`: {error}",
-                            table.name, column.name
-                        ),
-                    }
-                })?;
-            resolve_table_true_false_columns(&mut expr, table);
             if let Some(ipk_column) = rowid_alias_col_idx.and_then(|idx| table.columns.get(idx)) {
                 rewrite_rowid_aliases_in_expr(&mut expr, table, &ipk_column.name);
             }
             let mut references = Vec::new();
             collect_expr_column_refs(&expr, &mut references);
-            for dependency in references.into_iter().filter_map(|name| table.column_index(name)) {
-                if fills(&table.columns[dependency]) {
+            for dependency in references
+                .into_iter()
+                .filter_map(|name| table.column_index(name))
+            {
+                if fills(dependency) {
                     dependents[dependency].push(col_idx);
                     inputs[col_idx] += 1;
                 }
@@ -122432,15 +122585,40 @@ impl Connection {
                 ready.push_back(col_idx);
             }
         }
+        let _functions = generated.functions.as_ref().map(|(functions, aggregates)| {
+            SyncFunctionRegistryGuard::push(Arc::clone(functions), Arc::clone(aggregates))
+        });
+        let _row = JoinEvalCollationContextGuard::push_shared(Arc::clone(&generated.row));
         while let Some(col_idx) = ready.pop_front() {
-            let expr = expressions[col_idx].as_ref().ok_or_else(|| {
-                FrankenError::internal("missing expression for a generated column")
-            })?;
-            let computed = eval_join_expr(expr, &eval_row, &col_map)?
-                .apply_affinity(affinity_char_to_type(table.columns[col_idx].affinity));
-            values[col_idx] = computed.clone();
-            eval_row[col_idx] = computed;
+            let mut refusal = generated
+                .uncomputed_because(col_idx)
+                .map(FrankenError::FunctionError);
+            if refusal.is_none() {
+                let expr = expressions[col_idx].as_ref().ok_or_else(|| {
+                    FrankenError::internal("missing expression for a generated column")
+                })?;
+                let computed = eval_join_expr(expr, &eval_row, &col_map);
+                match (generated.row.registry.unresolved().take(), computed) {
+                    // It was compared as with BINARY.
+                    (Some(name), _) => {
+                        refusal = Some(FrankenError::NoSuchCollation { name });
+                    }
+                    (None, Ok(computed)) => {
+                        let computed = computed
+                            .apply_affinity(affinity_char_to_type(table.columns[col_idx].affinity));
+                        values[col_idx] = computed.clone();
+                        eval_row[col_idx] = computed;
+                    }
+                    (None, Err(error)) => refusal = Some(error),
+                }
+            }
+            if let Some(error) = refusal {
+                generated.leave_uncomputed(col_idx, error)?;
+            }
             for &dependent in &dependents[col_idx] {
+                if let Some(reason) = generated.uncomputed_because(col_idx) {
+                    generated.leave_uncomputed(dependent, FrankenError::FunctionError(reason))?;
+                }
                 inputs[dependent] -= 1;
                 if inputs[dependent] == 0 {
                     ready.push_back(dependent);
@@ -122451,16 +122629,18 @@ impl Connection {
         // trigger's NEW) these are the columns stock's
         // sqlite3ComputeGeneratedColumns cannot compute, and it names the last
         // of them, its `pRedo` (bd-j4lxw).
-        let uncomputed = |&count: &usize| count > 0;
-        let loop_column = if recompute_stored {
-            inputs.iter().rposition(uncomputed)
-        } else {
-            inputs.iter().position(uncomputed)
-        };
-        if let Some(col_idx) = loop_column {
-            return Err(FrankenError::function_error(format!(
-                "generated column loop on \"{}\"", table.columns[col_idx].name
-            )));
+        let mut loop_columns: Vec<usize> = (0..inputs.len())
+            .filter(|&col_idx| inputs[col_idx] > 0)
+            .collect();
+        if recompute_stored {
+            loop_columns.reverse();
+        }
+        for col_idx in loop_columns {
+            let error = FrankenError::function_error(format!(
+                "generated column loop on \"{}\"",
+                table.columns[col_idx].name
+            ));
+            generated.leave_uncomputed(col_idx, error)?;
         }
         Ok(())
     }
@@ -122778,6 +122958,259 @@ impl Connection {
     /// index terms under it, and trigger OLD/NEW images evaluate SET values
     /// and the UPSERT DO UPDATE WHERE under it (bd-320n3).
     fn table_row_eval_context(&self, table: &TableSchema) -> Arc<JoinEvalCollationContext> {
+        let registry = lock_unpoisoned(self.collation_registry.as_ref()).clone();
+        Self::table_row_eval_context_with(table, registry)
+    }
+
+    /// [`GeneratedColumnContext`] for all generated columns of one table, or
+    /// `None` if it has none. A scan builds it once, before its first row.
+    fn generated_column_context(&self, table: &TableSchema) -> Option<GeneratedColumnContext> {
+        self.generated_column_context_for(table, None)
+    }
+
+    /// The same for a reader of stored rows that uses only the columns marked
+    /// in `read`, by position. A column it does not use may need a collation
+    /// or a function that nobody has registered.
+    fn generated_column_context_for(
+        &self,
+        table: &TableSchema,
+        read: Option<&[bool]>,
+    ) -> Option<GeneratedColumnContext> {
+        let compute = generated_columns_to_compute(table, read)?;
+        Some(self.generated_column_context_requiring(table, compute.clone(), Some(compute)))
+    }
+
+    /// [`GeneratedColumnContext`] that computes `compute` and refuses a row
+    /// only without a value in a `required` column, one of `compute`.
+    fn generated_column_context_requiring(
+        &self,
+        table: &TableSchema,
+        compute: Vec<bool>,
+        required: Option<Vec<bool>>,
+    ) -> GeneratedColumnContext {
+        let registry = lock_unpoisoned(self.collation_registry.as_ref()).with_own_unresolved();
+        let required = required.unwrap_or_else(|| vec![false; compute.len()]);
+        let mut unknown_function = None;
+        let mut uncomputed = BTreeMap::new();
+        for (index, column) in table.columns.iter().enumerate() {
+            // An expression that does not parse is reported when it is computed.
+            if compute[index]
+                && let Ok(Some(expr)) = parse_generated_column(table, column)
+                && let Some(refusal) = self.unknown_function_refusal(&expr)
+            {
+                if required[index] {
+                    unknown_function.get_or_insert(refusal);
+                } else {
+                    uncomputed.insert(index, refusal);
+                }
+            }
+        }
+        GeneratedColumnContext {
+            row: Self::table_row_eval_context_with(table, registry),
+            functions: self.fallback_function_registries(),
+            compute,
+            required,
+            unknown_function,
+            uncomputed: RefCell::new(uncomputed),
+        }
+    }
+
+    /// [`Self::generated_column_context`] for rows that are loaded before it is
+    /// known what will be read of them. A VIRTUAL column that cannot be
+    /// computed, as its collation or function is missing or its function
+    /// fails, must not refuse a statement that never reads it: the loader
+    /// records it in the [`MemDatabase`], and the reader decides.
+    fn generated_columns_of_loaded_rows(
+        &self,
+        table: &TableSchema,
+    ) -> Option<GeneratedColumnContext> {
+        let every_column = vec![true; table.columns.len()];
+        let compute = generated_columns_to_compute(table, Some(&every_column))?;
+        Some(self.generated_column_context_requiring(table, compute, None))
+    }
+
+    /// Whether `expr` is a column that defines a collation, as every one does
+    /// except the rowid. The statement is not bound yet, so a column called
+    /// like the INTEGER PRIMARY KEY of any table may be the rowid.
+    fn names_a_column_other_than_the_rowid(&self, expr: &Expr) -> bool {
+        let Expr::Column(column, _) = index_declared_collation_source_expr(expr) else {
+            return false;
+        };
+        !is_hidden_rowid_alias_name(&column.column)
+            && !self.schema.borrow().iter().any(|table| {
+                table
+                    .rowid_alias_column()
+                    .is_some_and(|key| table.columns[key].name.eq_ignore_ascii_case(&column.column))
+            })
+    }
+
+    /// How SQLite refuses an expression of the schema that calls a function
+    /// nobody has registered, `None` if there is no such call.
+    fn unknown_function_refusal(&self, expr: &Expr) -> Option<String> {
+        visit_index_expr_function_calls(expr, &mut |name, args| {
+            self.validate_index_function_call(name, args, false)
+        })
+        .err()
+        .filter(|message| message.starts_with("no such function: "))
+    }
+
+    /// Refuse the generated columns marked in `compute` if they call a function
+    /// that nobody has registered, or if a VIRTUAL one, which is computed when
+    /// it is read, compares with such a collation.
+    fn require_names_of_generated_columns(
+        &self,
+        table: &TableSchema,
+        compute: &[bool],
+        registry: &CollationRegistry,
+    ) -> Result<()> {
+        for (column, _) in table
+            .columns
+            .iter()
+            .zip(compute)
+            .filter(|(_, compute)| **compute)
+        {
+            let Some(expr) = parse_generated_column(table, column)? else {
+                continue;
+            };
+            if let Some(message) = self.unknown_function_refusal(&expr) {
+                return Err(FrankenError::FunctionError(message));
+            }
+            if column.is_virtual_generated() {
+                validate_index_expr_collation_dependencies(self, &expr, table, registry)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The slots of a joined row that hold a generated column which `select`
+    /// does not refer to and which needs a collation or a function that nobody
+    /// has registered. To project them would have the join refused.
+    fn unread_join_slots_without_value(
+        &self,
+        select: &SelectStatement,
+        col_map: &[(String, String, bool)],
+    ) -> HashSet<usize> {
+        let mut slots = HashSet::new();
+        let SelectCore::Select {
+            from: Some(from), ..
+        } = &select.body.select
+        else {
+            return slots;
+        };
+        let mut references = None;
+        let schema = self.schema.borrow();
+        let mut pending = vec![from];
+        while let Some(from) = pending.pop() {
+            let joined = from.joins.iter().map(|join| &join.table);
+            for source in std::iter::once(&from.source).chain(joined) {
+                let (name, label) = match source {
+                    TableOrSubquery::ParenJoin(inner) => {
+                        pending.push(inner);
+                        continue;
+                    }
+                    TableOrSubquery::Table { name, alias, .. } => {
+                        (&name.name, alias.as_ref().unwrap_or(&name.name))
+                    }
+                    TableOrSubquery::Subquery { .. } | TableOrSubquery::TableFunction { .. } => {
+                        continue;
+                    }
+                };
+                let Some(position) = self.schema_index_of(name) else {
+                    continue;
+                };
+                let table = &schema[position];
+                for (index, column) in table.columns.iter().enumerate() {
+                    if !column.is_virtual_generated() {
+                        continue;
+                    }
+                    let mut only_this = vec![false; table.columns.len()];
+                    only_this[index] = true;
+                    let compute = generated_columns_to_compute(table, Some(&only_this));
+                    let registry = lock_unpoisoned(self.collation_registry.as_ref()).clone();
+                    if compute.is_none_or(|compute| {
+                        self.require_names_of_generated_columns(table, &compute, &registry)
+                            .is_ok()
+                    }) || references
+                        .get_or_insert_with(|| JoinReferences::of(select))
+                        .name_column_of(name, &column.name)
+                    {
+                        continue;
+                    }
+                    slots.extend((0..col_map.len()).filter(|&slot| {
+                        let (slot_label, slot_column, _) = &col_map[slot];
+                        slot_label.eq_ignore_ascii_case(label)
+                            && slot_column.eq_ignore_ascii_case(&column.name)
+                    }));
+                }
+            }
+        }
+        slots
+    }
+
+    /// Refuse to build the indexes of `tables` anew if a key needs a collation
+    /// or a function that nobody has registered. With BINARY or NULL in its
+    /// place the key would be a wrong one, and a check of the new index that
+    /// computes it in the same way would not notice (bd-gncol).
+    fn require_names_of_index_keys(&self, tables: &[TableSchema]) -> Result<()> {
+        let registry = lock_unpoisoned(self.collation_registry.as_ref()).clone();
+        for table in tables {
+            for (collation, _) in &table.without_rowid_pk_terms {
+                if let Some(collation) = collation.as_deref() {
+                    validate_registered_collation(collation, &registry)?;
+                }
+            }
+            for index in &table.indexes {
+                let (key_columns, key_expressions, predicate) =
+                    self.bind_index_runtime_dependencies(table, index)?;
+                let read = columns_read_by_index(
+                    table,
+                    &key_columns,
+                    &key_expressions,
+                    predicate.as_ref(),
+                );
+                if let Some(compute) = generated_columns_to_compute(table, Some(&read)) {
+                    self.require_names_of_generated_columns(table, &compute, &registry)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a VACUUM where SQLite does, with rows or without. It creates
+    /// `tables` anew, for which every function that a generated column, a
+    /// CHECK constraint or an index calls must be there, and copies into them,
+    /// which takes the collations of the columns, the VIRTUAL generated
+    /// columns and the indexes. A collation that only a STORED column or a
+    /// CHECK compares with is not asked for, and neither is any name in a view
+    /// or a trigger.
+    fn require_names_for_vacuum(&self, tables: &[TableSchema]) -> Result<()> {
+        let registry = lock_unpoisoned(self.collation_registry.as_ref()).clone();
+        for table in tables {
+            for collation in table
+                .columns
+                .iter()
+                .filter_map(|column| column.collation.as_deref())
+            {
+                validate_registered_collation(collation, &registry)?;
+            }
+            if let Some(compute) = generated_columns_to_compute(table, None) {
+                self.require_names_of_generated_columns(table, &compute, &registry)?;
+            }
+            for check in &table.check_constraints {
+                if let Ok(expr) = fsqlite_parser::expr::parse_expr(&check.expr)
+                    && let Some(message) = self.unknown_function_refusal(&expr)
+                {
+                    return Err(FrankenError::FunctionError(message));
+                }
+            }
+        }
+        self.require_names_of_index_keys(tables)
+    }
+
+    fn table_row_eval_context_with(
+        table: &TableSchema,
+        registry: CollationRegistry,
+    ) -> Arc<JoinEvalCollationContext> {
         let mut column_collations = table.columns.iter()
             .map(|column| normalize_column_collation(column.collation.as_deref()))
             .collect::<Vec<_>>();
@@ -122794,7 +123227,8 @@ impl Connection {
             column_collations,
             column_affinities,
             using_column_projections: HashMap::new(),
-            registry: lock_unpoisoned(self.collation_registry.as_ref()).clone(),
+            rowid_columns: table_row_rowid_columns(table),
+            registry,
         })
     }
 
@@ -122806,13 +123240,20 @@ impl Connection {
         col_map: &[(String, String, bool)],
     ) -> JoinEvalCollationContext {
         let mut declared_blob_slots = HashSet::new();
+        let mut rowid_columns = HashSet::new();
         let mut column_collations = Vec::with_capacity(col_map.len());
         let mut column_affinities = Vec::with_capacity(col_map.len());
+        let rowid_alias = table.rowid_alias_column().map(|key| &table.columns[key]);
         for (slot, (_, name, hidden_rowid)) in col_map.iter().enumerate() {
             let column = table
                 .columns
                 .iter()
                 .find(|column| !hidden_rowid && column.name.eq_ignore_ascii_case(name));
+            if column
+                .is_none_or(|column| rowid_alias.is_some_and(|alias| std::ptr::eq(alias, column)))
+            {
+                rowid_columns.insert(slot);
+            }
             let affinity = column.map_or(TypeAffinity::Integer, |column| {
                 affinity_char_to_type(column.affinity)
             });
@@ -122830,6 +123271,7 @@ impl Connection {
             column_collations,
             column_affinities,
             using_column_projections: HashMap::new(),
+            rowid_columns,
             registry: lock_unpoisoned(self.collation_registry.as_ref()).clone(),
         }
     }
@@ -122893,16 +123335,15 @@ impl Connection {
     ///
     /// With `as_reals`, each integer is read as a real, as SQLite's
     /// `OP_RealAffinity` reads it for an INSERT's or UPDATE's key, an
-    /// expression, a VIRTUAL generated column (recomputed from the reals) or
-    /// a partial index predicate. Otherwise each integral real is stored as
-    /// the integer `MakeRecord` stores, which CREATE INDEX copies from the row.
+    /// expression or a partial index predicate (a VIRTUAL generated column is
+    /// always computed from the reals). Otherwise each integral real is stored
+    /// as the integer `MakeRecord` stores, which CREATE INDEX copies from the
+    /// row.
     fn integrity_row_values_with_real_column_storage(
         table: &TableSchema,
-        rowid: i64,
-        rowid_alias_col_idx: Option<usize>,
         row_values: &[SqliteValue],
         as_reals: bool,
-    ) -> Result<Option<Vec<SqliteValue>>> {
+    ) -> Option<Vec<SqliteValue>> {
         let converted = |value: &SqliteValue| -> Option<SqliteValue> {
             match *value {
                 #[allow(clippy::cast_precision_loss)]
@@ -122922,13 +123363,7 @@ impl Connection {
                 values.get_or_insert_with(|| row_values.to_vec())[index] = stored;
             }
         }
-        if as_reals
-            && let Some(values) = values.as_mut()
-            && table.columns.iter().any(ColumnInfo::is_virtual_generated)
-        {
-            Self::fill_generated_columns(table, rowid, rowid_alias_col_idx, values, false)?;
-        }
-        Ok(values)
+        values
     }
 
     /// The WITHOUT ROWID table B-tree compares only its primary-key prefix.
@@ -123831,6 +124266,13 @@ impl Connection {
         let mut findings = Vec::new();
         for (index_order, index) in table.indexes.iter().rev().enumerate() {
             let spec = Self::bounded_index_spec(table, index)?;
+            let read = columns_read_by_index(
+                table,
+                &spec.column_positions,
+                &spec.key_expressions,
+                spec.predicate.as_ref(),
+            );
+            let generated = self.generated_column_context_for(table, Some(&read));
             let columns: Vec<Option<usize>> = if spec.key_expressions.is_empty() {
                 spec.column_positions.iter().copied().map(Some).collect()
             } else {
@@ -123889,7 +124331,11 @@ impl Connection {
                         with_sync_function_registry(Arc::clone(&functions), Arc::clone(&aggregates), || {
                             let _index_guard = IndexExpressionEvaluationGuard::push(key_encoding);
                             let _collation_guard = JoinEvalCollationContextGuard::push_shared(Arc::clone(&context));
-                            Self::fill_generated_columns(table, position, None, &mut row, false)?;
+                            if let Some(generated) = generated.as_ref() {
+                                Self::fill_generated_columns(
+                                    table, generated, position, None, &mut row, false,
+                                )?;
+                            }
                             if test_predicate && !Self::row_matches_partial_index_for_integrity(
                                 table, spec.predicate.as_ref(), position, &row, None,
                             )? {
@@ -124426,6 +124872,20 @@ impl Connection {
                         })
                         .collect::<Result<Vec<_>>>()?
                 };
+                // The check reads no more of a row than its indexes do.
+                let mut read = vec![false; table.columns.len()];
+                for spec in &index_specs {
+                    let of_index = columns_read_by_index(
+                        table,
+                        &spec.positions,
+                        &spec.key_expressions,
+                        spec.predicate.as_ref(),
+                    );
+                    for (read, of_index) in read.iter_mut().zip(of_index) {
+                        *read |= of_index;
+                    }
+                }
+                let generated = self.generated_column_context_for(table, Some(&read));
                 let mut expected_index_keys = index_specs
                     .iter()
                     .map(|_| HashMap::<i64, IntegrityExpectedKey>::new())
@@ -124487,6 +124947,7 @@ impl Connection {
                                 &values,
                                 rowid_alias_col_idx,
                                 column_defaults,
+                                generated.as_ref(),
                             )?;
                             // Byte-preserving decode of the SAME payload for the raw
                             // recompute candidate (bd-gu1bi). `parse_record` is
@@ -124504,23 +124965,20 @@ impl Connection {
                                     &values_raw,
                                     rowid_alias_col_idx,
                                     column_defaults,
+                                    generated.as_ref(),
                                 )?,
                                 None => row_values.clone(),
                             };
                             let row_values_real = Self::integrity_row_values_with_real_column_storage(
                                 table,
-                                rowid,
-                                rowid_alias_col_idx,
                                 &row_values,
                                 true,
-                            )?;
+                            );
                             let row_values_stored = Self::integrity_row_values_with_real_column_storage(
                                 table,
-                                rowid,
-                                rowid_alias_col_idx,
                                 &row_values,
                                 false,
-                            )?;
+                            );
                             let row_values_for_predicates =
                                 row_values_real.as_deref().unwrap_or(&row_values);
                             table_rowids.insert(rowid);
@@ -131284,7 +131742,10 @@ impl Connection {
             return Ok(());
         }
         let rowid_alias = table.rowid_alias_column();
-        let context = self.table_row_eval_context(table);
+        let read = columns_read_by_index(table, &virtual_columns, &[], None);
+        let Some(generated) = self.generated_column_context_for(table, Some(&read)) else {
+            return Ok(());
+        };
         let mut computed = Vec::new();
         for row in mem_table.iter_rows_cow(cx) {
             let (rowid, stored) = row?;
@@ -131292,10 +131753,7 @@ impl Connection {
             if let Some(alias) = rowid_alias.and_then(|column| row.get_mut(column)) {
                 *alias = SqliteValue::Integer(rowid);
             }
-            self.with_fallback_function_registry(|| {
-                let _context = JoinEvalCollationContextGuard::push_shared(Arc::clone(&context));
-                Self::fill_generated_columns(table, rowid, rowid_alias, &mut row, false)
-            })?;
+            Self::fill_generated_columns(table, &generated, rowid, rowid_alias, &mut row, false)?;
             computed.push((rowid, row));
         }
         for column in virtual_columns {
@@ -132255,6 +132713,7 @@ impl Connection {
                 column_collations,
                 column_affinities,
                 using_column_projections,
+                rowid_columns: HashSet::new(),
                 registry: lock_unpoisoned(self.collation_registry.as_ref()).clone(),
             });
         let include_hidden_rowid = col_map.iter().any(|(_, _, hidden)| *hidden);
@@ -132739,7 +133198,8 @@ impl Connection {
             *distinct = Distinctness::All;
             *group_by = Vec::new();
             *having = None;
-            *columns = join_raw_projection(select, &col_map, &json_value_type_columns);
+            let unread = self.unread_join_slots_without_value(select, &col_map);
+            *columns = join_raw_projection(select, &col_map, &json_value_type_columns, &unread);
         }
         join_select.limit = None;
         join_select.order_by = Vec::new();
@@ -132802,6 +133262,7 @@ impl Connection {
                 column_collations,
                 column_affinities,
                 using_column_projections,
+                rowid_columns: HashSet::new(),
                 registry: lock_unpoisoned(self.collation_registry.as_ref()).clone(),
             });
         // bd-k5isc: arm the correlated-EXISTS memo across GROUP BY key,
@@ -137944,6 +138405,7 @@ impl Connection {
             column_collations,
             column_affinities,
             using_column_projections: HashMap::new(),
+            rowid_columns: rowid_alias_column_index.into_iter().collect(),
             registry: lock_unpoisoned(self.collation_registry.as_ref()).clone(),
         });
         Some((
@@ -139646,15 +140108,17 @@ impl Connection {
             };
         // bd-69fkp: a declared BLOB column compares with a TEXT column
         // unconverted, so the set follows the same projected order.
-        let declared_blob_columns = match projection_source_indices.as_ref() {
+        let projected = |columns: HashSet<usize>| match projection_source_indices.as_ref() {
             Some(source_indices) => source_indices
                 .iter()
                 .enumerate()
-                .filter(|&(_, index)| declared_blob_columns.contains(index))
+                .filter(|&(_, index)| columns.contains(index))
                 .map(|(position, _)| position)
                 .collect(),
-            None => declared_blob_columns,
+            None => columns,
         };
+        let declared_blob_columns = projected(declared_blob_columns);
+        let rowid_columns = projected(table_row_rowid_columns(&table_schema));
         let using_column_projections = self.build_join_using_column_projections(
             select,
             &column_collations,
@@ -139667,6 +140131,7 @@ impl Connection {
                 column_collations,
                 column_affinities,
                 using_column_projections,
+                rowid_columns,
                 registry: lock_unpoisoned(self.collation_registry.as_ref()).clone(),
             });
 
@@ -140911,9 +141376,26 @@ impl Connection {
         Some((table, rowid_alias_column_index))
     }
 
+    /// The generated columns that the scan of a join's source computes.
+    fn join_source_generated_columns(
+        &self,
+        table: &TableSchema,
+        source: &JoinTableSource,
+        reader: JoinReader<'_>,
+    ) -> Option<GeneratedColumnContext> {
+        if !table.columns.iter().any(ColumnInfo::is_virtual_generated) {
+            return None;
+        }
+        let (read, read_for_certain) = reader.columns(table, source);
+        let compute = generated_columns_to_compute(table, Some(&read))?;
+        let required = generated_columns_to_compute(table, Some(&read_for_certain));
+        Some(self.generated_column_context_requiring(table, compute, required))
+    }
+
     fn try_scan_join_source_from_memdb(
         &self,
         src: &JoinTableSource,
+        reader: JoinReader<'_>,
     ) -> Option<Vec<Vec<SqliteValue>>> {
         let binding_name = src.local_table_binding()?;
         let (table_schema, rowid_alias_column_index) =
@@ -140929,10 +141411,7 @@ impl Connection {
         // mirroring the pager scan path (`inflate_table_row_values...`). If any
         // row's generating expression fails to evaluate, decline the fast path
         // (return None) so the pager scan can surface the error properly.
-        let has_virtual_generated = table_schema
-            .columns
-            .iter()
-            .any(|column| column.generated_expr.is_some() && column.generated_stored != Some(true));
+        let generated = self.join_source_generated_columns(&table_schema, src, reader);
         let rows: Option<Vec<Vec<SqliteValue>>> = {
             let db = self.db.borrow();
             let table = db.get_table(root_page)?;
@@ -140945,9 +141424,10 @@ impl Connection {
                     {
                         *alias_value = SqliteValue::Integer(rowid);
                     }
-                    if has_virtual_generated {
+                    if let Some(generated) = generated.as_ref() {
                         Self::fill_generated_columns(
                             &table_schema,
+                            generated,
                             rowid,
                             rowid_alias_column_index,
                             &mut row,
@@ -141050,6 +141530,7 @@ impl Connection {
         &self,
         src: &JoinTableSource,
         keep: Option<&[bool]>,
+        reader: JoinReader<'_>,
     ) -> Option<Result<Vec<Vec<SqliteValue>>>> {
         // Real historical time-travel snapshots pin reads to the hydrated
         // MemDatabase image (memdb_rows_loaded == true); never read live pager
@@ -141076,6 +141557,7 @@ impl Connection {
                 .iter()
                 .all(|column| column.generated_expr.is_none())
         });
+        let generated = self.join_source_generated_columns(&table_schema, src, reader);
         let root_page_num = table_schema.root_page;
         if self.is_memdb_only_root_page(root_page_num) {
             return None;
@@ -141103,6 +141585,7 @@ impl Connection {
                     page_no,
                     &table_schema,
                     rowid_alias_column_index,
+                    generated.as_ref(),
                     keep,
                     src.hidden_rowid_projection.is_some(),
                     &binding_name.name,
@@ -141120,6 +141603,7 @@ impl Connection {
                         page_no,
                         &table_schema,
                         rowid_alias_column_index,
+                        generated.as_ref(),
                         keep,
                         src.hidden_rowid_projection.is_some(),
                         &binding_name.name,
@@ -141146,6 +141630,7 @@ impl Connection {
         page_no: PageNumber,
         table_schema: &TableSchema,
         rowid_alias_column_index: Option<usize>,
+        generated: Option<&GeneratedColumnContext>,
         keep: Option<&[bool]>,
         push_hidden_rowid: bool,
         table_label: &str,
@@ -141165,14 +141650,13 @@ impl Connection {
                                 "join pager scan: table `{table_label}` rowid {rowid} has invalid record",
                             ),
                         })?;
-                let mut values = self.with_fallback_function_registry(|| {
-                    Self::inflate_table_row_values_for_storage_reload(
-                        table_schema,
-                        rowid,
-                        &payload_values,
-                        rowid_alias_column_index,
-                    )
-                })?;
+                let mut values = Self::inflate_table_row_values_for_storage_reload(
+                    table_schema,
+                    rowid,
+                    &payload_values,
+                    rowid_alias_column_index,
+                    generated,
+                )?;
                 if let Some(keep) = keep {
                     prune_join_source_row(&mut values, keep);
                 }
@@ -141302,10 +141786,13 @@ impl Connection {
         // does: memdb fast path, then pager fast path, then the same
         // single-table SELECT fallback the generic step-3 loop issues.
         let right_width = inner_src.scan_width();
+        let reader = JoinReader::new(Some(select), &from.joins, table_sources);
         let mut inner_rows: Vec<Vec<SqliteValue>> =
-            if let Some(rows) = self.try_scan_join_source_from_memdb(inner_src) {
+            if let Some(rows) = self.try_scan_join_source_from_memdb(inner_src, reader) {
                 rows
-            } else if let Some(result) = self.try_scan_join_source_from_pager(inner_src, None).await
+            } else if let Some(result) = self
+                .try_scan_join_source_from_pager(inner_src, None, reader)
+                .await
             {
                 result?
             } else {
@@ -141400,12 +141887,12 @@ impl Connection {
         let outer_table_schema = self
             .local_join_binding_table(&outer_binding)
             .map(|(table, _)| table);
+        let outer_generated = outer_table_schema
+            .as_ref()
+            .and_then(|table| self.join_source_generated_columns(table, outer_src, reader));
         if let Some(ref table_schema) = outer_table_schema
             && (self.is_memdb_only_root_page(table_schema.root_page) || self.join_mem_scan_safe())
         {
-            let has_virtual_generated = table_schema.columns.iter().any(|column| {
-                column.generated_expr.is_some() && column.generated_stored != Some(true)
-            });
             let db = self.db.borrow();
             if let Some(table) = db.get_table(table_schema.root_page) {
                 memdb_handled = true;
@@ -141419,9 +141906,10 @@ impl Connection {
                     if let Some(alias_value) = row.get_mut(ipk_idx) {
                         *alias_value = SqliteValue::Integer(rowid);
                     }
-                    if has_virtual_generated
+                    if let Some(generated) = outer_generated.as_ref()
                         && Self::fill_generated_columns(
                             table_schema,
+                            generated,
                             rowid,
                             Some(ipk_idx),
                             &mut row,
@@ -141487,6 +141975,7 @@ impl Connection {
                         page_no,
                         &table_schema,
                         ipk_idx,
+                        outer_generated.as_ref(),
                         outer_src.hidden_rowid_projection.is_some(),
                         primary_width,
                         lower_bound,
@@ -141505,6 +141994,7 @@ impl Connection {
                     page_no,
                     &table_schema,
                     ipk_idx,
+                    outer_generated.as_ref(),
                     outer_src.hidden_rowid_projection.is_some(),
                     primary_width,
                     lower_bound,
@@ -141537,6 +142027,7 @@ impl Connection {
         page_no: PageNumber,
         table_schema: &TableSchema,
         ipk_idx: usize,
+        generated: Option<&GeneratedColumnContext>,
         push_hidden_rowid: bool,
         primary_width: usize,
         lower_bound: i64,
@@ -141575,6 +142066,7 @@ impl Connection {
                 rowid,
                 &payload_values,
                 Some(ipk_idx),
+                generated,
             )?;
             *visited_outer += 1;
             #[cfg(test)]
@@ -142565,6 +143057,7 @@ impl Connection {
                 column_collations,
                 column_affinities,
                 using_column_projections,
+                rowid_columns: HashSet::new(),
                 registry: lock_unpoisoned(self.collation_registry.as_ref()).clone(),
             };
             let expanded = Self::expand_join_result_columns_from_layout(
@@ -142915,7 +143408,8 @@ impl Connection {
         if let SelectCore::Select { columns, .. } = &mut raw_select.body.select {
             *columns = if has_join {
                 // A window query's json_each `value` has no subtype to look up.
-                let mut projection = join_raw_projection(select, &col_map, &[]);
+                let unread = self.unread_join_slots_without_value(select, &col_map);
+                let mut projection = join_raw_projection(select, &col_map, &[], &unread);
                 projection.extend(
                     scanned_window_inputs
                         .into_iter()
@@ -146928,6 +147422,7 @@ impl Connection {
             column_collations: vec![None; num_columns],
             column_affinities: vec![TypeAffinity::Blob; num_columns],
             using_column_projections: HashMap::new(),
+            rowid_columns: HashSet::new(),
             registry: lock_unpoisoned(self.collation_registry.as_ref()).clone(),
         });
 
@@ -148038,6 +148533,7 @@ impl Connection {
                         .collect(),
                     column_affinities,
                     using_column_projections: HashMap::new(),
+                    rowid_columns: HashSet::new(),
                     registry: lock_unpoisoned(self.collation_registry.as_ref()).clone(),
                 });
                 let mut filter_bindings = JoinExprBindings::default();
@@ -149455,9 +149951,13 @@ impl Connection {
     /// evaluate the inner FROM clause recursively as a nested join and pack
     /// the resulting rows + per-column constituent metadata into a single
     /// `JoinTableSource`.
+    ///
+    /// `statement` is the SELECT that reads those rows, `None` if it joins
+    /// them by the names they share with another source.
     #[allow(clippy::too_many_lines)]
     async fn materialize_paren_join_from(
         &self,
+        statement: Option<&SelectStatement>,
         from: &FromClause,
         visible_ctes: &[fsqlite_ast::Cte],
         params: Option<&[SqliteValue]>,
@@ -149676,6 +150176,7 @@ impl Connection {
                 TableOrSubquery::ParenJoin(inner) => {
                     let unwrapped = unwrap_single_item_paren_join(inner);
                     let (meta, rows) = Box::pin(self.materialize_paren_join_from(
+                        statement.filter(|_| !joins_by_shared_names(&effective.joins)),
                         unwrapped,
                         visible_ctes,
                         params,
@@ -149728,6 +150229,7 @@ impl Connection {
                 column_collations: col_collations.clone(),
                 column_affinities: col_affinities.clone(),
                 using_column_projections: using_column_projections.clone(),
+                rowid_columns: HashSet::new(),
                 registry: lock_unpoisoned(self.collation_registry.as_ref()).clone(),
             });
         let _using_skip_guard = using_skip.map(JoinUsingSkipGuard::push);
@@ -149750,17 +150252,19 @@ impl Connection {
 
         let mut scanned_cache: HashMap<String, Vec<Vec<SqliteValue>>> = HashMap::new();
         let mut table_rows: Vec<Vec<Vec<SqliteValue>>> = Vec::with_capacity(table_sources.len());
+        let reader = JoinReader::new(statement, &effective.joins, &table_sources);
         for (i, src) in table_sources.iter().enumerate() {
             if let Some(rows) = preloaded[i].take() {
                 table_rows.push(rows);
             } else if let Some(cached) = scanned_cache.get(&src.scan_cache_key) {
                 table_rows.push(cached.clone());
             } else {
-                let mut row_data = if let Some(row_data) = self.try_scan_join_source_from_memdb(src)
+                let mut row_data = if let Some(row_data) =
+                    self.try_scan_join_source_from_memdb(src, reader)
                 {
                     row_data
                 } else if let Some(result) =
-                    lean_future(|| self.try_scan_join_source_from_pager(src, None)).await
+                    lean_future(|| self.try_scan_join_source_from_pager(src, None, reader)).await
                 {
                     result?
                 } else {
@@ -150561,6 +151065,7 @@ impl Connection {
                         }
                         let unwrapped = unwrap_single_item_paren_join(inner);
                         let (meta, rows) = Box::pin(self.materialize_paren_join_from(
+                            (!joins_by_shared_names(&from.joins)).then_some(select),
                             unwrapped,
                             &visible_ctes,
                             params,
@@ -150609,6 +151114,7 @@ impl Connection {
                 column_collations: col_collations,
                 column_affinities: col_affinities,
                 using_column_projections,
+                rowid_columns: HashSet::new(),
                 registry: lock_unpoisoned(self.collation_registry.as_ref()).clone(),
             });
         let hidden_column_indices = collect_join_hidden_column_indices(&table_sources);
@@ -150953,6 +151459,7 @@ impl Connection {
             &rowid_aliases,
             &json_value_type_columns,
         );
+        let reader = JoinReader::new(Some(select), &from.joins, &table_sources);
         let primary_filter_limit = (from.joins.is_empty()
             && select.order_by.is_empty()
             && !is_distinct)
@@ -151058,10 +151565,10 @@ impl Connection {
                 let full_scan = point_rows.is_none();
                 let mut row_data = if let Some(result) = point_rows {
                     result?
-                } else if let Some(row_data) = self.try_scan_join_source_from_memdb(src) {
+                } else if let Some(row_data) = self.try_scan_join_source_from_memdb(src, reader) {
                     row_data
                 } else if let Some(result) = lean_future(|| {
-                    self.try_scan_join_source_from_pager(src, keep_masks[i].as_deref())
+                    self.try_scan_join_source_from_pager(src, keep_masks[i].as_deref(), reader)
                 })
                 .await
                 {
@@ -157619,6 +158126,7 @@ impl Connection {
         // Reload main roots even when their unqualified name resolves to TEMP.
         let schema = self.main_table_schema();
         let mut new_db = self.db.borrow().clone();
+        new_db.clear_uncomputed_columns();
         let mut new_sqlite_sequence_cache = HashMap::new();
 
         for table in &schema {
@@ -157653,6 +158161,7 @@ impl Connection {
                 !table.without_rowid,
             );
             let ipk_col_idx = table.columns.iter().position(|col| col.is_ipk);
+            let generated = self.generated_columns_of_loaded_rows(table);
 
             if cursor.first(cx).await? {
                 if table.without_rowid {
@@ -157680,6 +158189,7 @@ impl Connection {
                             synthetic_rowid,
                             &values,
                             None,
+                            generated.as_ref(),
                         )?;
                         if let Some(mem_table) = new_db.get_table_mut(table.root_page) {
                             mem_table.insert_row(synthetic_rowid, values);
@@ -157688,6 +158198,9 @@ impl Connection {
                         if !cursor.next(cx).await? {
                             break;
                         }
+                    }
+                    if let Some(generated) = &generated {
+                        generated.note_uncomputed_in(&mut new_db, table.root_page);
                     }
                     continue;
                 }
@@ -157721,6 +158234,7 @@ impl Connection {
                         rowid,
                         &values,
                         ipk_col_idx,
+                        generated.as_ref(),
                     )?;
                     if let Some(mem_table) = new_db.get_table_mut(table.root_page) {
                         mem_table.insert_row(rowid, values);
@@ -157729,6 +158243,9 @@ impl Connection {
                         break;
                     }
                 }
+            }
+            if let Some(generated) = &generated {
+                generated.note_uncomputed_in(&mut new_db, table.root_page);
             }
         }
 
@@ -157745,6 +158262,8 @@ impl Connection {
         Ok(())
     }
 
+    /// Read the rows of a virtual table's shadow table, which has no generated
+    /// column.
     async fn read_storage_table_rows_for_reload(
         &self,
         cx: &Cx,
@@ -157753,26 +158272,30 @@ impl Connection {
         reserved_per_page: u8,
         table: &TableSchema,
     ) -> Result<Vec<(i64, Vec<SqliteValue>)>> {
-        Self::read_storage_table_rows_with_encoding(
+        self.read_storage_table_rows_with_encoding(
             cx,
             txn,
             page_size,
             reserved_per_page,
             table,
             self.db_text_encoding.get(),
+            None,
         )
         .await
     }
 
     /// Read one table's rows from `txn`, decoded as the mirror reload decodes
     /// them, under an explicit text encoding.
+    #[allow(clippy::too_many_arguments)]
     async fn read_storage_table_rows_with_encoding(
+        &self,
         cx: &Cx,
         txn: &mut TransactionKind,
         page_size: PageSize,
         reserved_per_page: u8,
         table: &TableSchema,
         text_encoding: TextEncoding,
+        generated: Option<&GeneratedColumnContext>,
     ) -> Result<Vec<(i64, Vec<SqliteValue>)>> {
         if table.root_page <= 0 {
             return Ok(Vec::new());
@@ -157807,6 +158330,7 @@ impl Connection {
                         synthetic_rowid,
                         &values,
                         None,
+                        generated,
                     )?;
                     rows.push((synthetic_rowid, values));
                     synthetic_rowid = synthetic_rowid.saturating_add(1);
@@ -157832,6 +158356,7 @@ impl Connection {
                     rowid,
                     &values,
                     ipk_col_idx,
+                    generated,
                 )?;
                 rows.push((rowid, values));
                 if !cursor.next(cx).await? {
@@ -160074,6 +160599,10 @@ impl Connection {
                 if should_scan_rows {
                     let file_root = PageNumber::new(u32::try_from(root_page_num).unwrap_or(1))
                         .unwrap_or(PageNumber::ONE);
+                    let generated = new_schema
+                        .last()
+                        .filter(|_| hydrate_rows)
+                        .and_then(|table| self.generated_columns_of_loaded_rows(table));
 
                     let mut cursor = Self::new_header_btree_cursor(
                         txn,
@@ -160114,6 +160643,7 @@ impl Connection {
                                         synthetic_rowid,
                                         &values,
                                         None,
+                                        generated.as_ref(),
                                     )?;
                                     if let Some(mem_table) = new_db.tables.get_mut(&real_root_page)
                                     {
@@ -160128,6 +160658,9 @@ impl Connection {
                                 if !cursor.next(cx).await? {
                                     break;
                                 }
+                            }
+                            if let Some(generated) = &generated {
+                                generated.note_uncomputed_in(&mut new_db, real_root_page);
                             }
                             continue;
                         }
@@ -160168,6 +160701,7 @@ impl Connection {
                                     rowid,
                                     &values,
                                     ipk_col_idx,
+                                    generated.as_ref(),
                                 )?;
                                 if let Some(mem_table) = new_db.tables.get_mut(&real_root_page) {
                                     mem_table.insert_row(rowid, values);
@@ -160181,6 +160715,9 @@ impl Connection {
                                 break;
                             }
                         }
+                    }
+                    if let Some(generated) = &generated {
+                        generated.note_uncomputed_in(&mut new_db, real_root_page);
                     }
                 }
             }
@@ -214404,6 +214941,25 @@ fn index_expr_declared_collation<'a>(expr: &Expr, table: &'a TableSchema) -> Opt
     table_exposes_hidden_rowid_alias(table, &column.column).then_some("BINARY")
 }
 
+/// The collation that `argument` brings to a function that compares its
+/// arguments. The rowid brings none, as in the compiler's
+/// `scalar_function_argument_collation_ctx`.
+fn index_function_argument_collation<'a>(
+    argument: &'a Expr,
+    table: &'a TableSchema,
+) -> Option<&'a str> {
+    first_explicit_collation_name(argument).or_else(|| {
+        let Expr::Column(column, _) = index_declared_collation_source_expr(argument) else {
+            return None;
+        };
+        let position = table.column_index(&column.column)?;
+        if table.rowid_alias_column() == Some(position) {
+            return None;
+        }
+        index_expr_declared_collation(argument, table)
+    })
+}
+
 fn index_comparison_collation<'a>(
     left: &'a Expr,
     right: &'a Expr,
@@ -214545,7 +215101,7 @@ fn index_expr_uses_collation_dependency(
                 function_consumes_argument_collation(connection, name, args, over.as_ref())
                     && values
                         .iter()
-                        .find_map(|value| index_expr_effective_collation(value, table))
+                        .find_map(|value| index_function_argument_collation(value, table))
                         .is_some_and(|collation| collation.eq_ignore_ascii_case(target));
             function_consumes
                 || values.iter().any(|value| {
@@ -214568,7 +215124,7 @@ fn index_expr_uses_collation_dependency(
                 .unwrap_or(false)
                 && [expr.as_ref(), path.as_ref()]
                     .into_iter()
-                    .find_map(|value| index_expr_effective_collation(value, table))
+                    .find_map(|value| index_function_argument_collation(value, table))
                     .is_some_and(|collation| collation.eq_ignore_ascii_case(target));
             function_consumes
                 || index_expr_uses_collation_dependency(connection, expr, table, target)
@@ -214728,7 +215284,7 @@ fn validate_index_expr_inherited_collation_consumers(
                 if function_consumes_argument_collation(connection, name, args, over.as_ref())
                     && let Some(collation) = values
                         .iter()
-                        .find_map(|value| index_expr_effective_collation(value, table))
+                        .find_map(|value| index_function_argument_collation(value, table))
                 {
                     validate_registered_collation(collation, registry)?;
                 }
@@ -214760,7 +215316,7 @@ fn validate_index_expr_inherited_collation_consumers(
                 .unwrap_or(false)
                 && let Some(collation) = [expr.as_ref(), path.as_ref()]
                     .into_iter()
-                    .find_map(|value| index_expr_effective_collation(value, table))
+                    .find_map(|value| index_function_argument_collation(value, table))
             {
                 validate_registered_collation(collation, registry)?;
             }
@@ -215087,24 +215643,27 @@ fn validate_vector_in_list_arity(lhs_width: usize, values: &[Expr]) -> Result<()
     Ok(())
 }
 
+/// Refuse a call that asks for a collation nobody has registered. SQLite asks
+/// one argument after the other until one defines a collation: a registered
+/// `COLLATE`, or a column, which has BINARY where nothing else is declared.
+/// What a later argument names is never looked up (bd-gncol).
 fn validate_function_argument_collation<'expr>(
+    connection: &Connection,
     values: impl IntoIterator<Item = &'expr Expr>,
     registry: &CollationRegistry,
 ) -> Result<()> {
-    let mut pending_missing = None;
-    for collation in values.into_iter().filter_map(first_explicit_collation_name) {
-        if registry.contains(collation) {
-            if let Some(missing) = pending_missing {
-                return validate_registered_collation(missing, registry);
-            }
-            return Ok(());
+    let mut missing = None;
+    for value in values {
+        match first_explicit_collation_name(value) {
+            Some(collation) if !registry.contains(collation) => missing = Some(collation),
+            Some(_) => break,
+            None if connection.names_a_column_other_than_the_rowid(value) => break,
+            None => {}
         }
-        pending_missing = Some(collation);
     }
-    if let Some(missing) = pending_missing {
-        validate_registered_collation(missing, registry)?;
-    }
-    Ok(())
+    missing.map_or(Ok(()), |collation| {
+        validate_registered_collation(collation, registry)
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -226886,13 +227445,24 @@ fn join_statement_column_text(select: &SelectStatement) -> Option<String> {
     else {
         return None;
     };
-    if columns
+    let has_star = columns
         .iter()
-        .any(|column| matches!(column, ResultColumn::Star | ResultColumn::TableStar(_)))
-        || from.joins.iter().any(|join| join.join_type.natural)
-    {
+        .any(|column| matches!(column, ResultColumn::Star | ResultColumn::TableStar(_)));
+    if has_star || joins_by_shared_names(&from.joins) {
         return None;
     }
+    join_statement_written_text(select)
+}
+
+/// Whether a NATURAL join is among `joins`: it reads the columns its sides
+/// share without naming them.
+fn joins_by_shared_names(joins: &[JoinClause]) -> bool {
+    joins.iter().any(|join| join.join_type.natural)
+}
+
+/// [`join_statement_column_text`] for a caller that looks after the columns a
+/// star or a NATURAL join reads.
+fn join_statement_written_text(select: &SelectStatement) -> Option<String> {
     let sql = select.to_string().to_ascii_lowercase();
     let reads_by_number = ["bm25(", "highlight(", "snippet("]
         .iter()
@@ -226905,6 +227475,226 @@ fn join_statement_column_text(select: &SelectStatement) -> Option<String> {
 fn join_column_is_named(sql: &str, column: &str) -> bool {
     let column = column.to_ascii_lowercase();
     !is_plain_sql_identifier(&column) || sql_mentions_word(sql, &column)
+}
+
+/// Whether `label` names a source of `from` that scans the table `table`.
+fn label_names_table(from: &FromClause, label: &str, table: &str) -> bool {
+    let mut pending = vec![from];
+    while let Some(from) = pending.pop() {
+        let joined = from.joins.iter().map(|join| &join.table);
+        for source in std::iter::once(&from.source).chain(joined) {
+            match source {
+                TableOrSubquery::ParenJoin(inner) => pending.push(inner),
+                TableOrSubquery::Table { name, alias, .. } => {
+                    let own_label = alias.as_ref().unwrap_or(&name.name);
+                    if own_label.eq_ignore_ascii_case(label)
+                        && name.name.eq_ignore_ascii_case(table)
+                    {
+                        return true;
+                    }
+                }
+                TableOrSubquery::Subquery { .. } | TableOrSubquery::TableFunction { .. } => {}
+            }
+        }
+    }
+    false
+}
+
+/// The columns that a statement refers to. Where [`join_column_is_named`] takes
+/// any word of the text for a column, an alias, a string and a column of
+/// another table count for nothing here.
+struct JoinReferences {
+    /// The label, if any, and the name in every reference. The names of a
+    /// USING clause have no label.
+    columns: Vec<(Option<String>, String)>,
+    /// Every label that a FROM clause of the statement or of a subquery gives,
+    /// and the table behind it, `None` for a subquery and a table function.
+    labels: Vec<(String, Option<String>)>,
+}
+
+impl JoinReferences {
+    fn of(select: &SelectStatement) -> Self {
+        let mut references = Self {
+            columns: Vec::new(),
+            labels: Vec::new(),
+        };
+        references.add_sources_of(select);
+        walk_select_exprs_mut(&mut select.clone(), &mut |expr, _| {
+            match expr {
+                Expr::Column(column, _) => references.columns.push((
+                    column.table.as_deref().map(str::to_owned),
+                    column.column.to_string(),
+                )),
+                Expr::Subquery(select, _)
+                | Expr::Exists {
+                    subquery: select, ..
+                }
+                | Expr::In {
+                    set: InSet::Subquery(select),
+                    ..
+                } => references.add_sources_of(select),
+                _ => {}
+            }
+            true
+        });
+        references
+    }
+
+    /// Add what the FROM clauses of `select` tell, without those of the
+    /// subqueries in its expressions.
+    fn add_sources_of(&mut self, select: &SelectStatement) {
+        let mut selects = vec![select];
+        while let Some(select) = selects.pop() {
+            if let Some(with) = &select.with {
+                selects.extend(with.ctes.iter().map(|cte| &cte.query));
+            }
+            let compounds = select.body.compounds.iter().map(|(_, core)| core);
+            let mut clauses: Vec<&FromClause> = std::iter::once(&select.body.select)
+                .chain(compounds)
+                .filter_map(|core| match core {
+                    SelectCore::Select { from, .. } => from.as_ref(),
+                    SelectCore::Values(_) => None,
+                })
+                .collect();
+            while let Some(from) = clauses.pop() {
+                for join in &from.joins {
+                    if let Some(JoinConstraint::Using(names)) = &join.constraint {
+                        self.columns
+                            .extend(names.iter().map(|name| (None, name.clone())));
+                    }
+                }
+                let joined = from.joins.iter().map(|join| &join.table);
+                for source in std::iter::once(&from.source).chain(joined) {
+                    match source {
+                        TableOrSubquery::ParenJoin(inner) => clauses.push(inner),
+                        TableOrSubquery::Table { name, alias, .. } => self.labels.push((
+                            alias.as_ref().unwrap_or(&name.name).clone(),
+                            Some(name.name.clone()),
+                        )),
+                        TableOrSubquery::Subquery { query, alias } => {
+                            selects.push(query);
+                            self.labels
+                                .extend(alias.iter().map(|alias| (alias.clone(), None)));
+                        }
+                        TableOrSubquery::TableFunction { name, alias, .. } => self
+                            .labels
+                            .push((alias.as_ref().unwrap_or(name).clone(), None)),
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether some reference may mean `column` of a source that scans `table`.
+    /// One without a label may, and so may one whose label no FROM clause
+    /// gives, such as those the engine makes up for a slot of a joined row.
+    fn name_column_of(&self, table: &str, column: &str) -> bool {
+        let may_mean_table = |label: &str| {
+            let mut unknown = true;
+            for (_, scanned) in self
+                .labels
+                .iter()
+                .filter(|(given, _)| given.eq_ignore_ascii_case(label))
+            {
+                unknown = false;
+                if scanned
+                    .as_ref()
+                    .is_some_and(|scanned| scanned.eq_ignore_ascii_case(table))
+                {
+                    return true;
+                }
+            }
+            unknown
+        };
+        self.columns.iter().any(|(label, name)| {
+            name.eq_ignore_ascii_case(column) && label.as_deref().is_none_or(may_mean_table)
+        })
+    }
+}
+
+/// What reads the rows a scan makes of a join's source: the scan computes only
+/// the generated columns that can be read. SQLite computes no others, and one
+/// may need a collation or a function that nobody has registered.
+#[derive(Clone, Copy)]
+struct JoinReader<'a> {
+    /// The statement whose text names the columns, `None` if it does not name
+    /// all it reads.
+    statement: Option<&'a SelectStatement>,
+    /// The sources of a NATURAL join, which reads the names they share; empty
+    /// without one.
+    natural_sources: &'a [JoinTableSource],
+}
+
+impl<'a> JoinReader<'a> {
+    /// `statement` joins `sources` by `joins`.
+    fn new(
+        statement: Option<&'a SelectStatement>,
+        joins: &[JoinClause],
+        sources: &'a [JoinTableSource],
+    ) -> Self {
+        Self {
+            statement,
+            natural_sources: if joins_by_shared_names(joins) {
+                sources
+            } else {
+                &[]
+            },
+        }
+    }
+
+    /// By position, whether a column of `table`, scanned as `source`, can be
+    /// read, and whether it is read for certain. The first goes by the words
+    /// of the text, the second by the columns the statement refers to
+    /// ([`JoinReferences`]).
+    fn columns(self, table: &TableSchema, source: &JoinTableSource) -> (Vec<bool>, Vec<bool>) {
+        let Some((sql, select)) = self.text_naming_columns_of(source).zip(self.statement) else {
+            let every_column = vec![true; table.columns.len()];
+            return (every_column.clone(), every_column);
+        };
+        let references = JoinReferences::of(select);
+        let is_shared = |name: &str| {
+            self.natural_sources
+                .iter()
+                .filter(|other| !std::ptr::eq(*other, source))
+                .flat_map(|other| &other.col_names)
+                .any(|other| other.eq_ignore_ascii_case(name))
+        };
+        let read = |column: &ColumnInfo| {
+            let shared = is_shared(&column.name);
+            (
+                shared || join_column_is_named(&sql, &column.name),
+                shared || references.name_column_of(&source.table_name, &column.name),
+            )
+        };
+        table.columns.iter().map(read).unzip()
+    }
+
+    /// The text that names every column of `source` the statement reads, or
+    /// `None` if it can read one without naming it: `*` reads all columns, and
+    /// `t.*` those of `t`. As two sources of one table share the rows of one
+    /// scan, `a.*` reads all columns for `b` too in `t AS a JOIN t AS b`.
+    fn text_naming_columns_of(self, source: &JoinTableSource) -> Option<String> {
+        let select = self.statement?;
+        let SelectCore::Select {
+            columns,
+            from: Some(from),
+            ..
+        } = &select.body.select
+        else {
+            return None;
+        };
+        let reads_whole_row = columns.iter().any(|column| match column {
+            ResultColumn::Star => true,
+            ResultColumn::TableStar(label) => {
+                label_names_table(from, &label.name, &source.table_name)
+            }
+            ResultColumn::Expr { .. } => false,
+        });
+        if reads_whole_row {
+            return None;
+        }
+        join_statement_written_text(select)
+    }
 }
 
 /// Per-source column keep-masks for the generic join fallback (GH#527).
@@ -226969,11 +227759,14 @@ fn is_json_type_slot(json_value_type_columns: &[(usize, usize)], slot: usize) ->
 /// statement never names is projected as NULL, so neither the compiled join
 /// nor the generic fallback decodes or holds it; hidden rowids, which order
 /// grouped rows, are always read, and so is the `type` of each
-/// `json_value_type_columns` pair (see [`join_source_keep_masks`]).
+/// `json_value_type_columns` pair (see [`join_source_keep_masks`]). The
+/// `unread` slots ([`Connection::unread_join_slots_without_value`]) are NULL
+/// even if the text has their name.
 fn join_raw_projection(
     original: &SelectStatement,
     col_map: &[(String, String, bool)],
     json_value_type_columns: &[(usize, usize)],
+    unread: &HashSet<usize>,
 ) -> Vec<ResultColumn> {
     let sql = join_statement_column_text(original);
     col_map
@@ -226981,7 +227774,9 @@ fn join_raw_projection(
         .enumerate()
         .map(|(idx, (table, column, hidden))| {
             let named = *hidden
-                || sql.as_deref().is_none_or(|sql| join_column_is_named(sql, column))
+                || sql
+                    .as_deref()
+                    .is_none_or(|sql| join_column_is_named(sql, column) && !unread.contains(&idx))
                 || is_json_type_slot(json_value_type_columns, idx);
             ResultColumn::Expr {
                 expr: if named {
@@ -228241,6 +229036,11 @@ pub(crate) struct JoinEvalCollationContext {
     /// coalesced by USING/NATURAL. This avoids both user-function hijacking and
     /// exponential AST cloning in chains of FULL joins.
     pub(crate) using_column_projections: HashMap<String, JoinUsingProjection>,
+    /// The columns that hold the rowid of a single table's row
+    /// ([`table_row_rowid_columns`]): unlike every other column they bring no
+    /// collation to a function. Empty for the row of a join, where one counts
+    /// as BINARY.
+    pub(crate) rowid_columns: HashSet<usize>,
     pub(crate) registry: CollationRegistry,
 }
 
@@ -228268,6 +229068,140 @@ impl JoinEvalCollationContext {
     }
 }
 
+/// What a table's generated columns are computed with outside the bytecode
+/// engine ([`Connection::fill_generated_columns`]).
+struct GeneratedColumnContext {
+    /// The collations and affinities of the table's row. Its registry keeps
+    /// the missing names to itself: computing a column that nobody asked for
+    /// must not have the running statement refused.
+    row: Arc<JoinEvalCollationContext>,
+    /// The connection's functions, `None` while they are the built-in ones.
+    functions: Option<FallbackFunctionRegistries>,
+    /// By position, the columns to compute ([`generated_columns_to_compute`]).
+    compute: Vec<bool>,
+    /// Those of them that are read for certain, with the columns they are
+    /// computed from: without a value in one of these the row is refused.
+    required: Vec<bool>,
+    /// The refusal of a function that a required column calls and nobody has
+    /// registered.
+    unknown_function: Option<String>,
+    /// The other columns that some row has no value for, by position, and why.
+    uncomputed: RefCell<BTreeMap<usize, String>>,
+}
+
+impl GeneratedColumnContext {
+    /// Why no row gets a value in the column at `index`, `None` as long as all
+    /// of them do.
+    fn uncomputed_because(&self, index: usize) -> Option<String> {
+        self.uncomputed.borrow().get(&index).cloned()
+    }
+
+    /// Leave the column at `index` without values because of `error`, or
+    /// return the error if the column is required.
+    fn leave_uncomputed(&self, index: usize, error: FrankenError) -> Result<()> {
+        if self.required[index] {
+            return Err(error);
+        }
+        self.uncomputed
+            .borrow_mut()
+            .entry(index)
+            .or_insert_with(|| error.to_string());
+        Ok(())
+    }
+
+    /// Tell `db` which columns its rows of the table at `root_page` lack.
+    fn note_uncomputed_in(&self, db: &mut MemDatabase, root_page: i32) {
+        for (column, reason) in self.uncomputed.take() {
+            db.note_uncomputed_column(root_page, column, reason);
+        }
+    }
+}
+
+/// The expression of a generated column, `None` for any other column.
+fn parse_generated_column(table: &TableSchema, column: &ColumnInfo) -> Result<Option<Expr>> {
+    let Some(expr_sql) = column.generated_expr.as_deref() else {
+        return Ok(None);
+    };
+    let mut expr = fsqlite_parser::expr::parse_expr(expr_sql).map_err(|error| {
+        FrankenError::DatabaseCorrupt {
+            detail: format!(
+                "table `{}` generated column `{}` has invalid expression `{expr_sql}`: {error}",
+                table.name, column.name
+            ),
+        }
+    })?;
+    resolve_table_true_false_columns(&mut expr, table);
+    Ok(Some(expr))
+}
+
+/// Which generated columns of `table` a reader needs computed, by position, or
+/// `None` if it needs none. Without `read` these are all. With it these are the
+/// VIRTUAL ones marked there and those they are computed from, for a reader of
+/// stored rows, which hold the STORED ones.
+fn generated_columns_to_compute(table: &TableSchema, read: Option<&[bool]>) -> Option<Vec<bool>> {
+    let is_generated = |column: &ColumnInfo| column.generated_expr.is_some();
+    if !table.columns.iter().any(is_generated) {
+        return None;
+    }
+    let Some(read) = read else {
+        return Some(table.columns.iter().map(is_generated).collect());
+    };
+    let mut compute = vec![false; table.columns.len()];
+    let mut pending: Vec<usize> = (0..table.columns.len())
+        .filter(|&index| read.get(index).copied().unwrap_or(true))
+        .collect();
+    while let Some(index) = pending.pop() {
+        let column = &table.columns[index];
+        if compute[index] || !column.is_virtual_generated() {
+            continue;
+        }
+        compute[index] = true;
+        // An expression that does not parse is reported when it is computed.
+        if let Ok(Some(expr)) = parse_generated_column(table, column) {
+            let mut inputs = Vec::new();
+            collect_expr_column_refs(&expr, &mut inputs);
+            pending.extend(
+                inputs
+                    .into_iter()
+                    .filter_map(|name| table.column_index(name)),
+            );
+        }
+    }
+    compute.contains(&true).then_some(compute)
+}
+
+/// By position, the columns of `table` that an index reads for its key and its
+/// predicate.
+pub(crate) fn columns_read_by_index(
+    table: &TableSchema,
+    key_columns: &[usize],
+    key_expressions: &[Expr],
+    predicate: Option<&Expr>,
+) -> Vec<bool> {
+    let mut names = Vec::new();
+    for expression in key_expressions.iter().chain(predicate) {
+        collect_expr_column_refs(expression, &mut names);
+    }
+    let mut read = vec![false; table.columns.len()];
+    let named = names
+        .into_iter()
+        .filter_map(|name| table.column_index(name));
+    for position in key_columns.iter().copied().chain(named) {
+        read[position] = true;
+    }
+    read
+}
+
+/// By position, the columns of `table` that its NOT NULL and CHECK constraints
+/// read.
+fn columns_read_by_constraints(table: &TableSchema, checks: &[Expr]) -> Vec<bool> {
+    let mut read = columns_read_by_index(table, &[], checks, None);
+    for (read, column) in read.iter_mut().zip(&table.columns) {
+        *read |= column.notnull;
+    }
+    read
+}
+
 /// The declared-BLOB positions of one table's evaluation row.
 ///
 /// A BLOB affinity is real unless the table is a materialized view, CTE or
@@ -228283,6 +229217,17 @@ pub(crate) fn table_row_declared_blob_columns(table: &TableSchema) -> HashSet<us
             column.has_affinity() && affinity_char_to_type(column.affinity) == TypeAffinity::Blob
         })
         .map(|(index, _)| index)
+        .collect()
+}
+
+/// The positions in one table's evaluation row that hold its rowid: the
+/// INTEGER PRIMARY KEY, and behind the columns the slot of the hidden rowid.
+pub(crate) fn table_row_rowid_columns(table: &TableSchema) -> HashSet<usize> {
+    let hidden_slot = table.columns.len();
+    table
+        .rowid_alias_column()
+        .into_iter()
+        .chain([hidden_slot])
         .collect()
 }
 
@@ -228678,10 +229623,10 @@ struct SyncFunctionContext {
     custom_aggregate_keys: Arc<CustomAggregateArities>,
 }
 
-struct SyncFunctionRegistryGuard;
+pub(crate) struct SyncFunctionRegistryGuard;
 
 impl SyncFunctionRegistryGuard {
-    fn push(
+    pub(crate) fn push(
         registry: Arc<FunctionRegistry>,
         custom_aggregate_keys: Arc<CustomAggregateArities>,
     ) -> Self {
@@ -230083,6 +231028,22 @@ fn join_expr_declared_collation(
     }
 }
 
+/// Whether `expr` is a column that [`JoinEvalCollationContext::rowid_columns`]
+/// lists.
+fn join_expr_is_rowid(expr: &Expr, col_map: &[(String, String, bool)]) -> bool {
+    let Expr::Column(column, _) = index_declared_collation_source_expr(expr) else {
+        return false;
+    };
+    with_current_join_eval_collation_context(|context| {
+        context
+            .filter(|context| !context.rowid_columns.is_empty())
+            .is_some_and(|context| {
+                resolve_join_expr_column_index(column, col_map)
+                    .is_ok_and(|index| context.rowid_columns.contains(&index))
+            })
+    })
+}
+
 fn join_expr_resolved_collation(
     expr: &Expr,
     col_map: &[(String, String, bool)],
@@ -230102,8 +231063,15 @@ fn join_expr_effective_collation(
     }
 }
 
+/// The collation that `expr` brings to a function as one of its arguments.
 fn join_expr_defining_collation(expr: &Expr, col_map: &[(String, String, bool)]) -> Option<String> {
-    match join_expr_resolved_collation(expr, col_map) {
+    let resolved = join_expr_explicit_collation(expr).or_else(|| {
+        if join_expr_is_rowid(expr, col_map) {
+            return None;
+        }
+        join_expr_declared_collation(expr, col_map)
+    });
+    match resolved.unwrap_or(JoinResolvedCollation::Unspecified) {
         JoinResolvedCollation::Binary => Some("BINARY".to_owned()),
         JoinResolvedCollation::Named(name) => Some(name),
         JoinResolvedCollation::Unspecified => None,
@@ -269792,14 +270760,10 @@ mod tests {
                     "a primary-key collation the builder cannot resolve must be refused, \
                      never rebuilt as BINARY",
                 );
-            let message = error.to_string();
-            assert!(
-                message.contains("APP_ORDERING"),
-                "the refusal must name the unresolvable collation; got {message}"
-            );
-            assert!(
-                message.to_ascii_lowercase().contains("without rowid"),
-                "the refusal must name the WITHOUT ROWID table path; got {message}"
+            assert_eq!(
+                error.to_string(),
+                "no such collation sequence: APP_ORDERING",
+                "SQLite's refusal, before anything is copied"
             );
             assert!(
                 !target_path.exists(),
@@ -343318,6 +344282,7 @@ mod pager_routing_tests {
             column_collations: vec![Some("NOCASE".to_owned())],
             column_affinities: vec![TypeAffinity::Text],
             using_column_projections: HashMap::new(),
+            rowid_columns: HashSet::new(),
             registry: CollationRegistry::new(),
         };
         let _outer_guard = JoinEvalCollationContextGuard::push(context.clone());
@@ -343339,6 +344304,7 @@ mod pager_routing_tests {
             column_collations: vec![Some("NOCASE".to_owned())],
             column_affinities: vec![TypeAffinity::Text],
             using_column_projections: HashMap::new(),
+            rowid_columns: HashSet::new(),
             registry: CollationRegistry::new(),
         };
         let _guard = JoinEvalCollationContextGuard::push(context);
@@ -343383,6 +344349,7 @@ mod pager_routing_tests {
             column_collations: vec![None, Some("NOCASE".to_owned())],
             column_affinities: vec![TypeAffinity::Text, TypeAffinity::Text],
             using_column_projections: projections,
+            rowid_columns: HashSet::new(),
             registry: CollationRegistry::new(),
         };
         let _guard = JoinEvalCollationContextGuard::push(context);

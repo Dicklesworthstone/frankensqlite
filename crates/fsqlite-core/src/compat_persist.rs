@@ -55,8 +55,9 @@ use crate::connection::{
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 use crate::connection::{
-    JoinEvalCollationContext, JoinEvalCollationContextGuard, eval_join_expr, is_sqlite_truthy,
-    qualified_unique_constraint_label, table_row_declared_blob_columns,
+    FallbackFunctionRegistries, JoinEvalCollationContext, JoinEvalCollationContextGuard,
+    SyncFunctionRegistryGuard, columns_read_by_index, eval_join_expr, is_sqlite_truthy,
+    qualified_unique_constraint_label, table_row_declared_blob_columns, table_row_rowid_columns,
     unshadowed_hidden_rowid_alias,
 };
 use fsqlite_types::{
@@ -1249,6 +1250,7 @@ pub async fn persist_to_sqlite_with_header_and_master_entries<S: BuildHasher>(
         None,
         None,
         &Arc::new(std::sync::Mutex::new(CollationRegistry::new())),
+        None,
     )
     .await
 }
@@ -1281,6 +1283,7 @@ pub async fn persist_to_reserved_sqlite_with_header_and_master_entries<S: BuildH
         Some(expected_identity),
         None,
         &Arc::new(std::sync::Mutex::new(CollationRegistry::new())),
+        None,
     )
     .await
 }
@@ -1291,7 +1294,8 @@ pub async fn persist_to_reserved_sqlite_with_header_and_master_entries<S: BuildH
 /// The cipher is active before any schema or user row pages are written.
 /// `collation_registry` carries the source connection's comparators, including
 /// replacements of built-in names, into table/index ordering and partial-index
-/// expression evaluation.
+/// expression evaluation. `functions` are the functions that index expressions
+/// and predicates call, `None` for the built-in ones.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 pub async fn persist_to_reserved_sqlite_with_header_and_master_entries_and_cipher<S: BuildHasher>(
@@ -1305,6 +1309,7 @@ pub async fn persist_to_reserved_sqlite_with_header_and_master_entries_and_ciphe
     original_ddl: &HashMap<String, String, S>,
     page_cipher: Option<fsqlite_pager::ActivePageCipher>,
     collation_registry: &Arc<std::sync::Mutex<CollationRegistry>>,
+    functions: Option<&FallbackFunctionRegistries>,
 ) -> Result<()> {
     persist_to_sqlite_with_header_and_master_entries_impl(
         cx,
@@ -1317,6 +1322,7 @@ pub async fn persist_to_reserved_sqlite_with_header_and_master_entries_and_ciphe
         Some(expected_identity),
         page_cipher,
         collation_registry,
+        functions,
     )
     .await
 }
@@ -1334,6 +1340,7 @@ async fn persist_to_sqlite_with_header_and_master_entries_impl<S: BuildHasher>(
     expected_empty_identity: Option<FileIdentity>,
     page_cipher: Option<fsqlite_pager::ActivePageCipher>,
     collation_registry: &Arc<std::sync::Mutex<CollationRegistry>>,
+    functions: Option<&FallbackFunctionRegistries>,
 ) -> Result<()> {
     if expected_empty_identity.is_none() && path.exists() {
         // Legacy overwrite callers deliberately replace their own target.
@@ -1369,6 +1376,7 @@ async fn persist_to_sqlite_with_header_and_master_entries_impl<S: BuildHasher>(
         master_rows,
         original_ddl,
         collation_registry,
+        functions,
     )
     .await?;
     Ok(())
@@ -1388,6 +1396,7 @@ pub async fn persist_to_memory_image_bytes<S: BuildHasher>(
     original_ddl: &HashMap<String, String, S>,
     page_cipher: Option<fsqlite_pager::ActivePageCipher>,
     collation_registry: &Arc<std::sync::Mutex<CollationRegistry>>,
+    functions: Option<&FallbackFunctionRegistries>,
 ) -> Result<(Vec<u8>, DatabaseHeader)> {
     let vfs = fsqlite_vfs::MemoryVfs::new();
     let pager =
@@ -1407,6 +1416,7 @@ pub async fn persist_to_memory_image_bytes<S: BuildHasher>(
         master_rows,
         original_ddl,
         collation_registry,
+        functions,
     )
     .await?;
     // Read back the authoritative committed page-1 header after `txn.commit()`
@@ -1519,6 +1529,7 @@ async fn persist_into_open_pager<V: fsqlite_vfs::Vfs, S: BuildHasher>(
     master_rows: &[SqliteMasterEntry],
     original_ddl: &HashMap<String, String, S>,
     collation_registry: &Arc<std::sync::Mutex<CollationRegistry>>,
+    functions: Option<&FallbackFunctionRegistries>,
 ) -> Result<()>
 where
     V::File: 'static,
@@ -1848,6 +1859,29 @@ where
                     predicate
                 });
 
+            // bd-gncol: `db` holds NULL where a generated column could not be
+            // computed, and a key with it would be a wrong one. (SQLite's
+            // VACUUM copies the keys it finds and computes nothing.)
+            if db.has_uncomputed_columns() {
+                let key_columns: Vec<usize> = index
+                    .columns
+                    .iter()
+                    .filter_map(|name| table.column_index(name))
+                    .collect();
+                let read = columns_read_by_index(
+                    table,
+                    &key_columns,
+                    &key_exprs,
+                    partial_predicate.as_ref(),
+                );
+                if let Some(reason) = (0..read.len())
+                    .filter(|&column| read[column])
+                    .find_map(|column| db.uncomputed_column(table.root_page, column))
+                {
+                    return Err(FrankenError::function_error(reason));
+                }
+            }
+
             // Populate the index B-tree from table rows.
             {
                 // GH #304: carry the declared key semantics into the physical
@@ -1981,7 +2015,7 @@ where
                     // affinities before evaluating partial-index predicates or
                     // expression-index terms so declared collations (e.g. NOCASE)
                     // match runtime and integrity_check evaluation.
-                    let _eval_collation_guard = if evaluates_row {
+                    let eval_collation_guard = if evaluates_row {
                         let mut column_collations: Vec<Option<String>> = table
                             .columns
                             .iter()
@@ -2005,12 +2039,21 @@ where
                                 column_collations,
                                 column_affinities,
                                 using_column_projections: HashMap::new(),
+                                rowid_columns: table_row_rowid_columns(table),
                                 registry: eval_collation_registry,
                             },
                         ))
                     } else {
                         None
                     };
+                    // bd-gncol: an index may call an application's function, or
+                    // a built-in one that the application has replaced.
+                    let eval_functions_guard = functions.map(|(functions, aggregates)| {
+                        SyncFunctionRegistryGuard::push(
+                            Arc::clone(functions),
+                            Arc::clone(aggregates),
+                        )
+                    });
                     let mut row_image: Vec<SqliteValue> = Vec::new();
                     for (rowid, values) in mem_table.iter_rows() {
                         // The row as predicates and key expressions see it:
@@ -2062,6 +2105,10 @@ where
                         }
                         index_keys.push(key_values);
                     }
+                    // Both belong to this thread and must not be held while the
+                    // index is written.
+                    drop(eval_functions_guard);
+                    drop(eval_collation_guard);
                     index_keys.sort_by(|a, b| {
                         compare_rebuilt_index_key(
                             a,

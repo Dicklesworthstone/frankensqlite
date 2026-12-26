@@ -299,6 +299,17 @@ impl CollationRegistry {
         self.unresolved.clone()
     }
 
+    /// A clone that keeps the missing names to itself, for a value that the
+    /// statement may not read at all. Whoever computes it takes them from
+    /// [`Self::unresolved`] of the clone.
+    #[must_use]
+    pub fn with_own_unresolved(&self) -> Self {
+        Self {
+            custom_collations: self.custom_collations.clone(),
+            unresolved: UnresolvedCollation::default(),
+        }
+    }
+
     /// Check whether a collation with the given name is registered.
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
@@ -695,6 +706,33 @@ mod tests {
         assert_eq!(unresolved.take(), None);
         snapshot.require("fold");
         assert_eq!(unresolved.take().as_deref(), Some("fold"));
+    }
+
+    #[test]
+    fn a_clone_with_its_own_missing_names_leaves_the_statements_alone() {
+        struct Known;
+        impl CollationFunction for Known {
+            fn name(&self) -> &str {
+                "known"
+            }
+
+            fn compare(&self, left: &[u8], right: &[u8]) -> Ordering {
+                right.cmp(left)
+            }
+        }
+
+        let mut registry = CollationRegistry::new();
+        registry.register(Known);
+        let of_statement = registry.unresolved();
+        let own = registry.with_own_unresolved();
+        assert!(own.find_for_comparison("known").is_some());
+        assert!(own.find_for_comparison("fold").is_none());
+        assert_eq!(of_statement.take(), None);
+        assert_eq!(own.unresolved().take().as_deref(), Some("fold"));
+
+        assert!(registry.find_for_comparison("other").is_none());
+        assert_eq!(own.unresolved().take(), None);
+        assert_eq!(of_statement.take().as_deref(), Some("other"));
     }
 
     #[test]

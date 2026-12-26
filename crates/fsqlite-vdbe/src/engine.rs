@@ -11382,6 +11382,10 @@ pub struct MemDatabase {
     /// them. Outside a transaction the records die with the statement, which is
     /// what keeps the log from growing for the life of the connection.
     in_explicit_txn: bool,
+    /// bd-gncol: the generated columns whose values the loaded rows lack, NULL
+    /// in their place, because they could not be computed: the table's root
+    /// page, the column's position and the reason.
+    uncomputed_columns: Vec<(i32, usize, String)>,
 }
 
 impl MemDatabase {
@@ -11394,6 +11398,7 @@ impl MemDatabase {
             undo_log: Vec::new(),
             statement_undo_marks: Vec::new(),
             in_explicit_txn: false,
+            uncomputed_columns: Vec::new(),
         }
     }
 
@@ -11411,6 +11416,7 @@ impl MemDatabase {
             undo_log: Vec::new(),
             statement_undo_marks: Vec::new(),
             in_explicit_txn: false,
+            uncomputed_columns: Vec::new(),
         }
     }
 
@@ -11444,7 +11450,35 @@ impl MemDatabase {
             undo_log: Vec::new(),
             statement_undo_marks: Vec::new(),
             in_explicit_txn: false,
+            uncomputed_columns: self.uncomputed_columns.clone(),
         })
+    }
+
+    /// Record that the rows of the table at `root_page` hold NULL in place of
+    /// the values of the generated column `column`, because of `reason`.
+    pub fn note_uncomputed_column(&mut self, root_page: i32, column: usize, reason: String) {
+        self.uncomputed_columns.push((root_page, column, reason));
+    }
+
+    /// Why the rows of the table at `root_page` lack the values of `column`,
+    /// `None` if they have them.
+    #[must_use]
+    pub fn uncomputed_column(&self, root_page: i32, column: usize) -> Option<&str> {
+        self.uncomputed_columns
+            .iter()
+            .find(|noted| (noted.0, noted.1) == (root_page, column))
+            .map(|(_, _, reason)| reason.as_str())
+    }
+
+    /// Whether the rows lack the values of any generated column.
+    #[must_use]
+    pub fn has_uncomputed_columns(&self) -> bool {
+        !self.uncomputed_columns.is_empty()
+    }
+
+    /// Forget the columns noted so far, before all rows are loaded again.
+    pub fn clear_uncomputed_columns(&mut self) {
+        self.uncomputed_columns.clear();
     }
 
     /// Share a collation registry with every table, those created later
