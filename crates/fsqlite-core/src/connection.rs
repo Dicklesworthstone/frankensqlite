@@ -98121,8 +98121,12 @@ impl Connection {
                 // SQLite's ALTER ADD COLUMN relies on that prefix; retaining IF
                 // NOT EXISTS gives it the wrong splice offset. Keep the original
                 // name/body spelling, including comments and semantic parentheses.
-                let pending_create_sql =
-                    self.take_pending_ddl_source_for_storage(StoredCreateTail::LastToken);
+                let tail = if create.without_rowid || create.strict {
+                    StoredCreateTail::Terminator
+                } else {
+                    StoredCreateTail::LastToken
+                };
+                let pending_create_sql = self.take_pending_ddl_source_for_storage(tail);
                 let create_sql = pending_create_sql
                     .as_deref()
                     .and_then(normalize_create_table_sql_for_storage)
@@ -169668,12 +169672,13 @@ fn sql_text_end_before_trailing_comments(text: &str) -> usize {
 #[derive(Clone, Copy)]
 enum StoredCreateTail {
     /// CREATE TABLE and CREATE TRIGGER end at the statement's last token (the
-    /// closing parenthesis or table option, `END`): trailing comments and
-    /// whitespace are dropped.
+    /// closing parenthesis, `END`): trailing comments and whitespace are
+    /// dropped.
     LastToken,
-    /// CREATE INDEX keeps everything up to the terminating `;` (or the end of
-    /// the input), trailing comments and whitespace included: stock's text
-    /// runs to its last token, which is that `;`, minus the `;` itself.
+    /// CREATE INDEX, and a CREATE TABLE with table options, keep everything up
+    /// to the terminating `;` (or the end of the input), trailing comments and
+    /// whitespace included: stock's text runs to its last token, which is that
+    /// `;`, minus the `;` itself.
     Terminator,
     /// CREATE VIEW runs to the terminating `;` (or the end of the input) like
     /// an index, then trims trailing whitespace, so trailing comments stay.

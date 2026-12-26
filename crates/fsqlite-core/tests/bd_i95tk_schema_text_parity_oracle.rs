@@ -197,10 +197,11 @@ fn a_failed_create_does_not_lend_its_text_to_a_later_create() {
 
 /// Stock ends the stored text differently per object kind. An index keeps
 /// everything up to the terminating `;` (or the end of the input), trailing
-/// whitespace and comments included; a view does the same but trims trailing
-/// whitespace; a table and a trigger end at their last token. Text after the
-/// `;` is never stored. A trailing `--` comment stored in an index or view must
-/// not break later reads of the schema: reopen, VACUUM, a RENAME rewrite.
+/// whitespace and comments included, and so does a table with table options; a
+/// view does the same but trims trailing whitespace; any other table and a
+/// trigger end at their last token. Text after the `;` is never stored. A
+/// trailing `--` comment stored in an index, table or view must not break later
+/// reads of the schema: reopen, VACUUM, an ALTER's rewrite.
 #[test]
 fn stored_text_ends_where_stock_ends_it_for_each_kind() {
     const STATEMENTS: &[&str] = &[
@@ -215,6 +216,13 @@ fn stored_text_ends_where_stock_ends_it_for_each_kind() {
         "CREATE VIEW v3 AS SELECT ';' AS semi -- t",
         "CREATE TRIGGER g1 AFTER INSERT ON t BEGIN SELECT 1; END /* t */ ;",
         "CREATE TABLE t2(a) /* t */ ;",
+        "CREATE TABLE w1(a PRIMARY KEY) WITHOUT ROWID  ;",
+        "CREATE TABLE w2(a INTEGER PRIMARY KEY) STRICT, WITHOUT ROWID -- t\n;",
+        "CREATE TABLE IF NOT EXISTS main.s1(a INTEGER)STRICT /* t */ ; -- after",
+        "CREATE TABLE s2(a INTEGER) STRICT -- t",
+        "ALTER TABLE w1 ADD COLUMN b",
+        "ALTER TABLE w2 RENAME TO w3",
+        "ALTER TABLE s2 RENAME COLUMN a TO c",
     ];
     const MASTER: &str = "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY name";
     asupersync::test_utils::run_test(|| async {
