@@ -73,8 +73,8 @@ pub(super) struct TransactionHooks {
     running: Cell<bool>,
 }
 
-/// `SQLITE_CONSTRAINT_COMMITHOOK`.
-const COMMIT_REFUSED: i32 = 19 | (2 << 8);
+/// `SQLITE_CONSTRAINT_COMMITHOOK`: `SQLITE_CONSTRAINT` (19) and 2 << 8.
+const COMMIT_REFUSED: i32 = 531;
 
 /// What a connection and the connections of its attached databases share.
 #[derive(Default)]

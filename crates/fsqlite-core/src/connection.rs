@@ -87180,6 +87180,24 @@ impl Connection {
                 }
                 return Ok(());
             }
+            // Most rows are written back as they were, which SQLite, with one
+            // statement per changed row, would have left alone.
+            for rowid in self.rows_of_open_blobs(root_page) {
+                let written = rows
+                    .iter()
+                    .find(|(written, _)| *written == rowid)
+                    .map(|(_, values)| {
+                        serialize_record_with_encoding(values, self.db_text_encoding.get())
+                    });
+                let stored = if cursor.table_move_to(cx, rowid).await?.is_found() {
+                    Some(cursor.payload(cx).await?)
+                } else {
+                    None
+                };
+                if written != stored {
+                    self.note_shadow_row_written(root_page, rowid);
+                }
+            }
             let mut existing_rowids = Vec::new();
             if cursor.first(cx).await? {
                 loop {
@@ -87279,6 +87297,7 @@ impl Connection {
             }
             for id in to_delete {
                 if cursor.table_move_to(cx, id).await?.is_found() {
+                    self.note_shadow_row_written(root_page, id);
                     cursor.delete(cx).await?;
                 }
             }
@@ -87421,6 +87440,7 @@ impl Connection {
             let mut cursor = Self::new_pager_btree_cursor(cx, txn, root, true).await?;
             for rowid in rowids {
                 if cursor.table_move_to(cx, *rowid).await?.is_found() {
+                    self.note_shadow_row_written(root_page, *rowid);
                     cursor.delete(cx).await?;
                 }
             }
@@ -87607,6 +87627,7 @@ impl Connection {
             let mut cursor = Self::new_pager_btree_cursor(cx, txn, root, true).await?;
             for (rowid, values) in rows {
                 if cursor.table_move_to(cx, rowid).await?.is_found() {
+                    self.note_shadow_row_written(root_page, rowid);
                     cursor.delete(cx).await?;
                 }
                 let record = serialize_record_with_encoding(&values, self.db_text_encoding.get());
@@ -87875,6 +87896,7 @@ impl Connection {
             let mut cursor = Self::new_pager_btree_cursor(cx, txn, root, true).await?;
             for (rowid, record) in changes {
                 if cursor.table_move_to(cx, rowid).await?.is_found() {
+                    self.note_shadow_row_written(root_page, rowid);
                     cursor.delete(cx).await?;
                 }
                 if let Some(values) = record {

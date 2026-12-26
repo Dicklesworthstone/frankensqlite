@@ -2,6 +2,7 @@
 
 use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_void};
+use std::sync::atomic::Ordering;
 
 use fsqlite::blocking::block_on;
 use fsqlite::{BlobHandle, Connection};
@@ -115,9 +116,13 @@ pub unsafe extern "C" fn sqlite3_blob_reopen(blob: *mut Sqlite3Blob, rowid: i64)
     let Some(blob) = blob.as_mut() else {
         return SQLITE_MISUSE;
     };
-    blob.run("sqlite3_blob_reopen", async |conn, handle| {
+    let code = blob.run("sqlite3_blob_reopen", async |conn, handle| {
         conn.blob_reopen(handle, rowid).await
-    })
+    });
+    // Unlike the other calls, SQLite records no more here than it returns: an
+    // extended code only if those are asked for.
+    (*blob.db).last_error_code.store(code, Ordering::Relaxed);
+    code
 }
 
 /// Close a handle and free it, whatever is returned. The last handle for

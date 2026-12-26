@@ -45,6 +45,10 @@ fn refusal(code: i32, message: &str) -> FrankenError {
     }
 }
 
+fn abort_due_to_rollback() -> FrankenError {
+    refusal(SQLITE_ABORT_ROLLBACK, "abort due to ROLLBACK")
+}
+
 fn corrupt_record() -> FrankenError {
     FrankenError::DatabaseCorrupt {
         detail: "a record's header does not fit its payload".to_owned(),
@@ -233,6 +237,9 @@ pub struct BlobHandle {
     catalog_version: u64,
     /// The [`Connection::peer_changes`] when its transaction was joined.
     peer_changes: u64,
+    /// An access found that a ROLLBACK has undone what it wrote. Closing it
+    /// tells of that once more.
+    undone: bool,
 }
 
 impl fmt::Debug for BlobHandle {
@@ -246,8 +253,8 @@ impl fmt::Debug for BlobHandle {
 }
 
 impl BlobHandle {
-    /// The size of the value in bytes, which stays the same; 0 once the handle
-    /// has ended.
+    /// The size of the value in bytes, which stays the same, after a ROLLBACK
+    /// too; 0 once the handle has ended.
     #[must_use]
     pub fn len(&self) -> usize {
         if self.target.is_some() { self.len } else { 0 }
@@ -506,10 +513,16 @@ impl Connection {
 
     /// Close the handle. If it was the last one for writing and there is no
     /// transaction that a statement began, what was written is committed; if
-    /// that fails, it is rolled back.
+    /// that fails, it is rolled back. A handle that was refused an access after
+    /// a ROLLBACK is closed too, but with the same error.
     pub async fn blob_close(&self, mut handle: BlobHandle) -> Result<()> {
         let cx = self.op_cx()?;
-        self.end_blob(&cx, &mut handle).await
+        let undone = handle.undone;
+        self.end_blob(&cx, &mut handle).await?;
+        if undone {
+            return Err(abort_due_to_rollback());
+        }
+        Ok(())
     }
 
     async fn start_blob_call(&self) -> Result<Cx> {
@@ -569,6 +582,7 @@ impl Connection {
             chain: OverflowChain::default(),
             catalog_version: 0,
             peer_changes: 0,
+            undone: false,
         };
         self.move_blob(cx, &mut handle, rowid).await?;
         Ok(handle)
@@ -576,7 +590,10 @@ impl Connection {
 
     /// Put `handle` on the row `rowid`, or end it.
     async fn move_blob(&self, cx: &Cx, handle: &mut BlobHandle, rowid: i64) -> Result<()> {
-        self.check_blob_transaction(cx, handle).await?;
+        if self.is_blob_undone(handle) {
+            self.end_blob(cx, handle).await?;
+            return Err(abort_due_to_rollback());
+        }
         let Some(target) = &handle.target else {
             return Err(FrankenError::Abort);
         };
@@ -605,7 +622,11 @@ impl Connection {
 
     /// Read or write through `handle`, unless it has ended or ends now.
     async fn use_blob(&self, cx: &Cx, handle: &mut BlobHandle, access: Access<'_>) -> Result<()> {
-        self.check_blob_transaction(cx, handle).await?;
+        if self.is_blob_undone(handle) {
+            handle.undone = true;
+            handle.release_source().await;
+            return Err(abort_due_to_rollback());
+        }
         let Some(target) = &handle.target else {
             return Err(FrankenError::Abort);
         };
@@ -623,23 +644,20 @@ impl Connection {
         Err(FrankenError::Abort)
     }
 
-    /// End a handle for writing whose transaction was rolled back, or which a
-    /// ROLLBACK TO has undone.
-    async fn check_blob_transaction(&self, cx: &Cx, handle: &mut BlobHandle) -> Result<()> {
-        let undone = handle.target.as_ref().is_some_and(|target| {
+    /// Whether `handle` is one for writing whose transaction was rolled back,
+    /// or which a ROLLBACK TO has undone. It is of no use any more, but it
+    /// counts as a running statement until it is closed.
+    fn is_blob_undone(&self, handle: &BlobHandle) -> bool {
+        handle.target.as_ref().is_some_and(|target| {
             target.writes_in.is_some()
                 && (target.writes_in != self.transaction_number()
                     || target.rolled_back.load(AtomicOrdering::Relaxed))
-        });
-        if undone {
-            self.end_blob(cx, handle).await?;
-            return Err(refusal(SQLITE_ABORT_ROLLBACK, "abort due to ROLLBACK"));
-        }
-        Ok(())
+        })
     }
 
     /// End `handle`, and commit if nobody else is left to write.
     async fn end_blob(&self, cx: &Cx, handle: &mut BlobHandle) -> Result<()> {
+        handle.undone = false;
         handle.target = None;
         handle.chain = OverflowChain::default();
         handle.release_source().await;
@@ -759,7 +777,11 @@ impl Connection {
             }
             _ => return Ok(()),
         };
-        if self.has_blob_writer() {
+        let any_for_writing = self
+            .row_events()
+            .blobs()
+            .any_that(|target| target.writes_in.is_some());
+        if any_for_writing {
             return Err(refusal(SQLITE_BUSY, refused));
         }
         Ok(())
@@ -792,6 +814,31 @@ impl Connection {
                 .blobs()
                 .for_each(|target| target.moved.store(true, AtomicOrdering::Relaxed));
         }
+    }
+
+    /// A virtual table writes the row `rowid` of its own table `root_page`,
+    /// which no program of the engine reports.
+    #[cfg(any(feature = "ext-fts5", feature = "ext-rtree"))]
+    pub(super) fn note_shadow_row_written(&self, root_page: i32, rowid: i64) {
+        if let Some(events) = self.row_events.get() {
+            events
+                .blobs()
+                .row_changed(events, RowChange::Replace { root_page, rowid });
+        }
+    }
+
+    /// The rows of the table `root_page` that handles are open on.
+    #[cfg(feature = "ext-fts5")]
+    pub(super) fn rows_of_open_blobs(&self, root_page: i32) -> Vec<i64> {
+        let mut rows = Vec::new();
+        if let Some(events) = self.row_events.get() {
+            events.blobs().for_each(|target| {
+                if target.root_page == root_page && target.belongs_to(events) {
+                    rows.push(target.rowid.load(AtomicOrdering::Relaxed));
+                }
+            });
+        }
+        rows
     }
 
     /// A ROLLBACK TO has undone a part of the transaction. As in SQLite it

@@ -6711,16 +6711,23 @@ mod tests {
             use $m::Connection;
 
             fn said<T: fmt::Debug>(result: $m::Result<T>) -> String {
-                result.map_or_else(
-                    |error| {
+                match result {
+                    Ok(value) => format!("{value:?}"),
+                    // rusqlite's for an error with a place in the text. This
+                    // module gives it only for those of a token.
+                    Err($m::Error::SqlInputError { error, msg, .. }) => {
+                        format!("{:?} {msg}", Some(error.extended_code))
+                    }
+                    Err(error) => {
                         let code = error.sqlite_error().map(|error| error.extended_code);
                         format!("{code:?} {error}")
-                    },
-                    |value| format!("{value:?}"),
-                )
+                    }
+                }
             }
             fn run(conn: &Connection, sql: &str, prepared: bool) -> $m::Result<()> {
-                if !prepared {
+                // rusqlite's `execute_batch` steps once, so that it does not
+                // hear of a commit that is refused after a returned row.
+                if !prepared && !sql.contains("RETURNING") {
                     return conn.execute_batch(sql);
                 }
                 let mut stmt = conn.prepare(sql)?;
@@ -6728,7 +6735,8 @@ mod tests {
                 while rows.next()?.is_some() {}
                 Ok(())
             }
-            /// What can be seen of the tables, with no write of its own.
+            /// What can be seen of the tables, with no write of its own. Only
+            /// rusqlite's build of SQLite makes a `sqlite_stat4`.
             fn state(conn: &Connection) -> String {
                 [
                     "SELECT group_concat(a || '=' || b, ' ') FROM (SELECT * FROM t ORDER BY a)",
@@ -6736,7 +6744,8 @@ mod tests {
                     "SELECT group_concat(a, ' ') FROM (SELECT a FROM temp.tt ORDER BY a)",
                     "SELECT group_concat(a, ' ') FROM (SELECT a FROM aux.u ORDER BY a)",
                     "SELECT group_concat(name, ' ') FROM (SELECT name FROM sqlite_master \
-                     UNION ALL SELECT name FROM aux.sqlite_master ORDER BY name)",
+                     UNION ALL SELECT name FROM aux.sqlite_master ORDER BY name) \
+                     WHERE name <> 'sqlite_stat4'",
                     "SELECT group_concat(name, ' ') FROM \
                      (SELECT name FROM sqlite_temp_master ORDER BY name)",
                     "SELECT * FROM pragma_user_version",
@@ -6797,7 +6806,7 @@ mod tests {
                     ),
                     (
                         "UPDATE t SET b = ?2 WHERE a = ?1",
-                        [[71, 81], [72, 82], [99, 83], [72, 84]],
+                        [[71, 761], [72, 762], [99, 763], [72, 764]],
                     ),
                     (
                         "UPDATE log SET n = ?2 WHERE rowid = ?1",
@@ -6900,17 +6909,27 @@ mod tests {
             conn.commit_hook(None::<fn() -> bool>).unwrap();
             let result = said(conn.execute_batch("INSERT INTO t VALUES (85, 85)"));
             trace.push(format!("no hook: {result} [{}] {}", take(), state(&conn)));
-
-            // Closing a connection rolls back what is open.
-            let teller = Arc::clone(&told);
-            conn.rollback_hook(Some(move || teller.lock().unwrap().push("rollback")))
-                .unwrap();
-            conn.execute_batch("BEGIN; INSERT INTO t VALUES (86, 86)")
-                .unwrap();
-            let closed = conn.close().is_ok();
-            trace.push(format!("closed {closed} [{}]", take()));
             trace
         }};
+    }
+
+    /// Closing a connection rolls back what is open, and the rollback hook
+    /// hears it, as it does from `sqlite3_close`. Not run beside rusqlite,
+    /// which crashes here: SQLite frees the closure that rusqlite keeps as
+    /// client data before it rolls back and calls the hook.
+    #[test]
+    fn the_rollback_hook_hears_the_transaction_a_close_ends() {
+        let told = Arc::new(std::sync::Mutex::new(0));
+        let teller = Arc::clone(&told);
+        let mut conn = ours::Connection::open_in_memory().unwrap();
+        conn.execute_batch("CREATE TABLE t(a)").unwrap();
+        conn.rollback_hook(Some(move || *teller.lock().unwrap() += 1))
+            .unwrap();
+        conn.execute_batch("BEGIN; INSERT INTO t VALUES (86)")
+            .unwrap();
+        assert_eq!(*told.lock().unwrap(), 0);
+        conn.close().unwrap();
+        assert_eq!(*told.lock().unwrap(), 1);
     }
 
     #[test]
@@ -7116,6 +7135,42 @@ mod tests {
                 ]),
             ),
             (
+                "the tables of a virtual table",
+                script(&[
+                    "CREATE VIRTUAL TABLE f USING fts5(body)",
+                    "INSERT INTO f VALUES ('some words'), ('more words')",
+                    "open r main.f_content.c0 1 ro",
+                    "open q main.f_content.c0 2 ro",
+                    "INSERT INTO f VALUES ('third row')",
+                    "read r 0 10",
+                    "read q 0 10",
+                    "UPDATE f SET body = 'other words' WHERE rowid = 2",
+                    "read r 0 10",
+                    "read q 0 10",
+                    "close q",
+                    "DELETE FROM f WHERE rowid = 1",
+                    "read r 0 10",
+                    "close r",
+                    "BEGIN",
+                    "open d main.f_docsize.sz 2 ro",
+                    "read d 0 1",
+                    "INSERT INTO f(f) VALUES ('optimize')",
+                    "read d 0 1",
+                    "DELETE FROM f WHERE rowid = 2",
+                    "read d 0 1",
+                    "close d",
+                    "COMMIT",
+                    "CREATE VIRTUAL TABLE r USING rtree(id, a, b)",
+                    "INSERT INTO r VALUES (1, 1, 2)",
+                    "open n main.r_node.data 1 ro",
+                    "len n",
+                    "read n 0 4",
+                    "INSERT INTO r VALUES (2, 3, 4)",
+                    "read n 0 4",
+                    "close n",
+                ]),
+            ),
+            (
                 "transactions beside a handle for writing",
                 script(&[
                     "open w main.t.b 2 rw",
@@ -7125,10 +7180,29 @@ mod tests {
                     "read w 0 2",
                     "write w 0 09",
                     "ROLLBACK",
+                    "SAVEPOINT s",
+                    "BEGIN",
+                    "COMMIT",
                     "read w 0 2",
+                    "read w 0 99",
                     "len w",
+                    "INSERT INTO t VALUES (17, x'77', 'seven')",
+                    "COMMIT",
                     "close w",
+                    "COMMIT",
                     "SELECT count(*), (SELECT hex(b) FROM t WHERE id = 2) FROM t",
+                    "BEGIN",
+                    "open w main.t.b 2 rw",
+                    "ROLLBACK",
+                    "close w",
+                    "BEGIN",
+                    "open w main.t.b 2 rw",
+                    "ROLLBACK",
+                    "read w 0 1",
+                    "reopen w 1",
+                    "len w",
+                    "read w 0 1",
+                    "close w",
                     "BEGIN",
                     "open w main.t.b 2 rw",
                     "SAVEPOINT s",
@@ -7146,7 +7220,9 @@ mod tests {
                     "RELEASE s",
                     "SAVEPOINT s2",
                     "ROLLBACK TO s",
+                    "RELEASE s",
                     "read w 0 2",
+                    "RELEASE s",
                     "close w",
                     "RELEASE s",
                     "SELECT hex(b) FROM t WHERE id = 2",
@@ -7320,7 +7396,7 @@ mod tests {
             ("t", "INSERT INTO child VALUES (22, 3, 1)"),
             ("child", "DELETE FROM t WHERE id = 8"),
             ("child", "DELETE FROM t WHERE id = 9"),
-            ("t", "CREATE TABLE u(a)"),
+            ("t", "CREATE TABLE IF NOT EXISTS u(a)"),
             ("t", "INSERT INTO u SELECT id FROM t"),
             ("t", "CREATE INDEX i ON t(c)"),
             ("t", "DROP INDEX i"),
@@ -7426,6 +7502,9 @@ mod tests {
                 "peer SELECT hex(b), (SELECT count(*) FROM t) FROM t WHERE id = 2",
                 "peer CREATE TABLE another(a)",
                 "peer INSERT INTO another VALUES (zeroblob(400000))",
+                // SQLite's `sqlite3_blob_open` does not look whether its
+                // schema is still the stored one. A statement does.
+                "SELECT count(*) FROM another",
                 "open x main.another.a 1 ro",
                 "read x 399990 20",
                 "peer ALTER TABLE another ADD COLUMN b",
