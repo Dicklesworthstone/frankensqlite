@@ -1339,21 +1339,47 @@ pub struct MemTable {
     /// The table was declared WITHOUT ROWID: its rowids only order the rows
     /// here, so an INSERT must leave `last_insert_rowid()` alone.
     rowid_hidden: bool,
+    /// Whether [`MemTables::written`] lists this table.
+    listed_as_written: bool,
 }
 
 impl MemTable {
     /// Create a new empty table with the given column count.
     fn new(num_columns: usize) -> Self {
+        Self::with_collations(num_columns, Arc::new(Mutex::new(CollationRegistry::new())))
+    }
+
+    /// Create a new empty table that compares with `collation_registry`.
+    fn with_collations(
+        num_columns: usize,
+        collation_registry: Arc<Mutex<CollationRegistry>>,
+    ) -> Self {
         Self {
             num_columns,
             rows: Arc::new(Vec::new()),
             next_rowid: 1,
             unique_constraints: Arc::new(Vec::new()),
-            collation_registry: Arc::new(Mutex::new(CollationRegistry::new())),
+            collation_registry,
             temp_spill: None,
             index_state: None,
             rowid_hidden: false,
+            listed_as_written: false,
         }
+    }
+
+    /// Whether neither a row nor an index entry is left to clear. The index
+    /// entries count by themselves, so that a stale unique key is still
+    /// cleared and its clearing can be undone.
+    fn holds_nothing(&self) -> bool {
+        self.rows.is_empty()
+            && self
+                .index_state
+                .as_ref()
+                .is_none_or(|state| state.records.is_empty())
+            && self
+                .unique_constraints
+                .iter()
+                .all(|constraint| constraint.index.as_ref().is_none_or(BTreeMap::is_empty))
     }
 
     /// Mark the rowids of this table as invisible to SQL.
@@ -1619,10 +1645,6 @@ impl MemTable {
     #[inline]
     fn unique_constraints_mut(&mut self) -> &mut Vec<UniqueConstraintState> {
         Arc::make_mut(&mut self.unique_constraints)
-    }
-
-    pub fn set_collation_registry(&mut self, registry: Arc<Mutex<CollationRegistry>>) {
-        self.collation_registry = registry;
     }
 
     /// Register a group of columns that together form a UNIQUE constraint.
@@ -11217,6 +11239,124 @@ impl MemDbUndoOp {
     }
 }
 
+/// The tables of a [`MemDatabase`] by root page number.
+///
+/// A schema can name hundreds of tables while a statement uses one of them, so
+/// work done for every statement must not visit them all (bd-tblwk). Two
+/// things therefore hold for each table in here: it compares with
+/// `collations`, and it holds nothing unless `written` lists it.
+#[derive(Debug, Clone)]
+pub struct MemTables {
+    by_root: SwissIndex<i32, MemTable>,
+    /// Root pages of the tables that came in with rows or were lent out for
+    /// writing since [`Self::take_written`] handed them over.
+    written: BTreeSet<i32>,
+    /// The registry set last. `None` while every table still has its own.
+    collations: Option<Arc<Mutex<CollationRegistry>>>,
+}
+
+impl Default for MemTables {
+    fn default() -> Self {
+        Self {
+            by_root: SwissIndex::new(),
+            written: BTreeSet::new(),
+            collations: None,
+        }
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+impl MemTables {
+    #[must_use]
+    pub fn get(&self, root_page: &i32) -> Option<&MemTable> {
+        self.by_root.get(root_page)
+    }
+
+    /// The table at `root_page` for writing. It counts as written from here on.
+    pub fn get_mut(&mut self, root_page: &i32) -> Option<&mut MemTable> {
+        let table = self.by_root.get_mut(root_page)?;
+        if !table.listed_as_written {
+            table.listed_as_written = true;
+            self.written.insert(*root_page);
+        }
+        Some(table)
+    }
+
+    #[must_use]
+    pub fn contains_key(&self, root_page: &i32) -> bool {
+        self.by_root.contains_key(root_page)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&i32, &MemTable)> {
+        self.by_root.iter()
+    }
+
+    /// Put `table` at `root_page` and hand back the table it replaces.
+    pub fn insert(&mut self, root_page: i32, mut table: MemTable) -> Option<MemTable> {
+        if let Some(collations) = &self.collations {
+            table.collation_registry = Arc::clone(collations);
+        }
+        table.listed_as_written = !table.holds_nothing();
+        if table.listed_as_written {
+            self.written.insert(root_page);
+        } else {
+            self.written.remove(&root_page);
+        }
+        self.by_root.insert(root_page, table)
+    }
+
+    pub fn remove(&mut self, root_page: &i32) -> Option<MemTable> {
+        let table = self.by_root.remove(root_page)?;
+        if table.listed_as_written {
+            self.written.remove(root_page);
+        }
+        Some(table)
+    }
+
+    pub fn clear(&mut self) {
+        self.by_root.clear();
+        self.written.clear();
+    }
+
+    /// Put an empty table at `root_page`.
+    fn create(&mut self, root_page: i32, num_columns: usize) {
+        let table = match &self.collations {
+            Some(collations) => MemTable::with_collations(num_columns, Arc::clone(collations)),
+            None => MemTable::new(num_columns),
+        };
+        self.insert(root_page, table);
+    }
+
+    /// The root pages up to `max_root_page` whose tables may hold something.
+    /// The caller clears those tables: they no longer count as written.
+    fn take_written(&mut self, max_root_page: i32) -> Vec<i32> {
+        let taken: Vec<i32> = self
+            .written
+            .extract_if(..=max_root_page, |_| true)
+            .collect();
+        for root_page in &taken {
+            if let Some(table) = self.by_root.get_mut(root_page) {
+                table.listed_as_written = false;
+            }
+        }
+        taken
+    }
+
+    fn set_collation_registry(&mut self, registry: Arc<Mutex<CollationRegistry>>) {
+        if self
+            .collations
+            .as_ref()
+            .is_some_and(|own| Arc::ptr_eq(own, &registry))
+        {
+            return;
+        }
+        for (_, table) in self.by_root.iter_mut() {
+            table.collation_registry = Arc::clone(&registry);
+        }
+        self.collations = Some(registry);
+    }
+}
+
 /// Shared in-memory database backing the VDBE engine's cursor operations.
 ///
 /// Maps root page numbers to in-memory tables. The Connection layer
@@ -11224,7 +11364,7 @@ impl MemDbUndoOp {
 #[derive(Debug, Clone)]
 pub struct MemDatabase {
     /// Tables indexed by root page number.
-    pub tables: SwissIndex<i32, MemTable>,
+    pub tables: MemTables,
     /// Next available root page number.
     next_root_page: i32,
     /// Whether undo logging is enabled for transaction/savepoint rollback.
@@ -11248,7 +11388,7 @@ impl MemDatabase {
     /// Create a new empty in-memory database.
     pub fn new() -> Self {
         Self {
-            tables: SwissIndex::new(),
+            tables: MemTables::default(),
             next_root_page: 2, // Page 1 is reserved for sqlite_master.
             undo_enabled: true,
             undo_log: Vec::new(),
@@ -11265,7 +11405,7 @@ impl MemDatabase {
     /// reload's own construction never enters the undo log.
     pub fn new_without_undo() -> Self {
         Self {
-            tables: SwissIndex::new(),
+            tables: MemTables::default(),
             next_root_page: 2, // Page 1 is reserved for sqlite_master.
             undo_enabled: false,
             undo_log: Vec::new(),
@@ -11292,7 +11432,7 @@ impl MemDatabase {
     /// into it would only pin their memory.
     pub fn clone_for_snapshot(&self, cx: &Cx) -> Result<Self> {
         let mut tables = self.tables.clone();
-        for (_, table) in tables.iter_mut() {
+        for (_, table) in tables.by_root.iter_mut() {
             if table.temp_spill.is_some() {
                 table.detach_temp_spill_for_snapshot(cx)?;
             }
@@ -11307,18 +11447,17 @@ impl MemDatabase {
         })
     }
 
-    /// Propagate a shared collation registry to all tracked MemTables.
+    /// Share a collation registry with every table, those created later
+    /// included.
     pub fn set_collation_registry(&mut self, registry: Arc<Mutex<CollationRegistry>>) {
-        for (_, table) in self.tables.iter_mut() {
-            table.set_collation_registry(Arc::clone(&registry));
-        }
+        self.tables.set_collation_registry(registry);
     }
 
     /// Returns the number of tables in the database.
     #[must_use]
     pub fn table_count(&self) -> i32 {
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-        let count = self.tables.len() as i32;
+        let count = self.tables.by_root.len() as i32;
         count
     }
 
@@ -11354,7 +11493,7 @@ impl MemDatabase {
         let prev_next_root_page = self.next_root_page;
         let root_page = prev_next_root_page;
         self.next_root_page += 1;
-        self.tables.insert(root_page, MemTable::new(num_columns));
+        self.tables.create(root_page, num_columns);
         self.push_undo(MemDbUndoOp::CreateTable {
             root_page,
             prev_next_root_page,
@@ -11373,7 +11512,7 @@ impl MemDatabase {
         if root_page >= self.next_root_page {
             self.next_root_page = root_page + 1;
         }
-        self.tables.insert(root_page, MemTable::new(num_columns));
+        self.tables.create(root_page, num_columns);
         self.push_undo(MemDbUndoOp::CreateTable {
             root_page,
             prev_next_root_page,
@@ -11509,19 +11648,12 @@ impl MemDatabase {
         // Active-transaction refreshes can clear the schema-only mirror once
         // per trigger query. An already-empty table has nothing to restore;
         // cloning its constraint metadata and recording undo on every refresh
-        // only grows the transaction's undo log. Check the index state too so
-        // a stale unique-key entry is still cleared and remains undoable.
-        if self.tables.get(&root_page).is_none_or(|table| {
-            table.rows.is_empty()
-                && table
-                    .index_state
-                    .as_ref()
-                    .is_none_or(|state| state.records.is_empty())
-                && table
-                    .unique_constraints
-                    .iter()
-                    .all(|constraint| constraint.index.as_ref().is_none_or(BTreeMap::is_empty))
-        }) {
+        // only grows the transaction's undo log.
+        if self
+            .tables
+            .get(&root_page)
+            .is_none_or(MemTable::holds_nothing)
+        {
             return;
         }
         let prev = self.tables.get(&root_page).cloned();
@@ -11544,17 +11676,11 @@ impl MemDatabase {
     /// namespace, so a `root_page > max_root_page` table is TEMP and is left
     /// untouched (clearing it would lose data that is not pager-backed). Each
     /// clear records `MemDbUndoOp::ClearTable`, so savepoint/transaction rollback
-    /// restores the rows.
+    /// restores the rows. This runs after every write in a transaction, so it
+    /// visits only the tables written since it ran last (bd-tblwk).
     pub fn clear_table_rows_at_or_below(&mut self, max_root_page: i32) {
-        let roots: Vec<i32> = self
-            .tables
-            .iter()
-            .map(|(root_page, _)| root_page)
-            .filter(|&&rp| rp <= max_root_page)
-            .copied()
-            .collect();
-        for rp in roots {
-            self.clear_table(rp);
+        for root_page in self.tables.take_written(max_root_page) {
+            self.clear_table(root_page);
         }
     }
 
@@ -11654,9 +11780,12 @@ impl MemDatabase {
 
     /// Publish a staged table rewrite and retain its previous image for rollback.
     pub fn replace_table(&mut self, root_page: i32, updated: MemTable) -> bool {
-        let Some(slot) = self.tables.get_mut(&root_page) else { return false; };
-        let table = std::mem::replace(slot, updated);
-        self.push_undo(MemDbUndoOp::ClearTable { root_page, table });
+        if !self.tables.contains_key(&root_page) {
+            return false;
+        }
+        if let Some(table) = self.tables.insert(root_page, updated) {
+            self.push_undo(MemDbUndoOp::ClearTable { root_page, table });
+        }
         true
     }
 
@@ -49526,6 +49655,129 @@ mod tests {
         );
     }
 
+    /// bd-tblwk: the refresh after a write empties a table whichever way its
+    /// rows came in, and visits no table that was not written since the last.
+    #[test]
+    fn test_memdb_refresh_visits_only_written_tables() {
+        type Fill<'a> = &'a dyn Fn(&mut MemDatabase, i32);
+        let cx = Cx::new();
+        let row = || vec![SqliteValue::Integer(42)];
+        let filled = || {
+            let mut table = MemTable::new(1);
+            table.insert_row(1, row());
+            table
+        };
+        let mut db = MemDatabase::new();
+        let roots: Vec<i32> = (0..20).map(|_| db.create_table(1)).collect();
+        let temp = db.create_table(1);
+        let last_main = temp - 1;
+        assert!(db.tables.written.is_empty(), "new tables hold nothing");
+        db.upsert_row_checked(&cx, temp, 9, row()).unwrap();
+        db.begin_undo();
+
+        let undone = |db: &mut MemDatabase, root: i32, change: Fill<'_>| {
+            db.upsert_row_checked(&cx, root, 1, row()).unwrap();
+            let before = db.undo_version();
+            change(db, root);
+            assert!(db.get_table(root).is_none_or(MemTable::holds_nothing));
+            db.rollback_to(before);
+        };
+        let ways: [(&str, Fill<'_>); 9] = [
+            ("a row", &|db, root| {
+                db.upsert_row_checked(&cx, root, 1, row()).unwrap();
+            }),
+            ("a row with a rowid of its own", &|db, root| {
+                let rowid = db.insert_auto_row_checked(&cx, root, row(), None);
+                assert!(rowid.unwrap().is_some());
+            }),
+            ("an index entry", &|db, root| {
+                assert!(db.insert_index_entry(root, vec![1]));
+            }),
+            ("the table lent out", &|db, root| {
+                db.get_table_mut(root).expect("table").insert_row(1, row());
+            }),
+            ("a rewritten table", &|db, root| {
+                assert!(db.replace_table(root, filled()));
+            }),
+            ("a table put in", &|db, root| {
+                assert!(db.tables.insert(root, filled()).is_some());
+            }),
+            ("a clearing undone", &|db, root| {
+                undone(db, root, &|db, _| {
+                    db.clear_table_rows_at_or_below(last_main);
+                });
+            }),
+            ("a drop undone", &|db, root| {
+                undone(db, root, &|db, root| db.destroy_table(root));
+            }),
+            ("a move undone", &|db, root| {
+                undone(db, root, &|db, root| {
+                    let spare = db.allocate_root_page();
+                    db.rename_table_root(root, spare);
+                });
+            }),
+        ];
+        for ((way, fill), &root) in ways.into_iter().zip(&roots) {
+            let empty = |db: &MemDatabase| db.get_table(root).expect("table").holds_nothing();
+            fill(&mut db, root);
+            assert!(!empty(&db), "{way}: control");
+            let written: Vec<i32> = db.tables.written.range(..=last_main).copied().collect();
+            assert_eq!(written, [root], "{way}: only this table is visited");
+            db.clear_table_rows_at_or_below(last_main);
+            assert!(empty(&db), "{way}: cleared");
+            db.clear_table_rows_at_or_below(last_main);
+            assert!(
+                db.tables.written.range(..=last_main).next().is_none(),
+                "{way}: a refresh with nothing written visits nothing"
+            );
+        }
+        let kept = db.tables.remove(&temp).expect("temp table");
+        assert_eq!(
+            kept.row_values_by_rowid(9),
+            Some(row().as_slice()),
+            "a TEMP table is not the refresh's to clear"
+        );
+        assert!(kept.listed_as_written);
+        assert!(
+            db.tables.written.is_empty(),
+            "a table that is gone is forgotten"
+        );
+    }
+
+    /// bd-tblwk: each table compares with the registry set last, whenever and
+    /// however it came in, so attaching the database need not visit them all.
+    #[test]
+    fn test_memdb_tables_share_the_registry_set_last() {
+        let shared_by_all = |db: &MemDatabase, registry: &Arc<Mutex<CollationRegistry>>| {
+            db.tables
+                .iter()
+                .all(|(_, table)| Arc::ptr_eq(&table.collation_registry, registry))
+        };
+        let first = Arc::new(Mutex::new(CollationRegistry::new()));
+        let second = Arc::new(Mutex::new(CollationRegistry::new()));
+        let mut db = MemDatabase::new();
+        let early = db.create_table(1);
+        db.set_collation_registry(Arc::clone(&first));
+        let late = db.create_table(1);
+        db.create_table_at(50, 1);
+        db.tables.insert(60, MemTable::new(1));
+        assert!(db.replace_table(late, MemTable::new(1)));
+        assert_eq!(db.table_count(), 4);
+        assert!(shared_by_all(&db, &first));
+
+        db.begin_undo();
+        let before = db.undo_version();
+        db.destroy_table(early);
+        db.set_collation_registry(Arc::clone(&second));
+        assert!(!shared_by_all(&db, &first));
+        db.rollback_to(before);
+        assert_eq!(db.table_count(), 4);
+        assert!(
+            shared_by_all(&db, &second),
+            "also the table a rollback brought back"
+        );
+    }
+
     /// bd-rcirs: the spilling row buffer gives every appended row back in
     /// order, inline and spilled alike, whatever ranges it is read in. The
     /// control buffer has a budget it never reaches, so it keeps every row
@@ -49997,8 +50249,7 @@ mod tests {
 
         let cx = Cx::new();
         let registry = Arc::new(Mutex::new(CollationRegistry::new()));
-        let mut table = MemTable::new(1);
-        table.set_collation_registry(Arc::clone(&registry));
+        let mut table = MemTable::with_collations(1, Arc::clone(&registry));
         let collations = vec![Some("RTRIM".to_owned())];
         table
             .add_unique_column_group_labeled(
@@ -50032,7 +50283,7 @@ mod tests {
 
         // The canonical index remains complete while overridden, including
         // changes to two rows sharing one built-in key and a DDL rebuild.
-        table.set_collation_registry(Arc::new(Mutex::new(CollationRegistry::new())));
+        table.collation_registry = Arc::new(Mutex::new(CollationRegistry::new()));
         assert_eq!(
             table.find_unique_conflicts(&cx, &[SqliteValue::Text("key".into())]).unwrap(),
             [3]

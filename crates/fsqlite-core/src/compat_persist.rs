@@ -9838,12 +9838,7 @@ PRAGMA integrity_check;
             let loaded = load_test_db(&db_path)
                 .await
                 .expect("invalid-UTF-8 TEXT must load byte-preserved, matching stock");
-            let table = loaded
-                .db
-                .tables
-                .values()
-                .next()
-                .expect("docs table present");
+            let (_root_page, table) = loaded.db.tables.iter().next().expect("docs table present");
             let (_rowid, values) = table.iter_rows().next().expect("docs row present");
             match values.first() {
                 Some(SqliteValue::Text(text)) => {

@@ -102294,10 +102294,8 @@ impl Connection {
                         {
                             *slot = previous_table_schema;
                         }
-                        if let Some(prev_mem) = previous_mem_table
-                            && let Some(mem_slot) = self.db.borrow_mut().get_table_mut(root_page)
-                        {
-                            *mem_slot = prev_mem;
+                        if let Some(previous) = previous_mem_table {
+                            self.db.borrow_mut().tables.insert(root_page, previous);
                         }
                         self.rebuild_schema_indices();
                         self.clear_compilation_reuse_caches();
@@ -344168,7 +344166,7 @@ mod pager_routing_tests {
             eprintln!("snapshot count: {}", snaps.len());
             for (commit_seq, timestamp_ns, image) in &snaps {
                 let db = conn.time_travel_snapshot_db(image).await.unwrap();
-                let table_count = db.tables.len();
+                let table_count = db.table_count();
                 eprintln!("  seq={commit_seq}, tables={table_count}, timestamp_ns={timestamp_ns}");
                 // Check if the table has rows by looking at the tables.
                 for (root_page, table) in db.tables.iter() {
