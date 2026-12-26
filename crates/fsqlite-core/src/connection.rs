@@ -66228,16 +66228,15 @@ impl Connection {
         Ok(outcome.changes)
     }
 
-    /// The replay statement for `row_count` source rows: one VALUES row of
-    /// placeholders per source row, numbered in row order.
+    /// The replay statement for `row_count` source rows of `width` values: one
+    /// VALUES row of placeholders per source row, numbered in row order.
     fn build_insert_select_replay_sql(
         &self,
         insert: &fsqlite_ast::InsertStatement,
-        layout: &InsertTargetLayout,
+        width: usize,
         row_count: usize,
     ) -> String {
         let qualified_table = quote_qualified_name(&insert.table);
-        let width = layout.targets.len();
         let values_rows = (0..row_count)
             .map(|row| {
                 let placeholders = (1..=width)
@@ -66737,8 +66736,10 @@ impl BatchedInsertFkCollector {
 /// row to the next. Admitted only where a multi-row VALUES statement has the
 /// per-row replay's semantics (see `insert_select_replay_batch_rows`).
 struct InsertSelectReplayBatch<'conn> {
+    insert: &'conn fsqlite_ast::InsertStatement,
+    /// Written and prepared when the first batch is full: its text costs more
+    /// than many statements that never fill one (bd-insel).
     prepared: Option<PreparedStatement<'conn>>,
-    sql: String,
     rows: usize,
     /// The buffered rows' values, row after row.
     values: Vec<SqliteValue>,
@@ -66828,11 +66829,12 @@ impl InsertSelectReplayEmitter<'_> {
                     &self.connection.suppress_morsel_insert_dispatch,
                     true,
                 );
-                match self
-                    .connection
-                    .prepare_after_background_status(&batch.sql)
-                    .await
-                {
+                let sql = self.connection.build_insert_select_replay_sql(
+                    batch.insert,
+                    self.source_column_count,
+                    batch.rows,
+                );
+                match self.connection.prepare_after_background_status(&sql).await {
                     Ok(prepared) => {
                         batch.prepared = Some(prepared);
                         Ok(())
@@ -69269,7 +69271,7 @@ impl Connection {
         let source_column_count = layout.targets.len();
         let has_explicit_columns = !insert.columns.is_empty();
         let table_column_count = layout.table_column_count;
-        let insert_sql = self.build_insert_select_replay_sql(insert, &layout, 1);
+        let insert_sql = self.build_insert_select_replay_sql(insert, source_column_count, 1);
         let collect_returning = !insert.returning.is_empty();
         let _first_row_scope = self.returning_first_row_scope(collect_returning);
         let preserve_constraint_failure_rows =
@@ -69323,18 +69325,12 @@ impl Connection {
                 } else {
                     None
                 };
-                let batch = if batch_rows > 1 {
-                    let batch_sql =
-                        self.build_insert_select_replay_sql(insert, &layout, batch_rows);
-                    Some(InsertSelectReplayBatch {
-                        prepared: None,
-                        sql: batch_sql,
-                        rows: batch_rows,
-                        values: Vec::new(),
-                    })
-                } else {
-                    None
-                };
+                let batch = (batch_rows > 1).then(|| InsertSelectReplayBatch {
+                    insert,
+                    prepared: None,
+                    rows: batch_rows,
+                    values: Vec::new(),
+                });
                 let mut emitter = InsertSelectReplayEmitter {
                     connection: self,
                     source_column_count,
@@ -155895,11 +155891,11 @@ impl Connection {
         {
             return Ok(None);
         }
-        let layout = self.resolve_insert_target_layout(insert)?;
+        let width = self.resolve_insert_target_layout(insert)?.targets.len();
         let source = insert_source_select_for_validation(insert, select);
         let read = self.compile_table_select(&source).await?;
         let replay =
-            parse_single_statement(&self.build_insert_select_replay_sql(insert, &layout, 1))?;
+            parse_single_statement(&self.build_insert_select_replay_sql(insert, width, 1))?;
         let write = self.try_compile_statement(&replay).await?;
         let mut rows = Self::explain_program_rows(&read);
         rows.extend(Self::explain_program_rows(&write));

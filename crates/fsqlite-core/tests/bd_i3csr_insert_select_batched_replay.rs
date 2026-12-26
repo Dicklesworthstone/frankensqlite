@@ -6,12 +6,12 @@
 //! every statement's result or error text, then `changes()`,
 //! `total_changes()`, `last_insert_rowid()` and the target's full contents
 //! are compared with rusqlite's bundled SQLite. Row counts straddle the batch
-//! size (32 rows, fewer for wide rows); conflicts, constraint errors and a
-//! source error land inside and between batches; the shapes that must keep
-//! per-row replay (triggers, foreign keys, RETURNING, UPSERT, OR FAIL) are
-//! checked alongside. Not covered, as they differ from stock with or without
-//! batching: STRICT error texts (bd-8djon) and failures part way through the
-//! source (bd-qdve2, see SOURCE_ERROR).
+//! size (256 rows, fewer for wide rows; 32 when most scenarios were written);
+//! conflicts, constraint errors and a source error land inside and between
+//! batches; the shapes that must keep per-row replay (triggers, foreign keys,
+//! RETURNING, UPSERT, OR FAIL) are checked alongside. Not covered, as they
+//! differ from stock with or without batching: STRICT error texts (bd-8djon)
+//! and failures part way through the source (bd-qdve2, see SOURCE_ERROR).
 
 use fsqlite_core::connection::Connection;
 use fsqlite_types::value::SqliteValue;
@@ -134,6 +134,44 @@ const SCENARIOS: &[Scenario] = &[
             "SELECT count(*), sum(a), min(b), max(b) FROM t",
             "SELECT a FROM t WHERE a BETWEEN 30 AND 35 ORDER BY a",
         ],
+    },
+    // Sources that are replayed: the table the INSERT writes, a UNION ALL, a
+    // recursive CTE. Others run as one program with the INSERT by now.
+    Scenario {
+        name: "batches of 256: none full, one, one and a row, two; conflicts in the second",
+        steps: &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c INT UNIQUE)",
+            "INSERT INTO t SELECT value, 'r' || value, value FROM generate_series(1, 600)",
+            "INSERT INTO t SELECT a + 1000, b, c + 1000 FROM t WHERE a <= 255",
+            "INSERT INTO t SELECT a + 2000, b, c + 2000 FROM t WHERE a <= 256",
+            "INSERT INTO t SELECT a + 3000, b, c + 3000 FROM t WHERE a <= 257",
+            "INSERT INTO t(c, a) SELECT c + 4000, a + 4000 FROM t WHERE a <= 512",
+            "INSERT INTO t(b, c) SELECT b, c + 5000 FROM t WHERE a <= 600",
+            "INSERT INTO t SELECT a + 9000, b, CASE a WHEN 300 THEN 7 ELSE a + 9000 END \
+             FROM t WHERE a <= 600",
+            "INSERT OR IGNORE INTO t SELECT a + 10000, b, \
+             CASE WHEN a % 100 = 0 THEN 7 ELSE a + 10000 END FROM t WHERE a <= 600",
+            "INSERT OR REPLACE INTO t SELECT a + 11000, 'new', \
+             CASE WHEN a % 100 = 0 THEN 7 ELSE a + 11000 END FROM t WHERE a <= 600",
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 515) \
+             INSERT INTO t SELECT i + 30000, 'n', i + 30000 FROM n",
+            "INSERT INTO t SELECT a + 40000, b, c + 40000 FROM t WHERE a <= 300 \
+             UNION ALL SELECT a + 41000, b, c + 41000 FROM t WHERE a <= 300",
+        ],
+        checks: &["SELECT * FROM t ORDER BY a"],
+    },
+    Scenario {
+        name: "batches of 256 in a transaction, WITHOUT ROWID, a CHECK in the second",
+        steps: &[
+            "CREATE TABLE w(k TEXT PRIMARY KEY, v INT CHECK (v < 700)) WITHOUT ROWID",
+            "BEGIN",
+            "INSERT INTO w SELECT 'k' || value, value FROM generate_series(1, 300)",
+            "INSERT INTO w SELECT 'l' || k, v + 300 FROM w",
+            "INSERT INTO w SELECT 'm' || k, v + 350 FROM w WHERE v > 200",
+            "INSERT INTO w SELECT 'n' || k, v FROM w",
+            "COMMIT",
+        ],
+        checks: &["SELECT * FROM w ORDER BY k"],
     },
     Scenario {
         name: "int PRIMARY KEY (GH#491 shape) and UNIQUE",
