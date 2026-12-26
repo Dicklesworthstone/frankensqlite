@@ -2401,9 +2401,10 @@ pub trait TransactionHandle: sealed::Sealed + Send {
         async { Ok(()) }
     }
 
-    /// Claim a specific free page number (from transaction-local `freed_pages`
-    /// or the pager freelist) without allocating an arbitrary page. Returns
-    /// `Ok(true)` if `page_no` was free and claimed, `Ok(false)` otherwise.
+    /// Claim a specific free page number (from transaction-local `freed_pages`,
+    /// the pager freelist or the allocations of a rollback) without allocating
+    /// an arbitrary page. Returns `Ok(true)` if `page_no` was free and claimed,
+    /// `Ok(false)` otherwise.
     fn claim_specific_free_page(&mut self, _page_no: PageNumber) -> Result<bool> {
         Ok(false)
     }

@@ -36364,6 +36364,38 @@ where
         }
     }
 
+    /// Give this transaction `page` if a rolled-back savepoint of it, or a
+    /// rolled-back transaction of this pager, had allocated it.
+    fn take_rolled_back_allocation(
+        &mut self,
+        inner: &mut PagerInner<V::File>,
+        page: PageNumber,
+    ) -> bool {
+        if let Some(pos) = self
+            .savepoint_quarantined_allocations
+            .iter()
+            .position(|&held| held == page)
+        {
+            self.savepoint_quarantined_allocations.remove(pos);
+            if self.allocated_from_durable_freelist.contains(&page.get()) {
+                self.allocated_from_freelist.push(page);
+            } else {
+                self.allocated_from_eof.push(page);
+            }
+            return true;
+        }
+        if let Some(pos) = inner
+            .abandoned_eof_reservations
+            .iter()
+            .position(|&held| held == page)
+        {
+            inner.abandoned_eof_reservations.remove(pos);
+            self.allocated_from_eof.push(page);
+            return true;
+        }
+        false
+    }
+
     /// bd-qkniy: record a page number handed out after an auto-vacuum
     /// truncation where a later rollback finds its owner. The truncation makes
     /// numbers available that the shared allocator does not hold: the pages
@@ -36376,26 +36408,7 @@ where
         inner: &mut PagerInner<V::File>,
         page: PageNumber,
     ) {
-        if let Some(pos) = self
-            .savepoint_quarantined_allocations
-            .iter()
-            .position(|&held| held == page)
-        {
-            self.savepoint_quarantined_allocations.remove(pos);
-            if self.allocated_from_durable_freelist.contains(&page.get()) {
-                self.allocated_from_freelist.push(page);
-            } else {
-                self.allocated_from_eof.push(page);
-            }
-            return;
-        }
-        if let Some(pos) = inner
-            .abandoned_eof_reservations
-            .iter()
-            .position(|&held| held == page)
-        {
-            inner.abandoned_eof_reservations.remove(pos);
-            self.allocated_from_eof.push(page);
+        if self.take_rolled_back_allocation(inner, page) {
             return;
         }
         if self.allocated_from_freelist.contains(&page) || self.allocated_from_eof.contains(&page) {
@@ -47445,7 +47458,12 @@ where
             self.allocated_from_freelist.push(page_no);
             return Ok(true);
         }
-        Ok(false)
+        // bd-avrbk: `allocate_page` goes on past the numbers that a rolled-back
+        // transaction took at the end of the file. One that lies past the
+        // committed image is in no image. A lower one may be a peer's by now.
+        let in_no_image = page_no.get() > inner.db_size
+            || self.savepoint_quarantined_allocations.contains(&page_no);
+        Ok(in_no_image && self.take_rolled_back_allocation(&mut inner, page_no))
     }
 
     fn apply_auto_vacuum_truncation(

@@ -95204,22 +95204,23 @@ impl Connection {
             })?;
         txn.ensure_ptrmap_page_initialized(cx, pm_page).await?;
 
+        // The next root slot may be past the end of the file and still taken: by
+        // a CREATE or a growth that was rolled back (bd-avrbk).
         let cur_db_size = txn.live_db_size();
-        if target.get() <= cur_db_size {
-            if !txn.claim_specific_free_page(target)? {
-                // A live non-root page currently occupies the next root slot;
-                // relocate it to a freshly allocated page before taking `target`.
-                let dst = txn.allocate_page(cx).await?;
-                fsqlite_btree::freelist::ptrmap_relocate_page(
-                    cx,
-                    &mut TransactionPageIo::new(txn),
-                    target,
-                    dst,
-                    usable_size,
-                )
-                .await?;
-            }
-        } else {
+        let claimed = txn.claim_specific_free_page(target)?;
+        if !claimed && target.get() <= cur_db_size {
+            // A live non-root page currently occupies the next root slot;
+            // relocate it to a freshly allocated page before taking `target`.
+            let dst = txn.allocate_page(cx).await?;
+            fsqlite_btree::freelist::ptrmap_relocate_page(
+                cx,
+                &mut TransactionPageIo::new(txn),
+                target,
+                dst,
+                usable_size,
+            )
+            .await?;
+        } else if !claimed {
             let allocated = txn.allocate_page(cx).await?;
             if allocated != target {
                 return Err(FrankenError::DatabaseCorrupt {

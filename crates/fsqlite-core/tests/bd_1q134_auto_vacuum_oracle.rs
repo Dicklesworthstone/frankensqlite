@@ -662,3 +662,98 @@ fn test_auto_vacuum_concurrent_writers_default_mode_and_wal_truncate() {
         assert_eq!((ca, cb), (5, 5));
     });
 }
+
+/// bd-avrbk: a rollback of statements that grew the file must not take the next
+/// root page away. Every later CREATE TABLE and CREATE INDEX was refused as
+/// "database disk image is malformed" until the database was opened again.
+#[test]
+fn a_table_is_created_after_a_rolled_back_growth() {
+    const GROW: &str = "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 60) \
+                        INSERT INTO k SELECT printf('%0300d', i) FROM c";
+    const T: &str = "CREATE TABLE t(a UNIQUE)";
+    const U: &str = "CREATE TABLE u(a)";
+    let scripts: [&[&str]; 9] = [
+        &["BEGIN", T, U, "ROLLBACK", T, U],
+        &["BEGIN", T, "ROLLBACK", "BEGIN", U, T, "ROLLBACK", U, T],
+        &[
+            "BEGIN",
+            "CREATE INDEX i ON k(a)",
+            "ROLLBACK",
+            "CREATE INDEX i ON k(a)",
+        ],
+        &["BEGIN", GROW, "ROLLBACK", T, U],
+        &["BEGIN", T, U, "ROLLBACK", GROW, T, U],
+        // Rows have grown past the slots of the rolled-back tables.
+        &["BEGIN", T, U, "ROLLBACK", "BEGIN", GROW, T, U, "COMMIT"],
+        &["SAVEPOINT s", T, U, "ROLLBACK TO s", "RELEASE s", T, U],
+        &[
+            "BEGIN",
+            "SAVEPOINT s",
+            T,
+            U,
+            "ROLLBACK TO s",
+            GROW,
+            T,
+            U,
+            "COMMIT",
+        ],
+        &[
+            "BEGIN", GROW, GROW, "ROLLBACK", "BEGIN", GROW, GROW, T, "COMMIT",
+        ],
+    ];
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut files = 0;
+        for journal_mode in ["WAL", "DELETE"] {
+            for auto_vacuum in ["FULL", "INCREMENTAL"] {
+                for page_size in [512, 4096] {
+                    for script in scripts {
+                        files += 1;
+                        let context =
+                            format!("{journal_mode} {auto_vacuum} {page_size} {script:?}");
+                        let setup = [
+                            format!("PRAGMA page_size = {page_size}"),
+                            format!("PRAGMA auto_vacuum = {auto_vacuum}"),
+                            format!("PRAGMA journal_mode = {journal_mode}"),
+                            "CREATE TABLE k(a)".to_owned(),
+                        ];
+                        let statements = setup
+                            .iter()
+                            .map(String::as_str)
+                            .chain(script.iter().copied());
+
+                        let ours = dir.path().join(format!("ours{files}.db"));
+                        let conn = Connection::open(ours.to_str().unwrap()).await.unwrap();
+                        let stock_path = dir.path().join(format!("stock{files}.db"));
+                        let stock = rusqlite::Connection::open(&stock_path).unwrap();
+                        for sql in statements {
+                            stock.execute_batch(sql).unwrap();
+                            if let Err(error) = conn.execute(sql).await {
+                                panic!("{context}: {sql}: {error}");
+                            }
+                        }
+                        conn.close().await.unwrap();
+                        drop(stock);
+
+                        let looked_up = [&ours, &stock_path].map(|path| {
+                            let file = rusqlite::Connection::open(path).unwrap();
+                            let tables: String = file
+                                .query_row(
+                                    "SELECT group_concat(name || ':' || rootpage) FROM sqlite_schema",
+                                    [],
+                                    |row| row.get(0),
+                                )
+                                .unwrap();
+                            let rows: i64 = file
+                                .query_row("SELECT count(*) FROM k NOT INDEXED", [], |row| row.get(0))
+                                .unwrap();
+                            (stock_check(path).0, tables, rows)
+                        });
+                        assert_eq!(looked_up[0], looked_up[1], "{context}");
+                        assert_eq!(looked_up[0].0, "ok", "{context}");
+                    }
+                }
+            }
+        }
+    });
+}
