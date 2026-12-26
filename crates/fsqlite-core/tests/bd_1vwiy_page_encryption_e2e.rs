@@ -739,6 +739,133 @@ fn test_explicit_enable_and_disable_conversion_and_rusqlite_interoperability() {
     });
 }
 
+/// `PRAGMA key` encrypts a new database by writing its first page anew. The
+/// connection may have opened it long before, and a peer have filled it since.
+#[test]
+fn test_key_leaves_a_database_alone_that_a_peer_has_filled() {
+    const CREATE: &str = "CREATE TABLE t(a INTEGER PRIMARY KEY, b)";
+    const FILL: &str = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
+                        WHERE i < 200) INSERT INTO t SELECT i, zeroblob(100) FROM n";
+    run_async(async {
+        for journal_mode in ["wal", "delete"] {
+            for filled_by_sqlite in [true, false] {
+                let case = format!("{journal_mode}, filled by SQLite: {filled_by_sqlite}");
+                let dir = tempdir().expect("tempdir");
+                let db_path = dir.path().join("filled.db");
+                let db_str = db_path.to_str().expect("utf8 path");
+                let conn = Connection::open(db_str).await.expect("open new db");
+                configure_fast_test_argon2(&conn).await;
+                conn.query(&format!("PRAGMA journal_mode = {journal_mode};"))
+                    .await
+                    .expect("journal mode");
+
+                if filled_by_sqlite {
+                    let peer = rusqlite::Connection::open(&db_path).expect("SQLite open");
+                    peer.execute_batch(&format!("{CREATE}; {FILL};"))
+                        .expect("SQLite fill");
+                } else {
+                    let peer = Connection::open(db_str).await.expect("peer open");
+                    peer.execute(CREATE).await.expect("peer create");
+                    peer.execute(FILL).await.expect("peer fill");
+                    peer.close().await.expect("peer close");
+                }
+
+                let refused = conn.query("PRAGMA key = 'too-late';").await;
+                assert!(
+                    matches!(refused, Err(FrankenError::NotADatabase { .. })),
+                    "{case}: {refused:?}"
+                );
+                assert!(!key_envelope_path_for_db(&db_path).exists(), "{case}");
+                let rows = conn
+                    .query("SELECT count(*), sum(length(b)) FROM t;")
+                    .await
+                    .expect("read the peer's rows");
+                assert_eq!(
+                    rows[0].values(),
+                    &[SqliteValue::Integer(200), SqliteValue::Integer(20_000)][..],
+                    "{case}"
+                );
+                conn.close().await.expect("close");
+
+                let stock = rusqlite::Connection::open(&db_path).expect("SQLite reopen");
+                let found: (i64, String) = stock
+                    .query_row(
+                        "SELECT count(*), (SELECT * FROM pragma_integrity_check) FROM t",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .expect("SQLite reads the rows");
+                assert_eq!(found, (200, "ok".to_owned()), "{case}");
+            }
+        }
+    });
+}
+
+/// What was set before the key stands in the header of the page that the key
+/// writes anew.
+#[test]
+fn test_key_keeps_what_the_header_of_a_new_database_says() {
+    run_async(async {
+        for journal_mode in ["wal", "delete"] {
+            let dir = tempdir().expect("tempdir");
+            let db_path = dir.path().join("header.db");
+            let db_str = db_path.to_str().expect("utf8 path");
+            let settings = async |conn: &Connection| {
+                let mut found = Vec::new();
+                for name in ["auto_vacuum", "user_version", "application_id"] {
+                    let rows = conn
+                        .query(&format!("PRAGMA {name};"))
+                        .await
+                        .expect("read the setting");
+                    found.push(rows[0].values()[0].clone());
+                }
+                found
+            };
+            let expected = [1, 5, 77].map(SqliteValue::Integer);
+
+            let conn = Connection::open(db_str).await.expect("open new db");
+            configure_fast_test_argon2(&conn).await;
+            for setting in [
+                format!("PRAGMA journal_mode = {journal_mode};").as_str(),
+                "PRAGMA auto_vacuum = 1;",
+                "PRAGMA user_version = 5;",
+                "PRAGMA application_id = 77;",
+            ] {
+                conn.query(setting).await.expect(setting);
+            }
+            assert_eq!(settings(&conn).await, expected, "{journal_mode}: before");
+            conn.query("PRAGMA key = 'in-time';").await.expect("key");
+            assert_eq!(settings(&conn).await, expected, "{journal_mode}: after");
+
+            for statement in [
+                "CREATE TABLE t(a INTEGER PRIMARY KEY, b);",
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 200) \
+                 INSERT INTO t SELECT i, zeroblob(1000) FROM n;",
+                "DELETE FROM t WHERE a % 2 = 0;",
+            ] {
+                conn.execute(statement).await.expect(statement);
+            }
+            assert_integrity_ok(&conn).await;
+            conn.close().await.expect("close");
+
+            let conn = Connection::open(db_str).await.expect("reopen locked");
+            conn.query("PRAGMA key = 'in-time';").await.expect("unlock");
+            assert_eq!(settings(&conn).await, expected, "{journal_mode}: reopened");
+            assert_integrity_ok(&conn).await;
+            let rows = conn
+                .query("SELECT count(*), sum(length(b)) FROM t;")
+                .await
+                .expect("read the rows");
+            assert_eq!(
+                rows[0].values(),
+                &[SqliteValue::Integer(100), SqliteValue::Integer(100_000)][..],
+                "{journal_mode}"
+            );
+            conn.close().await.expect("close");
+        }
+    });
+}
+
 #[test]
 fn test_encrypted_wal_concurrent_mvcc_writers_and_cancellation() {
     run_async(async {

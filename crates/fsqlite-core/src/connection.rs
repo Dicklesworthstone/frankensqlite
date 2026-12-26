@@ -24447,11 +24447,24 @@ impl Connection {
                     if self.pager.is_readonly() || self.pragma_state.borrow().query_only {
                         return Err(FrankenError::ReadOnly);
                     }
-                    self.quiesce_pager_export_state(&cx).await?;
+                    // What the file holds by now decides, not what this
+                    // connection knows of it: a peer may have filled it since
+                    // (bd-keyov). The pager looks once more under its fence.
+                    self.quiesce_database_image_publication_state(&cx).await?;
+                    if self.pager.journal_mode() == JournalMode::Wal {
+                        let checkpoint = self
+                            .pager
+                            .checkpoint(&cx, CheckpointMode::Truncate)
+                            .await?;
+                        if !checkpoint.completed {
+                            return Err(FrankenError::Busy);
+                        }
+                    }
+                    let db_size = self.pager.refresh_published_snapshot(&cx).await?.db_size;
                     let is_empty = self.schema.borrow().is_empty()
                         && self.views.borrow().is_empty()
                         && self.triggers.borrow().is_empty()
-                        && self.pager.published_snapshot().db_size <= 1;
+                        && db_size <= 1;
                     if !is_empty {
                         return Err(FrankenError::NotADatabase {
                             path: PathBuf::from(&self.path),

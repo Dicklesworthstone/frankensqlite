@@ -28055,47 +28055,20 @@ where
             };
 
             let old_page_size = inner.page_size;
-            let file_size = {
-                let file = shared_db_file_read(&inner.db_file, cx).await?;
-                file.file_size(cx)?
+            let Some((existing_header, file_size)) =
+                self.empty_database_as_last_seen(cx, &inner).await?
+            else {
+                return Ok(ReconfigureEmptyPageSizeOutcome::Unchanged);
             };
-            let existing_header = if file_size >= DATABASE_HEADER_SIZE as u64 {
-                let mut page1 = vec![0_u8; old_page_size.as_usize()];
-                let file = shared_db_file_read(&inner.db_file, cx).await?;
-                let bytes_read =
-                    cipher_read_page(cx, &*file, &inner.page_cipher, 1, &mut page1).await?;
-                if bytes_read < DATABASE_HEADER_SIZE + 5 {
-                    return Ok(ReconfigureEmptyPageSizeOutcome::Unchanged);
-                }
-                let mut hdr_bytes = [0_u8; DATABASE_HEADER_SIZE];
-                hdr_bytes.copy_from_slice(&page1[..DATABASE_HEADER_SIZE]);
-                let Ok(header) = DatabaseHeader::from_bytes(&hdr_bytes) else {
-                    return Ok(ReconfigureEmptyPageSizeOutcome::Unchanged);
-                };
-                let cell_count = u16::from_be_bytes([
-                    page1[DATABASE_HEADER_SIZE + 3],
-                    page1[DATABASE_HEADER_SIZE + 4],
-                ]);
-                // The counter is not zero in an untouched database: opening it
-                // has changed its journal mode (bd-jmode). One this pager does
-                // not know is a peer's commit.
-                if header.page_count > 1
-                    || header.schema_cookie != 0
-                    || u64::from(header.change_counter) != inner.committed_db_change_counter
+            if existing_header.as_ref().is_some_and(|header| {
+                header.schema_cookie != 0
                     || header.user_version != 0
                     || header.application_id != 0
                     || header.largest_root_page != 0
                     || header.incremental_vacuum != 0
-                    || cell_count != 0
-                {
-                    return Ok(ReconfigureEmptyPageSizeOutcome::Unchanged);
-                }
-                Some(header)
-            } else if file_size == 0 {
-                None
-            } else {
+            }) {
                 return Ok(ReconfigureEmptyPageSizeOutcome::Unchanged);
-            };
+            }
 
             if old_page_size == new_page_size
                 && existing_header
@@ -31927,15 +31900,21 @@ where
         Ok(header)
     }
 
-    /// Initialize page 1 of a brand-new empty database with page-level
-    /// encryption (`reserved_per_page >= 40`).
-    #[allow(clippy::too_many_lines)]
+    /// Encrypt an empty database (`reserved_per_page >= 40`): write its page 1
+    /// anew under `active`, with everything its header says.
+    ///
+    /// [`FrankenError::NotADatabase`] if the file holds anything, or anything
+    /// this pager has not seen: a peer may have filled the database since it
+    /// was opened, and what it committed would be gone (bd-keyov).
+    /// [`FrankenError::Busy`] while frames in the WAL have yet to be folded in.
+    #[allow(clippy::await_holding_lock, clippy::too_many_lines)]
     pub async fn initialize_empty_encrypted_page1(
         &self,
         cx: &Cx,
         active: ActivePageCipher,
         reserved_per_page: u8,
     ) -> Result<DatabaseHeader> {
+        settle_pending_group_commit_finalization(&self.group_commit_queue).await?;
         cx.checkpoint().map_err(|_| FrankenError::Abort)?;
         if reserved_per_page < 40 {
             return Err(FrankenError::OutOfRange {
@@ -31943,73 +31922,98 @@ where
                 value: reserved_per_page.to_string(),
             });
         }
-        let (db_file, page_size, journal_mode) = {
-            let inner = self
-                .inner
-                .lock()
-                .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
-            if inner.access_mode.is_readonly() {
-                return Err(FrankenError::ReadOnly);
-            }
-            if inner.active_transactions > 0 || inner.checkpoint_active {
-                return Err(FrankenError::Busy);
-            }
-            if inner.page_size.as_usize() != active.page_size {
-                return Err(FrankenError::OutOfRange {
-                    what: "encryption page_size".to_owned(),
-                    value: active.page_size.to_string(),
-                });
-            }
-            (Arc::clone(&inner.db_file), inner.page_size, inner.journal_mode)
-        };
+        let _maintenance_lease = self.maintenance_gate.enter_exclusive_maintenance()?;
+        self.validate_namespace_binding()?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
+        if inner.access_mode.is_readonly() {
+            return Err(FrankenError::ReadOnly);
+        }
+        if inner.active_transactions > 0 || inner.writer_active || inner.checkpoint_active {
+            return Err(FrankenError::Busy);
+        }
+        let page_size = inner.page_size;
+        if page_size.as_usize() != active.page_size {
+            return Err(FrankenError::OutOfRange {
+                what: "encryption page_size".to_owned(),
+                value: active.page_size.to_string(),
+            });
+        }
 
+        let has_wal = has_wal_backend(&self.wal_backend)?;
+        let is_wal = inner.journal_mode == JournalMode::Wal;
         let mut external_lock =
-            BeginExternalLockState::new(&self.group_commit_queue, Arc::clone(&db_file), cx);
-        external_lock.arm_lock_level(LockLevel::None);
-        shared_db_lock(&db_file, cx, LockLevel::Exclusive).await?;
-        external_lock.mark_lock_level_acquired();
+            BeginExternalLockState::new(&self.group_commit_queue, Arc::clone(&inner.db_file), cx);
+        self.take_shared_beside_no_due_journal(cx, &mut external_lock)
+            .await?;
+        external_lock
+            .acquire_maintenance(cx, is_wal || has_wal)
+            .await?;
 
         let previous_cipher = self.page_cipher.get();
-        self.page_cipher.set(Some(active));
-
-        let init_result: Result<(DatabaseHeader, u64)> = async {
-            let mut file = shared_db_file_write(&db_file, cx).await?;
-            let page_len = page_size.as_usize();
-            let mut page1 = vec![0_u8; page_len];
-            let format_ver = if journal_mode == JournalMode::Wal {
-                2
-            } else {
-                1
+        let init_result: Result<DatabaseHeader> = async {
+            Self::verify_readonly_rollback_journal_state(
+                cx,
+                &*self.vfs,
+                &self.rollback_journal_path,
+            )
+            .await?;
+            if has_wal {
+                let wal = wal_backend_handle(&self.wal_backend)?;
+                async_rwlock_write(&wal, cx, "WAL check before encrypting an empty database")
+                    .await?
+                    .validate_empty_wal_for_retirement(cx)
+                    .await?;
+            }
+            let Some((known_header, file_size)) =
+                self.empty_database_as_last_seen(cx, &inner).await?
+            else {
+                return Err(FrankenError::NotADatabase {
+                    path: self.db_path.clone(),
+                });
             };
-            let header = DatabaseHeader {
-                page_size,
-                write_version: format_ver,
-                read_version: format_ver,
-                reserved_per_page,
-                page_count: 1,
+            if file_size > u64::from(page_size.get()) {
+                return Err(FrankenError::NotADatabase {
+                    path: self.db_path.clone(),
+                });
+            }
+
+            cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+            let write_cx = cleanup_child_cx(cx);
+            let _write_mask = write_cx.masked();
+            let format_version = if is_wal { 2 } else { 1 };
+            let mut header = known_header.unwrap_or_else(|| DatabaseHeader {
+                write_version: format_version,
+                read_version: format_version,
                 sqlite_version: FRANKENSQLITE_SQLITE_VERSION_NUMBER,
                 db_file_id: generate_db_file_id(),
                 ..DatabaseHeader::default()
-            };
+            });
+            header.page_size = page_size;
+            header.page_count = 1;
+            header.reserved_per_page = reserved_per_page;
             let hdr_bytes = header.to_bytes().map_err(|err| {
-                FrankenError::internal(format!(
-                    "failed to encode encrypted database header: {err}"
-                ))
+                FrankenError::internal(format!("failed to encode encrypted database header: {err}"))
             })?;
+            let mut page1 = vec![0_u8; page_size.as_usize()];
             page1[..DATABASE_HEADER_SIZE].copy_from_slice(&hdr_bytes);
             let usable = page_size.usable(reserved_per_page);
             BTreePageHeader::write_empty_leaf_table(&mut page1, DATABASE_HEADER_SIZE, usable);
-            cipher_write_page(cx, &*file, &self.page_cipher, 1, &page1).await?;
-            file.truncate(cx, page_len as u64)?;
-            file.durable_sync(cx, SyncKind::FullDurable)?;
-            let file_size = file.file_size(cx)?;
-            Ok((header, file_size))
+
+            self.page_cipher.set(Some(active));
+            let mut file = shared_db_file_write(&inner.db_file, &write_cx).await?;
+            cipher_write_page(&write_cx, &*file, &self.page_cipher, 1, &page1).await?;
+            file.truncate(&write_cx, u64::from(page_size.get()))?;
+            file.durable_sync(&write_cx, SyncKind::FullDurable)?;
+            Ok(header)
         }
         .await;
 
         let restore_result = external_lock.restore().await;
-        let (header, file_size) = match (init_result, restore_result) {
-            (Ok(value), Ok(())) => value,
+        let header = match (init_result, restore_result) {
+            (Ok(header), Ok(())) => header,
             (Err(err), Ok(())) | (Ok(_), Err(err)) => {
                 self.page_cipher.set(previous_cipher);
                 self.cache.clear();
@@ -32024,36 +32028,75 @@ where
             }
         };
 
-        {
-            let mut inner = self
-                .inner
-                .lock()
-                .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
-            inner.reserved_per_page = reserved_per_page;
-            inner.db_size = 1;
-            inner.next_page = 2;
-            inner.freelist.clear();
-            inner.durable_freelist_view.clear();
-            inner.freelist_repair_pending = false;
-            inner.freelist_repair_dropped = 0;
-            inner.committed_db_file_size_bytes = file_size;
-            inner.committed_db_change_counter = u64::from(header.change_counter);
-            inner.committed_wal_generation = None;
-            inner.wal_refresh_signature = None;
-            self.cache.clear();
-            self.published.publish_replaced_image(
-                cx,
-                PublishedPagerUpdate {
-                    visible_commit_seq: inner.commit_seq,
-                    db_size: inner.db_size,
-                    journal_mode: inner.journal_mode,
-                    freelist_count: 0,
-                    checkpoint_active: inner.checkpoint_active,
-                },
-            );
-            self.publish_committed_snapshot_from_inner(&inner);
-        }
+        inner.reserved_per_page = reserved_per_page;
+        inner.db_size = 1;
+        inner.next_page = 2;
+        inner.freelist.clear();
+        inner.durable_freelist_view.clear();
+        inner.freelist_repair_pending = false;
+        inner.freelist_repair_dropped = 0;
+        inner.committed_db_file_size_bytes = u64::from(page_size.get());
+        inner.committed_db_change_counter = u64::from(header.change_counter);
+        inner.committed_wal_generation = None;
+        inner.wal_refresh_signature = None;
+        self.cache.clear();
+        self.published.publish_replaced_image(
+            cx,
+            PublishedPagerUpdate {
+                visible_commit_seq: inner.commit_seq,
+                db_size: inner.db_size,
+                journal_mode: inner.journal_mode,
+                freelist_count: 0,
+                checkpoint_active: inner.checkpoint_active,
+            },
+        );
+        self.publish_committed_snapshot_from_inner(&inner);
+        drop(inner);
         Ok(header)
+    }
+
+    /// The header of a database that is empty and that nobody has written to
+    /// since this pager last looked, with the size of the file. There is no
+    /// header while the file has no byte. `None` for any other database.
+    ///
+    /// The caller holds the maintenance fence and answers for the WAL.
+    async fn empty_database_as_last_seen(
+        &self,
+        cx: &Cx,
+        inner: &PagerInner<V::File>,
+    ) -> Result<Option<(Option<DatabaseHeader>, u64)>> {
+        let file = shared_db_file_read(&inner.db_file, cx).await?;
+        let file_size = file.file_size(cx)?;
+        if file_size == 0 {
+            return Ok(Some((None, 0)));
+        }
+        if file_size < DATABASE_HEADER_SIZE as u64 {
+            return Ok(None);
+        }
+        let mut page1 = vec![0_u8; inner.page_size.as_usize()];
+        let bytes_read = cipher_read_page(cx, &*file, &inner.page_cipher, 1, &mut page1).await?;
+        if bytes_read < DATABASE_HEADER_SIZE + 5 {
+            return Ok(None);
+        }
+        let mut hdr_bytes = [0_u8; DATABASE_HEADER_SIZE];
+        hdr_bytes.copy_from_slice(&page1[..DATABASE_HEADER_SIZE]);
+        let Ok(header) = DatabaseHeader::from_bytes(&hdr_bytes) else {
+            return Ok(None);
+        };
+        let cell_count = u16::from_be_bytes([
+            page1[DATABASE_HEADER_SIZE + 3],
+            page1[DATABASE_HEADER_SIZE + 4],
+        ]);
+        // The counter is not zero in an untouched database: opening it has
+        // changed its journal mode (bd-jmode). One this pager does not know is
+        // a peer's commit.
+        if header.page_count > 1
+            || u64::from(header.change_counter) != inner.committed_db_change_counter
+            || cell_count != 0
+        {
+            return Ok(None);
+        }
+        Ok(Some((Some(header), file_size)))
     }
 
     /// Atomically replace the physical main database image from a fully staged
@@ -60654,6 +60697,60 @@ mod tests {
                     assert_eq!(opened.len(), PageSize::DEFAULT.as_usize());
                 } else {
                     assert!(opened == of_a_peer, "the peer's database is changed");
+                }
+            }
+        });
+    }
+
+    /// bd-keyov: a peer may fill a new database before it is encrypted, up to
+    /// the moment the fence is held.
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn a_database_is_encrypted_only_while_it_is_empty() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            let path = PathBuf::from("/filled-before-its-key.db");
+            for filled in [false, true] {
+                let vfs = ObservedLockVfs::new();
+                let pager = vfs.open_file_backed_pager(&path).await.unwrap();
+                if filled {
+                    drop(pager_of_two_pages(&vfs, &path).await);
+                }
+                let read = async || {
+                    let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_DB;
+                    let (file, _) = vfs.open(&cx, Some(&path), flags).unwrap();
+                    let mut bytes = vec![0; usize::try_from(file.file_size(&cx).unwrap()).unwrap()];
+                    file.read_fully(&cx, &mut bytes, 0).await.unwrap();
+                    bytes
+                };
+                let before = read().await;
+                let encryptor = crate::PageEncryptor::new(
+                    &[0x5a; crate::KEY_SIZE],
+                    crate::DatabaseId::from_bytes([0x07; crate::DATABASE_ID_SIZE]),
+                );
+                let cipher =
+                    ActivePageCipher::new(Arc::new(encryptor), PageSize::DEFAULT.as_usize());
+
+                let encrypted = pager
+                    .initialize_empty_encrypted_page1(&cx, cipher, crate::ENCRYPTION_RESERVED_BYTES)
+                    .await;
+                assert_eq!(*vfs.observed_lock_level.lock().unwrap(), LockLevel::None);
+                let after = read().await;
+                if filled {
+                    assert_eq!(before.len(), 2 * PageSize::DEFAULT.as_usize());
+                    assert!(
+                        matches!(encrypted, Err(FrankenError::NotADatabase { .. })),
+                        "{encrypted:?}"
+                    );
+                    assert!(after == before, "the peer's database is changed");
+                    assert!(!pager.page_cipher.is_enabled());
+                } else {
+                    let header = encrypted.unwrap();
+                    assert_eq!(header.reserved_per_page, crate::ENCRYPTION_RESERVED_BYTES);
+                    assert_eq!(header.change_counter.to_be_bytes(), before[24..28]);
+                    assert_eq!(after.len(), PageSize::DEFAULT.as_usize());
+                    assert!(after[..16] != before[..16], "page 1 is still readable");
+                    assert!(pager.page_cipher.is_enabled());
                 }
             }
         });
