@@ -159,7 +159,6 @@ and the page-encryption keys.
   it and is `SQLITE_TXN_NONE` until then. So is every database outside of a
   transaction, even between two rows of a query: they are in memory by then, and
   hold no snapshot that a checkpoint would have to wait for.
-- `sqlite3_wal_checkpoint_v2` refuses `SQLITE_CHECKPOINT_NOOP`.
 - `sqlite3_stmt_status` counts runs (`SQLITE_STMTSTATUS_RUN`) and repeated
   compilations (`SQLITE_STMTSTATUS_REPREPARE`), and answers 0 for the rest.
 - The destructors of `sqlite3_set_clientdata` run after the connection is closed.

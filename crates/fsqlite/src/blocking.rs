@@ -409,6 +409,7 @@ pub mod ffi {
     pub const SQLITE_DBCONFIG_FP_DIGITS: i32 = 1023;
 
     // The modes of `super::wal`.
+    pub const SQLITE_CHECKPOINT_NOOP: i32 = -1;
     pub const SQLITE_CHECKPOINT_PASSIVE: i32 = 0;
     pub const SQLITE_CHECKPOINT_FULL: i32 = 1;
     pub const SQLITE_CHECKPOINT_RESTART: i32 = 2;
@@ -3554,6 +3555,8 @@ pub mod wal {
         RESTART = ffi::SQLITE_CHECKPOINT_RESTART,
         /// And then truncate the WAL.
         TRUNCATE = ffi::SQLITE_CHECKPOINT_TRUNCATE,
+        /// Nowhere: only count the frames.
+        NOOP = ffi::SQLITE_CHECKPOINT_NOOP,
     }
 
     impl Connection {
@@ -3575,6 +3578,7 @@ pub mod wal {
                 CheckpointMode::FULL => "FULL",
                 CheckpointMode::RESTART => "RESTART",
                 CheckpointMode::TRUNCATE => "TRUNCATE",
+                CheckpointMode::NOOP => "NOOP",
             };
             if self.is_busy() {
                 let message = ffi::code_to_str(ffi::SQLITE_LOCKED);
@@ -11505,6 +11509,28 @@ mod tests {
         assert_eq!(theirs[4], "(0, 0)");
         assert!(theirs[7].ends_with("Some(DatabaseLocked)"), "{theirs:#?}");
         assert_same_trace(&scenario!(ours, temp_path(&dir, "ours.db")), &theirs);
+
+        // rusqlite has NOOP only with its feature `modern_sqlite`, so SQLite is
+        // asked by PRAGMA here (`journal_modes_and_checkpoints_take_any_word_as_stock`
+        // in fsqlite-core compares that one).
+        use wal::CheckpointMode;
+        let conn = Connection::open(temp_path(&dir, "noop.db")).unwrap();
+        let count = || conn.wal_checkpoint_v2(None::<&str>, CheckpointMode::NOOP);
+        conn.execute_batch("PRAGMA journal_mode = DELETE; CREATE TABLE t(a)")
+            .unwrap();
+        assert_eq!(count().unwrap(), (-1, -1));
+        conn.execute_batch("PRAGMA journal_mode = WAL; INSERT INTO t VALUES (1)")
+            .unwrap();
+        assert_eq!(count().unwrap(), (1, 0));
+        conn.wal_checkpoint_v2(None::<&str>, CheckpointMode::PASSIVE)
+            .unwrap();
+        assert_eq!(count().unwrap(), (1, 1));
+        conn.execute_batch("BEGIN; INSERT INTO t VALUES (2)")
+            .unwrap();
+        assert_eq!(
+            count().unwrap_err().sqlite_error_code(),
+            Some(ErrorCode::DatabaseLocked)
+        );
     }
 
     /// Data that a function keeps for its argument, and errors by code alone.

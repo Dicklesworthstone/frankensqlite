@@ -94994,8 +94994,8 @@ impl Connection {
             }]);
         }
 
-        // Validate the requested power-of-two page size in 512..=65536 against
-        // a scratch copy so invalid values fail without mutating live state.
+        // Read the requested power-of-two page size in 512..=65536 into a
+        // scratch copy, where any other value leaves the present size.
         let mut validated_state = self.pragma_state.borrow().clone();
         let _ = fsqlite_vdbe::pragma::apply_connection_pragma(&mut validated_state, pragma)?;
         let requested_page_size = page_size_from_pragma_state(validated_state.page_size)?;
@@ -124681,7 +124681,7 @@ impl Connection {
         if pragma_reads_the_catalog(&pragma_name) {
             boxed_future(|| self.refresh_catalog_for_pragma(pragma, &pragma_name)).await?;
         }
-        let mut qualified = None;
+        let mut rewritten = None;
         if pragma.name.schema.is_none()
             && let Some(object) = pragma_catalog_object(&pragma_name)
             && let Some(argument) = pragma.value.as_ref().and_then(pragma_identifier_text)
@@ -124692,9 +124692,19 @@ impl Connection {
             }
             let mut routed = pragma.clone();
             routed.name.schema = Some(schema);
-            qualified = Some(routed);
+            rewritten = Some(routed);
+        } else if pragma_name == "journal_mode"
+            && let Some(
+                fsqlite_ast::PragmaValue::Assign(expr) | fsqlite_ast::PragmaValue::Call(expr),
+            ) = &pragma.value
+            && fsqlite_vdbe::pragma::journal_mode_argument(expr).is_none()
+        {
+            // A word that names no mode only asks which one it is.
+            let mut question = pragma.clone();
+            question.value = None;
+            rewritten = Some(question);
         }
-        let pragma = qualified.as_ref().unwrap_or(pragma);
+        let pragma = rewritten.as_ref().unwrap_or(pragma);
         let result_columns = pragma_result_columns(pragma);
         // These values can come from connection state without a VDBE page
         // read. A later write may depend on the value returned to SQL.
@@ -124964,9 +124974,12 @@ impl Connection {
         // auto-resets at every transaction end). Handle its get/set here so it
         // does not fall through to the unknown-pragma no-op that returned no row.
         if pragma_name == "defer_foreign_keys" {
-            if let Some(value) = pragma.value.as_ref() {
-                let on = parse_pragma_bool(value)?;
-                self.defer_foreign_keys.set(on);
+            if let Some(
+                fsqlite_ast::PragmaValue::Assign(value) | fsqlite_ast::PragmaValue::Call(value),
+            ) = &pragma.value
+            {
+                self.defer_foreign_keys
+                    .set(fsqlite_vdbe::pragma::flag_argument(value));
                 return Ok(Vec::new());
             }
             return Ok(vec![Row {
@@ -125246,11 +125259,9 @@ impl Connection {
                 }
                 "schema_version" => {
                     self.empty_db_page_size_mutable.set(false);
-                    let raw = parse_pragma_nonnegative_usize(pragma_value, "schema_version")?;
-                    let cookie = u32::try_from(raw).map_err(|_| FrankenError::OutOfRange {
-                        what: "schema_version".to_owned(),
-                        value: raw.to_string(),
-                    })?;
+                    let (fsqlite_ast::PragmaValue::Assign(value)
+                    | fsqlite_ast::PragmaValue::Call(value)) = pragma_value;
+                    let cookie = fsqlite_vdbe::pragma::int32_argument(value).cast_unsigned();
                     self.set_schema_cookie_exact(cookie).await?;
                 }
                 "busy_timeout" => {
@@ -125373,7 +125384,10 @@ impl Connection {
                         });
                     SqliteValue::Integer(count)
                 }
-                "schema_version" => SqliteValue::Integer(i64::from(self.schema_cookie())),
+                // Signed, like the other header values.
+                "schema_version" => {
+                    SqliteValue::Integer(i64::from(self.schema_cookie().cast_signed()))
+                }
                 "encoding" => {
                     let effective = if let Some(hdr) =
                         header.as_ref().filter(|hdr| hdr.schema_cookie != 0)
@@ -230168,6 +230182,8 @@ fn parse_pragma_max_page_count_arg(value: &fsqlite_ast::PragmaValue) -> Option<u
             _ => return None,
         },
         Expr::Literal(Literal::String(text), _) => parse_sqlite_pragma_i64(text)?,
+        // A name, or a number in double quotes.
+        Expr::Column(name, _) => parse_sqlite_pragma_i64(&name.column)?,
         _ => return None,
     };
     if raw <= 0 {
@@ -291707,15 +291723,29 @@ mod tests {
     }
 
     #[test]
-    fn test_pragma_page_size_rejects_invalid() {
+    fn test_pragma_page_size_ignores_invalid_sizes_as_stock_does() {
         asupersync::test_utils::run_test(|| async {
             let conn = Connection::open(":memory:").await.unwrap();
-            // Not a power of two.
-            assert!(conn.execute("PRAGMA page_size=3000;").await.is_err());
-            // Below range.
-            assert!(conn.execute("PRAGMA page_size=256;").await.is_err());
-            // Above range.
-            assert!(conn.execute("PRAGMA page_size=131072;").await.is_err());
+            let stock = rusqlite::Connection::open_in_memory().unwrap();
+            // No power of two, too small, too large, one that is taken, and
+            // then an invalid one again.
+            for (asked, size) in [
+                (3000, 4096),
+                (256, 4096),
+                (131_072, 4096),
+                (8192, 8192),
+                (3000, 8192),
+            ] {
+                let set = format!("PRAGMA page_size = {asked}");
+                stock.execute_batch(&set).unwrap();
+                let of_stock: i64 = stock
+                    .query_row("PRAGMA page_size", [], |row| row.get(0))
+                    .unwrap();
+                assert_eq!(of_stock, size, "stock after {set}");
+                conn.execute(&set).await.unwrap();
+                let rows = conn.query("PRAGMA page_size").await.unwrap();
+                assert_eq!(rows[0].values(), [SqliteValue::Integer(size)], "{set}");
+            }
         });
     }
 
@@ -291763,10 +291793,23 @@ mod tests {
     }
 
     #[test]
-    fn test_pragma_journal_mode_rejects_invalid() {
+    fn test_pragma_journal_mode_only_answers_an_unknown_word() {
         asupersync::test_utils::run_test(|| async {
-            let conn = Connection::open(":memory:").await.unwrap();
-            assert!(conn.execute("PRAGMA journal_mode=bogus;").await.is_err());
+            let dir = tempfile::tempdir().unwrap();
+            let conn = Connection::open(dir.path().join("mode.db").display().to_string())
+                .await
+                .unwrap();
+            for (statement, expected) in [
+                ("PRAGMA journal_mode = delete", "delete"),
+                ("PRAGMA journal_mode = bogus", "delete"),
+                ("PRAGMA journal_mode = w", "wal"),
+                ("PRAGMA journal_mode = walx", "wal"),
+                ("PRAGMA journal_mode", "wal"),
+            ] {
+                let rows = conn.query(statement).await.unwrap();
+                let answer = SqliteValue::Text(expected.into());
+                assert_eq!(rows[0].get(0), Some(&answer), "{statement}");
+            }
         });
     }
 

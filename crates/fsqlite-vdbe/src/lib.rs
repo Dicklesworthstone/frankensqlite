@@ -2611,79 +2611,85 @@ pub mod pragma {
             return apply_raptorq_repair_symbols_connection(state, stmt);
         }
         if name.eq_ignore_ascii_case("journal_mode") {
-            return apply_journal_mode(state, stmt);
+            return Ok(apply_journal_mode(state, stmt));
         }
         if name.eq_ignore_ascii_case("synchronous") {
-            return apply_synchronous(state, stmt);
+            return Ok(apply_synchronous(state, stmt));
         }
         if name.eq_ignore_ascii_case("cache_size") {
             return Ok(apply_cache_size(state, stmt));
         }
         if name.eq_ignore_ascii_case("page_size") {
-            return apply_page_size(state, stmt);
+            return Ok(apply_page_size(state, stmt));
         }
         if name.eq_ignore_ascii_case("cache_spill") {
             return Ok(apply_cache_spill(state, stmt));
         }
         if name.eq_ignore_ascii_case("busy_timeout") {
-            return apply_busy_timeout(state, stmt);
+            return Ok(apply_busy_timeout(state, stmt));
         }
         if name.eq_ignore_ascii_case("temp_store") {
-            return apply_temp_store(state, stmt);
+            return Ok(apply_temp_store(state, stmt));
         }
         if name.eq_ignore_ascii_case("mmap_size") {
-            return apply_mmap_size(state, stmt);
+            return Ok(apply_mmap_size(state, stmt));
         }
         if name.eq_ignore_ascii_case("auto_vacuum") {
-            return apply_auto_vacuum(state, stmt);
+            return Ok(apply_auto_vacuum(state, stmt));
         }
         if name.eq_ignore_ascii_case("wal_autocheckpoint") {
-            return apply_wal_autocheckpoint(state, stmt);
+            return Ok(apply_wal_autocheckpoint(state, stmt));
         }
         if name.eq_ignore_ascii_case("journal_size_limit") {
-            return apply_journal_size_limit(state, stmt);
+            return Ok(apply_journal_size_limit(state, stmt));
         }
         if name.eq_ignore_ascii_case("user_version") {
-            return apply_user_version(state, stmt);
+            return Ok(apply_user_version(state, stmt));
         }
         if name.eq_ignore_ascii_case("application_id") {
-            return apply_application_id(state, stmt);
+            return Ok(apply_application_id(state, stmt));
         }
         if name.eq_ignore_ascii_case("default_cache_size") {
             return Ok(apply_default_cache_size(state, stmt));
         }
         if name.eq_ignore_ascii_case("foreign_keys") {
-            return apply_foreign_keys(state, stmt);
+            return Ok(apply_foreign_keys(state, stmt));
         }
         if name.eq_ignore_ascii_case("recursive_triggers") {
-            return apply_recursive_triggers(state, stmt);
+            return Ok(apply_recursive_triggers(state, stmt));
         }
         if name.eq_ignore_ascii_case("query_only") {
-            return apply_query_only(state, stmt);
+            return Ok(apply_query_only(state, stmt));
         }
         if name.eq_ignore_ascii_case("writable_schema") {
-            return apply_writable_schema(state, stmt);
+            return Ok(apply_writable_schema(state, stmt));
         }
         if name.eq_ignore_ascii_case("case_sensitive_like") {
-            return apply_case_sensitive_like(state, stmt);
+            return Ok(apply_sqlite_flag_bool(&mut state.case_sensitive_like, stmt));
         }
         if name.eq_ignore_ascii_case("trusted_schema") {
-            return apply_bool_toggle(&mut state.trusted_schema, stmt);
+            return Ok(apply_sqlite_flag_bool(&mut state.trusted_schema, stmt));
         }
         if name.eq_ignore_ascii_case("read_uncommitted") {
-            return apply_bool_toggle(&mut state.read_uncommitted, stmt);
+            return Ok(apply_sqlite_flag_bool(&mut state.read_uncommitted, stmt));
         }
         if name.eq_ignore_ascii_case("cell_size_check") {
-            return apply_bool_toggle(&mut state.cell_size_check, stmt);
+            return Ok(apply_sqlite_flag_bool(&mut state.cell_size_check, stmt));
         }
         if name.eq_ignore_ascii_case("checkpoint_fullfsync") {
-            return apply_bool_toggle(&mut state.checkpoint_fullfsync, stmt);
+            return Ok(apply_sqlite_flag_bool(
+                &mut state.checkpoint_fullfsync,
+                stmt,
+            ));
         }
         if name.eq_ignore_ascii_case("automatic_index") {
-            return apply_bool_toggle(&mut state.automatic_index, stmt);
+            return Ok(apply_sqlite_flag_bool(&mut state.automatic_index, stmt));
         }
         if name.eq_ignore_ascii_case("reverse_unordered_selects") {
-            return apply_bool_toggle(&mut state.reverse_unordered_selects, stmt);
+            return Ok(apply_sqlite_flag_bool(
+                &mut state.reverse_unordered_selects,
+                stmt,
+            ));
         }
         if name.eq_ignore_ascii_case("ignore_check_constraints") {
             return Ok(apply_sqlite_flag_bool(
@@ -2722,13 +2728,13 @@ pub mod pragma {
             return Ok(apply_hard_heap_limit(stmt));
         }
         if name.eq_ignore_ascii_case("locking_mode") {
-            return apply_locking_mode(state, stmt);
+            return Ok(apply_locking_mode(state, stmt));
         }
         if name.eq_ignore_ascii_case("secure_delete") {
             return Ok(apply_secure_delete(state, stmt));
         }
         if name.eq_ignore_ascii_case("threads") {
-            return apply_threads(state, stmt);
+            return Ok(apply_threads(state, stmt));
         }
         if is_fsqlite_mvcc_max_chain_length(&stmt.name) {
             return apply_mvcc_max_chain_length(state, stmt);
@@ -2753,69 +2759,152 @@ pub mod pragma {
         }
     }
 
-    /// Generic boolean-toggle PRAGMA: a bare query echoes the current value and an
-    /// assignment stores and echoes the new value, matching C SQLite's integer
-    /// 0/1 readback. Used for the set/readback-only pragmas trusted_schema,
-    /// read_uncommitted, cell_size_check, checkpoint_fullfsync, and
-    /// automatic_index. (GH #282, #278, #262, #281, #283)
-    fn apply_bool_toggle(flag: &mut bool, stmt: &PragmaStatement) -> Result<PragmaOutput> {
-        match &stmt.value {
-            None => Ok(PragmaOutput::Bool(*flag)),
-            Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                let enabled = parse_bool(expr)?;
-                *flag = enabled;
-                Ok(PragmaOutput::Bool(enabled))
-            }
-        }
-    }
-
-    /// Stock SQLite `PragTyp_FLAG` boolean toggle (`sqlite3GetBoolean(z, 0)`):
-    /// bare queries return the current 0/1 flag; assignments evaluate `expr`
-    /// with SQLite's permissive flag-pragma rules (leading ASCII digits ->
-    /// `atoi != 0`; `"on"`/`"yes"`/`"true"` -> `true`; anything else -> `false`)
-    /// without raising an error on non-boolean tokens.
+    /// Stock SQLite `PragTyp_FLAG` toggle: a bare query returns the current 0/1
+    /// flag, and an assignment takes any value (see [`flag_argument`]).
     fn apply_sqlite_flag_bool(flag: &mut bool, stmt: &PragmaStatement) -> PragmaOutput {
         match &stmt.value {
             None => PragmaOutput::Bool(*flag),
             Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                let enabled = parse_sqlite_flag_bool(expr);
+                let enabled = flag_argument(expr);
                 *flag = enabled;
                 PragmaOutput::Bool(enabled)
             }
         }
     }
 
-    fn parse_sqlite_flag_bool(expr: &Expr) -> bool {
-        fn from_text(s: &str) -> bool {
-            let bytes = s.as_bytes();
-            if let Some(&first) = bytes.first()
-                && first.is_ascii_digit()
-            {
-                let digits_end = bytes
-                    .iter()
-                    .position(|b| !b.is_ascii_digit())
-                    .unwrap_or(bytes.len());
-                return s[..digits_end].parse::<i64>().map_or_else(
-                    |_| bytes[..digits_end].iter().any(|&b| b != b'0'),
-                    |n| n != 0,
-                );
-            }
-            s.eq_ignore_ascii_case("on")
-                || s.eq_ignore_ascii_case("yes")
-                || s.eq_ignore_ascii_case("true")
-        }
-
+    /// The text that SQLite gives to a PRAGMA (`zRight`): a string, a name, or a
+    /// number as it is written, without a plus sign.
+    ///
+    /// SQLite never refuses a value of its own settings. It takes the number
+    /// that this text begins with, and 0 or a default where there is none.
+    ///
+    /// The parser keeps the spelling of a number only for some PRAGMAs. For the
+    /// others `-0x10` reads as "-16" and `1e3` as "1000", where SQLite sees 0
+    /// and 1.
+    fn argument_text(expr: &Expr) -> String {
         match expr {
-            Expr::Literal(Literal::Integer(n), _) => *n > 0,
-            Expr::Literal(Literal::True, _) => true,
-            Expr::Literal(Literal::String(s), _) => from_text(s),
-            Expr::Column(col, _) => from_text(&col.column),
-            _ => false,
+            Expr::Literal(Literal::String(value), _) => value.clone(),
+            Expr::Literal(Literal::Integer(value), _) => value.to_string(),
+            Expr::Literal(Literal::Float(value), _) => value.to_string(),
+            Expr::Literal(Literal::True, _) => "true".to_owned(),
+            Expr::Literal(Literal::False, _) => "false".to_owned(),
+            Expr::Column(column, _) => column.column.to_string(),
+            Expr::UnaryOp {
+                op: UnaryOp::Plus,
+                expr,
+                ..
+            } => argument_text(expr),
+            Expr::UnaryOp {
+                op: UnaryOp::Negate,
+                expr,
+                ..
+            } => {
+                format!("-{}", argument_text(expr))
+            }
+            _ => String::new(),
         }
     }
 
-    /// Parse a decimal or hexadecimal signed 64-bit integer string matching
-    /// stock SQLite's `sqlite3DecOrHexToI64` for `PRAGMA analysis_limit`.
+    /// `sqlite3GetInt32`: the number that `text` begins with, or `None` if there
+    /// is none or it needs more than 32 bits.
+    fn leading_int32(text: &str) -> Option<i32> {
+        let sign = usize::from(text.starts_with(['-', '+']));
+        // A sign selects decimal digits even before "0x".
+        if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X"))
+            && hex.starts_with(|c: char| c.is_ascii_hexdigit())
+        {
+            let end = hex
+                .find(|c: char| !c.is_ascii_hexdigit())
+                .unwrap_or(hex.len());
+            return i32::from_str_radix(&hex[..end], 16).ok();
+        }
+        text[..decimal_end(text, sign)].parse().ok()
+    }
+
+    /// Where the decimal digits end that begin at `start`.
+    fn decimal_end(text: &str, start: usize) -> usize {
+        text[start..]
+            .find(|c: char| !c.is_ascii_digit())
+            .map_or(text.len(), |digits| start + digits)
+    }
+
+    /// What `sqlite3DecOrHexToI64` stores, also where it reports an error: the
+    /// number that `text` begins with, or the nearest one that fits, or 0.
+    fn leading_int64(text: &str) -> i64 {
+        if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
+            return hex
+                .chars()
+                .map_while(|c| c.to_digit(16))
+                .fold(0_u64, |value, digit| {
+                    value.wrapping_mul(16).wrapping_add(u64::from(digit))
+                })
+                .cast_signed();
+        }
+        let text = text.trim_ascii_start();
+        let sign = usize::from(text.starts_with(['-', '+']));
+        let end = decimal_end(text, sign);
+        match text[..end].parse() {
+            Ok(value) => value,
+            Err(_) if end == sign => 0,
+            Err(_) if text.starts_with('-') => i64::MIN,
+            Err(_) => i64::MAX,
+        }
+    }
+
+    /// `sqlite3GetBoolean`: a number is true unless it is 0 or too big, a word
+    /// means what it says, and everything else is `default`.
+    fn leading_bool(text: &str, default: bool) -> bool {
+        let is_any_of = |words: &[&str]| words.iter().any(|it| text.eq_ignore_ascii_case(it));
+        if text.starts_with(|c: char| c.is_ascii_digit()) {
+            leading_int32(text).is_some_and(|number| number != 0)
+        } else if is_any_of(&["on", "yes", "true"]) {
+            true
+        } else if is_any_of(&["no", "off", "false"]) {
+            false
+        } else {
+            default
+        }
+    }
+
+    /// The value of a switch, as SQLite reads it. What is neither a number nor a
+    /// word for "on" turns it off.
+    #[must_use]
+    pub fn flag_argument(expr: &Expr) -> bool {
+        leading_bool(&argument_text(expr), false)
+    }
+
+    /// The value of a setting with 32 bits, as SQLite reads it (`sqlite3Atoi`):
+    /// 0 where there is no number or it is too big.
+    #[must_use]
+    pub fn int32_argument(expr: &Expr) -> i32 {
+        leading_int32(&argument_text(expr)).unwrap_or(0)
+    }
+
+    /// The journal mode that a value asks for, as SQLite reads it.
+    ///
+    /// That is the first one whose name begins with the text, so `w` is WAL and
+    /// an empty text DELETE. With any other word the statement only asks which
+    /// mode it is (`None`).
+    #[must_use]
+    pub fn journal_mode_argument(expr: &Expr) -> Option<&'static str> {
+        let text = argument_text(expr);
+        ["delete", "persist", "off", "truncate", "memory", "wal"]
+            .into_iter()
+            .find(|mode| {
+                mode.get(..text.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(&text))
+            })
+    }
+
+    /// The word that `PRAGMA wal_checkpoint` is given.
+    #[must_use]
+    pub fn checkpoint_argument(expr: &Expr) -> String {
+        argument_text(expr).to_ascii_lowercase()
+    }
+
+    /// Parse a decimal or hexadecimal signed 64-bit integer string as a whole,
+    /// where stock asks whether `sqlite3DecOrHexToI64` succeeded: `PRAGMA
+    /// analysis_limit`, `threads` and the heap limits.
     fn parse_sqlite_dec_or_hex_str(raw: &str) -> Option<i64> {
         let s = raw.trim();
         if s.is_empty() {
@@ -2900,7 +2989,7 @@ pub mod pragma {
     /// exceeds it or equals `0` is clamped down to `hard`.
     fn apply_soft_heap_limit(stmt: &PragmaStatement) -> PragmaOutput {
         if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value
-            && let Ok(n) = parse_integer_expr(expr)
+            && let Some(n) = parse_sqlite_dec_or_hex_i64(expr)
             && n >= 0
         {
             let hard = HARD_HEAP_LIMIT.load(Ordering::Relaxed);
@@ -2923,7 +3012,7 @@ pub mod pragma {
     /// when `N < soft` or `soft == 0`. A non-numeric argument is a no-op readback.
     fn apply_hard_heap_limit(stmt: &PragmaStatement) -> PragmaOutput {
         if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value
-            && let Ok(n) = parse_integer_expr(expr)
+            && let Some(n) = parse_sqlite_dec_or_hex_i64(expr)
         {
             let prior = HARD_HEAP_LIMIT.load(Ordering::Relaxed);
             if n > 0 && (prior == 0 || prior > n) {
@@ -3005,17 +3094,14 @@ pub mod pragma {
     fn apply_locking_mode(
         state: &mut ConnectionPragmaState,
         stmt: &PragmaStatement,
-    ) -> Result<PragmaOutput> {
-        match &stmt.value {
-            None => Ok(PragmaOutput::Text(state.locking_mode.clone())),
-            Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                let requested = parse_text_expr(expr)?.to_ascii_lowercase();
-                if requested == "normal" || requested == "exclusive" {
-                    state.locking_mode = requested;
-                }
-                Ok(PragmaOutput::Text(state.locking_mode.clone()))
+    ) -> PragmaOutput {
+        if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value {
+            let requested = argument_text(expr).to_ascii_lowercase();
+            if requested == "normal" || requested == "exclusive" {
+                state.locking_mode = requested;
             }
         }
+        PragmaOutput::Text(state.locking_mode.clone())
     }
 
     /// `PRAGMA secure_delete [= OFF|ON|FAST|0|1]`. Tri-state: 0 = OFF, 1 = ON,
@@ -3057,65 +3143,30 @@ pub mod pragma {
     }
 
     fn parse_secure_delete_value(expr: &Expr) -> i64 {
-        let text = match expr {
-            Expr::Literal(Literal::True, _) => return 1,
-            Expr::Literal(Literal::False, _) => return 0,
-            _ => cache_pragma_argument_text(expr),
-        };
-        if text.eq_ignore_ascii_case("fast") {
-            return 2;
+        if argument_text(expr).eq_ignore_ascii_case("fast") {
+            2
+        } else {
+            i64::from(flag_argument(expr))
         }
-        i64::from(
-            text.eq_ignore_ascii_case("on")
-                || text.eq_ignore_ascii_case("yes")
-                || text.eq_ignore_ascii_case("true")
-                || (text.as_bytes().first().is_some_and(u8::is_ascii_digit)
-                    && parse_cache_pragma_int32(expr) != 0),
-        )
     }
 
     /// `PRAGMA threads [= N]`. A bare query reports the current limit; an
     /// assignment with a non-negative N clamps to the stock maximum (8), stores
     /// it, increments `threads_set_count` so `Connection` binds live auxiliary
-    /// execution, and echoes the effective value. A negative argument leaves
-    /// the limit unchanged and just reports it, matching C SQLite.
-    /// (GH #279, bd-dwjnq.7)
-    fn apply_threads(
-        state: &mut ConnectionPragmaState,
-        stmt: &PragmaStatement,
-    ) -> Result<PragmaOutput> {
+    /// execution, and echoes the effective value. A negative argument, or one
+    /// that is no number as a whole, leaves the limit unchanged and just reports
+    /// it, matching C SQLite. (GH #279, bd-dwjnq.7)
+    fn apply_threads(state: &mut ConnectionPragmaState, stmt: &PragmaStatement) -> PragmaOutput {
         /// Stock `SQLITE_MAX_WORKER_THREADS`.
         const MAX_WORKER_THREADS: i64 = 8;
-        match &stmt.value {
-            None => Ok(PragmaOutput::Int(state.threads)),
-            Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                let n = parse_integer_expr(expr)?;
-                if n >= 0 {
-                    state.threads = n.min(MAX_WORKER_THREADS);
-                    state.threads_set_count = state.threads_set_count.saturating_add(1);
-                }
-                Ok(PragmaOutput::Int(state.threads))
-            }
+        if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value
+            && let Some(n) = parse_sqlite_dec_or_hex_i64(expr)
+            && n >= 0
+        {
+            state.threads = (n & 0x7fff_ffff).min(MAX_WORKER_THREADS);
+            state.threads_set_count = state.threads_set_count.saturating_add(1);
         }
-    }
-
-    /// `PRAGMA case_sensitive_like = ON|OFF`. SQLite treats this as write-only,
-    /// but mirroring the other boolean toggles we also echo the current value on
-    /// the no-argument query form. When ON, LIKE becomes byte-exact; the actual
-    /// matching behavior is honored by the LIKE evaluation paths that read this
-    /// flag (via the connection's pragma state).
-    fn apply_case_sensitive_like(
-        state: &mut ConnectionPragmaState,
-        stmt: &PragmaStatement,
-    ) -> Result<PragmaOutput> {
-        match &stmt.value {
-            None => Ok(PragmaOutput::Bool(state.case_sensitive_like)),
-            Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                let enabled = parse_bool(expr)?;
-                state.case_sensitive_like = enabled;
-                Ok(PragmaOutput::Bool(enabled))
-            }
-        }
+        PragmaOutput::Int(state.threads)
     }
 
     fn apply_raptorq_repair_symbols_connection(
@@ -3158,63 +3209,45 @@ pub mod pragma {
     fn apply_journal_mode(
         state: &mut ConnectionPragmaState,
         stmt: &PragmaStatement,
-    ) -> Result<PragmaOutput> {
-        match &stmt.value {
-            None => Ok(PragmaOutput::Text(state.journal_mode.clone())),
-            Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                let mode = parse_text_expr(expr)?;
-                let lower = mode.to_ascii_lowercase();
-                match lower.as_str() {
-                    "delete" | "truncate" | "persist" | "memory" | "wal" | "off" => {
-                        state.journal_mode.clone_from(&lower);
-                        Ok(PragmaOutput::Text(lower))
-                    }
-                    _ => Err(FrankenError::TypeMismatch {
-                        expected: "delete|truncate|persist|memory|wal|off".to_owned(),
-                        actual: mode,
-                    }),
-                }
-            }
+    ) -> PragmaOutput {
+        if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value
+            && let Some(mode) = journal_mode_argument(expr)
+        {
+            mode.clone_into(&mut state.journal_mode);
         }
+        PragmaOutput::Text(state.journal_mode.clone())
     }
 
     fn apply_synchronous(
         state: &mut ConnectionPragmaState,
         stmt: &PragmaStatement,
-    ) -> Result<PragmaOutput> {
-        match &stmt.value {
-            None => Ok(PragmaOutput::Text(state.synchronous.clone())),
-            Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                let val = parse_synchronous_value(expr)?;
-                state.synchronous.clone_from(&val);
-                Ok(PragmaOutput::Text(val))
-            }
+    ) -> PragmaOutput {
+        if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value {
+            synchronous_level(&argument_text(expr)).clone_into(&mut state.synchronous);
         }
+        PragmaOutput::Text(state.synchronous.clone())
     }
 
-    fn parse_synchronous_value(expr: &Expr) -> Result<String> {
-        // Accept both text names and integer codes (0=OFF, 1=NORMAL, 2=FULL, 3=EXTRA).
-        if let Expr::Literal(Literal::Integer(n), _) = expr {
-            match n {
-                0 => Ok("OFF".to_owned()),
-                1 => Ok("NORMAL".to_owned()),
-                2 => Ok("FULL".to_owned()),
-                3 => Ok("EXTRA".to_owned()),
-                _ => Err(FrankenError::OutOfRange {
-                    what: "synchronous".to_owned(),
-                    value: n.to_string(),
-                }),
-            }
+    /// The level that SQLite takes `text` for. It keeps three bits of a number
+    /// plus one, so that 7 and 8 are OFF. Its levels 4 to 6 sync like FULL, which
+    /// is what they are here. A word without a meaning is NORMAL.
+    fn synchronous_level(text: &str) -> &'static str {
+        if text.starts_with(|c: char| c.is_ascii_digit()) {
+            return match leading_int32(text).unwrap_or(0).wrapping_add(1) & 7 {
+                0 | 1 => "OFF",
+                2 => "NORMAL",
+                4 => "EXTRA",
+                _ => "FULL",
+            };
+        }
+        if text.eq_ignore_ascii_case("full") {
+            "FULL"
+        } else if text.eq_ignore_ascii_case("extra") {
+            "EXTRA"
+        } else if leading_bool(text, true) {
+            "NORMAL"
         } else {
-            let text = parse_text_expr(expr)?;
-            let upper = text.to_ascii_uppercase();
-            match upper.as_str() {
-                "OFF" | "NORMAL" | "FULL" | "EXTRA" => Ok(upper),
-                _ => Err(FrankenError::TypeMismatch {
-                    expected: "OFF|NORMAL|FULL|EXTRA|0|1|2|3".to_owned(),
-                    actual: text,
-                }),
-            }
+            "OFF"
         }
     }
 
@@ -3232,90 +3265,24 @@ pub mod pragma {
         match &stmt.value {
             None => PragmaOutput::Int(*cache_size),
             Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                let val = i64::from(parse_cache_pragma_int32(expr));
+                let val = i64::from(int32_argument(expr));
                 *cache_size = val;
                 PragmaOutput::Int(val)
             }
         }
     }
 
-    /// Cache PRAGMAs use SQLite's integer-prefix conversion, including zero
-    /// for overflow/non-numeric input. Source parsing retains numeric lexemes
-    /// as strings; an AST constructed directly has only its numeric value.
-    fn cache_pragma_argument_text(expr: &Expr) -> String {
-        match expr {
-            Expr::Literal(Literal::String(value), _) => value.clone(),
-            Expr::Literal(Literal::Integer(value), _) => value.to_string(),
-            Expr::Literal(Literal::Float(value), _) => value.to_string(),
-            Expr::Column(column, _) => column.column.to_string(),
-            Expr::UnaryOp {
-                op: UnaryOp::Plus,
-                expr,
-                ..
-            } => cache_pragma_argument_text(expr),
-            Expr::UnaryOp {
-                op: UnaryOp::Negate,
-                expr,
-                ..
-            } => {
-                format!("-{}", cache_pragma_argument_text(expr))
-            }
-            _ => String::new(),
+    /// `PRAGMA page_size [= N]`. What is no power of two between 512 and 65536 is
+    /// ignored, as in SQLite.
+    fn apply_page_size(state: &mut ConnectionPragmaState, stmt: &PragmaStatement) -> PragmaOutput {
+        if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value
+            && let Ok(size) = u32::try_from(int32_argument(expr))
+            && (512..=65536).contains(&size)
+            && size.is_power_of_two()
+        {
+            state.page_size = size;
         }
-    }
-
-    fn parse_cache_pragma_int32(expr: &Expr) -> i32 {
-        let text = cache_pragma_argument_text(expr);
-        // A sign selects decimal parsing even when followed by "0x". Do not
-        // trim leading whitespace; trailing non-digits terminate the prefix.
-        let (negative, digits, radix) = if let Some(digits) = text.strip_prefix('-') {
-            (true, digits, 10_i64)
-        } else if let Some(digits) = text.strip_prefix('+') {
-            (false, digits, 10)
-        } else if let Some(digits) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-            (false, digits, 16)
-        } else {
-            (false, text.as_str(), 10)
-        };
-        let limit = i64::from(i32::MAX) + i64::from(negative);
-        let mut value = 0_i64;
-        for byte in digits.bytes() {
-            let digit = match byte {
-                b'0'..=b'9' => i64::from(byte - b'0'),
-                b'a'..=b'f' if radix == 16 => i64::from(byte - b'a') + 10,
-                b'A'..=b'F' if radix == 16 => i64::from(byte - b'A') + 10,
-                _ => break,
-            };
-            // value <= 2^31 before multiplication, so this cannot overflow i64.
-            value = value * radix + digit;
-            if value > limit {
-                return 0;
-            }
-        }
-        i32::try_from(if negative { -value } else { value }).unwrap_or(0)
-    }
-
-    fn apply_page_size(
-        state: &mut ConnectionPragmaState,
-        stmt: &PragmaStatement,
-    ) -> Result<PragmaOutput> {
-        match &stmt.value {
-            None => Ok(PragmaOutput::Int(i64::from(state.page_size))),
-            Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                let val = parse_integer_expr(expr)?;
-                if !(512..=65536).contains(&val) || !is_power_of_two(val) {
-                    return Err(FrankenError::OutOfRange {
-                        what: "page_size".to_owned(),
-                        value: val.to_string(),
-                    });
-                }
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                {
-                    state.page_size = val as u32;
-                }
-                Ok(PragmaOutput::Int(val))
-            }
-        }
+        PragmaOutput::Int(i64::from(state.page_size))
     }
 
     /// Per-page cache metadata overhead in 64-bit SQLite 3.54.1.
@@ -3362,15 +3329,18 @@ pub mod pragma {
         stmt: &PragmaStatement,
     ) -> PragmaOutput {
         if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value {
-            let n = parse_integer_expr(expr).unwrap_or(0);
-            if n > 0 {
-                state.cache_spill_pages = n;
-            } else if n < 0 {
-                let page_bytes = i64::from(state.page_size).max(1) + SQLITE_PCACHE_EXTRA_BYTES;
-                state.cache_spill_pages =
-                    (n.saturating_mul(-1024) / page_bytes).min(i64::from(i32::MAX));
+            let text = argument_text(expr);
+            let size = leading_int32(&text).map(i64::from);
+            match size {
+                Some(pages) if pages > 0 => state.cache_spill_pages = pages,
+                Some(kib) if kib < 0 => {
+                    let page_bytes = i64::from(state.page_size).max(1) + SQLITE_PCACHE_EXTRA_BYTES;
+                    state.cache_spill_pages =
+                        (kib.saturating_mul(-1024) / page_bytes).min(i64::from(i32::MAX));
+                }
+                _ => {}
             }
-            state.cache_spill_enabled = parse_bool(expr).unwrap_or(n != 0);
+            state.cache_spill_enabled = leading_bool(&text, size != Some(0));
         }
         let value = if state.cache_spill_enabled {
             cache_pages_from_size(state.cache_size, state.page_size).max(state.cache_spill_pages)
@@ -3380,125 +3350,88 @@ pub mod pragma {
         PragmaOutput::Int(value)
     }
 
+    /// `PRAGMA busy_timeout [= N]`. Stock changes the timeout only where it finds
+    /// a number of 32 bits, and turns it off for 0 and less.
     fn apply_busy_timeout(
         state: &mut ConnectionPragmaState,
         stmt: &PragmaStatement,
-    ) -> Result<PragmaOutput> {
-        match &stmt.value {
-            None => Ok(PragmaOutput::Int(state.busy_timeout_ms)),
-            Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                let val = parse_integer_expr(expr)?;
-                state.busy_timeout_ms = val.max(0);
-                Ok(PragmaOutput::Int(state.busy_timeout_ms))
-            }
+    ) -> PragmaOutput {
+        if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value
+            && let Some(milliseconds) = leading_int32(&argument_text(expr))
+        {
+            state.busy_timeout_ms = i64::from(milliseconds.max(0));
         }
+        PragmaOutput::Int(state.busy_timeout_ms)
     }
 
-    fn apply_temp_store(
-        state: &mut ConnectionPragmaState,
-        stmt: &PragmaStatement,
-    ) -> Result<PragmaOutput> {
-        match &stmt.value {
-            None => Ok(PragmaOutput::Int(state.temp_store)),
-            Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                let val = parse_temp_store_value(expr)?;
-                state.temp_store = val;
-                Ok(PragmaOutput::Int(val))
-            }
+    fn apply_temp_store(state: &mut ConnectionPragmaState, stmt: &PragmaStatement) -> PragmaOutput {
+        if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value {
+            state.temp_store = temp_store_mode(&argument_text(expr));
         }
+        PragmaOutput::Int(state.temp_store)
     }
 
-    fn apply_mmap_size(
-        state: &mut ConnectionPragmaState,
-        stmt: &PragmaStatement,
-    ) -> Result<PragmaOutput> {
+    fn apply_mmap_size(state: &mut ConnectionPragmaState, stmt: &PragmaStatement) -> PragmaOutput {
         const MAX_MMAP_SIZE_I64: i64 = 0x7fff_0000;
-        match &stmt.value {
-            None => Ok(PragmaOutput::Int(state.mmap_size)),
-            Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                let val = parse_integer_expr(expr)?;
-                state.mmap_size = val.clamp(0, MAX_MMAP_SIZE_I64);
-                Ok(PragmaOutput::Int(state.mmap_size))
-            }
+        if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value {
+            state.mmap_size = leading_int64(&argument_text(expr)).clamp(0, MAX_MMAP_SIZE_I64);
         }
+        PragmaOutput::Int(state.mmap_size)
     }
 
     fn apply_auto_vacuum(
         state: &mut ConnectionPragmaState,
         stmt: &PragmaStatement,
-    ) -> Result<PragmaOutput> {
-        match &stmt.value {
-            None => Ok(PragmaOutput::Int(state.auto_vacuum)),
-            Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                let val = parse_auto_vacuum_value(expr)?;
-                state.auto_vacuum = val;
-                Ok(PragmaOutput::Int(val))
-            }
+    ) -> PragmaOutput {
+        if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value {
+            state.auto_vacuum = auto_vacuum_mode(&argument_text(expr));
         }
+        PragmaOutput::Int(state.auto_vacuum)
     }
 
     fn apply_wal_autocheckpoint(
         state: &mut ConnectionPragmaState,
         stmt: &PragmaStatement,
-    ) -> Result<PragmaOutput> {
-        match &stmt.value {
-            None => Ok(PragmaOutput::Int(state.wal_autocheckpoint)),
-            Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                let val = parse_integer_expr(expr)?;
-                state.wal_autocheckpoint = val.max(0);
-                Ok(PragmaOutput::Int(state.wal_autocheckpoint))
-            }
+    ) -> PragmaOutput {
+        if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value {
+            state.wal_autocheckpoint = i64::from(int32_argument(expr).max(0));
         }
+        PragmaOutput::Int(state.wal_autocheckpoint)
     }
 
+    /// `PRAGMA journal_size_limit [= N]`. Every negative number means "no limit"
+    /// and reads back as -1.
     fn apply_journal_size_limit(
         state: &mut ConnectionPragmaState,
         stmt: &PragmaStatement,
-    ) -> Result<PragmaOutput> {
-        match &stmt.value {
-            None => Ok(PragmaOutput::Int(state.journal_size_limit)),
-            Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                let val = parse_integer_expr(expr)?;
-                // Unlike page-count limits, a NEGATIVE journal_size_limit is
-                // meaningful (SQLite: "no limit"), so store the value as-is
-                // rather than clamping to 0. The pragma reports the new limit.
-                state.journal_size_limit = val;
-                Ok(PragmaOutput::Int(state.journal_size_limit))
-            }
+    ) -> PragmaOutput {
+        if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value {
+            state.journal_size_limit = leading_int64(&argument_text(expr)).max(-1);
         }
+        PragmaOutput::Int(state.journal_size_limit)
     }
 
+    /// `PRAGMA user_version [= N]`, a signed header field of 32 bits: a number
+    /// that doesn't fit becomes 0 (GH #264).
     fn apply_user_version(
         state: &mut ConnectionPragmaState,
         stmt: &PragmaStatement,
-    ) -> Result<PragmaOutput> {
-        match &stmt.value {
-            None => Ok(PragmaOutput::Int(state.user_version)),
-            Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                // Stock stores user_version as a signed 32-bit header field via
-                // sqlite3GetInt32: a value outside the i32 range becomes 0
-                // (GH #264). In-range values (incl. negatives) round-trip.
-                let val = i64::from(i32::try_from(parse_integer_expr(expr)?).unwrap_or(0));
-                state.user_version = val;
-                Ok(PragmaOutput::Int(val))
-            }
+    ) -> PragmaOutput {
+        if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value {
+            state.user_version = i64::from(int32_argument(expr));
         }
+        PragmaOutput::Int(state.user_version)
     }
 
+    /// `PRAGMA application_id [= N]`, with the same rule as `user_version`.
     fn apply_application_id(
         state: &mut ConnectionPragmaState,
         stmt: &PragmaStatement,
-    ) -> Result<PragmaOutput> {
-        match &stmt.value {
-            None => Ok(PragmaOutput::Int(state.application_id)),
-            Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                // Signed 32-bit header field, same sqlite3GetInt32 rule as
-                // user_version: out-of-i32-range assignments store 0 (GH #264).
-                let val = i64::from(i32::try_from(parse_integer_expr(expr)?).unwrap_or(0));
-                state.application_id = val;
-                Ok(PragmaOutput::Int(val))
-            }
+    ) -> PragmaOutput {
+        if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value {
+            state.application_id = i64::from(int32_argument(expr));
         }
+        PragmaOutput::Int(state.application_id)
     }
 
     /// `PRAGMA default_cache_size [= N]` — the persistent, header-backed cache
@@ -3536,7 +3469,7 @@ pub mod pragma {
         match &stmt.value {
             None => PragmaOutput::Int(report(*default_cache_size)),
             Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                let stored = i64::from(parse_cache_pragma_int32(expr).saturating_abs());
+                let stored = i64::from(int32_argument(expr).saturating_abs());
                 *default_cache_size = stored;
                 *cache_size = stored;
                 PragmaOutput::Int(report(stored))
@@ -3547,63 +3480,41 @@ pub mod pragma {
     fn apply_foreign_keys(
         state: &mut ConnectionPragmaState,
         stmt: &PragmaStatement,
-    ) -> Result<PragmaOutput> {
-        match &stmt.value {
-            None => Ok(PragmaOutput::Int(i64::from(state.foreign_keys))),
-            Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                let enabled = parse_bool(expr)?;
-                state.foreign_keys = enabled;
-                Ok(PragmaOutput::Int(i64::from(enabled)))
-            }
+    ) -> PragmaOutput {
+        if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value {
+            state.foreign_keys = flag_argument(expr);
         }
+        PragmaOutput::Int(i64::from(state.foreign_keys))
     }
 
     fn apply_recursive_triggers(
         state: &mut ConnectionPragmaState,
         stmt: &PragmaStatement,
-    ) -> Result<PragmaOutput> {
-        match &stmt.value {
-            None => Ok(PragmaOutput::Int(i64::from(state.recursive_triggers))),
-            Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                let enabled = parse_bool(expr)?;
-                state.recursive_triggers = enabled;
-                Ok(PragmaOutput::Int(i64::from(enabled)))
-            }
+    ) -> PragmaOutput {
+        if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value {
+            state.recursive_triggers = flag_argument(expr);
         }
+        PragmaOutput::Int(i64::from(state.recursive_triggers))
     }
 
-    fn apply_query_only(
-        state: &mut ConnectionPragmaState,
-        stmt: &PragmaStatement,
-    ) -> Result<PragmaOutput> {
-        match &stmt.value {
-            None => Ok(PragmaOutput::Int(i64::from(state.query_only))),
-            Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                let enabled = parse_bool(expr)?;
-                state.query_only = enabled;
-                Ok(PragmaOutput::Int(i64::from(enabled)))
-            }
+    fn apply_query_only(state: &mut ConnectionPragmaState, stmt: &PragmaStatement) -> PragmaOutput {
+        if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value {
+            state.query_only = flag_argument(expr);
         }
+        PragmaOutput::Int(i64::from(state.query_only))
     }
 
+    /// `PRAGMA writable_schema [= ON|OFF|RESET]`. RESET turns it off; the
+    /// connection then reloads its parsed catalog, using the current
+    /// transaction's view.
     fn apply_writable_schema(
         state: &mut ConnectionPragmaState,
         stmt: &PragmaStatement,
-    ) -> Result<PragmaOutput> {
-        match &stmt.value {
-            None => Ok(PragmaOutput::Int(i64::from(state.writable_schema))),
-            Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
-                // The connection reloads its parsed catalog after the toggle
-                // is cleared, using the current transaction's view.
-                if is_writable_schema_reset(stmt) {
-                    state.writable_schema = false;
-                    return Ok(PragmaOutput::Int(0));
-                }
-                let enabled = parse_bool(expr)?;
-                state.writable_schema = enabled;
-                Ok(PragmaOutput::Int(i64::from(enabled)))
-            }
+    ) -> PragmaOutput {
+        if let Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) = &stmt.value {
+            state.writable_schema = flag_argument(expr);
         }
+        PragmaOutput::Int(i64::from(state.writable_schema))
     }
 
     /// Whether this pragma requests a reparse of the live schema catalog.
@@ -3619,66 +3530,29 @@ pub mod pragma {
         }
     }
 
-    fn parse_temp_store_value(expr: &Expr) -> Result<i64> {
-        if let Expr::Literal(Literal::Integer(n), _) = expr {
-            return match *n {
-                0..=2 => Ok(*n),
-                _ => Err(FrankenError::OutOfRange {
-                    what: "temp_store".to_owned(),
-                    value: n.to_string(),
-                }),
-            };
-        }
-
-        let text = parse_text_expr(expr)?;
-        match text.to_ascii_lowercase().as_str() {
-            "default" => Ok(0),
-            "file" => Ok(1),
-            "memory" => Ok(2),
-            _ => Err(FrankenError::TypeMismatch {
-                expected: "DEFAULT|FILE|MEMORY|0|1|2".to_owned(),
-                actual: text,
-            }),
+    /// `getTempStore`: a digit from 0 to 2 at the start, FILE or MEMORY; anything
+    /// else is DEFAULT.
+    fn temp_store_mode(text: &str) -> i64 {
+        match text.as_bytes().first() {
+            Some(digit @ b'0'..=b'2') => i64::from(digit - b'0'),
+            _ if text.eq_ignore_ascii_case("file") => 1,
+            _ if text.eq_ignore_ascii_case("memory") => 2,
+            _ => 0,
         }
     }
 
-    fn parse_auto_vacuum_value(expr: &Expr) -> Result<i64> {
-        if let Expr::Literal(Literal::Integer(n), _) = expr {
-            return match *n {
-                0..=2 => Ok(*n),
-                _ => Err(FrankenError::OutOfRange {
-                    what: "auto_vacuum".to_owned(),
-                    value: n.to_string(),
-                }),
-            };
-        }
-
-        let text = parse_text_expr(expr)?;
-        match text.to_ascii_lowercase().as_str() {
-            "none" => Ok(0),
-            "full" => Ok(1),
-            "incremental" => Ok(2),
-            _ => Err(FrankenError::TypeMismatch {
-                expected: "NONE|FULL|INCREMENTAL|0|1|2".to_owned(),
-                actual: text,
-            }),
-        }
-    }
-
-    fn is_power_of_two(n: i64) -> bool {
-        n > 0 && (n & (n - 1)) == 0
-    }
-
-    /// Extract a text value from a PRAGMA assignment expression.
-    fn parse_text_expr(expr: &Expr) -> Result<String> {
-        match expr {
-            Expr::Literal(Literal::String(s), _) => Ok(s.clone()),
-            Expr::Column(col, _) => Ok(col.column.to_string()),
-            Expr::Literal(Literal::Integer(n), _) => Ok(n.to_string()),
-            other => Err(FrankenError::TypeMismatch {
-                expected: "text or identifier".to_owned(),
-                actual: format!("{other:?}"),
-            }),
+    /// `getAutoVacuum`: FULL, INCREMENTAL or their numbers; anything else is
+    /// NONE.
+    fn auto_vacuum_mode(text: &str) -> i64 {
+        if text.eq_ignore_ascii_case("full") {
+            1
+        } else if text.eq_ignore_ascii_case("incremental") {
+            2
+        } else {
+            match leading_int32(text) {
+                Some(mode @ 0..=2) => i64::from(mode),
+                _ => 0,
+            }
         }
     }
 
@@ -5727,8 +5601,8 @@ mod tests {
             pragma::PragmaOutput::Int(32768)
         );
 
-        // A negative value means "no limit" and is stored verbatim (NOT clamped
-        // to 0, unlike page-count limits like wal_autocheckpoint).
+        // A negative value means "no limit" (NOT clamped to 0, unlike page-count
+        // limits like wal_autocheckpoint).
         let set_neg = parse_pragma("PRAGMA journal_size_limit = -1").expect("parse pragma");
         assert_eq!(
             pragma::apply_connection_pragma(&mut state, &set_neg).expect("set pragma"),
@@ -5737,15 +5611,43 @@ mod tests {
         assert_eq!(state.journal_size_limit, -1);
     }
 
+    /// The answers are SQLite's: no value of these settings is an error. One
+    /// that says nothing turns a switch off, makes most numbers 0 and leaves
+    /// some of them alone.
     #[test]
-    fn test_connection_pragma_query_only_rejects_non_boolean_values() {
-        let mut state = pragma::ConnectionPragmaState::default();
+    fn test_connection_pragma_settings_take_any_value() {
+        use pragma::PragmaOutput::{Int, Text};
 
-        let stmt = parse_pragma("PRAGMA query_only = 2").expect("parse pragma");
-        assert!(matches!(
-            pragma::apply_connection_pragma(&mut state, &stmt),
-            Err(FrankenError::TypeMismatch { .. })
-        ));
+        let mut state = pragma::ConnectionPragmaState::default();
+        for (setting, expected) in [
+            ("query_only = 2", Int(1)),
+            ("query_only = maybe", Int(0)),
+            ("query_only = '0x10'", Int(1)),
+            ("query_only = -1", Int(0)),
+            ("query_only = Yes", Int(1)),
+            ("query_only = ''", Int(0)),
+            ("foreign_keys = 2147483648", Int(0)),
+            ("busy_timeout = '250ms'", Int(250)),
+            ("busy_timeout = never", Int(250)),
+            ("busy_timeout = 2147483648", Int(250)),
+            ("busy_timeout = -1", Int(0)),
+            ("user_version = '12abc'", Int(12)),
+            ("user_version = ' 5'", Int(0)),
+            ("journal_size_limit = ' 5'", Int(5)),
+            ("journal_size_limit = -7", Int(-1)),
+            ("journal_size_limit = '9223372036854775808'", Int(i64::MAX)),
+            ("temp_store = Memory", Int(2)),
+            ("temp_store = 3", Int(0)),
+            ("auto_vacuum = Incremental", Int(2)),
+            ("auto_vacuum = 3", Int(0)),
+            ("page_size = 1024", Int(1024)),
+            ("page_size = 1000", Int(1024)),
+            ("synchronous = 7", Text("OFF".to_owned())),
+            ("synchronous = maybe", Text("NORMAL".to_owned())),
+        ] {
+            let answer = apply_sql(&mut state, &format!("PRAGMA {setting}"));
+            assert_eq!(answer, expected, "{setting}");
+        }
     }
 
     fn apply_sql(state: &mut pragma::ConnectionPragmaState, sql: &str) -> pragma::PragmaOutput {

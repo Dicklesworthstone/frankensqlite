@@ -335,11 +335,12 @@ impl Connection {
         &self,
         pragma: &fsqlite_ast::PragmaStatement,
     ) -> Result<Vec<Row>> {
-        let mode = if let Some(ref val) = pragma.value {
-            parse_checkpoint_mode(val)?
-        } else {
-            self.checkpoint_schedule_override_mode()
-                .unwrap_or(CheckpointMode::Passive)
+        let mode = match &pragma.value {
+            Some(value) => checkpoint_mode_argument(value),
+            None => Some(
+                self.checkpoint_schedule_override_mode()
+                    .unwrap_or(CheckpointMode::Passive),
+            ),
         };
 
         // TEMP objects are connection-local and not pager/WAL-backed in
@@ -390,7 +391,11 @@ impl Connection {
         }])
     }
 
-    async fn pragma_wal_checkpoint_database(&self, mode: CheckpointMode) -> Result<[i64; 3]> {
+    /// Checkpoint this database, or only count its frames without a `mode`.
+    async fn pragma_wal_checkpoint_database(
+        &self,
+        mode: Option<CheckpointMode>,
+    ) -> Result<[i64; 3]> {
         // SQLite returns the sentinel tuple instead of erroring when the
         // database is not in WAL mode, as none in memory is. The WAL behind a
         // shared one is this engine's own affair, checkpointed as it grows.
@@ -398,6 +403,23 @@ impl Connection {
             return Ok([0, -1, -1]);
         }
         let cx = self.op_cx()?;
+        let Some(mode) = mode else {
+            // Between transactions the WAL may have grown since the last look.
+            let mut busy = false;
+            if !self.in_transaction.get() {
+                self.invalidate_cached_write_txn(&cx).await;
+                self.invalidate_cached_read_snapshot(&cx).await;
+                match self.pager.refresh_published_snapshot(&cx).await {
+                    Ok(_) => {}
+                    Err(FrankenError::Busy | FrankenError::BusyRecovery) => busy = true,
+                    Err(error) => return Err(error),
+                }
+            }
+            let frames = self.pager.wal_frame_count(&cx).await;
+            let copied = self.pager.wal_backfilled_frame_count(&cx).await;
+            let count = |frames: usize| i64::try_from(frames).unwrap_or(i64::MAX);
+            return Ok([i64::from(busy), count(frames), count(copied)]);
+        };
         if self.wal_checkpoint_blocked_by_active_concurrent_txns() {
             let log_frames =
                 i64::try_from(self.pager.wal_frame_count(&cx).await).unwrap_or(i64::MAX);
@@ -512,27 +534,16 @@ pub(super) fn integrity_check_table_scope(value: Option<&fsqlite_ast::PragmaValu
     }
 }
 
-fn parse_checkpoint_mode(value: &fsqlite_ast::PragmaValue) -> Result<CheckpointMode> {
-    let expr = match value {
-        fsqlite_ast::PragmaValue::Assign(e) | fsqlite_ast::PragmaValue::Call(e) => e,
-    };
-    let text = match expr {
-        Expr::Literal(Literal::String(s), _) => s.clone(),
-        Expr::Column(col_ref, _) if col_ref.table.is_none() => col_ref.column.to_string(),
-        _ => {
-            return Err(FrankenError::Internal(
-                "PRAGMA wal_checkpoint mode must be PASSIVE/FULL/RESTART/TRUNCATE".to_owned(),
-            ));
-        }
-    };
-    match text.to_uppercase().as_str() {
-        "PASSIVE" => Ok(CheckpointMode::Passive),
-        "FULL" => Ok(CheckpointMode::Full),
-        "RESTART" => Ok(CheckpointMode::Restart),
-        "TRUNCATE" => Ok(CheckpointMode::Truncate),
-        _ => Err(FrankenError::Internal(format!(
-            "PRAGMA wal_checkpoint mode must be PASSIVE/FULL/RESTART/TRUNCATE, got `{text}`"
-        ))),
+/// The checkpoint that `PRAGMA wal_checkpoint` is asked for, or `None` for NOOP,
+/// which only counts frames. Any word that is no mode means PASSIVE, as in SQLite.
+fn checkpoint_mode_argument(value: &fsqlite_ast::PragmaValue) -> Option<CheckpointMode> {
+    let (fsqlite_ast::PragmaValue::Assign(expr) | fsqlite_ast::PragmaValue::Call(expr)) = value;
+    match fsqlite_vdbe::pragma::checkpoint_argument(expr).as_str() {
+        "noop" => None,
+        "full" => Some(CheckpointMode::Full),
+        "restart" => Some(CheckpointMode::Restart),
+        "truncate" => Some(CheckpointMode::Truncate),
+        _ => Some(CheckpointMode::Passive),
     }
 }
 

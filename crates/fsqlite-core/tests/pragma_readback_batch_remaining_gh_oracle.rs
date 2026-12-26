@@ -238,6 +238,217 @@ fn heap_limit_readback_gh280() {
     });
 }
 
+/// bd-smlsq: SQLite refuses no value of its own settings. It takes the number
+/// at the front of the text, or a word that it knows, and 0, "off" or the
+/// present value where there is neither. So `busy_timeout = '5000'` and
+/// `foreign_keys = yes` work, and `foreign_keys = maybe` turns the checks off.
+///
+/// Left out: the heap limits, which belong to the process; `mmap_size`, which
+/// has no answer for a database in memory; and the spellings `-0x10` and `1e3`,
+/// which SQLite reads as 0 and 1, and we as the numbers that they are. So is
+/// `temp_store = 0x10`, where SQLite looks at the first character alone: 0
+/// there, and 1 from the 16 here.
+#[test]
+fn settings_take_any_value_as_stock() {
+    const SETTINGS: &[&str] = &[
+        "user_version",
+        "application_id",
+        "schema_version",
+        "busy_timeout",
+        "cache_size",
+        "default_cache_size",
+        "cache_spill",
+        "page_size",
+        "max_page_count",
+        "journal_size_limit",
+        "auto_vacuum",
+        "temp_store",
+        "threads",
+        "wal_autocheckpoint",
+        "analysis_limit",
+        "secure_delete",
+        "synchronous",
+        "foreign_keys",
+        "defer_foreign_keys",
+        "recursive_triggers",
+        "query_only",
+        "writable_schema",
+        "ignore_check_constraints",
+        "read_uncommitted",
+        "reverse_unordered_selects",
+        "automatic_index",
+        "checkpoint_fullfsync",
+        "fullfsync",
+        "legacy_alter_table",
+        "trusted_schema",
+        "cell_size_check",
+        "short_column_names",
+        "full_column_names",
+        "count_changes",
+        "empty_result_callbacks",
+    ];
+    // Words stand between the numbers, so that "leaves it alone" and "makes it
+    // 0" can be told apart.
+    const VALUES: &[&str] = &[
+        "7",
+        "x",
+        "'7'",
+        "''",
+        "\"7\"",
+        "' 5'",
+        "3",
+        "'5 '",
+        "'x'",
+        "1",
+        "maybe",
+        "'1'",
+        "0",
+        "2",
+        "'0'",
+        "'2'",
+        "-1",
+        "yes",
+        "'-1'",
+        "- 5",
+        "+5",
+        "'+5'",
+        "on",
+        "0x10",
+        "off",
+        "'0x10'",
+        "'-0x10'",
+        "1.9",
+        "true",
+        "'1.9'",
+        "'12abc'",
+        "no",
+        "'YES'",
+        "false",
+        "full",
+        "extra",
+        "normal",
+        "file",
+        "none",
+        "memory",
+        "incremental",
+        "default",
+        "fast",
+        "255",
+        "256",
+        "257",
+        "1024",
+        "'1024'",
+        "1000",
+        "2147483647",
+        "2147483648",
+        "'2147483648'",
+        "-2147483648",
+        "-2147483649",
+        "4294967297",
+        "9223372036854775807",
+        "9223372036854775808",
+        "'9223372036854775808'",
+        "'-9223372036854775809'",
+    ];
+    let _guard = PROCESS_HEAP_LIMIT_GUARD
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    asupersync::test_utils::run_test(|| async {
+        let open = || async {
+            (
+                Connection::open(":memory:").await.unwrap(),
+                rusqlite::Connection::open_in_memory().unwrap(),
+            )
+        };
+        let mut differences = Vec::new();
+        for setting in SETTINGS {
+            let (mut f, mut r) = open().await;
+            if *setting == "defer_foreign_keys" {
+                // It ends with the transaction.
+                exec_both(&f, &r, "BEGIN").await;
+            }
+            for value in VALUES {
+                if (*setting, *value) == ("temp_store", "0x10") {
+                    continue;
+                }
+                if matches!(*setting, "page_size" | "auto_vacuum") {
+                    // These count only for a database without any page.
+                    (f, r) = open().await;
+                }
+                let assignment = format!("PRAGMA {setting} = {value}");
+                let question = format!("PRAGMA {setting}");
+                let stock = (rq(&r, &assignment), rq(&r, &question));
+                let mut expected = stock.clone();
+                if *setting == "synchronous" && matches!(&*stock.1[0][0], "4" | "5" | "6") {
+                    // A level that has no name counts as FULL here.
+                    expected.1 = vec![vec!["2".to_owned()]];
+                }
+                let ours = (fq(&f, &assignment).await, fq(&f, &question).await);
+                if ours != expected {
+                    differences.push(format!("{assignment}: {ours:?}, stock {stock:?}"));
+                }
+            }
+        }
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    });
+}
+
+/// bd-smlsq: SQLite takes the first journal mode whose name begins with the
+/// text, so `w` is WAL and an empty text DELETE, and with any other word it only
+/// answers which mode it is. A checkpoint is passive unless the word is one of
+/// the other modes, of which NOOP only counts the frames.
+#[test]
+fn journal_modes_and_checkpoints_take_any_word_as_stock() {
+    const WORDS: &[&str] = &[
+        "w", "WA", "walx", "'WAL'", "\"wal\"", "'wal '", "' wal'", "d", "deletes", "p", "PERS",
+        "o", "of", "on", "t", "trunc", "m", "mem", "''", "\"\"", "0", "1", "-1", "foo", "default",
+    ];
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        let f = Connection::open(path("ours.db")).await.unwrap();
+        let r = rusqlite::Connection::open(path("stock.db")).unwrap();
+        for before in ["delete", "wal"] {
+            for word in WORDS {
+                agree_ordered(&f, &r, &format!("PRAGMA journal_mode = {before}")).await;
+                agree_ordered(&f, &r, &format!("PRAGMA journal_mode = {word}")).await;
+                agree_ordered(&f, &r, "PRAGMA journal_mode").await;
+            }
+        }
+
+        agree_ordered(&f, &r, "PRAGMA journal_mode = delete").await;
+        exec_both(&f, &r, "CREATE TABLE t(a)").await;
+        agree_ordered(&f, &r, "PRAGMA wal_checkpoint(noop)").await;
+        agree_ordered(&f, &r, "PRAGMA journal_mode = wal").await;
+        agree_ordered(&f, &r, "PRAGMA wal_checkpoint(noop)").await;
+        // Before each of these, new frames; the last ones have copied none.
+        for word in ["foo", "1", "''", "-1", "ful", "off", "NOOP", "'noop'"] {
+            agree_ordered(&f, &r, "PRAGMA wal_checkpoint = truncate").await;
+            exec_both(&f, &r, "INSERT INTO t VALUES (1)").await;
+            exec_both(&f, &r, "INSERT INTO t VALUES (2)").await;
+            agree_ordered(&f, &r, &format!("PRAGMA wal_checkpoint = {word}")).await;
+            agree_ordered(&f, &r, "PRAGMA wal_checkpoint(noop)").await;
+        }
+        assert_eq!(fq(&f, "PRAGMA wal_checkpoint(noop)").await, [["0", "2", "0"]]);
+
+        // An idle connection counts what another one has written since.
+        let f2 = Connection::open(path("ours.db")).await.unwrap();
+        let r2 = rusqlite::Connection::open(path("stock.db")).unwrap();
+        agree_ordered(&f2, &r2, "SELECT count(*) FROM t").await;
+        exec_both(&f, &r, "INSERT INTO t VALUES (3)").await;
+        agree_ordered(&f2, &r2, "PRAGMA wal_checkpoint(noop)").await;
+        agree_ordered(&f, &r, "PRAGMA wal_checkpoint").await;
+        agree_ordered(&f2, &r2, "PRAGMA wal_checkpoint(noop)").await;
+
+        // Asking changes nothing inside of a transaction either.
+        exec_both(&f, &r, "BEGIN IMMEDIATE").await;
+        exec_both(&f, &r, "INSERT INTO t VALUES (4)").await;
+        agree_ordered(&f, &r, "PRAGMA journal_mode = foo").await;
+        exec_both(&f, &r, "COMMIT").await;
+        agree_ordered(&f2, &r2, "SELECT count(*), sum(a) FROM t").await;
+    });
+}
+
 fn stock_err_msg(err: &rusqlite::Error) -> String {
     match err {
         rusqlite::Error::SqlInputError { msg, .. } | rusqlite::Error::SqliteFailure(_, Some(msg)) => {

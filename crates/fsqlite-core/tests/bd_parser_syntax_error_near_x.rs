@@ -202,6 +202,109 @@ fn an_unknown_token_is_named_wherever_it_stands() {
     });
 }
 
+/// The value of a PRAGMA is one number, name or string. Anything else, a bound
+/// parameter too, is refused before it could be taken for 0 or for nothing.
+#[test]
+fn a_pragma_value_is_one_token_as_in_stock() {
+    const SETUP: &str = "CREATE TABLE \"left\"(x); CREATE TABLE \"cast\"(x, y); \
+                         CREATE TABLE \"a b\"(x, y, z); CREATE TABLE \"on\"(x)";
+    const STATEMENTS: &[&str] = &[
+        "PRAGMA cache_size = ?",
+        "PRAGMA cache_size(?1)",
+        "PRAGMA user_version = :v",
+        "PRAGMA table_info(@t)",
+        "PRAGMA table_info($t)",
+        "PRAGMA user_version = 1+1",
+        "PRAGMA user_version = 1 || 2",
+        "PRAGMA user_version = (9)",
+        "PRAGMA user_version = 3 4",
+        "PRAGMA user_version = 1_000",
+        "PRAGMA cache_size = 1_000",
+        "PRAGMA user_version = - ",
+        "PRAGMA user_version =",
+        "PRAGMA user_version = --3",
+        "PRAGMA user_version = - -3",
+        "PRAGMA user_version = ~3",
+        "PRAGMA user_version = null",
+        "PRAGMA foreign_keys = NOT 1",
+        "PRAGMA foreign_keys = CASE 1 WHEN 1 THEN 1 END",
+        "PRAGMA table_info(x'41')",
+        "PRAGMA table_info(main.left)",
+        "PRAGMA table_info(left, 2)",
+        "PRAGMA table_info()",
+        "PRAGMA table_info(-left)",
+        "PRAGMA table_info(abs(5))",
+        "PRAGMA table_info(exists)",
+        "PRAGMA table_info(select)",
+        "PRAGMA table_info(left) x",
+        // Values, some of which are no expressions.
+        "PRAGMA table_info(left)",
+        "PRAGMA table_info(LEFT)",
+        "PRAGMA table_info(cast)",
+        "PRAGMA table_info(on)",
+        "PRAGMA table_info(natural)",
+        "PRAGMA table_info('left')",
+        "PRAGMA table_info(\"a b\")",
+        "PRAGMA table_info([a b])",
+        "PRAGMA table_info = `a b`",
+        "PRAGMA user_version = 5",
+        "PRAGMA user_version",
+        "PRAGMA user_version = - 3",
+        "PRAGMA user_version",
+        "PRAGMA user_version(+ /* a sign */ 4)",
+        "PRAGMA user_version",
+        "PRAGMA user_version == '6'",
+        "PRAGMA user_version",
+    ];
+    /// The first integer of a row of `user_version`, 0 for the other PRAGMAs.
+    fn number(sql: &str, first: Option<i64>) -> i64 {
+        first.filter(|_| sql.contains("user_version")).unwrap_or(0)
+    }
+    let stock = rusqlite::Connection::open_in_memory().unwrap();
+    stock.execute_batch(SETUP).unwrap();
+    let theirs: Vec<Result<Vec<i64>, String>> = STATEMENTS
+        .iter()
+        .map(|sql| {
+            let read = |stmt: &mut rusqlite::Statement<'_>| {
+                stmt.query_map([], |row| Ok(number(sql, row.get(0).ok())))?
+                    .collect::<rusqlite::Result<Vec<_>>>()
+            };
+            match stock.prepare(sql).and_then(|mut stmt| read(&mut stmt)) {
+                Ok(rows) => Ok(rows),
+                Err(
+                    rusqlite::Error::SqlInputError { msg, .. }
+                    | rusqlite::Error::SqliteFailure(_, Some(msg)),
+                ) => Err(msg),
+                Err(error) => panic!("{sql}: {error:?}"),
+            }
+        })
+        .collect();
+    assert_eq!(theirs.iter().filter(|told| told.is_err()).count(), 28);
+    assert_eq!(theirs.last().unwrap(), &Ok(vec![6]));
+    asupersync::test_utils::run_test(|| async {
+        let ours = Connection::open(":memory:").await.unwrap();
+        for table in SETUP.split("; ") {
+            ours.execute(table).await.unwrap();
+        }
+        for (sql, theirs) in STATEMENTS.iter().zip(&theirs) {
+            let mine: Result<Vec<i64>, String> = match ours.query(sql).await {
+                Ok(rows) => Ok(rows
+                    .iter()
+                    .map(|row| {
+                        let first = match row.values().first() {
+                            Some(fsqlite_types::SqliteValue::Integer(first)) => Some(*first),
+                            _ => None,
+                        };
+                        number(sql, first)
+                    })
+                    .collect()),
+                Err(error) => Err(error.to_string()),
+            };
+            assert_eq!(&mine, theirs, "{sql}");
+        }
+    });
+}
+
 /// Run `setup` then attempt `sql`; return the error text (DDL path).
 async fn ddl_err(setup: &[&str], sql: &str) -> String {
     let c = Connection::open(":memory:").await.unwrap();

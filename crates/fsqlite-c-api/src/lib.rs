@@ -6974,6 +6974,35 @@ mod tests {
         }
     }
 
+    /// `SQLITE_CHECKPOINT_NOOP` counts the frames and copies none.
+    #[test]
+    fn test_a_noop_checkpoint_only_counts() {
+        let folder = tempfile::TempDir::new().unwrap();
+        let name = CString::new(folder.path().join("noop.db").to_str().unwrap()).unwrap();
+        unsafe {
+            let mut db = ptr::null_mut();
+            assert_eq!(sqlite3_open(name.as_ptr(), &raw mut db), SQLITE_OK);
+            let checkpoint = |mode: c_int| {
+                let (mut frames, mut copied) = (7, 7);
+                let (to_frames, to_copied) = (&raw mut frames, &raw mut copied);
+                let rc = sqlite3_wal_checkpoint_v2(db, ptr::null(), mode, to_frames, to_copied);
+                (rc, frames, copied)
+            };
+            let sql = c"PRAGMA journal_mode = DELETE; CREATE TABLE t(a)";
+            assert_eq!(run(db, sql), SQLITE_OK);
+            assert_eq!(checkpoint(SQLITE_CHECKPOINT_NOOP), (SQLITE_OK, -1, -1));
+            let sql = c"PRAGMA journal_mode = WAL; INSERT INTO t VALUES (1)";
+            assert_eq!(run(db, sql), SQLITE_OK);
+            assert_eq!(checkpoint(SQLITE_CHECKPOINT_NOOP), (SQLITE_OK, 1, 0));
+            assert_eq!(checkpoint(SQLITE_CHECKPOINT_PASSIVE), (SQLITE_OK, 1, 1));
+            assert_eq!(checkpoint(SQLITE_CHECKPOINT_NOOP), (SQLITE_OK, 1, 1));
+            assert_eq!(checkpoint(SQLITE_CHECKPOINT_TRUNCATE), (SQLITE_OK, 0, 0));
+            assert_eq!(checkpoint(SQLITE_CHECKPOINT_NOOP), (SQLITE_OK, 0, 0));
+            assert_eq!(checkpoint(-2), (SQLITE_MISUSE, -1, -1));
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
     /// Programs delete a database file and make a new one of the same name
     /// after a close that cursors of theirs still keep from finishing.
     #[test]

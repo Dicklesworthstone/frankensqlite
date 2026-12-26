@@ -3171,27 +3171,34 @@ impl Parser {
         })
     }
 
-    fn parse_pragma_value_expr(
-        &mut self,
-        preserve_numeric_spelling: bool,
-    ) -> Result<Expr, ParseError> {
-        if preserve_numeric_spelling && let Some(sql) = &self.source_sql {
-            let signed = matches!(self.peek(), TokenKind::Plus | TokenKind::Minus);
-            let offset = usize::from(signed);
-            if matches!(
-                self.peek_nth(offset),
-                TokenKind::Integer(_) | TokenKind::OversizedInt(_) | TokenKind::Float(_)
-            ) {
-                let token = &self.tokens[self.pos + offset];
-                let raw = &sql[token.span.start as usize..token.span.end as usize];
-                if raw.contains('_') {
-                    let mut error = ParseError::at(
-                        "numeric separators are not valid PRAGMA arguments",
-                        Some(token),
-                    );
-                    error.kind = ParseErrorKind::UnexpectedToken;
-                    return Err(error);
-                }
+    /// The value of the PRAGMA `name`.
+    ///
+    /// SQLite's grammar (`nmnum`) takes one number with or without a sign, one
+    /// name or one string here. An expression or a bound parameter is a syntax
+    /// error: no PRAGMA would look at its value. The PRAGMAs for encryption,
+    /// which SQLite does not have, also take a key as a blob literal.
+    fn parse_pragma_value_expr(&mut self, name: &str) -> Result<Expr, ParseError> {
+        let is_any_of = |names: &[&str]| names.iter().any(|it| name.eq_ignore_ascii_case(it));
+        let preserve_numeric_spelling =
+            is_any_of(&["cache_size", "default_cache_size", "secure_delete"]);
+        let signed = matches!(self.peek(), TokenKind::Plus | TokenKind::Minus);
+        let offset = usize::from(signed);
+        if matches!(
+            self.peek_nth(offset),
+            TokenKind::Integer(_) | TokenKind::OversizedInt(_) | TokenKind::Float(_)
+        ) {
+            let token = &self.tokens[self.pos + offset];
+            let raw = self
+                .source_sql
+                .as_ref()
+                .map(|sql| &sql[token.span.start as usize..token.span.end as usize]);
+            if raw.is_some_and(|raw| raw.contains('_')) {
+                return Err(ParseError::unexpected_at(
+                    "numeric separators are not valid PRAGMA arguments",
+                    Some(token),
+                ));
+            }
+            if preserve_numeric_spelling && let Some(raw) = raw {
                 // SQLite's plus_num grammar drops unary '+', but its minus_num
                 // grammar prepends '-'. Whitespace/comments between sign and
                 // number are not part of the numeric argument.
@@ -3207,47 +3214,49 @@ impl Parser {
                 self.advance();
                 return Ok(Expr::Literal(Literal::String(value), span));
             }
+            if !matches!(
+                self.peek_nth(offset + 1),
+                TokenKind::RightParen | TokenKind::Semicolon | TokenKind::Eof
+            ) {
+                return Err(ParseError::unexpected_at(
+                    "expected the end of the PRAGMA argument",
+                    self.tokens.get(self.pos + offset + 1),
+                ));
+            }
+            return self.parse_expr();
         }
-        // SQLite allows ON/OFF for many boolean pragmas. Treat `ON` as `TRUE`
-        // in PRAGMA value position (OFF is tokenized as an identifier, so the
-        // regular expression parser handles it).
-        if self.check_kw(&TokenKind::KwOn) {
-            let sp = self.current_span();
+        if signed {
             self.advance();
-            return Ok(Expr::Literal(Literal::True, sp));
+            return Err(self.err_expected("a number after the sign"));
         }
-        // SQLite's pragma value grammar (nmnum ::= plus_num | nm | ON | DELETE |
-        // DEFAULT) treats the reserved keywords DELETE and DEFAULT as names in
-        // value position — e.g. `PRAGMA journal_mode=DELETE`, `PRAGMA
-        // temp_store=DEFAULT`. The general expression parser rejects reserved
-        // keyword tokens, so accept them here as identifier-valued pragma
-        // arguments (matching how WAL/TRUNCATE/PERSIST/MEMORY/OFF lex as plain
-        // identifiers and already work).
-        let pragma_value_keyword = match self.peek() {
-            TokenKind::KwDelete => Some("delete"),
-            TokenKind::KwDefault => Some("default"),
-            _ => None,
+        let span = self.current_span();
+        let value = match self.peek() {
+            TokenKind::String(text) => Expr::Literal(Literal::String(text.clone()), span),
+            TokenKind::Blob(key) if is_any_of(&["key", "hexkey", "rekey", "hexrekey"]) => {
+                Expr::Literal(Literal::Blob(key.clone()), span)
+            }
+            // Reserved words that the grammar lists beside the names (GH #276).
+            TokenKind::KwOn => Expr::Column(ColumnRef::bare("on"), span),
+            TokenKind::KwDelete => Expr::Column(ColumnRef::bare("delete"), span),
+            TokenKind::KwDefault => Expr::Column(ColumnRef::bare("default"), span),
+            _ => {
+                let name = self.parse_identifier()?;
+                return Ok(Expr::Column(ColumnRef::bare(name), span));
+            }
         };
-        if let Some(name) = pragma_value_keyword {
-            let sp = self.current_span();
-            self.advance();
-            return Ok(Expr::Column(ColumnRef::bare(name), sp));
-        }
-        self.parse_expr()
+        self.advance();
+        Ok(value)
     }
 
     fn parse_pragma(&mut self) -> Result<Statement, ParseError> {
         self.expect_kw(&TokenKind::KwPragma)?;
         let name = self.parse_qualified_name()?;
-        let preserve_numeric_spelling = name.name.eq_ignore_ascii_case("cache_size")
-            || name.name.eq_ignore_ascii_case("default_cache_size")
-            || name.name.eq_ignore_ascii_case("secure_delete");
         let value = if self.eat(&TokenKind::Eq) || self.eat(&TokenKind::EqEq) {
             Some(PragmaValue::Assign(
-                self.parse_pragma_value_expr(preserve_numeric_spelling)?,
+                self.parse_pragma_value_expr(&name.name)?,
             ))
         } else if self.eat(&TokenKind::LeftParen) {
-            let v = self.parse_pragma_value_expr(preserve_numeric_spelling)?;
+            let v = self.parse_pragma_value_expr(&name.name)?;
             self.expect_token(&TokenKind::RightParen)?;
             Some(PragmaValue::Call(v))
         } else {
@@ -6397,6 +6406,65 @@ mod tests {
             assert!(parse_first_statement_with_tail(sql).is_err(), "{sql}");
         }
         assert!(Parser::from_sql("SELECT 1e3").source_sql.is_none());
+    }
+
+    #[test]
+    fn pragma_value_is_one_name_string_or_number() {
+        for (sql, token) in [
+            ("PRAGMA table_info(?)", "?"),
+            ("PRAGMA user_version = ?1", "?1"),
+            ("PRAGMA user_version = :v", ":v"),
+            ("PRAGMA user_version = 1+1", "+"),
+            ("PRAGMA user_version = (9)", "("),
+            ("PRAGMA user_version = 1_000", "1_000"),
+            ("PRAGMA cache_size = abs(5)", "("),
+            ("PRAGMA foreign_keys = NOT 1", "NOT"),
+            ("PRAGMA user_version = null", "null"),
+            ("PRAGMA table_info(-t)", "t"),
+            ("PRAGMA table_info(main.t)", "."),
+            ("PRAGMA table_info(x'41')", "x'41'"),
+        ] {
+            let (_, errors) = Parser::from_sql(sql).parse_all();
+            let error = errors.first().expect(sql);
+            assert_eq!(error.kind, ParseErrorKind::UnexpectedToken, "{sql}");
+            let span = error.span.start as usize..error.span.end as usize;
+            assert_eq!(&sql[span], token, "{sql}");
+        }
+
+        for (sql, name) in [
+            ("PRAGMA table_info(left)", "left"),
+            ("PRAGMA table_info(Natural)", "Natural"),
+            ("PRAGMA table_info(cast)", "cast"),
+            ("PRAGMA table_info(\"a b\")", "a b"),
+            ("PRAGMA table_info([on])", "on"),
+            ("PRAGMA table_info(on)", "on"),
+            ("PRAGMA table_info(true)", "true"),
+        ] {
+            let Statement::Pragma(PragmaStatement {
+                value: Some(PragmaValue::Call(Expr::Column(column, _))),
+                ..
+            }) = parse_one(sql)
+            else {
+                panic!("{sql} names nothing");
+            };
+            assert_eq!(&*column.column, name, "{sql}");
+        }
+        let assigned = |sql: &str| match parse_one(sql) {
+            Statement::Pragma(PragmaStatement {
+                value: Some(PragmaValue::Assign(value)),
+                ..
+            }) => value,
+            other => panic!("{sql} assigns nothing: {other:?}"),
+        };
+        assert!(matches!(
+            assigned("PRAGMA user_version = - 3"),
+            Expr::UnaryOp { .. }
+        ));
+        // A key for the encryption, which SQLite does not have.
+        assert!(matches!(
+            assigned("PRAGMA key = x'0aff'"),
+            Expr::Literal(Literal::Blob(key), _) if key == [0x0a, 0xff]
+        ));
     }
 
     #[test]

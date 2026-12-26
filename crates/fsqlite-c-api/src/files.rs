@@ -170,6 +170,8 @@ pub unsafe extern "C" fn sqlite3_db_cacheflush(db: *mut Sqlite3) -> c_int {
     }
 }
 
+/// `sqlite3_wal_checkpoint_v2`: copy nothing, and only count the frames.
+pub const SQLITE_CHECKPOINT_NOOP: c_int = -1;
 /// `sqlite3_wal_checkpoint_v2`: copy what can be copied without waiting.
 pub const SQLITE_CHECKPOINT_PASSIVE: c_int = 0;
 /// `sqlite3_wal_checkpoint_v2`: wait until all of the WAL can be copied.
@@ -185,7 +187,6 @@ pub const SQLITE_CHECKPOINT_TRUNCATE: c_int = 3;
 ///
 /// `frames` and `copied` receive the frames in the WAL (of the first database)
 /// and how many of them are in the file now, or -1 if there is no WAL.
-/// `SQLITE_CHECKPOINT_NOOP`, which only asks for these, is refused.
 ///
 /// # Safety
 /// As for `sqlite3_db_filename`; `frames` and `copied` must be null or valid
@@ -212,11 +213,11 @@ pub unsafe extern "C" fn sqlite3_wal_checkpoint_v2(
     };
     let handle = &*db;
     let mode = match mode {
+        SQLITE_CHECKPOINT_NOOP => "NOOP",
         SQLITE_CHECKPOINT_PASSIVE => "PASSIVE",
         SQLITE_CHECKPOINT_FULL => "FULL",
         SQLITE_CHECKPOINT_RESTART => "RESTART",
         SQLITE_CHECKPOINT_TRUNCATE => "TRUNCATE",
-        -1 => return handle.refuse("SQLITE_CHECKPOINT_NOOP"),
         _ => return SQLITE_MISUSE,
     };
     if handle.executing.get() != 0 {
