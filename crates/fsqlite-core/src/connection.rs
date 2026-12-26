@@ -81062,8 +81062,8 @@ impl Connection {
             |context| context.registry.clone(),
         );
         cmp_values_with_affinity(
-            left_value,
-            right_value,
+            &number_as_text(left_value, affinity),
+            &number_as_text(right_value, affinity),
             affinity,
             collation.as_deref(),
             &registry,
@@ -202113,12 +202113,10 @@ impl CompiledScanProgram {
                     }));
                 }
                 // Register-only integer comparison fast path.
-                if *affinity != Some(TypeAffinity::Text)
-                    && let (Some(a), Some(b)) = (
-                        self.eval_i64_fast(*left, outer_row, inner_row, rowid, hoisted),
-                        self.eval_i64_fast(*right, outer_row, inner_row, rowid, hoisted),
-                    )
-                {
+                if let (Some(a), Some(b)) = (
+                    self.eval_i64_fast(*left, outer_row, inner_row, rowid, hoisted),
+                    self.eval_i64_fast(*right, outer_row, inner_row, rowid, hoisted),
+                ) {
                     return Ok(Some(apply_compiled_cmp_op(*op, a.cmp(&b))));
                 }
                 let lv = self.eval_val(
@@ -202211,10 +202209,8 @@ impl CompiledScanProgram {
                 return Some(apply_compiled_cmp_op(op, ord));
             }
         }
-        // Fast path 2: both INTEGER, no TEXT coercion affinity.
-        if affinity != Some(TypeAffinity::Text)
-            && let (Some(a), Some(b)) = (lv.as_int(), rv.as_int())
-        {
+        // Fast path 2: both INTEGER, which no affinity converts.
+        if let (Some(a), Some(b)) = (lv.as_int(), rv.as_int()) {
             return Some(apply_compiled_cmp_op(op, a.cmp(&b)));
         }
         // General fallback: exact `cmp_values_with_affinity`.
@@ -202850,7 +202846,8 @@ impl Drop for ExistsProbeMemoGuard<'_> {
 mod exists_value_set_tests {
     use super::{
         Connection, ExistsProbeCollation, ExistsProbeMode, ExistsValueSet, MaterializedInSubquery, Row,
-        cmp_values_with_comparison_affinity, exists_probe_mode, exists_probe_values_equal,
+        cmp_values_with_affinity, exists_probe_mode, exists_probe_values_equal, number_as_text,
+        numeric_aware_comparison_affinity,
     };
     use fsqlite_ast::{Expr, SelectCore, Statement};
     use fsqlite_types::{SqliteValue, TypeAffinity};
@@ -203284,11 +203281,14 @@ mod exists_value_set_tests {
                             let expected = if cell.is_null() || value.is_null() {
                                 SqliteValue::Null
                             } else {
-                                let equal = cmp_values_with_comparison_affinity(
-                                    value,
-                                    cell,
+                                let affinity = numeric_aware_comparison_affinity(
                                     left_affinity,
                                     right_affinity,
+                                );
+                                let equal = cmp_values_with_affinity(
+                                    &number_as_text(value, affinity),
+                                    &number_as_text(cell, affinity),
+                                    affinity,
                                     None,
                                     &registry,
                                 ) == std::cmp::Ordering::Equal;
@@ -225410,9 +225410,7 @@ impl CompiledWhenExpr {
         affinity: Option<TypeAffinity>,
         collation: Option<&str>,
     ) -> std::cmp::Ordering {
-        if let (SqliteValue::Integer(a), SqliteValue::Integer(b)) = (left, right)
-            && affinity != Some(TypeAffinity::Text)
-        {
+        if let (SqliteValue::Integer(a), SqliteValue::Integer(b)) = (left, right) {
             return a.cmp(b);
         }
         with_current_join_eval_collation_context(|context| {
@@ -233510,6 +233508,20 @@ fn join_expr_affinity(
     }
 }
 
+/// `value`, as its text if it is a number and `affinity` is TEXT.
+///
+/// So do the operands of IN compare, two numbers too: stock looks one up in an
+/// index of the other side's values, all of them converted before. There 5 and
+/// 5.0 differ under TEXT, although `5 = 5.0` holds.
+fn number_as_text(value: &SqliteValue, affinity: Option<TypeAffinity>) -> Cow<'_, SqliteValue> {
+    match value {
+        SqliteValue::Integer(_) | SqliteValue::Float(_) if affinity == Some(TypeAffinity::Text) => {
+            Cow::Owned(SqliteValue::Text(value.to_text().into()))
+        }
+        _ => Cow::Borrowed(value),
+    }
+}
+
 fn coerce_values_for_comparison_affinity<'a>(
     left: &'a SqliteValue,
     right: &'a SqliteValue,
@@ -233520,15 +233532,14 @@ fn coerce_values_for_comparison_affinity<'a>(
     };
 
     if affinity == TypeAffinity::Text {
-        let to_text = |value: &SqliteValue| match value {
-            SqliteValue::Integer(_) | SqliteValue::Float(_) => {
-                Some(SqliteValue::Text(value.to_text().into()))
-            }
-            _ => None,
+        // A number becomes a text beside one only: two numbers compare as
+        // numbers (stock's `OP_Eq` and `OP_Lt` look for `MEM_Str` first).
+        let beside = |other: &SqliteValue| {
+            matches!(other, SqliteValue::Text(_)).then_some(TypeAffinity::Text)
         };
         return (
-            to_text(left).map_or_else(|| Cow::Borrowed(left), Cow::Owned),
-            to_text(right).map_or_else(|| Cow::Borrowed(right), Cow::Owned),
+            number_as_text(left, beside(right)),
+            number_as_text(right, beside(left)),
         );
     }
 
@@ -233691,15 +233702,32 @@ const fn comparison_affinity_coercion(affinity: ComparisonAffinity) -> Option<Ty
     }
 }
 
-#[inline]
-fn expr_may_donate_comparison_affinity(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::Cast { .. }
-            | Expr::Collate { .. }
-            | Expr::Column(..)
-            | Expr::BoundOuterValue { .. }
-            | Expr::Subquery(..)
+/// [`compare_join_expr_values`] for a field of a row value's IN list, which
+/// compares like an operand of IN ([`number_as_text`]).
+fn compare_join_in_field_values(
+    left_expr: &Expr,
+    left_value: &SqliteValue,
+    right_expr: &Expr,
+    right_value: &SqliteValue,
+    col_map: &[(String, String, bool)],
+) -> std::cmp::Ordering {
+    let is_number =
+        |value: &SqliteValue| matches!(value, SqliteValue::Integer(_) | SqliteValue::Float(_));
+    if !is_number(left_value) || !is_number(right_value) {
+        return compare_join_expr_values(left_expr, left_value, right_expr, right_value, col_map);
+    }
+    let affinity = with_current_join_eval_collation_context(|context| {
+        context.map_or_else(
+            || fromless_comparison_affinity(left_expr, right_expr),
+            |context| join_operands_comparison_affinity(left_expr, right_expr, col_map, context),
+        )
+    });
+    compare_join_expr_values(
+        left_expr,
+        &number_as_text(left_value, affinity),
+        right_expr,
+        &number_as_text(right_value, affinity),
+        col_map,
     )
 }
 
@@ -233710,15 +233738,9 @@ fn compare_join_expr_values(
     right_value: &SqliteValue,
     col_map: &[(String, String, bool)],
 ) -> std::cmp::Ordering {
-    // bd-fpr5g lever 4: two Integer values can only be coerced away from
-    // integer order when an operand donates TEXT affinity (Cast/Collate/
-    // Column/BoundOuterValue/Subquery), and collation never applies to
-    // integers. Skip AST collation/affinity walks and TLS borrows when
-    // neither expression can donate affinity.
-    if let (SqliteValue::Integer(a), SqliteValue::Integer(b)) = (left_value, right_value)
-        && !expr_may_donate_comparison_affinity(left_expr)
-        && !expr_may_donate_comparison_affinity(right_expr)
-    {
+    // bd-fpr5g lever 4: no affinity converts two integers and no collation
+    // applies to them. Skip the AST collation/affinity walks and TLS borrows.
+    if let (SqliteValue::Integer(a), SqliteValue::Integer(b)) = (left_value, right_value) {
         return a.cmp(b);
     }
     let collation = join_comparison_collation(left_expr, right_expr, col_map);
@@ -233940,7 +233962,7 @@ fn in_list_row_fields(item: &Expr) -> &[Expr] {
     }
 }
 
-/// How [`compare_join_expr_values`] compares `left` with a field of a
+/// How [`compare_join_in_field_values`] compares `left` with a field of a
 /// materialized list. `None` for a collation of the application's own.
 fn in_list_field_comparison(
     left: &Expr,
@@ -234094,7 +234116,7 @@ fn row_value_in_list(
         for (((lhs_expr, lhs), donor), rhs) in lhs_exprs.iter().zip(&lhs).zip(donors).zip(rhs) {
             if lhs.is_null() || rhs.is_null() {
                 row_has_null = true;
-            } else if compare_join_expr_values(lhs_expr, lhs, donor, rhs, col_map)
+            } else if compare_join_in_field_values(lhs_expr, lhs, donor, rhs, col_map)
                 != std::cmp::Ordering::Equal
             {
                 differs = true;
@@ -234140,8 +234162,10 @@ fn compare_join_in_values(
                     join_operand_expr_affinity(operand_expr, col_map, context),
                     donor_affinity,
                 ));
+                let operand_value = number_as_text(operand_value, affinity);
+                let list_value = number_as_text(list_value, affinity);
                 let (operand_value, list_value) =
-                    coerce_values_for_comparison_affinity(operand_value, list_value, affinity);
+                    coerce_values_for_comparison_affinity(&operand_value, &list_value, affinity);
                 if let (
                     Some(collation),
                     SqliteValue::Text(left_text),
@@ -237651,11 +237675,12 @@ mod tests {
         arm_settle_rollback_error_once, arm_trigger_stack_probe, attached_schema_key,
         bind_placeholders_in_select_for_fallback, build_canonical_hash_join_key,
         builtin_table_function_risk, canonical_hash_join_value, canonicalize_select_placeholders,
-        cmp_values_with_comparison_affinity, ensure_native_stack_headroom,
+        cmp_values_with_affinity, ensure_native_stack_headroom,
         implicit_autoindex_layout, init_global_runtime,
         is_correlated_subquery, is_implicit_autoindex_entry, is_sqlite_master_entry_missing,
         join_hidden_rowid_projection, join_table_supports_hidden_rowid, lock_unpoisoned,
-        memdb_row_matches_like_fast_path, parse_single_statement,
+        memdb_row_matches_like_fast_path, number_as_text, numeric_aware_comparison_affinity,
+        parse_single_statement,
         qualify_persistent_view_relations, resolve_used_window_spec,
         retry_busy_connection_bootstrap, select_contains_any_placeholder,
         set_trigger_depth_limit_override, statement_contains_rewritable_subquery,
@@ -247032,14 +247057,16 @@ mod tests {
                     let canonical_right = canonical_hash_join_value(right, mode);
                     let has_canonical_nan = matches!(canonical_left, SqliteValue::Float(value) if value.is_nan())
                         || matches!(canonical_right, SqliteValue::Float(value) if value.is_nan());
+                    // A key of TEXT affinity is a text, as in the automatic
+                    // index stock would join by: two numbers compare as texts.
+                    let affinity = numeric_aware_comparison_affinity(left_affinity, right_affinity);
                     let expected = !left.is_null()
                         && !right.is_null()
                         && !has_canonical_nan
-                        && cmp_values_with_comparison_affinity(
-                            left,
-                            right,
-                            left_affinity,
-                            right_affinity,
+                        && cmp_values_with_affinity(
+                            &number_as_text(left, affinity),
+                            &number_as_text(right, affinity),
+                            affinity,
                             None,
                             &registry,
                         ) == std::cmp::Ordering::Equal;

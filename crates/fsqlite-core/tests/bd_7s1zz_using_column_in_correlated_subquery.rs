@@ -355,6 +355,39 @@ const NESTED: &[&str] = &[
     "SELECT sql FROM sqlite_master WHERE name IN ('t_n', 't_n2') ORDER BY name",
 ];
 
+/// The merged column of `t` and `i` has `t`'s TEXT affinity and holds `i`'s
+/// number 2. That affinity turns a number into a text only beside a text: as
+/// texts 2 and 2.0 would differ, and 2 would come after 10.
+const TWO_NUMBERS: &[&str] = &[
+    "SELECT k, x, y FROM t FULL JOIN i USING (k) WHERE k = 2.0",
+    "SELECT k, x, y FROM t FULL JOIN i USING (k) WHERE k < 10 ORDER BY k",
+    "SELECT k, k = 2.0, 2.0 = k, k <> 2.0, k IS 2.0, k < 10, 10 > k, k >= 10, k BETWEEN 1 AND 10 FROM t FULL JOIN i USING (k) ORDER BY k",
+    "SELECT k, CASE k WHEN 2.0 THEN 'two' ELSE 'other' END, CASE WHEN k < 10 THEN 'low' ELSE 'high' END, nullif(k, 2.0) FROM t FULL JOIN i USING (k) ORDER BY k",
+    "SELECT k, (k, 1) = (2.0, 1), (k, 1) < (10, 0), (k, 1) BETWEEN (1, 0) AND (10, 0) FROM t FULL JOIN i USING (k) ORDER BY k",
+    "SELECT k, count(*) FROM t FULL JOIN i USING (k) WHERE k > 1 GROUP BY k HAVING k < 10 ORDER BY k",
+    "SELECT k FROM t FULL JOIN i USING (k) ORDER BY k < 10, k",
+    "SELECT k, max(k) OVER (ORDER BY k) FROM t FULL JOIN i USING (k) WHERE k < 10 ORDER BY k",
+    "SELECT sum(k < 10), count(*) FILTER (WHERE k = 2.0) FROM t FULL JOIN i USING (k)",
+    "SELECT DISTINCT k < 10, k = 2.0 FROM t FULL JOIN i USING (k) ORDER BY 1, 2",
+    "SELECT k, k < 10, k = 2.0 FROM vt ORDER BY k",
+    "WITH q AS MATERIALIZED (SELECT k FROM t FULL JOIN i USING (k)) SELECT k, k < 10, k = 2.0 FROM q ORDER BY k",
+    "SELECT k, k < x + 8, k < y, k = x * 1.0 FROM t FULL JOIN i USING (k) ORDER BY k",
+    "SELECT k, k < 10, k = 2.0, r.z FROM t FULL JOIN i USING (k) FULL JOIN r USING (k) ORDER BY 1, 4",
+    // As an outer row's value, and in a later join.
+    "SELECT k, (SELECT k < 10), (SELECT k = 2.0 UNION ALL SELECT 7 LIMIT 1) FROM t FULL JOIN i USING (k) ORDER BY k",
+    "SELECT k, (SELECT count(*) FROM c WHERE c.c * 1.0 = k), (SELECT count(*) FROM c WHERE c.c + 8 > k) FROM t FULL JOIN i USING (k) ORDER BY k",
+    "SELECT k FROM t FULL JOIN i USING (k) WHERE EXISTS (SELECT 1 FROM c WHERE c.c * 1.0 = k) ORDER BY k",
+    "SELECT k, (SELECT count(*) FROM c WHERE c.c * 1.0 = vt.k) FROM vt ORDER BY k",
+    "SELECT k, c.z FROM t FULL JOIN i USING (k) JOIN c ON k = c.c * 1.0 ORDER BY 1, 2",
+    "SELECT k, c.z FROM t FULL JOIN i USING (k) JOIN c ON k < c.c + 7 ORDER BY 1, 2",
+    "SELECT k, c.z FROM t FULL JOIN i USING (k) JOIN c ON (k, 1) = (c.c * 1.0, 1) ORDER BY 1, 2",
+    // Beside a text the number does become one.
+    "SELECT k, k = '2', k = '2.0', k < '10', k BETWEEN '1' AND '10', CASE k WHEN '2' THEN 'two' WHEN '2.0' THEN 'point' ELSE 'other' END, (k, 1) = ('2', 1) FROM t FULL JOIN i USING (k) ORDER BY k",
+    "SELECT k, c.z FROM t FULL JOIN i USING (k) JOIN c ON k = c.c || '' ORDER BY 1, 2",
+    // So do the members of a set that is looked up: 2.0 is '2.0' there.
+    "SELECT k, k IN (2.0, 5, 7), k IN (SELECT 2.0), k IN (SELECT 2.0 UNION ALL SELECT 5) FROM t FULL JOIN i USING (k) ORDER BY k",
+];
+
 const WRITES: &[&str] = &[
     "UPDATE p SET y = 0 FROM a FULL JOIN b USING (k) WHERE a.k = p.k AND b.k = 'AB'",
     "DELETE FROM p WHERE 'AB' IN (SELECT k FROM a FULL JOIN b USING (k) WHERE k = 'AB') AND y = 20",
@@ -503,6 +536,13 @@ fn an_in_of_any_length_finds_what_equalities_of_a_merged_column_find() {
 fn a_merged_column_may_hold_a_value_of_any_type() {
     asupersync::test_utils::run_test(|| async {
         assert_agree_in_memory_and_on_disk(HOLDS_ANY_TYPE, &[]).await;
+    });
+}
+
+#[test]
+fn two_numbers_of_a_merged_column_compare_as_numbers() {
+    asupersync::test_utils::run_test(|| async {
+        assert_agree_in_memory_and_on_disk(TWO_NUMBERS, &[]).await;
     });
 }
 

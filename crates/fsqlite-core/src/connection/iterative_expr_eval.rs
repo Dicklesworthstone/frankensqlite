@@ -3097,8 +3097,8 @@ impl Connection {
                                     continue;
                                 }
                                 let eq = cmp_values_with_affinity(
-                                    &val,
-                                    candidate,
+                                    &number_as_text(&val, in_comparison_affinity),
+                                    &number_as_text(candidate, in_comparison_affinity),
                                     in_comparison_affinity,
                                     coll_ref,
                                     &collation_snapshot,
@@ -3244,13 +3244,16 @@ impl Connection {
                                 saw_null = true;
                                 false
                             } else {
-                                cmp_values_with_affinity(
-                                    &lhs_val,
-                                    &val,
-                                    comparison_affinity_coercion(ComparisonAffinity::from_operands(
+                                let affinity = comparison_affinity_coercion(
+                                    ComparisonAffinity::from_operands(
                                         left_affinity,
                                         current_item_affinity,
-                                    )),
+                                    ),
+                                );
+                                cmp_values_with_affinity(
+                                    &number_as_text(&lhs_val, affinity),
+                                    &number_as_text(&val, affinity),
+                                    affinity,
                                     current_item_collation.as_deref(),
                                     &collation_snapshot,
                                 ) == std::cmp::Ordering::Equal

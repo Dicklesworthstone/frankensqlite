@@ -22165,8 +22165,8 @@ impl VdbeEngine {
                     } else {
                         // Same-storage values can bypass affinity coercion only
                         // when P5 cannot change that storage class. In
-                        // particular, TEXT P5 must stringify numeric values and
-                        // NUMERIC P5 must attempt to coerce each TEXT value.
+                        // particular, NUMERIC P5 must attempt to coerce each
+                        // TEXT value.
                         let cmp = if !builtins_overridden
                             && let Some(cmp) = fast_compare_same_storage_class(
                                 lhs,
@@ -31795,13 +31795,11 @@ impl VdbeEngine {
 
     #[inline(always)]
     fn execute_comparison_jump_hot(&mut self, op: &VdbeOp, pc: &mut usize) -> Result<()> {
-        // Two integers under any affinity but TEXT compare as integers: no
-        // NULL, no coercion, and a collation applies only to text, so every
-        // later branch would reach `a.cmp(b)` (bd-6xovx). TEXT affinity
-        // compares their text forms and takes the general path below.
+        // Two integers compare as integers under every affinity: no NULL, no
+        // coercion, and a collation applies only to text, so every later
+        // branch would reach `a.cmp(b)` (bd-6xovx).
         if let (SqliteValue::Integer(a), SqliteValue::Integer(b)) =
             (self.get_reg(op.p3), self.get_reg(op.p1))
-            && (op.p5 & SQLITE_AFF_MASK) != SQLITE_AFF_TEXT
         {
             let ord = a.cmp(b);
             let should_jump = match op.opcode {
@@ -31828,7 +31826,7 @@ impl VdbeEngine {
     }
 
     /// [`Self::execute_comparison_jump_hot`] for every pair of operands but
-    /// two integers under a non-TEXT affinity. Kept out of line: inlined into
+    /// two integers. Kept out of line: inlined into
     /// `run_hot_opcodes_sync` beside the integer fast path, it cost the loop
     /// of a program without comparisons (bulk INSERT) about 4 instructions a
     /// row (bd-6xovx).
@@ -34642,15 +34640,15 @@ impl VdbeEngine {
 
 /// SQLite affinity constants (from §3.2 of datatype3.html).
 /// Encoded in the lower bits of comparison opcode p5 (masked by 0x47).
-pub(crate) const SQLITE_AFF_MASK: u16 = 0x47;
-pub(crate) const SQLITE_AFF_TEXT: u16 = 0x42; // 'B'
+const SQLITE_AFF_MASK: u16 = 0x47;
+const SQLITE_AFF_TEXT: u16 = 0x42; // 'B'
 const SQLITE_AFF_NUMERIC: u16 = 0x43; // 'C'
 
 /// Apply SQLite comparison affinity coercion (§3.2 of datatype3.html).
 ///
-/// Comparison affinity is applied independently to each operand. TEXT affinity
-/// stringifies numeric values, while a numeric-class affinity attempts to
-/// convert every TEXT value to numeric. When p5 is 0 or carries BLOB affinity
+/// TEXT affinity stringifies a numeric value beside a TEXT one; two numeric
+/// values compare as such. A numeric-class affinity attempts to convert every
+/// TEXT value to numeric. When p5 is 0 or carries BLOB affinity
 /// (0x41), no coercion is performed — values compare using their native storage
 /// classes (NULL < numeric < text < blob).
 fn coerce_for_comparison<'a>(
@@ -34665,18 +34663,17 @@ fn coerce_for_comparison<'a>(
 
     let affinity = p5 & SQLITE_AFF_MASK;
 
-    // TEXT affinity (0x42): convert numeric operands to text for comparison.
+    // TEXT affinity (0x42): convert a numeric operand to text for comparison
+    // with a text (stock's OP_Eq and OP_Lt look for `MEM_Str` first).
     if affinity == SQLITE_AFF_TEXT {
-        let coerce_to_text = |v: &SqliteValue| -> Option<SqliteValue> {
-            match v {
-                SqliteValue::Integer(_) | SqliteValue::Float(_) => {
-                    Some(SqliteValue::Text(v.to_text().into()))
-                }
-                _ => None,
+        let coerce_to_text = |v: &SqliteValue, other: &SqliteValue| match (v, other) {
+            (SqliteValue::Integer(_) | SqliteValue::Float(_), SqliteValue::Text(_)) => {
+                Some(SqliteValue::Text(v.to_text().into()))
             }
+            _ => None,
         };
-        let new_lhs = coerce_to_text(lhs);
-        let new_rhs = coerce_to_text(rhs);
+        let new_lhs = coerce_to_text(lhs, rhs);
+        let new_rhs = coerce_to_text(rhs, lhs);
         return (
             new_lhs.map_or_else(|| Cow::Borrowed(lhs), Cow::Owned),
             new_rhs.map_or_else(|| Cow::Borrowed(rhs), Cow::Owned),
@@ -34931,12 +34928,8 @@ fn fast_compare_same_storage_class(
 ) -> Option<Option<Ordering>> {
     let affinity = p5 & SQLITE_AFF_MASK;
     match (lhs, rhs) {
-        (SqliteValue::Integer(a), SqliteValue::Integer(b)) if affinity != SQLITE_AFF_TEXT => {
-            Some(Some(a.cmp(b)))
-        }
-        (SqliteValue::Float(a), SqliteValue::Float(b)) if affinity != SQLITE_AFF_TEXT => {
-            Some(a.partial_cmp(b))
-        }
+        (SqliteValue::Integer(a), SqliteValue::Integer(b)) => Some(Some(a.cmp(b))),
+        (SqliteValue::Float(a), SqliteValue::Float(b)) => Some(a.partial_cmp(b)),
         (SqliteValue::Text(a), SqliteValue::Text(b)) if affinity < SQLITE_AFF_NUMERIC => match p4 {
             P4::Collation(coll_name) => {
                 builtin_collation_compare_text(a, b, coll_name, enc).map(Some)
@@ -42751,7 +42744,7 @@ mod tests {
             let r_int_ten = b.alloc_reg();
             let r_float_two = b.alloc_reg();
             let r_float_ten = b.alloc_reg();
-            let outputs = b.alloc_regs(4);
+            let outputs = b.alloc_regs(5);
 
             b.emit_op(
                 Opcode::String8,
@@ -42803,8 +42796,8 @@ mod tests {
                 P4::None,
                 SQLITE_AFF_NUMERIC | 0x20,
             );
-            // TEXT affinity stringifies same-storage numeric operands before
-            // comparison, making both "2" > "10" and "2.0" > "10.0".
+            // TEXT affinity leaves two numeric operands alone: neither 2 > 10
+            // nor 2.0 > 10.0, although "2" > "10" and "2.0" > "10.0".
             b.emit_op(
                 Opcode::Gt,
                 r_int_ten,
@@ -42821,8 +42814,18 @@ mod tests {
                 P4::None,
                 SQLITE_AFF_TEXT | 0x20,
             );
+            // Beside a text a number becomes one: not "2" < "10", although a
+            // number is less than any text.
+            b.emit_op(
+                Opcode::Lt,
+                r_text_ten,
+                outputs + 4,
+                r_int_two,
+                P4::None,
+                SQLITE_AFF_TEXT | 0x20,
+            );
 
-            b.emit_op(Opcode::ResultRow, outputs, 4, 0, P4::None, 0);
+            b.emit_op(Opcode::ResultRow, outputs, 5, 0, P4::None, 0);
             b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
             b.resolve_label(end);
         });
@@ -42832,23 +42835,26 @@ mod tests {
             vec![vec![
                 SqliteValue::Integer(1),
                 SqliteValue::Integer(1),
-                SqliteValue::Integer(1),
-                SqliteValue::Integer(1),
+                SqliteValue::Integer(0),
+                SqliteValue::Integer(0),
+                SqliteValue::Integer(0),
             ]]
         );
     }
 
-    /// bd-6xovx: two integers compare as integers under every affinity but
-    /// TEXT, whatever collation P4 names, in the jump and SQLITE_STOREP2
-    /// forms; under TEXT affinity they compare as text, so 10 < 9. Run in the
-    /// hot lane (opcode metrics off, where the integer fast path lives) and on
-    /// the main loop (metrics on), each against the expected answers.
+    /// bd-6xovx, bd-fjcol: two integers compare as integers under every
+    /// affinity, TEXT too (9 < 10, although '9' > '10'), whatever collation P4
+    /// names, in the jump and SQLITE_STOREP2 forms. Run in the hot lane (opcode
+    /// metrics off, where the integer fast path lives) and on the main loop
+    /// (metrics on), each against the expected answers.
     #[test]
-    fn test_integer_comparisons_match_integer_order_except_under_text_affinity() {
-        const PAIRS: [(i64, i64); 7] = [
+    fn test_integer_comparisons_match_integer_order_under_every_affinity() {
+        const PAIRS: [(i64, i64); 9] = [
             (5, 5),
             (3, 5),
             (5, 3),
+            (9, 10),
+            (10, 9),
             (i64::MIN, i64::MAX),
             (i64::MAX, i64::MIN),
             (-1, 0),
@@ -42862,8 +42868,8 @@ mod tests {
             Opcode::Gt,
             Opcode::Ge,
         ];
-        // No affinity, BLOB, NUMERIC, INTEGER and REAL ('A' .. 'E' but 'B').
-        const AFFINITIES: [u16; 5] = [0, 0x41, SQLITE_AFF_NUMERIC, 0x44, 0x45];
+        // No affinity, BLOB, TEXT, NUMERIC, INTEGER and REAL ('A' .. 'E').
+        const AFFINITIES: [u16; 6] = [0, 0x41, SQLITE_AFF_TEXT, SQLITE_AFF_NUMERIC, 0x44, 0x45];
         let holds = |op: Opcode, a: i64, b: i64| match op {
             Opcode::Eq => a == b,
             Opcode::Ne => a != b,
@@ -42913,15 +42919,6 @@ mod tests {
                     }
                 }
             }
-            // TEXT affinity compares the text forms: '10' < '9', '9' > '10'.
-            b.emit_op(Opcode::Integer, 10, lhs, 0, P4::None, 0);
-            b.emit_op(Opcode::Integer, 9, rhs, 0, P4::None, 0);
-            b.emit_op(Opcode::Lt, rhs, out, lhs, P4::None, SQLITE_AFF_TEXT | 0x20);
-            b.emit_op(Opcode::ResultRow, out, 1, 0, P4::None, 0);
-            expected.push(vec![SqliteValue::Integer(1)]);
-            b.emit_op(Opcode::Gt, lhs, out, rhs, P4::None, SQLITE_AFF_TEXT | 0x20);
-            b.emit_op(Opcode::ResultRow, out, 1, 0, P4::None, 0);
-            expected.push(vec![SqliteValue::Integer(1)]);
             b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
             b.resolve_label(end);
         }

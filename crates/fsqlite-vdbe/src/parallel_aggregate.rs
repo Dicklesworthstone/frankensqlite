@@ -69,8 +69,8 @@ use fsqlite_types::value::{SmallText, SqliteValue};
 use fsqlite_types::{PageNumber, TextEncoding};
 
 use crate::engine::{
-    RecordColumnTable, RecordColumns, SQLITE_AFF_MASK, SQLITE_AFF_TEXT, column_payload_end,
-    compare_for_where, payload_rowid_alias_header_verdict, storage_payload_column_index,
+    RecordColumnTable, RecordColumns, column_payload_end, compare_for_where,
+    payload_rowid_alias_header_verdict, storage_payload_column_index,
 };
 
 /// A column a plan reads from each row.
@@ -1937,11 +1937,8 @@ impl<'a> Row<'a> {
                 let cell = self.cell(*column)?;
                 match (cell, literal) {
                     (ColumnCell::Null, _) | (_, SqliteValue::Null) => None,
-                    // Two integers, as compare_for_where orders them unless
-                    // the comparison's affinity is TEXT.
-                    (ColumnCell::Int(v), SqliteValue::Integer(l))
-                        if *p5 & SQLITE_AFF_MASK != SQLITE_AFF_TEXT =>
-                    {
+                    // Two integers, as compare_for_where orders them.
+                    (ColumnCell::Int(v), SqliteValue::Integer(l)) => {
                         Some(op.holds(if *literal_left { l.cmp(&v) } else { v.cmp(l) }))
                     }
                     _ => self.with_value(*column, cell, |value| {
