@@ -1,0 +1,2750 @@
+{
+ "gate": 1,
+ "bound": "numbered",
+ "provenance": {
+  "host": "thinkstation1",
+  "kernel": "7.0.0-30-generic",
+  "load_before": [
+   42.193359375,
+   38.00537109375,
+   30.27392578125
+  ],
+  "governor": "performance",
+  "arms": {
+   "stock": {
+    "path": "/data/tmp/claude-1000/s/519257233839/scratchpad/arms/stock354",
+    "sha256": "d4b2b9543e3a000b01aadfc37b7773ae6b2a27ffc13e734fab18fbafc259ab81"
+   },
+   "fsq": {
+    "path": "/data/build/scratch/fsqlite-breadth-1224/leaf_5fcd30fdd",
+    "sha256": "2e59dc04912585eea69b7bec613f1f5d3b1891fc3cf4f2cc20a3cd958527f17d"
+   }
+  },
+  "started": "2026-12-26T06:33:21Z",
+  "load_after": [
+   41.70654296875,
+   38.53125,
+   30.8232421875
+  ],
+  "seconds": 52.1
+ },
+ "open": {
+  "stock": 2321382,
+  "fsq": 4878129
+ },
+ "summary": {
+  "shapes": 147,
+  "median_ratio": 4.46,
+  "at_or_under_stock": 11,
+  "over_10x": 42,
+  "over_50x": 21,
+  "timeouts": 4,
+  "wrong": 0,
+  "steeper_than_stock": 20,
+  "failed": 48
+ },
+ "rows": [
+  {
+   "kind": "read",
+   "name": "in correlated",
+   "stock": 32319828,
+   "fsq": null,
+   "small": {
+    "stock": 25488051,
+    "fsq": 40795174240
+   },
+   "note": "no answer",
+   "same": false,
+   "ratio": null,
+   "growth": null,
+   "timeout": true,
+   "why": [],
+   "problems": [
+    "no answer in 12 s"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "join on or",
+   "stock": 2091216,
+   "fsq": null,
+   "small": {
+    "stock": 2026692,
+    "fsq": null
+   },
+   "note": "no answer",
+   "same": false,
+   "ratio": null,
+   "growth": null,
+   "timeout": true,
+   "why": [],
+   "problems": [
+    "no answer in 12 s"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "join on range",
+   "stock": 4602325,
+   "fsq": null,
+   "small": {
+    "stock": 4039473,
+    "fsq": 158060224899
+   },
+   "note": "no answer",
+   "same": false,
+   "ratio": null,
+   "growth": null,
+   "timeout": true,
+   "why": [],
+   "problems": [
+    "no answer in 12 s"
+   ]
+  },
+  {
+   "kind": "write",
+   "name": "update from",
+   "stock": 110084307,
+   "fsq": null,
+   "small": {
+    "stock": 68732647,
+    "fsq": null
+   },
+   "note": "no answer",
+   "same": false,
+   "ratio": null,
+   "growth": null,
+   "timeout": true,
+   "why": [],
+   "problems": [
+    "no answer in 12 s"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "or two indexes",
+   "stock": 57232,
+   "fsq": 374579223,
+   "small": {
+    "stock": 55737,
+    "fsq": 94574288
+   },
+   "note": "",
+   "same": true,
+   "ratio": 6544.926317444786,
+   "growth": 0.992875481936065,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "ratio 6544.9 over 10",
+    "growth +0.99 over +0.25"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "recursive tree",
+   "stock": 14984679,
+   "fsq": 88890576724,
+   "small": {
+    "stock": 14968952,
+    "fsq": 22237543009
+   },
+   "note": "",
+   "same": true,
+   "ratio": 5932.097492645655,
+   "growth": 0.9987590660728743,
+   "timeout": false,
+   "why": [
+    "with_clause_materialization"
+   ],
+   "problems": [
+    "ratio 5932.1 over 10",
+    "growth +1.00 over +0.25"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "worowid key count",
+   "stock": 14615,
+   "fsq": 63901664,
+   "small": {
+    "stock": 13846,
+    "fsq": 16123396
+   },
+   "note": "",
+   "same": true,
+   "ratio": 4372.33417721519,
+   "growth": 0.9933489275356389,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "ratio 4372.3 over 10",
+    "growth +0.99 over +0.25"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "or two indexes rows",
+   "stock": 130814,
+   "fsq": 374840336,
+   "small": {
+    "stock": 116628,
+    "fsq": 94824201
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2865.4451052639624,
+   "growth": 0.991474496106191,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "ratio 2865.4 over 10",
+    "growth +0.99 over +0.25"
+   ]
+  },
+  {
+   "kind": "write",
+   "name": "update worowid key",
+   "stock": 26085,
+   "fsq": 64368971,
+   "small": {
+    "stock": 24949,
+    "fsq": 16242558
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2467.6622963388922,
+   "growth": 0.9932932746489018,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "ratio 2467.7 over 10",
+    "growth +0.99 over +0.25"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "union order limit",
+   "stock": 441607,
+   "fsq": 996918960,
+   "small": {
+    "stock": 225151,
+    "fsq": 223294693
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2257.4799765402267,
+   "growth": 1.079263634361169,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "ratio 2257.5 over 10",
+    "growth +1.08 over +0.25"
+   ]
+  },
+  {
+   "kind": "write",
+   "name": "delete worowid key",
+   "stock": 19869,
+   "fsq": 40692465,
+   "small": {
+    "stock": 19230,
+    "fsq": 10325418
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2048.037898233429,
+   "growth": 0.9892807446585666,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "ratio 2048.0 over 10",
+    "growth +0.99 over +0.25"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "worowid key prefix",
+   "stock": 42713,
+   "fsq": 40606249,
+   "small": {
+    "stock": 42105,
+    "fsq": 10340952
+   },
+   "note": "",
+   "same": true,
+   "ratio": 950.6765855828436,
+   "growth": 0.9866663783010449,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "ratio 950.7 over 10",
+    "growth +0.99 over +0.25"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "worowid prefix",
+   "stock": 241220,
+   "fsq": 170457099,
+   "small": {
+    "stock": 89676,
+    "fsq": 42447182
+   },
+   "note": "",
+   "same": true,
+   "ratio": 706.6457963684603,
+   "growth": 1.0028340002755094,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "ratio 706.6 over 10",
+    "growth +1.00 over +0.25"
+   ]
+  },
+  {
+   "kind": "write",
+   "name": "delete in row-value subquery",
+   "stock": 9291911,
+   "fsq": 4884702600,
+   "small": {
+    "stock": 8972505,
+    "fsq": 4879022380
+   },
+   "note": "",
+   "same": true,
+   "ratio": 525.6940795063578,
+   "growth": -0.02439294338497073,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "ratio 525.7 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "keyset paging",
+   "stock": 258319,
+   "fsq": 134082970,
+   "small": {
+    "stock": 256533,
+    "fsq": 34393763
+   },
+   "note": "",
+   "same": true,
+   "ratio": 519.0596510516067,
+   "growth": 0.9814535684488158,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "ratio 519.1 over 10",
+    "growth +0.98 over +0.25"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "like prefix nocase index",
+   "stock": 90611,
+   "fsq": 43688799,
+   "small": {
+    "stock": 73338,
+    "fsq": 11254288
+   },
+   "note": "",
+   "same": true,
+   "ratio": 482.1577843749655,
+   "growth": 0.9783943294533864,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "ratio 482.2 over 10",
+    "growth +0.98 over +0.25"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "worowid range",
+   "stock": 207200,
+   "fsq": 92072166,
+   "small": {
+    "stock": 197609,
+    "fsq": 23646166
+   },
+   "note": "",
+   "same": true,
+   "ratio": 444.3637355212355,
+   "growth": 0.9805794015292247,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "ratio 444.4 over 10",
+    "growth +0.98 over +0.25"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "in group subquery",
+   "stock": 137599415,
+   "fsq": 33693968592,
+   "small": {
+    "stock": 34129968,
+    "fsq": 2198530521
+   },
+   "note": "",
+   "same": true,
+   "ratio": 244.86999884410847,
+   "growth": 0.9632577642680553,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "ratio 244.9 over 10",
+    "growth +0.96 over +0.25"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "csq in where",
+   "stock": 5775061,
+   "fsq": 800165335,
+   "small": {
+    "stock": 5476219,
+    "fsq": 691668378
+   },
+   "note": "",
+   "same": true,
+   "ratio": 138.55530443747693,
+   "growth": 0.06678079320677602,
+   "timeout": false,
+   "why": [
+    "correlated_scalar_subquery_fallback"
+   ],
+   "problems": [
+    "ratio 138.6 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "left join 3",
+   "stock": 32255320,
+   "fsq": 3316327786,
+   "small": {
+    "stock": 25469465,
+    "fsq": 912320157
+   },
+   "note": "",
+   "same": true,
+   "ratio": 102.81490885844568,
+   "growth": 0.7606030189095819,
+   "timeout": false,
+   "why": [
+    "group_by_join_fallback"
+   ],
+   "problems": [
+    "ratio 102.8 over 10",
+    "growth +0.76 over +0.25"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "csq in order by",
+   "stock": 6121419,
+   "fsq": 494810070,
+   "small": {
+    "stock": 5822577,
+    "fsq": 398485181
+   },
+   "note": "",
+   "same": true,
+   "ratio": 80.83257656435542,
+   "growth": 0.12007023970129294,
+   "timeout": false,
+   "why": [
+    "correlated_scalar_subquery_fallback"
+   ],
+   "problems": [
+    "ratio 80.8 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "csq limit 1",
+   "stock": 6721191,
+   "fsq": 518044435,
+   "small": {
+    "stock": 5952179,
+    "fsq": 420767195
+   },
+   "note": "",
+   "same": true,
+   "ratio": 77.07628528931852,
+   "growth": 0.0623773154920978,
+   "timeout": false,
+   "why": [
+    "correlated_scalar_subquery_fallback"
+   ],
+   "problems": [
+    "ratio 77.1 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "csq count",
+   "stock": 7675265,
+   "fsq": 495691499,
+   "small": {
+    "stock": 7376427,
+    "fsq": 399658632
+   },
+   "note": "",
+   "same": true,
+   "ratio": 64.58298169509456,
+   "growth": 0.12668993833600636,
+   "timeout": false,
+   "why": [
+    "correlated_scalar_subquery_fallback"
+   ],
+   "problems": [
+    "ratio 64.6 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "above own average",
+   "stock": 46786988,
+   "fsq": 3012020968,
+   "small": {
+    "stock": 39374763,
+    "fsq": 1851278867
+   },
+   "note": "",
+   "same": true,
+   "ratio": 64.37732148947053,
+   "growth": 0.226686732985049,
+   "timeout": false,
+   "why": [
+    "correlated_scalar_subquery_fallback"
+   ],
+   "problems": [
+    "ratio 64.4 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "csq coalesce",
+   "stock": 9674847,
+   "fsq": 510293262,
+   "small": {
+    "stock": 8763821,
+    "fsq": 411598741
+   },
+   "note": "",
+   "same": true,
+   "ratio": 52.74432370868501,
+   "growth": 0.08370459716412715,
+   "timeout": false,
+   "why": [
+    "correlated_scalar_subquery_fallback"
+   ],
+   "problems": [
+    "ratio 52.7 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "in row-value subquery",
+   "stock": 12979022,
+   "fsq": 619713755,
+   "small": {
+    "stock": 12935480,
+    "fsq": 205224267
+   },
+   "note": "",
+   "same": true,
+   "ratio": 47.74733835877618,
+   "growth": 0.7947762842638867,
+   "timeout": false,
+   "why": [
+    "in_subquery_operand_semantic_fallback"
+   ],
+   "problems": [
+    "ratio 47.7 over 10",
+    "growth +0.79 over +0.25"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "values list",
+   "stock": 26499,
+   "fsq": 1036273,
+   "small": {
+    "stock": 26500,
+    "fsq": 1036951
+   },
+   "note": "",
+   "same": true,
+   "ratio": 39.106117211970265,
+   "growth": -0.0004718000913516442,
+   "timeout": false,
+   "why": [
+    "group_by_join_fallback"
+   ],
+   "problems": [
+    "ratio 39.1 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "exists with join",
+   "stock": 17339903,
+   "fsq": 646795003,
+   "small": {
+    "stock": 14487682,
+    "fsq": 533127052
+   },
+   "note": "",
+   "same": true,
+   "ratio": 37.3009585463079,
+   "growth": 0.009780050248414352,
+   "timeout": false,
+   "why": [
+    "correlated_exists_fallback"
+   ],
+   "problems": [
+    "ratio 37.3 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "csq two per row",
+   "stock": 18481525,
+   "fsq": 545180578,
+   "small": {
+    "stock": 15021650,
+    "fsq": 438179628
+   },
+   "note": "",
+   "same": true,
+   "ratio": 29.49867924860097,
+   "growth": 0.008085619736790619,
+   "timeout": false,
+   "why": [
+    "correlated_scalar_subquery_fallback"
+   ],
+   "problems": [
+    "ratio 29.5 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "fts match",
+   "stock": 8378442,
+   "fsq": 218829354,
+   "small": {
+    "stock": 2251443,
+    "fsq": 52805309
+   },
+   "note": "",
+   "same": true,
+   "ratio": 26.118143922223247,
+   "growth": 0.0776096724801291,
+   "timeout": false,
+   "why": [
+    "group_by_join_fallback"
+   ],
+   "problems": [
+    "ratio 26.1 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "exists + filter",
+   "stock": 444946254,
+   "fsq": 10134755095,
+   "small": {
+    "stock": 88475686,
+    "fsq": 2441914296
+   },
+   "note": "",
+   "same": true,
+   "ratio": 22.777481558480545,
+   "growth": -0.13852568894846787,
+   "timeout": false,
+   "why": [
+    "correlated_exists_fallback"
+   ],
+   "problems": [
+    "ratio 22.8 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "csq latest row",
+   "stock": 33376045,
+   "fsq": 730459322,
+   "small": {
+    "stock": 26517392,
+    "fsq": 609978697
+   },
+   "note": "",
+   "same": true,
+   "ratio": 21.885736371700123,
+   "growth": -0.03591452002875475,
+   "timeout": false,
+   "why": [
+    "correlated_scalar_subquery_fallback"
+   ],
+   "problems": [
+    "ratio 21.9 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "csq count + filter",
+   "stock": 28787415,
+   "fsq": 629565097,
+   "small": {
+    "stock": 21955584,
+    "fsq": 511321459
+   },
+   "note": "",
+   "same": true,
+   "ratio": 21.869455697915217,
+   "growth": -0.04536267521962935,
+   "timeout": false,
+   "why": [
+    "correlated_scalar_subquery_fallback"
+   ],
+   "problems": [
+    "ratio 21.9 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "csq max",
+   "stock": 29107066,
+   "fsq": 592358510,
+   "small": {
+    "stock": 22275294,
+    "fsq": 474497532
+   },
+   "note": "",
+   "same": true,
+   "ratio": 20.35102095140747,
+   "growth": -0.0329274690114423,
+   "timeout": false,
+   "why": [
+    "correlated_scalar_subquery_fallback"
+   ],
+   "problems": [
+    "ratio 20.4 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "csq sum",
+   "stock": 29719955,
+   "fsq": 580808420,
+   "small": {
+    "stock": 22883608,
+    "fsq": 464404559
+   },
+   "note": "",
+   "same": true,
+   "ratio": 19.542708594276135,
+   "growth": -0.02721858104642941,
+   "timeout": false,
+   "why": [
+    "correlated_scalar_subquery_fallback"
+   ],
+   "problems": [
+    "ratio 19.5 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "worowid key row",
+   "stock": 13485,
+   "fsq": 247760,
+   "small": {
+    "stock": 12720,
+    "fsq": 246203
+   },
+   "note": "",
+   "same": true,
+   "ratio": 18.373007044864664,
+   "growth": 0.0,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "ratio 18.4 over 10"
+   ]
+  },
+  {
+   "kind": "write",
+   "name": "delete in subquery",
+   "stock": 77274830,
+   "fsq": 1318711995,
+   "small": {
+    "stock": 64026983,
+    "fsq": 547728831
+   },
+   "note": "",
+   "same": true,
+   "ratio": 17.065220266417928,
+   "growth": 0.49813862227655076,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "ratio 17.1 over 10",
+    "growth +0.50 over +0.25"
+   ]
+  },
+  {
+   "kind": "write",
+   "name": "upsert pk int",
+   "stock": 8472981,
+   "fsq": 136651090,
+   "small": {
+    "stock": 8419208,
+    "fsq": 137046286
+   },
+   "note": "",
+   "same": true,
+   "ratio": 16.12786456148078,
+   "growth": -0.006675686522268806,
+   "timeout": false,
+   "why": [
+    "insert_select_row_by_row_fallback"
+   ],
+   "problems": [
+    "ratio 16.1 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "not in subquery",
+   "stock": 11628794,
+   "fsq": 181950222,
+   "small": {
+    "stock": 2720871,
+    "fsq": 46736886
+   },
+   "note": "",
+   "same": true,
+   "ratio": 15.646525512447809,
+   "growth": -0.06732536439729973,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "ratio 15.6 over 10"
+   ]
+  },
+  {
+   "kind": "write",
+   "name": "update in subquery",
+   "stock": 27525621,
+   "fsq": 421490159,
+   "small": {
+    "stock": 22909293,
+    "fsq": 133320860
+   },
+   "note": "",
+   "same": true,
+   "ratio": 15.312648495741477,
+   "growth": 0.6978771212748577,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "ratio 15.3 over 10",
+    "growth +0.70 over +0.25"
+   ]
+  },
+  {
+   "kind": "write",
+   "name": "delete by day",
+   "stock": 52293674,
+   "fsq": 787117493,
+   "small": {
+    "stock": 11251530,
+    "fsq": 127815939
+   },
+   "note": "",
+   "same": true,
+   "ratio": 15.051868281429222,
+   "growth": 0.20299800432761536,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "ratio 15.1 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "json_each",
+   "stock": 41691439,
+   "fsq": 541983968,
+   "small": {
+    "stock": 41689968,
+    "fsq": 370268690
+   },
+   "note": "",
+   "same": true,
+   "ratio": 12.999886331579967,
+   "growth": 0.27481335669107737,
+   "timeout": false,
+   "why": [
+    "group_by_join_fallback"
+   ],
+   "problems": [
+    "ratio 13.0 over 10",
+    "growth +0.27 over +0.25"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "self join",
+   "stock": 11295842,
+   "fsq": 146269164,
+   "small": {
+    "stock": 9966830,
+    "fsq": 107409628
+   },
+   "note": "",
+   "same": true,
+   "ratio": 12.948938556328956,
+   "growth": 0.13245857480838738,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "ratio 12.9 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "pragma table_info",
+   "stock": 60203,
+   "fsq": 681566,
+   "small": {
+    "stock": 60204,
+    "fsq": 685795
+   },
+   "note": "",
+   "same": true,
+   "ratio": 11.321130176237064,
+   "growth": 0.0,
+   "timeout": false,
+   "why": [
+    "group_by_join_fallback"
+   ],
+   "problems": [
+    "ratio 11.3 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "in list pk",
+   "stock": 49330,
+   "fsq": 548761,
+   "small": {
+    "stock": 47358,
+    "fsq": 524558
+   },
+   "note": "",
+   "same": true,
+   "ratio": 11.124285424690857,
+   "growth": 0.0,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "ratio 11.1 over 10"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "left join group",
+   "stock": 22944333,
+   "fsq": 252710046,
+   "small": {
+    "stock": 22318503,
+    "fsq": 217662432
+   },
+   "note": "",
+   "same": true,
+   "ratio": 11.01405065904509,
+   "growth": 0.08774649420157891,
+   "timeout": false,
+   "why": [
+    "group_by_join_fallback"
+   ],
+   "problems": [
+    "ratio 11.0 over 10"
+   ]
+  },
+  {
+   "kind": "write",
+   "name": "update two-column index",
+   "stock": 28032,
+   "fsq": 278862,
+   "small": {
+    "stock": 27261,
+    "fsq": 269928
+   },
+   "note": "",
+   "same": true,
+   "ratio": 9.94798801369863,
+   "growth": 0.0,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "covering count",
+   "stock": 14464414,
+   "fsq": 137992679,
+   "small": {
+    "stock": 3625702,
+    "fsq": 34795348
+   },
+   "note": "",
+   "same": true,
+   "ratio": 9.540149984645074,
+   "growth": -0.004275115099775706,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "delete by small index range",
+   "stock": 292751,
+   "fsq": 2652196,
+   "small": {
+    "stock": 275646,
+    "fsq": 2478723
+   },
+   "note": "",
+   "same": true,
+   "ratio": 9.059562563407127,
+   "growth": 0.04879516917181839,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "insert random text key",
+   "stock": 106511854,
+   "fsq": 933011523,
+   "small": {
+    "stock": 101043472,
+    "fsq": 874599373
+   },
+   "note": "",
+   "same": true,
+   "ratio": 8.759696577997788,
+   "growth": 0.008617351025657794,
+   "timeout": false,
+   "why": [
+    "insert_select_row_by_row_fallback"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "left join is null",
+   "stock": 54585268,
+   "fsq": 467938515,
+   "small": {
+    "stock": 48679613,
+    "fsq": 397455103
+   },
+   "note": "",
+   "same": true,
+   "ratio": 8.572615508638705,
+   "growth": 0.035166570591657474,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "join on expr",
+   "stock": 5638003,
+   "fsq": 45121653,
+   "small": {
+    "stock": 1417491,
+    "fsq": 12293565
+   },
+   "note": "",
+   "same": true,
+   "ratio": 8.003126816356785,
+   "growth": -0.057964045908156146,
+   "timeout": false,
+   "why": [
+    "group_by_join_fallback"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "join + group + having",
+   "stock": 243186869,
+   "fsq": 1881510735,
+   "small": {
+    "stock": 52402978,
+    "fsq": 382882638
+   },
+   "note": "",
+   "same": true,
+   "ratio": 7.736892796625463,
+   "growth": 0.04128637386872823,
+   "timeout": false,
+   "why": [
+    "group_by_join_fallback"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "insert or replace",
+   "stock": 58849779,
+   "fsq": 453092632,
+   "small": {
+    "stock": 52410452,
+    "fsq": 352077391
+   },
+   "note": "",
+   "same": true,
+   "ratio": 7.699139057089747,
+   "growth": 0.0983654990763573,
+   "timeout": false,
+   "why": [
+    "insert_select_row_by_row_fallback"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "update by unique text",
+   "stock": 70434,
+   "fsq": 538652,
+   "small": {
+    "stock": 32605,
+    "fsq": 310971
+   },
+   "note": "",
+   "same": true,
+   "ratio": 7.647613368543601,
+   "growth": 0.0,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "fts rank",
+   "stock": 4405991,
+   "fsq": 32522943,
+   "small": {
+    "stock": 1354447,
+    "fsq": 11030340
+   },
+   "note": "",
+   "same": true,
+   "ratio": 7.3815273340322305,
+   "growth": -0.07089102761340571,
+   "timeout": false,
+   "why": [
+    "live_vtab_select_fallback"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "upsert",
+   "stock": 57827768,
+   "fsq": 426618922,
+   "small": {
+    "stock": 41287109,
+    "fsq": 368662645
+   },
+   "note": "",
+   "same": true,
+   "ratio": 7.377405989454755,
+   "growth": -0.13771215165751038,
+   "timeout": false,
+   "why": [
+    "insert_select_row_by_row_fallback"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "fts snippet",
+   "stock": 355310,
+   "fsq": 2616827,
+   "small": {
+    "stock": 305436,
+    "fsq": 2211848
+   },
+   "note": "",
+   "same": true,
+   "ratio": 7.36491233007796,
+   "growth": 0.12128315215360837,
+   "timeout": false,
+   "why": [
+    "live_vtab_select_fallback"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "update in list",
+   "stock": 232769,
+   "fsq": 1659090,
+   "small": {
+    "stock": 211913,
+    "fsq": 1475645
+   },
+   "note": "",
+   "same": true,
+   "ratio": 7.127624382971959,
+   "growth": 0.08452322986103346,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "delete not exists",
+   "stock": 122368547,
+   "fsq": 854903251,
+   "small": {
+    "stock": 107194339,
+    "fsq": 680006746
+   },
+   "note": "",
+   "same": true,
+   "ratio": 6.986298946574891,
+   "growth": 0.06960401853361109,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "index + key bound",
+   "stock": 114174,
+   "fsq": 787130,
+   "small": {
+    "stock": 87954,
+    "fsq": 698900
+   },
+   "note": "",
+   "same": true,
+   "ratio": 6.894126508662217,
+   "growth": 0.0,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "update by index range",
+   "stock": 989671,
+   "fsq": 6415919,
+   "small": {
+    "stock": 250073,
+    "fsq": 1812565
+   },
+   "note": "",
+   "same": true,
+   "ratio": 6.482880674486774,
+   "growth": 0.9118115979368789,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "growth +0.91 over +0.25"
+   ]
+  },
+  {
+   "kind": "write",
+   "name": "delete or two indexes",
+   "stock": 187730,
+   "fsq": 1176705,
+   "small": {
+    "stock": 155230,
+    "fsq": 982848
+   },
+   "note": "",
+   "same": true,
+   "ratio": 6.268071166036329,
+   "growth": 0.11737634099491055,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "delete by index",
+   "stock": 95600287,
+   "fsq": 583652367,
+   "small": {
+    "stock": 72410320,
+    "fsq": 471736010
+   },
+   "note": "",
+   "same": true,
+   "ratio": 6.105131954258673,
+   "growth": -0.046845012115776796,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "update case",
+   "stock": 252691850,
+   "fsq": 1406875779,
+   "small": {
+    "stock": 209679655,
+    "fsq": 1237397106
+   },
+   "note": "",
+   "same": true,
+   "ratio": 5.567555024034214,
+   "growth": -0.04200293179057697,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "update indexed col",
+   "stock": 339651637,
+   "fsq": 1859165878,
+   "small": {
+    "stock": 202294365,
+    "fsq": 1257982195
+   },
+   "note": "",
+   "same": true,
+   "ratio": 5.473743316597058,
+   "growth": -0.09202784059763104,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "join view",
+   "stock": 166293850,
+   "fsq": 904800696,
+   "small": {
+    "stock": 34493984,
+    "fsq": 176806978
+   },
+   "note": "",
+   "same": true,
+   "ratio": 5.440975093185948,
+   "growth": 0.04305334120953876,
+   "timeout": false,
+   "why": [
+    "with_clause_materialization"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "delete by range",
+   "stock": 220146473,
+   "fsq": 1195776482,
+   "small": {
+    "stock": 146140297,
+    "fsq": 914968916
+   },
+   "note": "",
+   "same": true,
+   "ratio": 5.43173127284215,
+   "growth": -0.10247829071006923,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "right join",
+   "stock": 326001764,
+   "fsq": 1764285448,
+   "small": {
+    "stock": 75703946,
+    "fsq": 442866894
+   },
+   "note": "",
+   "same": true,
+   "ratio": 5.411889268181997,
+   "growth": -0.05615021347015462,
+   "timeout": false,
+   "why": [
+    "group_by_join_fallback"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "in subquery",
+   "stock": 29345076,
+   "fsq": 154483870,
+   "small": {
+    "stock": 6581208,
+    "fsq": 39382443
+   },
+   "note": "",
+   "same": true,
+   "ratio": 5.264388137894072,
+   "growth": -0.09243121131180423,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "union all",
+   "stock": 15220169,
+   "fsq": 77308919,
+   "small": {
+    "stock": 3843833,
+    "fsq": 21561655
+   },
+   "note": "",
+   "same": true,
+   "ratio": 5.079373231663854,
+   "growth": -0.07159993445940957,
+   "timeout": false,
+   "why": [
+    "group_by_join_fallback"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "page back by key",
+   "stock": 143389,
+   "fsq": 715451,
+   "small": {
+    "stock": 143074,
+    "fsq": 713768
+   },
+   "note": "",
+   "same": true,
+   "ratio": 4.989580790716164,
+   "growth": 0.0,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "update set subquery",
+   "stock": 17192852,
+   "fsq": 80881140,
+   "small": {
+    "stock": 15916285,
+    "fsq": 71011175
+   },
+   "note": "",
+   "same": true,
+   "ratio": 4.704346899513821,
+   "growth": 0.0382260037259346,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "update by key range + term",
+   "stock": 215145,
+   "fsq": 1000986,
+   "small": {
+    "stock": 214552,
+    "fsq": 990602
+   },
+   "note": "",
+   "same": true,
+   "ratio": 4.65261102977062,
+   "growth": 0.0007108982398919352,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "insert returning",
+   "stock": 12615431,
+   "fsq": 57951600,
+   "small": {
+    "stock": 12534339,
+    "fsq": 58315969
+   },
+   "note": "",
+   "same": true,
+   "ratio": 4.593707499965716,
+   "growth": -0.009173042114322605,
+   "timeout": false,
+   "why": [
+    "insert_select_row_by_row_fallback"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "not exists",
+   "stock": 45735083,
+   "fsq": 204162224,
+   "small": {
+    "stock": 39862795,
+    "fsq": 178466201
+   },
+   "note": "",
+   "same": true,
+   "ratio": 4.4640177869579905,
+   "growth": -0.002096662065201726,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "join on text",
+   "stock": 12793759,
+   "fsq": 56434021,
+   "small": {
+    "stock": 10695385,
+    "fsq": 48707837
+   },
+   "note": "",
+   "same": true,
+   "ratio": 4.411058626319286,
+   "growth": -0.023020283479686637,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "join derived agg",
+   "stock": 122738652,
+   "fsq": 540199738,
+   "small": {
+    "stock": 30879635,
+    "fsq": 136764372
+   },
+   "note": "",
+   "same": true,
+   "ratio": 4.401219413750772,
+   "growth": -0.004530773328226147,
+   "timeout": false,
+   "why": [
+    "join_or_subquery_fallback"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "fts insert",
+   "stock": 23330555,
+   "fsq": 101355620,
+   "small": {
+    "stock": 22564276,
+    "fsq": 101964699
+   },
+   "note": "",
+   "same": true,
+   "ratio": 4.344329571242518,
+   "growth": -0.028411909238784613,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "cast round abs",
+   "stock": 487341524,
+   "fsq": 2113951154,
+   "small": {
+    "stock": 122018788,
+    "fsq": 529966638
+   },
+   "note": "",
+   "same": true,
+   "ratio": 4.337720161108209,
+   "growth": -0.0009306269763169004,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "in list index rows",
+   "stock": 313341,
+   "fsq": 1340782,
+   "small": {
+    "stock": 281142,
+    "fsq": 1254373
+   },
+   "note": "",
+   "same": true,
+   "ratio": 4.278986790748737,
+   "growth": 0.048054137386151635,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "join 3",
+   "stock": 72580462,
+   "fsq": 306530003,
+   "small": {
+    "stock": 57326639,
+    "fsq": 265095592
+   },
+   "note": "",
+   "same": true,
+   "ratio": 4.223312921320341,
+   "growth": -0.06542996625516201,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "date math",
+   "stock": 22388989,
+   "fsq": 91969440,
+   "small": {
+    "stock": 5567694,
+    "fsq": 23235355
+   },
+   "note": "",
+   "same": true,
+   "ratio": 4.107797810789938,
+   "growth": -0.011402343155320875,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "cte chain",
+   "stock": 203983916,
+   "fsq": 801584344,
+   "small": {
+    "stock": 41691391,
+    "fsq": 184928269
+   },
+   "note": "",
+   "same": true,
+   "ratio": 3.9296448451357313,
+   "growth": -0.08737271815925998,
+   "timeout": false,
+   "why": [
+    "group_by_fallback",
+    "with_clause_materialization"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "order by index limit",
+   "stock": 226428,
+   "fsq": 872138,
+   "small": {
+    "stock": 193488,
+    "fsq": 868209
+   },
+   "note": "",
+   "same": true,
+   "ratio": 3.851723285106082,
+   "growth": 0.0,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "join + order + limit",
+   "stock": 1422322,
+   "fsq": 5278475,
+   "small": {
+    "stock": 458081,
+    "fsq": 1868746
+   },
+   "note": "",
+   "same": true,
+   "ratio": 3.711167372789003,
+   "growth": 0.49490128822518487,
+   "timeout": false,
+   "why": [],
+   "problems": [
+    "growth +0.49 over +0.25"
+   ]
+  },
+  {
+   "kind": "read",
+   "name": "comma join",
+   "stock": 4850789,
+   "fsq": 17933040,
+   "small": {
+    "stock": 4549967,
+    "fsq": 16644326
+   },
+   "note": "",
+   "same": true,
+   "ratio": 3.696932602098339,
+   "growth": 0.007613139226695983,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "cross join on",
+   "stock": 4851917,
+   "fsq": 17927432,
+   "small": {
+    "stock": 4551091,
+    "fsq": 16627636
+   },
+   "note": "",
+   "same": true,
+   "ratio": 3.6949172873319966,
+   "growth": 0.008121668468122996,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "join covering",
+   "stock": 4851575,
+   "fsq": 17922429,
+   "small": {
+    "stock": 4550756,
+    "fsq": 16635287
+   },
+   "note": "",
+   "same": true,
+   "ratio": 3.6941465400411206,
+   "growth": 0.007586239932954818,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "insert select",
+   "stock": 43605219,
+   "fsq": 157096345,
+   "small": {
+    "stock": 43090165,
+    "fsq": 156788190
+   },
+   "note": "",
+   "same": true,
+   "ratio": 3.60269592958586,
+   "growth": -0.007154736494971887,
+   "timeout": false,
+   "why": [
+    "insert_select_row_by_row_fallback"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "key range + term",
+   "stock": 1718202,
+   "fsq": 6061312,
+   "small": {
+    "stock": 1715043,
+    "fsq": 6040673
+   },
+   "note": "",
+   "same": true,
+   "ratio": 3.5277062883176717,
+   "growth": 0.0011329532324606882,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "intersect",
+   "stock": 202381337,
+   "fsq": 712240786,
+   "small": {
+    "stock": 41203049,
+    "fsq": 156156234
+   },
+   "note": "",
+   "same": true,
+   "ratio": 3.519300724848952,
+   "growth": -0.053439181120193156,
+   "timeout": false,
+   "why": [
+    "group_by_join_fallback"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "string concat",
+   "stock": 26646725,
+   "fsq": 86196009,
+   "small": {
+    "stock": 6645602,
+    "fsq": 21893177
+   },
+   "note": "",
+   "same": true,
+   "ratio": 3.2347693384459064,
+   "growth": -0.013173342002709143,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "like nocase scan",
+   "stock": 15748190,
+   "fsq": 48678805,
+   "small": {
+    "stock": 3958856,
+    "fsq": 12360707
+   },
+   "note": "",
+   "same": true,
+   "ratio": 3.091073005850196,
+   "growth": -0.007249019375335351,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "trigger insert",
+   "stock": 12428724,
+   "fsq": 38118958,
+   "small": {
+    "stock": 12420142,
+    "fsq": 38023783
+   },
+   "note": "",
+   "same": true,
+   "ratio": 3.0670049475714483,
+   "growth": 0.001305044284621629,
+   "timeout": false,
+   "why": [
+    "insert_select_row_by_row_fallback"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "update by range",
+   "stock": 36611633,
+   "fsq": 111417587,
+   "small": {
+    "stock": 36609190,
+    "fsq": 111296323
+   },
+   "note": "",
+   "same": true,
+   "ratio": 3.0432291015262827,
+   "growth": 0.0007373881354596258,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "left join",
+   "stock": 534820897,
+   "fsq": 1606751976,
+   "small": {
+    "stock": 103907347,
+    "fsq": 313155469
+   },
+   "note": "",
+   "same": true,
+   "ratio": 3.0042804703646424,
+   "growth": -0.0022809515607879077,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "join 2",
+   "stock": 104314216,
+   "fsq": 311260291,
+   "small": {
+    "stock": 19630374,
+    "fsq": 62159389
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.9838722173783103,
+   "growth": -0.04284945448597474,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "group order by count",
+   "stock": 112230495,
+   "fsq": 330949924,
+   "small": {
+    "stock": 28138148,
+    "fsq": 83381824
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.9488413465520225,
+   "growth": -0.003528675473848907,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "not equal",
+   "stock": 93246535,
+   "fsq": 272101674,
+   "small": {
+    "stock": 23361088,
+    "fsq": 68889522
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.918088849092355,
+   "growth": -0.007576645189024717,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "exists selected",
+   "stock": 27094847,
+   "fsq": 78142488,
+   "small": {
+    "stock": 20324322,
+    "fsq": 60263488
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.8840350344107866,
+   "growth": -0.019994130515679498,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "left join rows",
+   "stock": 53274469,
+   "fsq": 151952112,
+   "small": {
+    "stock": 39438517,
+    "fsq": 116506176
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.852250146313049,
+   "growth": -0.02531435607113776,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "filter unindexed",
+   "stock": 114853488,
+   "fsq": 325982513,
+   "small": {
+    "stock": 28909110,
+    "fsq": 82427379
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.838246523257526,
+   "growth": -0.003299761443997481,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "agg expr whole table",
+   "stock": 199460943,
+   "fsq": 564756925,
+   "small": {
+    "stock": 50047357,
+    "fsq": 142330611
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.8314160983386105,
+   "growth": -0.003178203890251969,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "case scan",
+   "stock": 167974562,
+   "fsq": 450346618,
+   "small": {
+    "stock": 42169985,
+    "fsq": 113619835
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.681040585180987,
+   "growth": -0.003566620327705431,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "group range",
+   "stock": 1608966479,
+   "fsq": 4230470488,
+   "small": {
+    "stock": 387977786,
+    "fsq": 1022044220
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.6293092759951775,
+   "growth": -0.001363904796288406,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "offset paging",
+   "stock": 3910768,
+   "fsq": 10269097,
+   "small": {
+    "stock": 3906050,
+    "fsq": 10093892
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.6258517508581436,
+   "growth": 0.011542616874895096,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "group order by ordinal",
+   "stock": 1455350877,
+   "fsq": 3738380073,
+   "small": {
+    "stock": 343322946,
+    "fsq": 893578044
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.568713931520172,
+   "growth": -0.009490611741028636,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "group top n",
+   "stock": 1455277022,
+   "fsq": 3738101713,
+   "small": {
+    "stock": 343234408,
+    "fsq": 893635867
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.568653016909931,
+   "growth": -0.009740443587974882,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "substr",
+   "stock": 176372732,
+   "fsq": 443900100,
+   "small": {
+    "stock": 44262348,
+    "fsq": 111927659
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.516829528954623,
+   "growth": -0.003403599980235372,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "fts insert one",
+   "stock": 144094,
+   "fsq": 351964,
+   "small": {
+    "stock": 143436,
+    "fsq": 322839
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.4425999694643776,
+   "growth": 0.0,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "update by index",
+   "stock": 47110715,
+   "fsq": 114440586,
+   "small": {
+    "stock": 30118809,
+    "fsq": 101775109
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.429183806698752,
+   "growth": -0.23808824114386262,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "order by unindexed all",
+   "stock": 270675720,
+   "fsq": 656391911,
+   "small": {
+    "stock": 270673203,
+    "fsq": 579074329
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.4250121547658576,
+   "growth": 0.09039775120287262,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "union all rows",
+   "stock": 15866044,
+   "fsq": 38386158,
+   "small": {
+    "stock": 7366053,
+    "fsq": 13510592
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.419390618102408,
+   "growth": 0.19975825361284177,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "join using",
+   "stock": 43594545,
+   "fsq": 102972345,
+   "small": {
+    "stock": 10667620,
+    "fsq": 60518652
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.3620465588068416,
+   "growth": -0.6320520556786138,
+   "timeout": false,
+   "why": [
+    "group_by_join_fallback"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "json_group_array",
+   "stock": 11911911,
+   "fsq": 26138948,
+   "small": {
+    "stock": 11909215,
+    "fsq": 26026813
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.1943538698366702,
+   "growth": 0.002937927979000011,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "instr replace trim",
+   "stock": 398496174,
+   "fsq": 864713244,
+   "small": {
+    "stock": 99801768,
+    "fsq": 217221116
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.169941144779975,
+   "growth": -0.0021855812282203777,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "join 3 rows",
+   "stock": 81686963,
+   "fsq": 176772791,
+   "small": {
+    "stock": 73974498,
+    "fsq": 155394924
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.164026969640186,
+   "growth": 0.021439503387423293,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "group key expr",
+   "stock": 159226132,
+   "fsq": 327963074,
+   "small": {
+    "stock": 38021948,
+    "fsq": 82323322
+   },
+   "note": "",
+   "same": true,
+   "ratio": 2.0597314641795106,
+   "growth": -0.03600624641903837,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "cte once",
+   "stock": 521406932,
+   "fsq": 986514578,
+   "small": {
+    "stock": 97388252,
+    "fsq": 246719452
+   },
+   "note": "",
+   "same": true,
+   "ratio": 1.8920242855536105,
+   "growth": -0.210560602132408,
+   "timeout": false,
+   "why": [
+    "with_clause_materialization"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "group filter clause",
+   "stock": 712638247,
+   "fsq": 1316572521,
+   "small": {
+    "stock": 153855798,
+    "fsq": 321541957
+   },
+   "note": "",
+   "same": true,
+   "ratio": 1.8474626173130446,
+   "growth": -0.08894150907548122,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "json_set update",
+   "stock": 36238884,
+   "fsq": 66370511,
+   "small": {
+    "stock": 36136866,
+    "fsq": 66298978
+   },
+   "note": "",
+   "same": true,
+   "ratio": 1.8314722660885474,
+   "growth": -0.0012556920543502412,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "group avg rounded",
+   "stock": 611758186,
+   "fsq": 1100178697,
+   "small": {
+    "stock": 119265062,
+    "fsq": 274549978
+   },
+   "note": "",
+   "same": true,
+   "ratio": 1.7983881902644454,
+   "growth": -0.17809642652503677,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "group by having",
+   "stock": 508806112,
+   "fsq": 902605953,
+   "small": {
+    "stock": 94207060,
+    "fsq": 218312272
+   },
+   "note": "",
+   "same": true,
+   "ratio": 1.7739683775654016,
+   "growth": -0.19275292590163437,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "group having expr",
+   "stock": 548306725,
+   "fsq": 966036313,
+   "small": {
+    "stock": 103937873,
+    "fsq": 234205249
+   },
+   "note": "",
+   "same": true,
+   "ratio": 1.7618538474063035,
+   "growth": -0.17747885842558364,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "join rows",
+   "stock": 61885376,
+   "fsq": 98594136,
+   "small": {
+    "stock": 54984258,
+    "fsq": 80533506
+   },
+   "note": "",
+   "same": true,
+   "ratio": 1.5931734179008623,
+   "growth": 0.06066640280395848,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "cross join on rows",
+   "stock": 61885664,
+   "fsq": 98584057,
+   "small": {
+    "stock": 54984554,
+    "fsq": 80525761
+   },
+   "note": "",
+   "same": true,
+   "ratio": 1.5930031388206483,
+   "growth": 0.06066256016107684,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "json_object rows",
+   "stock": 47180051,
+   "fsq": 73846011,
+   "small": {
+    "stock": 47177503,
+    "fsq": 73778768
+   },
+   "note": "",
+   "same": true,
+   "ratio": 1.5651956586481859,
+   "growth": 0.0006181887309857551,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "json_extract many",
+   "stock": 228918820,
+   "fsq": 336648132,
+   "small": {
+    "stock": 57078064,
+    "fsq": 84156170
+   },
+   "note": "",
+   "same": true,
+   "ratio": 1.4706005037069474,
+   "growth": -0.0018636311658461683,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "write",
+   "name": "insert multi-row",
+   "stock": 13930268,
+   "fsq": 19716169,
+   "small": {
+    "stock": 13831625,
+    "fsq": 19675321
+   },
+   "note": "",
+   "same": true,
+   "ratio": 1.4153474290659736,
+   "growth": -0.003630137003982164,
+   "timeout": false,
+   "why": [
+    "morsel_insert_dispatch"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "group_concat",
+   "stock": 74474436,
+   "fsq": 102094446,
+   "small": {
+    "stock": 32042097,
+    "fsq": 101989649
+   },
+   "note": "",
+   "same": true,
+   "ratio": 1.370865648448818,
+   "growth": -0.607647539649108,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "strftime group",
+   "stock": 84643825,
+   "fsq": 115678408,
+   "small": {
+    "stock": 20103933,
+    "fsq": 29811829
+   },
+   "note": "",
+   "same": true,
+   "ratio": 1.3666491087802328,
+   "growth": -0.05888212349109326,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "json arrow filter",
+   "stock": 155832132,
+   "fsq": 204054536,
+   "small": {
+    "stock": 38881870,
+    "fsq": 51118732
+   },
+   "note": "",
+   "same": true,
+   "ratio": 1.3094509674038215,
+   "growth": -0.0028962028834584107,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "csq parent name",
+   "stock": 25108548,
+   "fsq": 32836872,
+   "small": {
+    "stock": 24488001,
+    "fsq": 31087602
+   },
+   "note": "",
+   "same": true,
+   "ratio": 1.307796532081425,
+   "growth": 0.021436887828020296,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "order by unindexed limit",
+   "stock": 126105937,
+   "fsq": 160858601,
+   "small": {
+    "stock": 32393505,
+    "fsq": 62098340
+   },
+   "note": "",
+   "same": true,
+   "ratio": 1.2755830916985296,
+   "growth": -0.2938466232694682,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "expression select",
+   "stock": 128009336,
+   "fsq": 136930360,
+   "small": {
+    "stock": 128009141,
+    "fsq": 136811535
+   },
+   "note": "",
+   "same": true,
+   "ratio": 1.0696904169552133,
+   "growth": 0.0006251416068973183,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "window latest per group",
+   "stock": 1653438884,
+   "fsq": 1593925470,
+   "small": {
+    "stock": 379942455,
+    "fsq": 398298665
+   },
+   "note": "",
+   "same": true,
+   "ratio": 0.9640062813473788,
+   "growth": -0.0604776317484638,
+   "timeout": false,
+   "why": [
+    "group_by_join_fallback"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "select range rows",
+   "stock": 145510676,
+   "fsq": 135222635,
+   "small": {
+    "stock": 142466765,
+    "fsq": 135068393
+   },
+   "note": "",
+   "same": true,
+   "ratio": 0.9292970022350799,
+   "growth": -0.014426525380746772,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "window rank",
+   "stock": 302336340,
+   "fsq": 280811478,
+   "small": {
+    "stock": 302333830,
+    "fsq": 280614936
+   },
+   "note": "",
+   "same": true,
+   "ratio": 0.9288049130977771,
+   "growth": 0.0004990644917254375,
+   "timeout": false,
+   "why": [
+    "group_by_join_fallback"
+   ],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "group by text expr",
+   "stock": 53696566,
+   "fsq": 46098860,
+   "small": {
+    "stock": 12473396,
+    "fsq": 12151080
+   },
+   "note": "",
+   "same": true,
+   "ratio": 0.8585066687504747,
+   "growth": -0.09116449782824357,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "group share",
+   "stock": 545517368,
+   "fsq": 427172850,
+   "small": {
+    "stock": 114934749,
+    "fsq": 112323024
+   },
+   "note": "",
+   "same": true,
+   "ratio": 0.7830600363213367,
+   "growth": -0.15982190584174735,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "window share of total",
+   "stock": 278761232,
+   "fsq": 194183696,
+   "small": {
+    "stock": 209351317,
+    "fsq": 194067117
+   },
+   "note": "same rows, other order",
+   "same": true,
+   "ratio": 0.6965950559437907,
+   "growth": -0.2061187770096229,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "window running total",
+   "stock": 182074815,
+   "fsq": 119844203,
+   "small": {
+    "stock": 182089890,
+    "fsq": 119733262
+   },
+   "note": "",
+   "same": true,
+   "ratio": 0.6582140588746445,
+   "growth": 0.0007277899710283011,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "group by expr",
+   "stock": 587182308,
+   "fsq": 358782776,
+   "small": {
+    "stock": 122118606,
+    "fsq": 90967472
+   },
+   "note": "",
+   "same": true,
+   "ratio": 0.6110244997368006,
+   "growth": -0.1429187535267142,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "group order by ratio",
+   "stock": 573842109,
+   "fsq": 297730932,
+   "small": {
+    "stock": 117424759,
+    "fsq": 80299918
+   },
+   "note": "",
+   "same": true,
+   "ratio": 0.5188377209174101,
+   "growth": -0.19918925529701548,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "group coalesce + case",
+   "stock": 577194664,
+   "fsq": 297551376,
+   "small": {
+    "stock": 120764564,
+    "fsq": 80129667
+   },
+   "note": "",
+   "same": true,
+   "ratio": 0.5155130401552014,
+   "growth": -0.1820651866817554,
+   "timeout": false,
+   "why": [],
+   "problems": []
+  },
+  {
+   "kind": "read",
+   "name": "recursive series",
+   "stock": 39644658,
+   "fsq": 1115495,
+   "small": {
+    "stock": 39644663,
+    "fsq": 1112884
+   },
+   "note": "",
+   "same": true,
+   "ratio": 0.028137334417161576,
+   "growth": 0.0016905029198395218,
+   "timeout": false,
+   "why": [
+    "with_clause_materialization"
+   ],
+   "problems": []
+  }
+ ]
+}
