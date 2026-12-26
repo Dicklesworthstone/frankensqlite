@@ -5116,6 +5116,17 @@ impl SharedTxnPageIo {
         self.inner.state.borrow().concurrent.clone()
     }
 
+    /// Whether a page that this concurrent transaction may have freed is still
+    /// free. Only the pager transaction knows. The session's mark outlives the
+    /// free where core works on the pager transaction alone and puts a freed
+    /// page to use again: for the root page of a new table or index in an
+    /// auto-vacuum database, for the pages PRAGMA incremental_vacuum moves,
+    /// and for what it writes itself into those the vacuum left free
+    /// (bd-9bxs9, bd-avroo).
+    fn is_page_still_freed(&self, may_be_freed: bool, page_no: PageNumber) -> bool {
+        may_be_freed && self.inner.txn.borrow().is_page_freed(page_no)
+    }
+
     /// The check a B-tree page read makes before it reads the pager
     /// transaction: a page this concurrent transaction freed is refused.
     /// Whether or not the page has a staged write, the read is then the pager
@@ -5125,13 +5136,12 @@ impl SharedTxnPageIo {
         let Some(ctx) = state.concurrent.as_ref() else {
             return Ok(());
         };
-        let is_freed = {
+        let may_be_freed = {
             let handle = ctx.handle.lock();
             (concurrent_has_page_state(&handle) && concurrent_page_read_status(&handle, page_no).0)
-                || (handle.is_private_eof_page(page_no)
-                    && self.inner.txn.borrow().is_page_freed(page_no))
+                || handle.is_private_eof_page(page_no)
         };
-        if is_freed {
+        if self.is_page_still_freed(may_be_freed, page_no) {
             return Err(FrankenError::DatabaseCorrupt {
                 detail: format!(
                     "page {} was freed earlier in concurrent transaction {}",
@@ -5850,15 +5860,13 @@ impl SharedTxnPageIo {
     ) -> Option<Result<PageData>> {
         if let Some(ctx) = self.inner.state.borrow().concurrent.as_ref() {
             let mut handle = ctx.handle.lock();
-            let (is_freed, _) = if concurrent_has_page_state(&handle) {
+            let (marked_freed, _) = if concurrent_has_page_state(&handle) {
                 concurrent_page_read_status(&handle, page_no)
             } else {
                 (false, false)
             };
-            let is_freed = is_freed
-                || (handle.is_private_eof_page(page_no)
-                    && self.inner.txn.borrow().is_page_freed(page_no));
-            if is_freed {
+            let may_be_freed = marked_freed || handle.is_private_eof_page(page_no);
+            if self.is_page_still_freed(may_be_freed, page_no) {
                 return Some(Err(FrankenError::DatabaseCorrupt {
                     detail: format!(
                         "page {} was freed earlier in concurrent transaction {}",
@@ -6380,15 +6388,13 @@ impl PageReader for SharedTxnPageIo {
                 let mut handle = ctx.handle.lock();
                 // Read-only transactions never stage page state, so skip the
                 // compound probe entirely on the empty-map fast path.
-                let (is_freed, has_staged_write) = if concurrent_has_page_state(&handle) {
+                let (marked_freed, has_staged_write) = if concurrent_has_page_state(&handle) {
                     concurrent_page_read_status(&handle, page_no)
                 } else {
                     (false, false)
                 };
-                let is_freed = is_freed
-                    || (handle.is_private_eof_page(page_no)
-                        && self.inner.txn.borrow().is_page_freed(page_no));
-                if is_freed {
+                let may_be_freed = marked_freed || handle.is_private_eof_page(page_no);
+                if self.is_page_still_freed(may_be_freed, page_no) {
                     return Err(FrankenError::DatabaseCorrupt {
                         detail: format!(
                             "page {} was freed earlier in concurrent transaction {}",
@@ -6448,15 +6454,13 @@ impl PageReader for SharedTxnPageIo {
         if let Some(ctx) = self.concurrent_context() {
             let has_staged_write = {
                 let mut handle = ctx.handle.lock();
-                let (is_freed, has_staged_write) = if concurrent_has_page_state(&handle) {
+                let (marked_freed, has_staged_write) = if concurrent_has_page_state(&handle) {
                     concurrent_page_read_status(&handle, page_no)
                 } else {
                     (false, false)
                 };
-                let is_freed = is_freed
-                    || (handle.is_private_eof_page(page_no)
-                        && self.inner.txn.borrow().is_page_freed(page_no));
-                if is_freed {
+                let may_be_freed = marked_freed || handle.is_private_eof_page(page_no);
+                if self.is_page_still_freed(may_be_freed, page_no) {
                     return Err(FrankenError::DatabaseCorrupt {
                         detail: format!(
                             "page {} was freed earlier in concurrent transaction {}",

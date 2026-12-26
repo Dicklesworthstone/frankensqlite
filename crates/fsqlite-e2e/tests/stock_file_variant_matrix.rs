@@ -935,6 +935,8 @@ fn alter_rename_refuses_broken_trigger_and_preserves_stock_file() {
 /// Auto-vacuum variants on small pages, so a few hundred bytes of row overflow.
 const FULL: &str = "PRAGMA page_size = 1024; PRAGMA auto_vacuum = FULL;";
 const INCREMENTAL: &str = "PRAGMA page_size = 1024; PRAGMA auto_vacuum = INCREMENTAL;";
+const INCREMENTAL_WAL: &str = "PRAGMA page_size = 1024; PRAGMA auto_vacuum = INCREMENTAL;
+     PRAGMA journal_mode = WAL;";
 /// Every page an auto-vacuum pass reclaims leaves the freelist, whatever the
 /// B-tree layout; a pass that did not run leaves them on it.
 const FREELIST: &[&str] = &["PRAGMA freelist_count"];
@@ -1099,6 +1101,136 @@ fn auto_vacuum_reads_after_incremental_vacuum_in_a_transaction() {
     }
 }
 
+/// bd-avroo: the root of a new table or index in an auto-vacuum database goes
+/// right behind the last root. If the transaction had just freed the page
+/// there, the pager took it back but the session still held it for freed, and
+/// the next read of it failed with "page N was freed earlier in concurrent
+/// transaction M". So did a read of a page that PRAGMA incremental_vacuum had
+/// left free, once ANALYZE or the page moved out of the new root's place had
+/// gone into it. Every shape runs before the test fails.
+#[test]
+fn auto_vacuum_freed_pages_used_again_in_the_transaction() {
+    // The overflow pages of the first row follow the three roots: the next
+    // root's place is free after the one DELETE and in use after the other.
+    let schema = format!(
+        "CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT); CREATE TABLE u(a, b);
+         CREATE TABLE seen(n, most, bytes); INSERT INTO u VALUES (1, 'x'), (2, 'y');
+         {}INSERT INTO t SELECT x, printf('%.*c', 3000, 'a') || x FROM c;",
+        rows(20)
+    );
+    let place_free = "BEGIN; DELETE FROM t WHERE x < 8;";
+    let place_in_use = "BEGIN; DELETE FROM t WHERE x > 3;";
+    let see = |column: &str, source: &str| {
+        format!(
+            "INSERT INTO seen SELECT count(*), max({column}), sum(length({column})) FROM {source};"
+        )
+    };
+    let fill = "INSERT INTO n SELECT a, b FROM u;";
+    let many: String = (0..40)
+        .map(|i| format!("a_table_with_quite_a_long_name_{i}"))
+        .map(|name| {
+            format!(
+                "CREATE TABLE {name}(a, b); CREATE INDEX {name}_a ON {name}(a);
+                 INSERT INTO {name} VALUES (1, 2), (3, 4);"
+            )
+        })
+        .collect();
+    let analyzed = format!("{many} ANALYZE a_table_with_quite_a_long_name_0; {schema}");
+    let shapes = [
+        (
+            "index",
+            &schema,
+            format!(
+                "{place_free} CREATE INDEX u_b ON u(b); {} COMMIT;",
+                see("b", "u INDEXED BY u_b WHERE b > 'a'")
+            ),
+        ),
+        (
+            "table_with_an_index",
+            &schema,
+            format!(
+                "{place_free} CREATE TABLE n(a UNIQUE, b); {fill} {} COMMIT;",
+                see("b", "n")
+            ),
+        ),
+        (
+            "table_as_select",
+            &schema,
+            format!(
+                "{place_free} CREATE TABLE n AS SELECT * FROM u; {} COMMIT;",
+                see("b", "n")
+            ),
+        ),
+        (
+            "table_without_rowid",
+            &schema,
+            format!(
+                "{place_free} CREATE TABLE n(a PRIMARY KEY, b) WITHOUT ROWID; {fill} {} COMMIT;",
+                see("b", "n")
+            ),
+        ),
+        (
+            "table_after_a_dropped_one",
+            &schema,
+            format!(
+                "{place_free} DROP TABLE u; CREATE TABLE n(a, b); INSERT INTO n VALUES (3, 'z');
+                 {} COMMIT;",
+                see("b", "n")
+            ),
+        ),
+        (
+            "index_rolled_back_then_a_table",
+            &schema,
+            format!(
+                "{place_free} SAVEPOINT s; CREATE INDEX u_b ON u(b); ROLLBACK TO s; {}
+                 CREATE TABLE n(a, b); {fill} {} COMMIT;",
+                see("b", "u"),
+                see("b", "n")
+            ),
+        ),
+        (
+            "all_rolled_back",
+            &schema,
+            format!(
+                "{place_free} CREATE TABLE n(a, b); {fill} ROLLBACK; {}",
+                see("y", "t")
+            ),
+        ),
+        (
+            "page_moved_into_one_the_vacuum_left_free",
+            &schema,
+            format!(
+                "{place_in_use} PRAGMA incremental_vacuum(3); CREATE TABLE n(a, b); {fill} {} {}
+                 COMMIT;",
+                see("y", "t"),
+                see("b", "n")
+            ),
+        ),
+        (
+            "analyze_into_pages_the_vacuum_left_free",
+            &analyzed,
+            format!(
+                "{place_free} PRAGMA incremental_vacuum(3); ANALYZE; {} COMMIT;",
+                see("tbl", "sqlite_stat1")
+            ),
+        ),
+    ];
+    let mut failed = Vec::new();
+    for (mode, setup) in [
+        ("full", FULL),
+        ("incremental", INCREMENTAL),
+        ("incremental, WAL", INCREMENTAL_WAL),
+    ] {
+        for &(name, schema, ref writes) in &shapes {
+            let case = Case::new(name, setup, schema.clone(), writes);
+            if std::panic::catch_unwind(|| run_case(&case)).is_err() {
+                failed.push(format!("{name} ({mode})"));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "failed shapes: {failed:#?}");
+}
+
 /// bd-qkniy: what a transaction allocates and frees after its PRAGMA
 /// incremental_vacuum. The pager kept the size and the freelist the vacuum
 /// left, so COMMIT cut off the pages a later INSERT had added, lost the ones a
@@ -1109,8 +1241,6 @@ fn auto_vacuum_reads_after_incremental_vacuum_in_a_transaction() {
 /// fails, so one failure does not hide another.
 #[test]
 fn auto_vacuum_writes_after_incremental_vacuum_in_a_transaction() {
-    const INCREMENTAL_WAL: &str = "PRAGMA page_size = 1024; PRAGMA auto_vacuum = INCREMENTAL;
-         PRAGMA journal_mode = WAL;";
     const LAYOUT_DEPENDENT: &[&str] = &[];
     let delete = "DELETE FROM t WHERE x BETWEEN 10 AND 40;";
     let copy = "INSERT INTO t SELECT x + 100, y FROM t WHERE y LIKE '%5';";
