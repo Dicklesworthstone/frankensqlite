@@ -149,7 +149,10 @@ pub unsafe extern "C" fn sqlite3_value_blob(value: *mut Sqlite3Value) -> *const 
 pub unsafe extern "C" fn sqlite3_value_bytes(value: *mut Sqlite3Value) -> c_int {
     let length = match engine_value(value) {
         SqliteValue::Null => 0,
-        SqliteValue::Blob(bytes) => bytes.len(),
+        SqliteValue::Blob(bytes) => value
+            .as_ref()
+            .and_then(|value| value.text.get())
+            .map_or(bytes.len(), |text| text.len() - 1),
         SqliteValue::Text(text) => text.len(),
         SqliteValue::Integer(_) | SqliteValue::Float(_) => value
             .as_ref()
@@ -174,11 +177,11 @@ pub unsafe extern "C" fn sqlite3_value_encoding(_value: *mut Sqlite3Value) -> c_
 /// `value` must be null or a valid value.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_value_dup(value: *const Sqlite3Value) -> *mut Sqlite3Value {
-    if value.is_null() {
+    let Some(original) = value.as_ref() else {
         return std::ptr::null_mut();
-    }
-    let copy = ValueContent::Owned(engine_value(value).clone());
-    Box::into_raw(Box::new(Sqlite3Value::new(copy)))
+    };
+    let copy = ValueContent::Owned(original.get().clone());
+    Box::into_raw(Box::new(Sqlite3Value::new(copy, original.blob_encoding)))
 }
 
 /// Free a copy that `sqlite3_value_dup` made.
@@ -282,6 +285,30 @@ impl Sqlite3Context {
         entry.execution == (*self.db).executing.get()
             && entry.argument == argument
             && (argument < 0 || entry.function == self.function)
+    }
+
+    /// Whether `entry` is what [`Self::is_entry`] says and was kept for the
+    /// value that `argument` has now.
+    unsafe fn is_current_entry(&self, entry: &AuxiliaryData, argument: c_int) -> bool {
+        let value = self.argument(argument);
+        self.is_entry(entry, argument)
+            && entry.value.as_ref() == value
+            // The integer 1 and the number 1.0 are equal, but not the same.
+            && entry.value.as_ref().map(type_code) == value.map(type_code)
+    }
+
+    /// Drop what the function kept for arguments that it does not have. As in
+    /// SQLite, that lasts for one call.
+    unsafe fn forget_missing_arguments(&self) {
+        let mut entries = (*self.db).auxiliary_data.borrow_mut();
+        let forgotten: Vec<AuxiliaryData> = entries
+            .extract_if(.., |entry| {
+                entry.value.is_none() && entry.argument >= 0 && self.is_entry(entry, entry.argument)
+            })
+            .collect();
+        // The destructors may use the list again.
+        drop(entries);
+        drop(forgotten);
     }
 
     fn finish(self) -> Result<SqliteValue, FrankenError> {
@@ -593,12 +620,18 @@ pub unsafe extern "C" fn sqlite3_aggregate_count(context: *mut Sqlite3Context) -
 
 // ── Auxiliary data ──────────────────────────────────────────────────
 
+/// For how many values of one argument a function's auxiliary data is kept: a
+/// statement may call it with several constants.
+const MAX_AUXILIARY_VALUES: usize = 8;
+
 /// What `sqlite3_set_auxdata` kept for `argument`, counted from 0, or null.
 ///
 /// SQLite keeps such data while the statement runs, for arguments that are
-/// constant. Here it is kept as long as the function is called with the same
-/// value, and two calls of one function in a statement share it. Data for a
-/// negative `argument` is shared by all functions of the statement.
+/// constant. Here it is found again by the value of the argument, constant or
+/// not, and kept for the last few values, which all calls of the function in the
+/// statement share. Data for a negative `argument` is shared by all functions of
+/// the statement, and data for an argument that the function does not have lasts
+/// for one call.
 ///
 /// # Safety
 /// `context` must be null or the context of the running callback.
@@ -610,15 +643,11 @@ pub unsafe extern "C" fn sqlite3_get_auxdata(
     let Some(context) = context.as_ref() else {
         return std::ptr::null_mut();
     };
-    let value = context.argument(argument);
     (*context.db)
         .auxiliary_data
         .borrow()
         .iter()
-        .find(|entry| context.is_entry(entry, argument))
-        // The integer 1 and the number 1.0 are equal, but not the same.
-        .filter(|entry| entry.value.as_ref() == value)
-        .filter(|entry| entry.value.as_ref().map(type_code) == value.map(type_code))
+        .find(|entry| context.is_current_entry(entry, argument))
         .map_or(std::ptr::null_mut(), |entry| entry.data.pointer)
 }
 
@@ -644,27 +673,32 @@ pub unsafe extern "C" fn sqlite3_set_auxdata(
     let Some(context) = context.as_ref() else {
         return;
     };
-    let (handle, value) = (&*context.db, context.argument(argument));
-    if handle.executing.get() == 0 || (argument >= 0 && value.is_none()) {
+    let handle = &*context.db;
+    if handle.executing.get() == 0 {
         return;
     }
     let entry = AuxiliaryData {
         execution: handle.executing.get(),
         function: context.function,
         argument,
-        value: value.cloned(),
+        value: context.argument(argument).cloned(),
         data,
     };
     let mut entries = handle.auxiliary_data.borrow_mut();
     let earlier = entries
         .iter()
-        .position(|entry| context.is_entry(entry, argument));
-    let replaced = if let Some(earlier) = earlier {
-        Some(std::mem::replace(&mut entries[earlier], entry))
-    } else {
-        entries.push(entry);
-        None
-    };
+        .position(|entry| context.is_current_entry(entry, argument))
+        .or_else(|| {
+            // The oldest, once there are enough.
+            let mut kept = entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| context.is_entry(entry, argument));
+            let oldest = kept.next()?.0;
+            (kept.count() + 1 >= MAX_AUXILIARY_VALUES).then_some(oldest)
+        });
+    let replaced = earlier.map(|earlier| entries.remove(earlier));
+    entries.push(entry);
     // A destructor may use this list again.
     drop(entries);
     drop(replaced);
@@ -704,9 +738,10 @@ impl Application {
         memory: *mut AggregateMemory,
         callback: impl FnOnce(*mut Sqlite3Context, c_int, *mut *mut Sqlite3Value),
     ) -> Result<SqliteValue, FrankenError> {
+        let blob_encoding = (*self.db).text_encoding();
         let mut values: Vec<Sqlite3Value> = args
             .iter()
-            .map(|value| Sqlite3Value::new(ValueContent::Borrowed(value)))
+            .map(|value| Sqlite3Value::new(ValueContent::Borrowed(value), blob_encoding))
             .collect();
         let mut pointers: Vec<*mut Sqlite3Value> =
             values.iter_mut().map(std::ptr::from_mut).collect();
@@ -724,6 +759,7 @@ impl Application {
             usize_to_c_int_saturating(pointers.len()),
             pointers.as_mut_ptr(),
         );
+        context.forget_missing_arguments();
         context.finish()
     }
 }

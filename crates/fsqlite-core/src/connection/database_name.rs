@@ -50,6 +50,26 @@ pub struct OpenOptions {
     /// as the URI parameter `cache=shared` asks for one. Files need no such
     /// request, since all connections to one see the same data.
     pub shared_cache: bool,
+    /// `SQLITE_OPEN_MEMORY`: the database is in memory and has no file,
+    /// whatever its name, unless a URI says `mode=`.
+    pub memory: bool,
+    /// `SQLITE_OPEN_NOFOLLOW`: refuse a file whose path goes through a
+    /// symbolic link.
+    pub no_follow: bool,
+}
+
+/// `SQLITE_CANTOPEN_SYMLINK`
+const CANTOPEN_SYMLINK: i32 = ErrorCode::CantOpen as i32 | (6 << 8);
+
+/// What SQLite says to a file that [`OpenOptions::no_follow`] keeps out.
+fn refuse_symbolic_link(path: &str) -> Result<()> {
+    if std::path::absolute(path).is_ok_and(|path| path.ancestors().any(Path::is_symlink)) {
+        return Err(FrankenError::FunctionResultCode {
+            code: CANTOPEN_SYMLINK,
+            message: ErrorCode::message(CANTOPEN_SYMLINK).to_owned(),
+        });
+    }
+    Ok(())
 }
 
 /// A memory database that the connections of this process share by its name.
@@ -289,7 +309,7 @@ struct UriQuery {
 /// up by name take the first.
 fn resolve_uri_query(query: &str, options: OpenOptions, vfs_name: &str) -> Result<UriQuery> {
     let mut access = options.access;
-    let mut memory = false;
+    let mut memory = options.memory;
     let mut shared_cache = options.shared_cache;
     let mut vfs = None;
     let mut immutable = None;
@@ -380,7 +400,7 @@ fn resolve_name<'a>(
     let Some(mut uri) = name.strip_prefix("file:").filter(|_| options.uri) else {
         return Ok(ResolvedName {
             // SQLite shares a memory database only when a URI names it.
-            location: if name.is_empty() || name == ":memory:" {
+            location: if name.is_empty() || name == ":memory:" || options.memory {
                 Location::PrivateMemory
             } else {
                 Location::File(Cow::Borrowed(name))
@@ -434,8 +454,9 @@ fn resolve_name<'a>(
         readonly_shm: query.readonly_shm && matches!(location, Location::File(_)),
         location,
         // `mode=memory` takes the place of the caller's access: it makes an
-        // empty database, which nobody could use without writing it.
-        access: if query.memory {
+        // empty database, which nobody could use without writing it. The flag
+        // does not.
+        access: if query.memory && !options.memory {
             OpenAccess::ReadWriteCreate
         } else {
             query.access
@@ -589,6 +610,13 @@ impl Connection {
                     message: format!("unable to open database: {name}"),
                 }
             }
+            FrankenError::FunctionResultCode {
+                code: CANTOPEN_SYMLINK,
+                ..
+            } => FrankenError::FunctionResultCode {
+                code: CANTOPEN_SYMLINK,
+                message: format!("unable to open database: {name}"),
+            },
             error => error,
         })
     }
@@ -615,6 +643,16 @@ impl Connection {
         vfs: Option<DynVfs>,
         mut env: ConnectionEnv,
     ) -> Result<Self> {
+        if options.no_follow
+            && let Location::File(path) = &resolved.location
+        {
+            if vfs.is_some() {
+                return Err(FrankenError::NotImplemented(
+                    "a caller-provided VFS cannot tell symbolic links".to_owned(),
+                ));
+            }
+            refuse_symbolic_link(path)?;
+        }
         env.open_options = Some(options);
         env.readonly_shm = resolved.readonly_shm;
         Self::open_location(resolved, vfs, env).await
@@ -756,6 +794,8 @@ mod tests {
         access: OpenAccess::ReadWriteCreate,
         uri: true,
         shared_cache: false,
+        memory: false,
+        no_follow: false,
     };
 
     fn with_access(access: OpenAccess) -> OpenOptions {
@@ -1046,6 +1086,22 @@ mod tests {
         ] {
             assert_eq!(
                 resolve_name(name, always, HOST_VFS).unwrap().location,
+                expected,
+                "{name}"
+            );
+        }
+        let in_memory = OpenOptions {
+            memory: true,
+            ..URI
+        };
+        for (name, expected) in [
+            ("m", Location::PrivateMemory),
+            ("file:m", Location::PrivateMemory),
+            ("file:m?cache=shared", shared("m")),
+            ("file:m?mode=rwc", file("m")),
+        ] {
+            assert_eq!(
+                resolve_name(name, in_memory, HOST_VFS).unwrap().location,
                 expected,
                 "{name}"
             );

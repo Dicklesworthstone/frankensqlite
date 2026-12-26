@@ -516,6 +516,12 @@ pub(super) fn pragma_writes_header(pragma: &fsqlite_ast::PragmaStatement) -> boo
         ])
 }
 
+/// Whether `pragma` can change a database. `PRAGMA optimize` only does if it
+/// finds a table worth an ANALYZE.
+pub(super) fn pragma_may_write(pragma: &fsqlite_ast::PragmaStatement) -> bool {
+    pragma_writes_header(pragma) || pragma.name.name.eq_ignore_ascii_case("optimize")
+}
+
 /// Whether `program` starts the way SQLite's do that need the write lock.
 fn takes_write_lock(program: &VdbeProgram) -> bool {
     let mut ops = program.ops().iter();

@@ -5,13 +5,12 @@ use std::ffi::CStr;
 use std::os::raw::{c_char, c_int, c_uint, c_void};
 
 use fsqlite::blocking::block_on;
+use fsqlite::blocking::shared::{database_image, load_image};
 use fsqlite::{BackupProgress, BackupStep, Connection, OnlineBackup};
-use fsqlite_error::FrankenError;
-use fsqlite_types::value::SqliteValue;
 
 use super::{
-    ConnectionUse, SQLITE_BUSY, SQLITE_DONE, SQLITE_MISUSE, SQLITE_OK, Sqlite3, TemporaryFolder,
-    connection_of, contained, error_text, extended_code, is_open, libc_malloc, sqlite3_free,
+    ConnectionUse, SQLITE_BUSY, SQLITE_DONE, SQLITE_MISUSE, SQLITE_OK, Sqlite3, connection_of,
+    contained, error_text, extended_code, is_open, libc_malloc, sqlite3_free,
     usize_to_c_int_saturating,
 };
 
@@ -174,33 +173,6 @@ pub const SQLITE_DESERIALIZE_FREEONCLOSE: c_uint = 1;
 pub const SQLITE_DESERIALIZE_RESIZEABLE: c_uint = 2;
 pub const SQLITE_DESERIALIZE_READONLY: c_uint = 4;
 
-/// Copy a whole database over another one.
-fn copy_database(
-    source: &Connection,
-    source_name: &str,
-    destination: &Connection,
-    destination_name: &str,
-) -> Result<(), FrankenError> {
-    let mut backup = OnlineBackup::new(source, source_name, destination, destination_name)?;
-    match block_on(backup.step(-1))? {
-        BackupStep::Done => Ok(()),
-        BackupStep::More | BackupStep::Busy => Err(FrankenError::Busy),
-    }
-}
-
-/// The bytes that database `schema` of `conn` would have as a file. It is a
-/// file in rollback-journal mode, which `sqlite3_deserialize` can read, also
-/// where the database itself uses a WAL.
-fn database_image(conn: &Connection, schema: &str) -> Result<Vec<u8>, FrankenError> {
-    let folder = TemporaryFolder::create()?;
-    let mut copy = folder.open()?;
-    block_on(copy.execute("PRAGMA journal_mode = DELETE"))?;
-    copy_database(conn, schema, &copy, "main")?;
-    block_on(copy.close_in_place())?;
-    drop(copy);
-    Ok(std::fs::read(folder.database())?)
-}
-
 /// Return a copy of database `schema` in memory from `sqlite3_malloc64`, and
 /// its size in `*size`. Null if that fails, for one because the connection has
 /// uncommitted changes in it.
@@ -246,39 +218,6 @@ pub unsafe extern "C" fn sqlite3_serialize(
         std::ptr::copy_nonoverlapping(image.as_ptr(), copy, image.len());
     }
     copy
-}
-
-/// Whether database `schema` of `conn` lives in memory.
-fn is_in_memory(conn: &Connection, schema: &str) -> Result<bool, FrankenError> {
-    let databases = block_on(conn.query("PRAGMA database_list"))?;
-    let text = |value: Option<&SqliteValue>| value.map(SqliteValue::to_text).unwrap_or_default();
-    databases
-        .iter()
-        .find(|row| text(row.get(1)).eq_ignore_ascii_case(schema))
-        .map(|row| text(row.get(2)).is_empty())
-        .ok_or_else(|| FrankenError::function_error(format!("unknown database {schema}")))
-}
-
-/// Replace the contents of the in-memory database `schema` with those of a
-/// database file whose bytes are `image`.
-fn load_image(
-    conn: &Connection,
-    schema: &str,
-    image: &[u8],
-    read_only: bool,
-) -> Result<(), FrankenError> {
-    if !is_in_memory(conn, schema)? {
-        return Err(FrankenError::not_implemented(
-            "sqlite3_deserialize into a database that is a file",
-        ));
-    }
-    let folder = TemporaryFolder::create()?;
-    std::fs::write(folder.database(), image)?;
-    copy_database(&folder.open()?, "main", conn, schema)?;
-    if read_only {
-        block_on(conn.execute("PRAGMA query_only = ON"))?;
-    }
-    Ok(())
 }
 
 /// Replace database `schema` with the serialized one in the `size` bytes at
@@ -334,6 +273,7 @@ mod tests {
         SQLITE_ERROR, sqlite3_close, sqlite3_close_v2, sqlite3_errcode, sqlite3_errmsg,
         sqlite3_exec, sqlite3_open,
     };
+    use fsqlite_error::FrankenError;
     use std::ffi::CString;
     use std::ptr::null_mut;
 

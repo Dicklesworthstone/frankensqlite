@@ -126,7 +126,13 @@ and the page-encryption keys.
   commit makes the engine repeat a transaction, that hook and the one of
   `sqlite3_rollback_hook` are called for each try. A hook that refuses the
   `RELEASE` of the outermost savepoint ends the transaction for good; SQLite then
-  still waits for a `COMMIT` or `ROLLBACK`.
+  still waits for a `COMMIT` or `ROLLBACK`. After a refused `PRAGMA optimize` the
+  next one tries again; SQLite takes the tables for analysed.
+- `sqlite3_trace_v2` does not tell of the statements that SQLite runs for itself,
+  such as reading the schema after a `CREATE TABLE`.
+- `sqlite3_get_auxdata` finds what was kept for an argument by the argument's
+  value. That works for arguments that are not constant, too, and two calls of a
+  function in one statement share it.
 - An authorizer (`sqlite3_set_authorizer`) that answers `SQLITE_IGNORE` hides
   more than with SQLite: a nested `SELECT` has no rows even where SQLite makes it
   a part of the outer one, and a column in `RETURNING` is NULL. Where the engine
@@ -135,13 +141,24 @@ and the page-encryption keys.
   index, and for a column that a foreign key compares. The authorizer is not
   asked about the statements that SQLite runs for itself in `ALTER TABLE` and
   `VACUUM` and for the tables behind a virtual table, nor about `iif()` and
-  `if()`, which are a `CASE` here.
+  `if()`, which are a `CASE` here, nor about the key of a `WITHOUT ROWID` table
+  in `REINDEX`, which leaves it alone. Before a statement fails for an unknown
+  name, it may be asked about more of that statement than by SQLite.
+- A statement that runs from its text, such as a change with a subquery or one of
+  a view or an attached table, resolves its names only then. `sqlite3_step`, not
+  `sqlite3_prepare_v2`, returns the error for an unknown one. Where there is an
+  error of `sqlite3_prepare_v2`, `sqlite3_error_offset` also knows the place of a
+  name in an `ON` clause, for which SQLite answers -1. An unknown name is an error
+  even where SQLite drops it unread, as in `nosuch AND 0`.
 - `sqlite3_db_config` cannot switch off what the engine always does (triggers,
   views, comments), nor on what it does not have. Asking for that fails; asking
   for the current state succeeds.
 - `sqlite3_txn_state` is `SQLITE_TXN_READ` for the main database from `BEGIN` on,
   which already fixes what the transaction sees, and always `SQLITE_TXN_NONE` for
-  `temp`.
+  `temp`. An attached database only joins the transaction with the first write to
+  it and is `SQLITE_TXN_NONE` until then. So is every database outside of a
+  transaction, even between two rows of a query: they are in memory by then, and
+  hold no snapshot that a checkpoint would have to wait for.
 - `sqlite3_wal_checkpoint_v2` refuses `SQLITE_CHECKPOINT_NOOP`.
 - `sqlite3_stmt_status` counts runs (`SQLITE_STMTSTATUS_RUN`) and repeated
   compilations (`SQLITE_STMTSTATUS_REPREPARE`), and answers 0 for the rest.
@@ -149,6 +166,9 @@ and the page-encryption keys.
   SQLite runs them before.
 - `sqlite3_db_mutex` is null, as with a SQLite that is built or opened without
   serialized threading.
+- `sqlite3_prepare_v3` refuses the flags `SQLITE_PREPARE_NO_VTAB` and
+  `SQLITE_PREPARE_FROM_DDL`, which would forbid something in the statement. The
+  others are hints without effect.
 - `sqlite3_limit` lowers three limits: the length of a value, the length of an SQL
   text and the number of variables. The others are fixed, and a new value for one
   of them is ignored.

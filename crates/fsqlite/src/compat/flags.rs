@@ -6,89 +6,77 @@ use fsqlite_vfs::Vfs;
 
 use crate::{Connection, ConnectionEnv, OpenAccess, OpenOptions};
 
-/// Subset of SQLite open flags that cass uses, mirroring `rusqlite::OpenFlags`.
-///
-/// Under the hood these map to `VfsOpenFlags`.
-#[derive(Debug, Clone, Copy)]
-pub struct OpenFlags(u32);
+bitflags::bitflags! {
+    /// The flags of `sqlite3_open_v2`, mirroring `rusqlite::OpenFlags`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct OpenFlags: i32 {
+        /// Open the database in read-only mode.
+        const SQLITE_OPEN_READ_ONLY = 0x01;
+
+        /// Open the database for reading and writing.
+        const SQLITE_OPEN_READ_WRITE = 0x02;
+
+        /// Create the database if it does not exist (combined with READ_WRITE).
+        const SQLITE_OPEN_CREATE = 0x04;
+
+        /// Interpret the database path as a URI.
+        ///
+        /// Recognizes `file:` filenames, percent escapes, local authorities,
+        /// fragments, `mode=ro|rw|rwc|memory`, `cache=shared|private`,
+        /// `vfs=memdb`, `immutable` and `readonly_shm`. Access modes may narrow,
+        /// never expand, the flags supplied by the caller. Locking requests this
+        /// engine cannot honour are rejected before opening a connection.
+        ///
+        /// The names in the connection's `ATTACH` statements are read the same way.
+        const SQLITE_OPEN_URI = 0x40;
+
+        /// Open a database in memory, whatever its name, unless a URI says
+        /// `mode=`. The connection's `ATTACH` statements do the same.
+        const SQLITE_OPEN_MEMORY = 0x80;
+
+        /// Request that the connection omit per-connection mutexes.
+        ///
+        /// FrankenSQLite's compat layer does not model SQLite's connection mutex
+        /// configuration directly, so this is accepted and ignored.
+        const SQLITE_OPEN_NO_MUTEX = 0x0000_8000;
+
+        /// Request that the connection use full mutex protection.
+        ///
+        /// FrankenSQLite's compat layer does not model SQLite's connection mutex
+        /// configuration directly, so this is accepted and ignored.
+        const SQLITE_OPEN_FULL_MUTEX = 0x0001_0000;
+
+        /// Request shared-cache participation.
+        ///
+        /// The connections of this process that name the same memory database by a
+        /// URI then share it. On a file the flag has no effect: every connection
+        /// sees the same data, and SQLite's shared page cache with its table locks
+        /// has no counterpart here.
+        const SQLITE_OPEN_SHARED_CACHE = 0x0002_0000;
+
+        /// Request a private page cache: a memory database is this connection's
+        /// own, whatever its name, unless its URI says `cache=shared`.
+        const SQLITE_OPEN_PRIVATE_CACHE = 0x0004_0000;
+
+        /// Refuse a file whose path goes through a symbolic link, here and in
+        /// the connection's `ATTACH` statements.
+        const SQLITE_OPEN_NOFOLLOW = 0x0100_0000;
+
+        /// Request extended result codes from the connection.
+        ///
+        /// FrankenSQLite already returns rich Rust error variants, so this flag is
+        /// accepted and ignored for API compatibility.
+        const SQLITE_OPEN_EXRESCODE = 0x0200_0000;
+    }
+}
 
 impl OpenFlags {
-    /// Open the database in read-only mode.
-    pub const SQLITE_OPEN_READ_ONLY: Self = Self(0x01);
-
-    /// Open the database for reading and writing.
-    pub const SQLITE_OPEN_READ_WRITE: Self = Self(0x02);
-
-    /// Create the database if it does not exist (combined with READ_WRITE).
-    pub const SQLITE_OPEN_CREATE: Self = Self(0x04);
-
-    /// Interpret the database path as a URI.
-    ///
-    /// Recognizes `file:` filenames, percent escapes, local authorities,
-    /// fragments, `mode=ro|rw|rwc|memory`, `cache=shared|private`,
-    /// `vfs=memdb`, `immutable` and `readonly_shm`. Access modes may narrow,
-    /// never expand, the flags supplied by the caller. Locking requests this
-    /// engine cannot honour are rejected before opening a connection.
-    ///
-    /// The names in the connection's `ATTACH` statements are read the same way.
-    pub const SQLITE_OPEN_URI: Self = Self(0x40);
-
-    /// Request that the connection omit per-connection mutexes.
-    ///
-    /// FrankenSQLite's compat layer does not model SQLite's connection mutex
-    /// configuration directly, so this is accepted and ignored.
-    pub const SQLITE_OPEN_NO_MUTEX: Self = Self(0x0000_8000);
-
-    /// Request that the connection use full mutex protection.
-    ///
-    /// FrankenSQLite's compat layer does not model SQLite's connection mutex
-    /// configuration directly, so this is accepted and ignored.
-    pub const SQLITE_OPEN_FULL_MUTEX: Self = Self(0x0001_0000);
-
-    /// Request shared-cache participation.
-    ///
-    /// The connections of this process that name the same memory database by a
-    /// URI then share it. On a file the flag has no effect: every connection
-    /// sees the same data, and SQLite's shared page cache with its table locks
-    /// has no counterpart here.
-    pub const SQLITE_OPEN_SHARED_CACHE: Self = Self(0x0002_0000);
-
-    /// Request a private page cache: a memory database is this connection's
-    /// own, whatever its name, unless its URI says `cache=shared`.
-    pub const SQLITE_OPEN_PRIVATE_CACHE: Self = Self(0x0004_0000);
-
-    /// Request extended result codes from the connection.
-    ///
-    /// FrankenSQLite already returns rich Rust error variants, so this flag is
-    /// accepted and ignored for API compatibility.
-    pub const SQLITE_OPEN_EXRESCODE: Self = Self(0x0200_0000);
-
-    const ACCESS_MODE_MASK: u32 =
-        Self::SQLITE_OPEN_READ_ONLY.0 | Self::SQLITE_OPEN_READ_WRITE.0 | Self::SQLITE_OPEN_CREATE.0;
-    const ACCEPTED_ANCILLARY_MASK: u32 = Self::SQLITE_OPEN_URI.0
-        | Self::SQLITE_OPEN_NO_MUTEX.0
-        | Self::SQLITE_OPEN_FULL_MUTEX.0
-        | Self::SQLITE_OPEN_SHARED_CACHE.0
-        | Self::SQLITE_OPEN_PRIVATE_CACHE.0
-        | Self::SQLITE_OPEN_EXRESCODE.0;
-    const SUPPORTED_MASK: u32 = Self::ACCESS_MODE_MASK | Self::ACCEPTED_ANCILLARY_MASK;
-
     /// Default flags, those of rusqlite: `READ_WRITE | CREATE | NO_MUTEX | URI`.
-    pub fn default_flags() -> Self {
+    pub const fn default_flags() -> Self {
         Self::SQLITE_OPEN_READ_WRITE
-            | Self::SQLITE_OPEN_CREATE
-            | Self::SQLITE_OPEN_NO_MUTEX
-            | Self::SQLITE_OPEN_URI
-    }
-
-    /// Combine two flag sets with bitwise OR.
-    pub fn union(self, other: Self) -> Self {
-        Self(self.0 | other.0)
-    }
-
-    /// Check if a flag is set.
-    pub fn contains(self, flag: Self) -> bool {
-        self.0 & flag.0 == flag.0
+            .union(Self::SQLITE_OPEN_CREATE)
+            .union(Self::SQLITE_OPEN_NO_MUTEX)
+            .union(Self::SQLITE_OPEN_URI)
     }
 
     /// Convert to `VfsOpenFlags`.
@@ -111,16 +99,17 @@ fn open_options(flags: OpenFlags) -> Result<OpenOptions, FrankenError> {
         access: classify_access_mode(flags)?,
         uri: flags.contains(OpenFlags::SQLITE_OPEN_URI),
         shared_cache: flags.contains(OpenFlags::SQLITE_OPEN_SHARED_CACHE),
+        memory: flags.contains(OpenFlags::SQLITE_OPEN_MEMORY),
+        no_follow: flags.contains(OpenFlags::SQLITE_OPEN_NOFOLLOW),
     })
 }
 
 fn classify_access_mode(flags: OpenFlags) -> Result<OpenAccess, FrankenError> {
     validate_open_flags(flags)?;
 
-    let access_mode = flags.0 & OpenFlags::ACCESS_MODE_MASK;
-    let read_only = access_mode & OpenFlags::SQLITE_OPEN_READ_ONLY.0 != 0;
-    let read_write = access_mode & OpenFlags::SQLITE_OPEN_READ_WRITE.0 != 0;
-    let create = access_mode & OpenFlags::SQLITE_OPEN_CREATE.0 != 0;
+    let read_only = flags.contains(OpenFlags::SQLITE_OPEN_READ_ONLY);
+    let read_write = flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE);
+    let create = flags.contains(OpenFlags::SQLITE_OPEN_CREATE);
 
     match (read_only, read_write, create) {
         (true, false, false) => Ok(OpenAccess::ReadOnly),
@@ -130,41 +119,34 @@ fn classify_access_mode(flags: OpenFlags) -> Result<OpenAccess, FrankenError> {
             expected:
                 "one of SQLITE_OPEN_READ_ONLY, SQLITE_OPEN_READ_WRITE, or SQLITE_OPEN_READ_WRITE | SQLITE_OPEN_CREATE"
                     .into(),
-            actual: format!("open flags 0x{:x}", flags.0),
+            actual: format!("open flags 0x{:x}", flags.bits()),
         }),
     }
 }
 
 fn validate_open_flags(flags: OpenFlags) -> Result<(), FrankenError> {
-    let unsupported_bits = flags.0 & !OpenFlags::SUPPORTED_MASK;
+    let unsupported_bits = flags.bits() & !OpenFlags::all().bits();
     if unsupported_bits != 0 {
         return Err(FrankenError::TypeMismatch {
             expected: "SQLite-compatible open flags supported by fsqlite::compat::OpenFlags".into(),
             actual: format!(
                 "unsupported open flag bits 0x{unsupported_bits:x} in 0x{:x}",
-                flags.0
+                flags.bits()
             ),
         });
     }
 
-    let mutex_mode_bits =
-        flags.0 & (OpenFlags::SQLITE_OPEN_NO_MUTEX.0 | OpenFlags::SQLITE_OPEN_FULL_MUTEX.0);
-    if mutex_mode_bits == (OpenFlags::SQLITE_OPEN_NO_MUTEX.0 | OpenFlags::SQLITE_OPEN_FULL_MUTEX.0)
-    {
+    if flags.contains(OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_FULL_MUTEX) {
         return Err(FrankenError::TypeMismatch {
             expected: "at most one of SQLITE_OPEN_NO_MUTEX or SQLITE_OPEN_FULL_MUTEX".into(),
-            actual: format!("open flags 0x{:x}", flags.0),
+            actual: format!("open flags 0x{:x}", flags.bits()),
         });
     }
 
-    let cache_mode_bits =
-        flags.0 & (OpenFlags::SQLITE_OPEN_SHARED_CACHE.0 | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE.0);
-    if cache_mode_bits
-        == (OpenFlags::SQLITE_OPEN_SHARED_CACHE.0 | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE.0)
-    {
+    if flags.contains(OpenFlags::SQLITE_OPEN_SHARED_CACHE | OpenFlags::SQLITE_OPEN_PRIVATE_CACHE) {
         return Err(FrankenError::TypeMismatch {
             expected: "at most one of SQLITE_OPEN_SHARED_CACHE or SQLITE_OPEN_PRIVATE_CACHE".into(),
-            actual: format!("open flags 0x{:x}", flags.0),
+            actual: format!("open flags 0x{:x}", flags.bits()),
         });
     }
 
@@ -174,14 +156,6 @@ fn validate_open_flags(flags: OpenFlags) -> Result<(), FrankenError> {
 impl Default for OpenFlags {
     fn default() -> Self {
         Self::default_flags()
-    }
-}
-
-impl std::ops::BitOr for OpenFlags {
-    type Output = Self;
-
-    fn bitor(self, rhs: Self) -> Self::Output {
-        self.union(rhs)
     }
 }
 
@@ -445,10 +419,21 @@ mod tests {
                     access: OpenAccess::ReadWriteCreate,
                     uri,
                     shared_cache,
+                    memory: false,
+                    no_follow: false,
                 },
                 "{flags:?}"
             );
         }
+        let options = open_options(
+            uri_flags() | OpenFlags::SQLITE_OPEN_MEMORY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .unwrap();
+        assert!(options.memory && options.no_follow);
+
+        let unknown = OpenFlags::from_bits_retain(uri_flags().bits() | 0x08);
+        let error = open_options(unknown).expect_err("SQLITE_OPEN_DELETEONCLOSE");
+        assert!(error.to_string().contains("bits 0x8 "), "{error}");
     }
 
     #[test]

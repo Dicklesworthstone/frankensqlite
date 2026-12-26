@@ -30,6 +30,8 @@ const URI: OpenOptions = OpenOptions {
     access: OpenAccess::ReadWriteCreate,
     uri: true,
     shared_cache: false,
+    memory: false,
+    no_follow: false,
 };
 
 fn stock_flags(options: OpenOptions) -> rusqlite::OpenFlags {
@@ -43,6 +45,8 @@ fn stock_flags(options: OpenOptions) -> rusqlite::OpenFlags {
     };
     flags.set(OpenFlags::SQLITE_OPEN_URI, options.uri);
     flags.set(OpenFlags::SQLITE_OPEN_SHARED_CACHE, options.shared_cache);
+    flags.set(OpenFlags::SQLITE_OPEN_MEMORY, options.memory);
+    flags.set(OpenFlags::SQLITE_OPEN_NOFOLLOW, options.no_follow);
     flags
 }
 
@@ -454,6 +458,23 @@ const SCENARIOS: &[Scenario] = &[
         ],
         databases: &["a.db", "b.db", "new.db"],
     },
+    // A connection that its flags put in memory makes no file for a name, and
+    // opens none except where a URI has a mode of its own.
+    Scenario {
+        main: "{dir}/new.db",
+        options: OpenOptions {
+            memory: true,
+            ..URI
+        },
+        statements: &[
+            ("CREATE TABLE x(a)", "ok"),
+            ("ATTACH '{dir}/b.db' AS b", "ok"),
+            ("SELECT count(*) FROM b.sqlite_schema", "0"),
+            ("ATTACH 'file:{dir}/b.db?mode=rw' AS f", "ok"),
+            ("SELECT count(*) FROM f.t", "1"),
+        ],
+        databases: &["a.db", "b.db"],
+    },
     // The flags limit every database of the connection.
     Scenario {
         main: "{dir}/a.db",
@@ -615,6 +636,71 @@ fn attach_reads_a_name_as_the_connections_flags_say() {
             }
         }
         assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    });
+}
+
+/// `SQLITE_OPEN_NOFOLLOW` keeps out a file behind a symbolic link, one on the
+/// way to it included, and holds for the connection's `ATTACH` too.
+#[cfg(unix)]
+#[test]
+fn a_connection_that_follows_no_link_refuses_them_as_sqlite_does() {
+    use std::os::unix::fs::symlink;
+
+    let no_follow = OpenOptions {
+        no_follow: true,
+        ..URI
+    };
+    asupersync::test_utils::run_test(|| async {
+        let folder = Folder::new();
+        symlink(folder.0.join("a.db"), folder.0.join("link.db")).unwrap();
+        symlink(&folder.0, folder.0.join("folder")).unwrap();
+
+        for name in [
+            "{dir}/link.db",
+            "{dir}/folder/a.db",
+            "file:{dir}/link.db",
+            "{dir}/folder/missing.db",
+        ] {
+            let name = folder.fill(name);
+            let stock = rusqlite::Connection::open_with_flags(&name, stock_flags(no_follow))
+                .expect_err("SQLite refuses a link");
+            let stock = stock.sqlite_error().map(|error| error.extended_code);
+            let ours =
+                Connection::open_with_options_and_env(&name, no_follow, ConnectionEnv::default())
+                    .await
+                    .err()
+                    .map(|error| (error.extended_error_code(), error.to_string()));
+            assert_eq!(stock, Some(1550), "{name}");
+            let text = "unable to open database file".to_owned();
+            assert_eq!(ours, Some((1550, text)), "{name}");
+        }
+        assert!(!folder.databases().contains(&"missing.db".to_owned()));
+
+        let main = folder.fill("{dir}/a.db");
+        let stock = stock_open(&main, no_follow);
+        let ours = our_open(&main, no_follow).await;
+        for (sql, expected) in [
+            ("SELECT count(*) FROM t", "1"),
+            (
+                "ATTACH '{dir}/link.db' AS l",
+                "error 14: unable to open database: {dir}/link.db",
+            ),
+            ("ATTACH '{dir}/b.db' AS b", "ok"),
+            ("SELECT count(*) FROM b.t", "1"),
+        ] {
+            let sql = folder.fill(sql);
+            let answer = folder.hide(&stock_answer(&stock, &sql));
+            assert_eq!(answer, expected, "SQLite: {sql}");
+            let answer = folder.hide(&our_answer(&ours, &sql).await);
+            assert_eq!(answer, expected, "fsqlite: {sql}");
+        }
+        drop(stock);
+        ours.close().await.expect("close");
+
+        // Without the flag a link leads to its file.
+        let ours = our_open(&folder.fill("{dir}/link.db"), URI).await;
+        assert_eq!(our_answer(&ours, "SELECT count(*) FROM t").await, "1");
+        ours.close().await.expect("close");
     });
 }
 

@@ -1093,6 +1093,7 @@ dependencies = [
  "asupersync",
  "bitflags",
  "fallible-iterator",
+ "fallible-streaming-iterator",
  "fsqlite-ast",
  "fsqlite-core",
  "fsqlite-error",

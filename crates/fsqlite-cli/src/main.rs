@@ -874,6 +874,8 @@ async fn open_database(
         access: fsqlite::OpenAccess::ReadWriteCreate,
         uri: true,
         shared_cache: false,
+        memory: false,
+        no_follow: false,
     };
     Connection::open_with_options_and_env(name, options, env).await
 }

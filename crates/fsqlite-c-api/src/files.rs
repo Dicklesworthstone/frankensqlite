@@ -7,8 +7,8 @@ use std::os::raw::{c_char, c_int, c_void};
 use std::sync::atomic::AtomicPtr;
 
 use fsqlite::blocking::block_on;
+use fsqlite::blocking::shared::{Checkpointed, PLATFORM_VFS, checkpoint};
 use fsqlite::{ConnectedDatabase, TransactionState};
-use fsqlite_types::value::SqliteValue;
 
 use super::{
     SQLITE_BUSY, SQLITE_ERROR, SQLITE_LOCKED, SQLITE_MISUSE, SQLITE_NOTFOUND, SQLITE_OK, Sqlite3,
@@ -114,8 +114,7 @@ pub unsafe extern "C" fn sqlite3_file_control(
     }
     let answer = match operation {
         SQLITE_FCNTL_SIZE_HINT | SQLITE_FCNTL_CHUNK_SIZE => return SQLITE_OK,
-        SQLITE_FCNTL_VFSNAME if cfg!(windows) => "win32".to_owned(),
-        SQLITE_FCNTL_VFSNAME => "unix".to_owned(),
+        SQLITE_FCNTL_VFSNAME => PLATFORM_VFS.to_owned(),
         SQLITE_FCNTL_TEMPFILENAME => temporary_file_name(),
         _ => return SQLITE_NOTFOUND,
     };
@@ -199,11 +198,15 @@ pub unsafe extern "C" fn sqlite3_wal_checkpoint_v2(
     frames: *mut c_int,
     copied: *mut c_int,
 ) -> c_int {
-    for output in [frames, copied] {
-        if let Some(output) = output.as_mut() {
-            *output = -1;
+    let report = |done: &Checkpointed| {
+        for (output, count) in [(frames, done.frames), (copied, done.copied)] {
+            if let Some(output) = output.as_mut() {
+                *output = count;
+            }
         }
-    }
+    };
+    let mut done = Checkpointed::NOTHING;
+    report(&done);
     let Some(conn) = connection_of(db) else {
         return SQLITE_MISUSE;
     };
@@ -216,45 +219,18 @@ pub unsafe extern "C" fn sqlite3_wal_checkpoint_v2(
         -1 => return handle.refuse("SQLITE_CHECKPOINT_NOOP"),
         _ => return SQLITE_MISUSE,
     };
-    let databases = if name.is_null() || *name == 0 {
-        conn.databases()
-    } else {
-        let Some(database) = database_of(db, name) else {
-            let name = CStr::from_ptr(name).to_string_lossy();
-            let message = format!("unknown database: {name}");
-            return handle.set_error_message_and_code(&message, SQLITE_ERROR);
-        };
-        vec![database]
-    };
-
-    let mut busy = false;
-    for (index, database) in databases.iter().enumerate() {
-        let state = conn.transaction_state(Some(&database.name));
-        if handle.executing.get() != 0 || state != Some(TransactionState::None) {
-            return handle.set_error_code(SQLITE_LOCKED);
-        }
-        let name = database.name.replace('"', "\"\"");
-        let sql = format!("PRAGMA \"{name}\".wal_checkpoint({mode})");
-        let counts = match contained("sqlite3_wal_checkpoint_v2", || block_on(conn.query(&sql))) {
-            Ok(rows) => rows,
-            Err(error) => return handle.set_error(&error),
-        };
-        let count = |column: usize| match counts.first().map(|row| row.values().get(column)) {
-            Some(Some(SqliteValue::Integer(count))) => {
-                c_int::try_from(*count).unwrap_or(c_int::MAX)
-            }
-            _ => -1,
-        };
-        busy |= count(0) == 1;
-        if index == 0 {
-            for (output, column) in [(frames, 1), (copied, 2)] {
-                if let Some(output) = output.as_mut() {
-                    *output = count(column);
-                }
-            }
-        }
+    if handle.executing.get() != 0 {
+        return handle.set_error_code(SQLITE_LOCKED);
     }
-    if busy {
+    let name = (!name.is_null()).then(|| CStr::from_ptr(name).to_string_lossy());
+    let outcome = contained("sqlite3_wal_checkpoint_v2", || {
+        checkpoint(conn, name.as_deref(), mode, &mut done)
+    });
+    report(&done);
+    if let Err(error) = outcome {
+        return handle.set_error(&error);
+    }
+    if done.busy {
         return handle.set_error_code(SQLITE_BUSY);
     }
     handle.clear_error();

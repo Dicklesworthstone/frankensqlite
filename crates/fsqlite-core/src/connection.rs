@@ -10579,6 +10579,9 @@ struct ColumnTypeScope<'scope, 'view> {
     ctes: &'scope [&'view [fsqlite_ast::Cte]],
     recursive: Option<&'scope RecursiveCteRows<'scope, 'view>>,
     depth: usize,
+    /// Whether the query is a RETURNING clause, which reads the changed rows.
+    /// Those of a view are the view's own, not its tables'.
+    changed_rows: bool,
 }
 
 impl ColumnTypeScope<'_, '_> {
@@ -10588,6 +10591,7 @@ impl ColumnTypeScope<'_, '_> {
             ctes: &[],
             recursive: None,
             depth,
+            changed_rows: false,
         }
     }
 
@@ -10595,6 +10599,7 @@ impl ColumnTypeScope<'_, '_> {
     const fn deeper(self) -> Self {
         Self {
             depth: self.depth + 1,
+            changed_rows: false,
             ..self
         }
     }
@@ -10704,6 +10709,21 @@ impl ViewColumnType {
                 column: "rowid".to_owned(),
             })),
             ..Self::of_affinity(Some(TypeAffinity::Integer))
+        }
+    }
+
+    /// The column as the column `column` of the view `view` in `database`, with
+    /// the type that `PRAGMA table_info` shows for it.
+    fn into_view_column(self, database: &str, view: &str, column: &str) -> Self {
+        Self {
+            affinity: self.affinity,
+            classes: self.classes,
+            origin: Some(Arc::new(ColumnOrigin {
+                database: Some(database.to_owned()),
+                table: view.to_owned(),
+                column: column.to_owned(),
+            })),
+            declaration: self.displayed_declaration(),
         }
     }
 
@@ -42698,7 +42718,7 @@ impl Connection {
         // The engine never prepares its own statements here, so also one that
         // a callback of the application prepares is asked about.
         let prepared = Box::pin(self.prepare_asking(sql, self.has_authorizer())).await;
-        self.keep_error_byte_offset(prepared)
+        self.keep_error_byte_offset(sql, prepared)
     }
 
     /// Prepare a statement of the engine's own, or one the authorizer has
@@ -43617,7 +43637,7 @@ impl Connection {
                 }
             }
         };
-        self.keep_error_byte_offset(outcome)
+        self.keep_error_byte_offset(sql, outcome)
             .map_err(|error| self.suggest_single_quotes(sql, error))
     }
 
@@ -46298,7 +46318,7 @@ impl Connection {
                 }
             }
         };
-        self.keep_error_byte_offset(outcome)
+        self.keep_error_byte_offset(sql, outcome)
             .map_err(|error| self.suggest_single_quotes(sql, error))
     }
 
@@ -46600,7 +46620,7 @@ impl Connection {
                 }
             }
         };
-        self.keep_error_byte_offset(outcome)
+        self.keep_error_byte_offset(sql, outcome)
             .map_err(|error| self.suggest_single_quotes(sql, error))
     }
 
@@ -47195,7 +47215,7 @@ impl Connection {
                 }
             }
         };
-        self.keep_error_byte_offset(outcome)
+        self.keep_error_byte_offset(sql, outcome)
             .map_err(|error| self.suggest_single_quotes(sql, error))
     }
 
@@ -57882,6 +57902,14 @@ impl Connection {
         self.discard_cached_vdbe_engine();
     }
 
+    /// Keep up to `capacity` prepared statements for the next use of their
+    /// text, but never fewer than the connection keeps by default.
+    pub fn set_prepared_statement_cache_capacity(&self, capacity: usize) {
+        let least = default_statement_cache_capacity();
+        let capacity = NonZeroUsize::new(capacity).map_or(least, |capacity| capacity.max(least));
+        self.prepared_cache.borrow_mut().resize(capacity);
+    }
+
     /// Drop the version-scoped prepared indexed-equality caches (the
     /// rowids-by-value maps plus the one-entry equality/count-probe memos).
     ///
@@ -60070,12 +60098,12 @@ impl Connection {
             if select.with.is_none()
                 && is_expression_only_select(select)
                 && !expression_only_has_subquery(select));
-        // Two kinds of statements write without a transaction of MAIN to do it
-        // in, or begin one themselves. For a hook they need one all the same.
+        // Some statements write without a transaction of MAIN to do it in, or
+        // begin one themselves. For a hook they need one all the same.
         let hooked_write = self.has_transaction_hooks()
             && (temp_only_ddl
                 || matches!(statement, Statement::Pragma(pragma)
-                    if hooks::pragma_writes_header(pragma)));
+                    if hooks::pragma_may_write(pragma)));
         let was_auto = if hooked_write {
             self.ensure_autocommit_txn_with_cx(&op_cx).await?
         } else if is_txn_control || storage_free_select {
@@ -78097,7 +78125,7 @@ impl Connection {
             match column {
                 ResultColumn::Star | ResultColumn::TableStar(_) => {
                     // A view with INSTEAD OF triggers is a target, too.
-                    match self.view_relation_decltypes(table, 0) {
+                    match self.view_relation_decltypes(table, 0, true) {
                         Some(columns) => names.extend(columns.into_iter().map(|(name, _)| name)),
                         None => names.push("*".to_owned()),
                     }
@@ -78135,7 +78163,7 @@ impl Connection {
         }
         let written = column_ref.column.as_ref();
         let declared = self
-            .view_relation_decltypes(table, 0)?
+            .view_relation_decltypes(table, 0, true)?
             .into_iter()
             .map(|(name, _)| name)
             .find(|name| name.eq_ignore_ascii_case(written));
@@ -78788,7 +78816,10 @@ impl Connection {
             &query,
             None,
             SpeakingSelect::First,
-            ColumnTypeScope::outermost(0),
+            ColumnTypeScope {
+                changed_rows: true,
+                ..ColumnTypeScope::outermost(0)
+            },
         )
     }
 
@@ -79004,7 +79035,8 @@ impl Connection {
                         .collect();
                     return Some((effective, columns));
                 }
-                let columns = self.view_relation_decltypes(name, scope.depth + 1)?;
+                let columns =
+                    self.view_relation_decltypes(name, scope.depth + 1, scope.changed_rows)?;
                 Some((effective, columns))
             }
             TableOrSubquery::Subquery { query, alias } => {
@@ -79062,16 +79094,23 @@ impl Connection {
         }
     }
 
+    /// The columns of the table or view `relation`, with their types and
+    /// origins: a view passes on those of the tables it reads, but has its own
+    /// when a statement returns its `changed_rows`.
     fn view_relation_decltypes(
         &self,
         relation: &QualifiedName,
         depth: usize,
+        changed_rows: bool,
     ) -> Option<Vec<(String, ViewColumnType)>> {
         let name = &relation.name;
+        let local_columns = |conn: &Self, scope: PragmaSchemaScope| {
+            conn.view_local_relation_decltypes(name, scope, depth, changed_rows)
+        };
         let attached = |database: &str| {
             let columns = self
                 .with_attached_connection(database, |child| {
-                    Ok(child.view_local_relation_decltypes(name, PragmaSchemaScope::Main, depth))
+                    Ok(local_columns(child, PragmaSchemaScope::Main))
                 })
                 .ok()
                 .flatten()?;
@@ -79089,9 +79128,7 @@ impl Connection {
             None if is_sqlite_schema_name(name) => &[PragmaSchemaScope::Main],
             None => &[PragmaSchemaScope::Temp, PragmaSchemaScope::Main],
         };
-        let local = scopes
-            .iter()
-            .find_map(|scope| self.view_local_relation_decltypes(name, *scope, depth));
+        let local = scopes.iter().find_map(|scope| local_columns(self, *scope));
         match local {
             None if relation.schema.is_none() => self
                 .attached_database_names()
@@ -79106,6 +79143,7 @@ impl Connection {
         name: &str,
         scope: PragmaSchemaScope,
         depth: usize,
+        changed_rows: bool,
     ) -> Option<Vec<(String, ViewColumnType)>> {
         let database = if matches!(scope, PragmaSchemaScope::Temp) {
             "temp"
@@ -79138,17 +79176,26 @@ impl Connection {
         let view = self.views.borrow().get(index).cloned()?;
         let query = self.view_metadata_query(&view);
         let names = self.view_metadata_names(&view, &query);
+        let speaking = if changed_rows {
+            SpeakingSelect::First
+        } else {
+            SpeakingSelect::Last
+        };
         // The stored view body has its own lexical scope.
-        let types = self.query_column_types(
-            &query,
-            None,
-            SpeakingSelect::Last,
-            ColumnTypeScope::outermost(depth),
-        );
+        let types =
+            self.query_column_types(&query, None, speaking, ColumnTypeScope::outermost(depth));
         Some(
             names
                 .into_iter()
                 .zip(types.into_iter().chain(std::iter::repeat_with(ViewColumnType::default)))
+                .map(|(name, column)| {
+                    let column = if changed_rows {
+                        column.into_view_column(database, &view.name, &name)
+                    } else {
+                        column
+                    };
+                    (name, column)
+                })
                 .collect(),
         )
     }
@@ -104547,6 +104594,7 @@ impl Connection {
             .await?;
 
         let mut beneficial = Vec::new();
+        let mut checked = 0_usize;
         for table in candidates.iter().rev() {
             let table_lc = table.name.to_ascii_lowercase();
             let effective_indexes = Self::effective_analyze_indexes(table);
@@ -104566,6 +104614,12 @@ impl Connection {
                 || (!effective_indexes.is_empty() && sz_threshold < 0);
             if !eligible {
                 continue;
+            }
+            checked += 1;
+            if checked == 2 {
+                // From the second table on, SQLite holds a write transaction,
+                // whether it analyzes any or not. A commit hook hears of it.
+                self.note_transaction_write();
             }
 
             let is_table_btree = !table.without_rowid;
@@ -116503,9 +116557,10 @@ impl Connection {
     ///
     /// SQLite's transaction starts to read with the first statement that does.
     /// Here `BEGIN` already fixes what `main` shows, so that is
-    /// [`TransactionState::Read`] from then on. TEMP tables are kept outside of
-    /// a pager's transaction, whose state is therefore always
-    /// [`TransactionState::None`].
+    /// [`TransactionState::Read`] from then on. An attached database joins the
+    /// transaction with the first write to it, `BEGIN IMMEDIATE` and mere reads
+    /// leave it at [`TransactionState::None`] (bd-atttx). TEMP tables are kept
+    /// outside of a pager's transaction, whose state is always that.
     #[must_use]
     pub fn transaction_state(&self, database: Option<&str>) -> Option<TransactionState> {
         let Some(name) = database else {
@@ -116543,8 +116598,10 @@ impl Connection {
 
     /// Where the SQL text is wrong for which the last call on this connection
     /// failed: the byte offset of the token that its error is about. `None` if
-    /// the last call that takes SQL succeeded, or its error is about no token
-    /// or about one that the engine keeps no place for.
+    /// the last call that takes SQL succeeded, or its error is about no token,
+    /// about one in the text of a view or a trigger, or about one that the
+    /// engine keeps no place for. A column in an `ON` clause has its place
+    /// here; SQLite gives none.
     ///
     /// A text that does not even parse is not covered; its error has the place.
     #[must_use]
@@ -116554,12 +116611,96 @@ impl Connection {
             .and_then(|offset| usize::try_from(offset).ok())
     }
 
-    /// End a call that ran SQL text: keep the place that a resolution site
-    /// recorded for its error.
-    fn keep_error_byte_offset<T>(&self, result: Result<T>) -> Result<T> {
-        let offset = take_error_byte_offset().filter(|_| result.is_err());
-        self.error_byte_offset.set(offset);
+    /// End a call that ran `sql`: keep the place there that its error is about.
+    fn keep_error_byte_offset<T>(&self, sql: &str, result: Result<T>) -> Result<T> {
+        let recorded = take_error_byte_offset();
+        let place = result
+            .as_ref()
+            .err()
+            .and_then(|error| self.error_place(sql, error, recorded));
+        self.error_byte_offset.set(place);
         result
+    }
+
+    /// The place in `sql` of the column that `error` calls missing or
+    /// ambiguous, for another error the one that its site `recorded`. As in
+    /// SQLite there is none for what the text of a view or a trigger has, nor
+    /// is there for a name that `sql` has in several places if it is unclear
+    /// which one is meant.
+    fn error_place(&self, sql: &str, error: &FrankenError, recorded: Option<u32>) -> Option<u32> {
+        let name = match error {
+            FrankenError::AmbiguousColumn { name } => Some(name.clone()),
+            error => Self::dqs_missing_column_name(error),
+        };
+        if name.is_none() && recorded.is_none() {
+            return None;
+        }
+        let is_written = |column: &ColumnRef, name: &str| {
+            let written = format_external_column_ref_name(column);
+            written.eq_ignore_ascii_case(name)
+                || column.schema.as_ref().is_some_and(|schema| {
+                    format!("{schema}.{written}").eq_ignore_ascii_case(name)
+                })
+        };
+        let statements = self.cached_parse_multi(sql).ok()?;
+        let mut places = Vec::new();
+        // Of columns named with their table where the error leaves it out.
+        let mut other_places = Vec::new();
+        for statement in &statements {
+            // A bare name in double quotes would have become a string.
+            let has_strings = self.dqs_applies_to(statement);
+            let is_string = |column: &ColumnRef, start: u32| {
+                has_strings
+                    && column.table.is_none()
+                    && sql.as_bytes().get(start as usize) == Some(&b'"')
+            };
+            schema_quotes::walk_written_exprs(statement, &mut |expr, _| {
+                let start = expr.span().start;
+                match (&name, &*expr) {
+                    (Some(name), Expr::Column(column, _)) if !is_string(column, start) => {
+                        if is_written(column, name) {
+                            places.push(start);
+                        } else if column.column.eq_ignore_ascii_case(name) {
+                            other_places.push(start);
+                        }
+                    }
+                    (None, _) if recorded == Some(start) => places.push(start),
+                    _ => {}
+                }
+                true
+            });
+        }
+        if places.is_empty() {
+            places = other_places;
+        }
+        if let [only] = places[..] {
+            return Some(only);
+        }
+        recorded
+            .or_else(|| match (&name, &statements[..]) {
+                (Some(_), [statement]) => self.missing_column_place(sql, statement),
+                _ => None,
+            })
+            .filter(|place| places.contains(place))
+    }
+
+    /// The place in `sql` of the first column of a SELECT that names none.
+    fn missing_column_place(&self, sql: &str, statement: &Statement) -> Option<u32> {
+        let Statement::Select(select) = statement else {
+            return None;
+        };
+        let _source_sql = self.enter_source_sql(Arc::from(sql));
+        let mut resolver = SelectColumnReferenceResolver::new(self);
+        let resolved = self.with_fallback_function_registry(|| resolver.validate_select(select));
+        resolved.err()?;
+        resolver.missing_bare_column_span.map(|span| span.start)
+    }
+
+    /// The encoding of text in the main database's file, which is also how the
+    /// bytes of a BLOB are read as text.
+    #[must_use]
+    pub fn text_encoding(&self) -> TextEncoding {
+        self.db_text_encoding.get()
     }
 
     /// Where a name in double quotes that names no column is read as a string:

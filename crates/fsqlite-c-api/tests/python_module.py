@@ -641,7 +641,8 @@ def application_functions(_):
     @CALL
     def describe(context, count, values):
         value = values[0]
-        told = [library.sqlite3_value_encoding(value)]
+        # Only a text has an encoding.
+        told = [library.sqlite3_value_encoding(value)] if library.sqlite3_value_type(value) == 3 else []
         copy = library.sqlite3_value_dup(value)
         for asked in (value, copy):
             told.append(library.sqlite3_value_type(asked))
@@ -709,7 +710,8 @@ def application_functions(_):
     library.sqlite3_exec(database, b"CREATE TABLE t(a); INSERT INTO t VALUES ('x'), ('yy'), ('yy')", None, None, None)
     for value in ("'é𝄞'", "''", "x'6100'", "12", "2.50", "NULL"):
         answers(library, database, f"SELECT describe({value})")
-    for sql in ("SELECT remembered('key', a) FROM t", "SELECT remembered(a, 1) FROM t",
+    # Data for a value that comes again may be kept or not, so none does.
+    for sql in ("SELECT remembered('key', a) FROM t", "SELECT remembered(a || rowid, 1) FROM t",
                 "SELECT remembered('key', a), remembered('other', a) FROM t LIMIT 2"):
         answers(library, database, sql)
         show("  freed", sorted(freed))
@@ -799,12 +801,24 @@ def direct_statements(_):
     code = library.sqlite3_prepare16_v2(database, native("SELECT fehlt_ä"), -1, ctypes.byref(statement), None)
     show("wrong statement", (code, from_utf16(library, library.sqlite3_errmsg16(database))))
     show("complete16", [library.sqlite3_complete16(native(sql)) for sql in ("select 1;", "select 1", "", "select ';")])
-    for sql in ("SELECT 1", "SELECT nosuch FROM t", "SELECT a, nosuch FROM t", "SELECT a FROM t WHERE t.nosuch = 1",
-                "SELECT * FROM nosuch", "SELECT nosuch(1)", "SELECT a FROM t ORDER BY nosuch", "SELEC 1",
-                "SELECT 'open", "SELECT a FROM", "INSERT INTO t(nosuch) VALUES (1)", "SELECT 1 1"):
-        code = library.sqlite3_prepare_v2(database, sql.encode(), -1, ctypes.byref(statement), None)
-        show(f"error offset of {sql}", (code, library.sqlite3_error_offset(database)))
+    for sql in ("SELECT 1", "SELECT nosuch", "SELECT 1 WHERE nosuch", "SELECT nosuch FROM t", "SELECT a, nosuch FROM t",
+                "SELECT a FROM t WHERE t.nosuch = 1", "SELECT * FROM nosuch", "SELECT nosuch(1)",
+                "SELECT a FROM t ORDER BY nosuch", "UPDATE t SET c = nosuch", "SELEC 1", "SELECT 'open", "SELECT a FROM",
+                "INSERT INTO t(nosuch) VALUES (1)", "SELECT 1 1", "SELECT nosuch; SELECT 2", "SELEC 1; SELECT 2",
+                "SELECT 'one'; SELECT 'open"):
+        text = ctypes.create_string_buffer(sql.encode())
+        code = library.sqlite3_prepare_v2(database, text, -1, ctypes.byref(statement), ctypes.byref(tail))
+        show(f"error offset of {sql}", (code, library.sqlite3_error_offset(database),
+                                        tail.value and tail.value - ctypes.addressof(text)))
         library.sqlite3_finalize(statement)
+
+    # Double quotes around strings, also where a statement runs from its text.
+    library.sqlite3_exec(database, b"ATTACH ':memory:' AS side; CREATE TABLE side.u(a, b);"
+                                   b"INSERT INTO side.u VALUES (1, 'text')", None, None, None)
+    for sql in ('SELECT max("text")', 'SELECT a, "word" FROM side.u WHERE b = "text"', 'INSERT INTO t SELECT 3, "text", "c"',
+                'UPDATE t SET c = "b" WHERE a IN (SELECT a FROM side.u WHERE "b" = "text")',
+                'UPDATE side.u SET b = "other" WHERE a = 1', "SELECT a, c FROM t", "SELECT * FROM side.u"):
+        answers(library, database, sql)
 
     if hasattr(library, "sqlite3_stmt_explain"):
         for sql in ("SELECT a FROM t WHERE a = ?1", "EXPLAIN QUERY PLAN SELECT a FROM t WHERE a = ?1"):
@@ -856,6 +870,9 @@ def direct_connections(_):
                     "INSERT INTO t VALUES (3, 'x')"):
             execute(sql)
             told.append(states())
+        # A database that is attached joins the transaction with the first
+        # write to it, in SQLite with a read already (bd-atttx).
+        del told[2][1]
         show("transaction states", told)
 
         frames, copied = ctypes.c_int(), ctypes.c_int()

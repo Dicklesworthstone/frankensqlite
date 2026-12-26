@@ -193,6 +193,7 @@ impl Connection {
         params: &[SqliteValue],
     ) -> Result<(Vec<Row>, usize)> {
         clear_error_byte_offset();
+        self.error_byte_offset.set(None);
         self.background_status()?;
         self.settle_pending_transaction_cleanup().await?;
         // As without an authorizer, nothing runs unless all of it parses.
@@ -208,36 +209,52 @@ impl Connection {
         };
         let mut last = (Vec::new(), 0);
         for piece in pieces {
-            let prepared = Box::pin(self.prepare_asking(piece, true)).await?;
-            last = if prepared.dml_dispatch.is_some()
-                && prepared.returning_dml_statement().is_none()
-            {
-                let changed = if params.is_empty() {
-                    prepared.execute().await?
-                } else {
-                    prepared.execute_with_params(params).await?
-                };
-                (Vec::new(), changed)
-            } else {
-                let rows = if params.is_empty() {
-                    prepared.query().await?
-                } else {
-                    prepared.query_with_params(params).await?
-                };
-                let selects = prepared.prepared_schema_statement().is_none()
-                    && matches!(
-                        self.cached_parse_single(piece)?.as_ref(),
-                        Statement::Select(_)
+            let outcome = Box::pin(self.run_authorized_statement(piece, params)).await;
+            last = self
+                .keep_error_byte_offset(piece, outcome)
+                .inspect_err(|_| {
+                    let start = piece.as_ptr().addr() - sql.as_ptr().addr();
+                    self.error_byte_offset.set(
+                        self.error_byte_offset
+                            .get()
+                            .and_then(|place| place.checked_add(u32::try_from(start).ok()?)),
                     );
-                let count = if prepared.dml_dispatch.is_none() && (selects || !rows.is_empty()) {
-                    rows.len()
-                } else {
-                    self.last_changes.get()
-                };
-                (rows, count)
-            };
+                })?;
         }
         Ok(last)
+    }
+
+    /// [`Self::run_authorized`] for a single statement.
+    async fn run_authorized_statement(
+        &self,
+        sql: &str,
+        params: &[SqliteValue],
+    ) -> Result<(Vec<Row>, usize)> {
+        let prepared = Box::pin(self.prepare_asking(sql, true)).await?;
+        if prepared.dml_dispatch.is_some() && prepared.returning_dml_statement().is_none() {
+            let changed = if params.is_empty() {
+                prepared.execute().await?
+            } else {
+                prepared.execute_with_params(params).await?
+            };
+            return Ok((Vec::new(), changed));
+        }
+        let rows = if params.is_empty() {
+            prepared.query().await?
+        } else {
+            prepared.query_with_params(params).await?
+        };
+        let selects = prepared.prepared_schema_statement().is_none()
+            && matches!(
+                self.cached_parse_single(sql)?.as_ref(),
+                Statement::Select(_)
+            );
+        let count = if prepared.dml_dispatch.is_none() && (selects || !rows.is_empty()) {
+            rows.len()
+        } else {
+            self.last_changes.get()
+        };
+        Ok((rows, count))
     }
 
     /// Ask about a transaction statement that the caller runs through a method
@@ -843,8 +860,18 @@ impl<'a> Walk<'a> {
         second: Option<&str>,
         database: Option<&str>,
     ) -> Walked<bool> {
-        let context = self.context.selects.as_deref();
-        match self.ask(action, first, second, database, context) {
+        self.permits_in(&self.context, action, first, second, database)
+    }
+
+    fn permits_in(
+        &self,
+        context: &Context,
+        action: AuthAction,
+        first: Option<&str>,
+        second: Option<&str>,
+        database: Option<&str>,
+    ) -> Walked<bool> {
+        match self.ask(action, first, second, database, context.selects.as_deref()) {
             AuthResult::Ok => Ok(true),
             AuthResult::Ignore => Ok(false),
             AuthResult::Deny => Err(not_authorized()),
@@ -1618,11 +1645,15 @@ impl<'a> Walk<'a> {
     /// SQLite asks about reading a table of which no column is read, with an
     /// empty column name. It does so for a CTE too, by a name no database
     /// has; that is left out, since it only makes lists of allowed tables
-    /// refuse the statement.
+    /// refuse the statement. A name that is missing ends the statement before
+    /// that.
     fn ask_about_unread(&self) -> Walked {
         let Some(scope) = self.scopes.last() else {
             return Ok(());
         };
+        if self.shared.missing.is_some() {
+            return Ok(());
+        }
         for source in &scope.sources {
             if !source.used
                 && !source.qualified_only
@@ -1965,7 +1996,8 @@ impl<'a> Walk<'a> {
                 where_clause,
             } = &mut clause.action
             {
-                self.assignments(assignments, &target, &called)?;
+                let statement = self.context.clone();
+                self.assignments(assignments, &target, &called, &statement)?;
                 self.exprs(where_clause.as_deref_mut())?;
                 updates.push(TriggerEvent::Update(
                     Connection::assignment_target_column_names(assignments),
@@ -1996,12 +2028,19 @@ impl<'a> Walk<'a> {
             .alias
             .clone()
             .unwrap_or_else(|| update.table.name.name.clone());
+        let statement = self.enter_changed_view(&target);
         let mut sources = vec![self.table(&target, called.clone(), &update.table.name)];
         if let Some(from) = &mut update.from {
             sources.extend(self.sources(from)?);
         }
         self.scopes.push(Scope::of(sources));
-        self.assignments(&mut update.assignments, &target, &called)?;
+        let own = self.context.clone();
+        if update.from.is_none() {
+            // Without a FROM, the new values are looked at before that.
+            self.context.reads.clone_from(&statement.reads);
+        }
+        self.assignments(&mut update.assignments, &target, &called, &statement)?;
+        self.context = own;
         if let Some(from) = &mut update.from {
             self.requires(AuthAction::Select, None, None, None)?;
             self.join_terms(from)?;
@@ -2019,8 +2058,9 @@ impl<'a> Walk<'a> {
             self.expr(&mut limit.limit)?;
             self.exprs(limit.offset.as_mut())?;
         }
-        self.view_rows(&target, &update.table.name.name)?;
+        self.view_rows(&target, update.from.is_none())?;
         self.returning(&mut update.returning, &target)?;
+        self.context = statement;
         self.close_with(opened, &mut update.with);
         let columns = Connection::assignment_target_column_names(&update.assignments);
         self.consequences(
@@ -2088,6 +2128,7 @@ impl<'a> Walk<'a> {
             .alias
             .clone()
             .unwrap_or_else(|| delete.table.name.name.clone());
+        let statement = self.enter_changed_view(&target);
         let source = self.table(&target, called, &delete.table.name);
         self.scopes.push(Scope::of(vec![source]));
         self.exprs(delete.where_clause.as_mut())?;
@@ -2097,8 +2138,9 @@ impl<'a> Walk<'a> {
             self.expr(&mut limit.limit)?;
             self.exprs(limit.offset.as_mut())?;
         }
-        self.view_rows(&target, &delete.table.name.name)?;
+        self.view_rows(&target, true)?;
         self.returning(&mut delete.returning, &target)?;
+        self.context = statement;
         self.close_with(opened, &mut delete.with);
         self.consequences(
             &target,
@@ -2111,29 +2153,42 @@ impl<'a> Walk<'a> {
         )
     }
 
-    /// Changing the rows of a view reads all of them.
-    fn view_rows(&mut self, target: &Relation, written: &str) -> Walked {
+    /// SQLite finds and returns the changed rows of a view in the view's name.
+    /// Returns the statement's own context, to go back to.
+    fn enter_changed_view(&mut self, target: &Relation) -> Context {
+        let statement = self.context.clone();
+        if target.view.is_some() {
+            self.context = Context::of(&target.name);
+        }
+        statement
+    }
+
+    /// Changing the rows of a view runs it, and reads all its columns unless
+    /// the statement is an UPDATE ... FROM.
+    fn view_rows(&mut self, target: &Relation, reads_columns: bool) -> Walked {
         let Some(view) = &target.view else {
             return Ok(());
         };
         let fixed = std::mem::replace(&mut self.fixed, true);
-        let walked = self.view(&target.place, view, written)?;
-        let context = std::mem::replace(&mut self.context, Context::of(written));
-        for column in &walked.columns {
-            self.may_read(&target.name, column, &target.database)?;
+        let walked = self.view(&target.place, view, &target.name)?;
+        if reads_columns {
+            for column in &walked.columns {
+                self.may_read(&target.name, column, &target.database)?;
+            }
         }
-        self.context = context;
         self.fixed = fixed;
         Ok(())
     }
 
     /// The assignments of a SET clause to the target, which its expressions
-    /// call `called`.
+    /// call `called`. That the target is changed is asked in the name of
+    /// `statement`.
     fn assignments(
         &mut self,
         assignments: &mut [Assignment],
         target: &Relation,
         called: &str,
+        statement: &Context,
     ) -> Walked {
         for assignment in assignments {
             self.expr(&mut assignment.value)?;
@@ -2148,7 +2203,8 @@ impl<'a> Walk<'a> {
                     )));
                     continue;
                 };
-                if self.permits(
+                if self.permits_in(
+                    statement,
                     AuthAction::Update,
                     Some(&target.name),
                     Some(reported),
