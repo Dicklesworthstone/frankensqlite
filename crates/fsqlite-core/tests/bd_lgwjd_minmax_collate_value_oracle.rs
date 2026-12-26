@@ -142,6 +142,88 @@ fn bd_lgwjd_max_collation_tie_break_is_first_wins() {
     });
 }
 
+/// bd-aggcl: like a comparison, `min`, `max` and a DISTINCT aggregate take a
+/// COLLATE from anywhere in their argument, and a column's declared collation
+/// from behind a CAST or a unary plus. Under NOCASE and under BINARY each
+/// column of `t` has other extremes and another number of distinct values.
+const INNER_COLLATIONS: &[&str] = &[
+    "SELECT max(substr(x COLLATE NOCASE, 1)), min(substr(x COLLATE NOCASE, 1)) FROM t",
+    "SELECT max(+n), min(+n), count(DISTINCT +n) FROM t",
+    "SELECT max(CAST(n AS TEXT)), min(CAST(n AS TEXT)), count(DISTINCT CAST(n AS TEXT)) FROM t",
+    "SELECT max(+u.n), min(CAST(u.n AS TEXT)) FROM t AS u",
+    "SELECT max(x || a COLLATE NOCASE), min(x || a COLLATE NOCASE) FROM t",
+    "SELECT max(coalesce(x COLLATE NOCASE, a)) FROM t",
+    "SELECT max(CASE WHEN id THEN x COLLATE NOCASE END) FROM t",
+    "SELECT max(max(x COLLATE NOCASE, a)), min(nullif(x, a COLLATE NOCASE)) FROM t",
+    "SELECT max(substr(a, 1, length('x' COLLATE NOCASE))) FROM t",
+    "SELECT max(substr(x COLLATE NOCASE, 1)) || min(+n) FROM t",
+    "SELECT max(substr(x COLLATE NOCASE, 1)) FILTER (WHERE id < 4) FROM t",
+    "SELECT count(DISTINCT substr(a COLLATE NOCASE, 1)), count(DISTINCT a || x COLLATE NOCASE) \
+     FROM t",
+    "SELECT group_concat(DISTINCT substr(a COLLATE NOCASE, 1)) FROM t",
+    // The row beside the extreme goes with it.
+    "SELECT id, max(substr(x COLLATE NOCASE, 1)) FROM t",
+    "SELECT id, min(+n) FROM t WHERE id > 1",
+    "SELECT k, max(substr(x COLLATE NOCASE, 1)), count(DISTINCT substr(a COLLATE NOCASE, 1)) \
+     FROM t GROUP BY k ORDER BY k",
+    "SELECT k, max(+n) FROM t GROUP BY k HAVING max(+n) = 'B' COLLATE BINARY ORDER BY k",
+    "SELECT k, count(DISTINCT +n) FROM t GROUP BY k ORDER BY max(substr(x COLLATE NOCASE, 1)), k",
+    "SELECT (SELECT max(substr(u.x COLLATE NOCASE, 1)) FROM t AS u WHERE u.k = t.k) FROM t \
+     ORDER BY id",
+    "SELECT max(substr(t.x COLLATE NOCASE, 1)), count(DISTINCT +t.n) FROM t \
+     JOIN t AS u ON u.id = t.id",
+    // Here nothing of a collation is left, or BINARY is the one written.
+    "SELECT max(n || ''), count(DISTINCT n || ''), max(substr(n, 1)) FROM t",
+    "SELECT max(+n COLLATE BINARY), count(DISTINCT substr(n COLLATE BINARY, 1)) FROM t",
+    "SELECT max((SELECT n)), max((SELECT x COLLATE NOCASE)) FROM t",
+    "SELECT max(y), count(DISTINCT y) FROM (SELECT substr(x COLLATE NOCASE, 1) AS y FROM t)",
+];
+
+#[test]
+fn an_aggregate_compares_under_a_collation_inside_its_argument() {
+    asupersync::test_utils::run_test(|| async {
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("ours.db");
+        let mut wrong = Vec::new();
+        for path in [":memory:", file.to_str().unwrap()] {
+            let stock = rusqlite::Connection::open_in_memory().unwrap();
+            let ours = Connection::open(path).await.unwrap();
+            for sql in [
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT, a TEXT, n TEXT COLLATE NOCASE, \
+                 k INT)",
+                "INSERT INTO t VALUES (1, 'B', 'a', 'a', 1), (2, 'a', 'B', 'B', 1), \
+                 (3, 'a', 'b', 'a', 2), (4, 'A', 'b', 'b', 2), (5, 'b', 'A', 'A', 2), \
+                 (6, 'B', 'B', 'B', 2)",
+            ] {
+                stock.execute_batch(sql).unwrap();
+                ours.execute(sql).await.unwrap();
+            }
+            for index in [None, Some("CREATE INDEX t_n ON t (n)")] {
+                if let Some(sql) = index {
+                    stock.execute_batch(sql).unwrap();
+                    ours.execute(sql).await.unwrap();
+                }
+                for sql in INNER_COLLATIONS {
+                    let answer = frank_row_text(&ours.query(sql).await.unwrap());
+                    let expected = stock_row_text(&stock, sql);
+                    if answer != expected {
+                        wrong.push(format!(
+                            "{path}, {index:?}: {sql}\n  ours  {answer:?}\n  stock {expected:?}"
+                        ));
+                    }
+                }
+            }
+            ours.close().await.unwrap();
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} differ:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    });
+}
+
 #[test]
 fn gh512_tied_minmax_integer_vs_real_preserves_first_seen_storage_class() {
     asupersync::test_utils::run_test(|| async {

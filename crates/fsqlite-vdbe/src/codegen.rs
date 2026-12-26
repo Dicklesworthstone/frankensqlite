@@ -15133,35 +15133,19 @@ struct AggColumn {
     collation: Option<String>,
 }
 
-/// Determine the effective collation for an aggregate argument expression.
-/// Explicit COLLATE in the expression takes priority; otherwise, if the
-/// argument resolved to a column index, inherit that column's declared
-/// collation.  Returns `None` for the default BINARY collation.
+/// The collation an aggregate compares its argument under, found as in
+/// `sqlite3ExprCollSeq`: one written anywhere in the argument, or else the one
+/// declared for the column it is, also behind a CAST or a unary plus
+/// (bd-aggcl). `None` for the default BINARY collation.
 fn expr_collation_for_agg(
     expr: &Expr,
-    col_idx: Option<usize>,
     table: &TableSchema,
+    table_alias: Option<&str>,
 ) -> Option<String> {
-    // Explicit COLLATE wrapper takes priority.
-    if let Expr::Collate { collation, .. } = expr {
-        if !collation.eq_ignore_ascii_case("BINARY") {
-            return Some(collation.clone());
-        }
-        return None;
-    }
-    if let Some(declared_collation) = bound_outer_declared_collation(expr) {
-        return (!declared_collation.eq_ignore_ascii_case("BINARY"))
-            .then(|| declared_collation.to_owned());
-    }
-    // Column reference: inherit from schema.
-    if let Some(idx) = col_idx
-        && let Some(ci) = table.columns.get(idx)
-        && let Some(coll) = &ci.collation
-        && !coll.eq_ignore_ascii_case("BINARY")
-    {
-        return Some(coll.clone());
-    }
-    None
+    extract_collation(expr)
+        .or_else(|| column_collation(expr, table, table_alias))
+        .filter(|name| !name.eq_ignore_ascii_case("BINARY"))
+        .map(str::to_owned)
 }
 
 /// Whether a GROUP BY aggregate may step during the scan through a hash-group
@@ -35103,7 +35087,7 @@ fn parse_aggregate_columns(
                             let needs_collation =
                                 *distinct || canon_name == "MIN" || canon_name == "MAX";
                             let agg_coll = if needs_collation {
-                                expr_collation_for_agg(&exprs[0], col_idx, table)
+                                expr_collation_for_agg(&exprs[0], table, table_alias)
                             } else {
                                 None
                             };
@@ -35548,7 +35532,7 @@ fn extract_inner_aggregate(
                 // non-wrapper single-aggregate arm (`expr_collation_for_agg`).
                 let needs_collation = *distinct || canon_name == "MIN" || canon_name == "MAX";
                 let agg_coll = if needs_collation {
-                    expr_collation_for_agg(&exprs[0], col_idx, table)
+                    expr_collation_for_agg(&exprs[0], table, table_alias)
                 } else {
                     None
                 };
@@ -35854,7 +35838,7 @@ fn rewrite_aggregates_recursive(
                 // collation.
                 let needs_collation = *distinct || canon_name == "MIN" || canon_name == "MAX";
                 let agg_coll = if needs_collation {
-                    expr_collation_for_agg(&exprs[0], col_idx, table)
+                    expr_collation_for_agg(&exprs[0], table, table_alias)
                 } else {
                     None
                 };
@@ -36588,7 +36572,7 @@ fn build_grouped_agg_column(
             let extra_args: Vec<Expr> = exprs[1..].to_vec();
             let needs_collation = distinct || canon_name == "MIN" || canon_name == "MAX";
             let collation = if needs_collation {
-                expr_collation_for_agg(&exprs[0], col_idx, table)
+                expr_collation_for_agg(&exprs[0], table, table_alias)
             } else {
                 None
             };
@@ -50460,18 +50444,14 @@ fn agg_column_matches_call(
                 return false;
             }
             let resolved = resolve_column_ref(&exprs[0], table, table_alias);
-            let (first_matches, col_idx) = match resolved {
+            let first_matches = match resolved {
                 Some(SortKeySource::Column(ci)) => {
-                    (agg.arg_col_index == Some(ci) && !agg.arg_is_rowid, Some(ci))
+                    agg.arg_col_index == Some(ci) && !agg.arg_is_rowid
                 }
-                Some(SortKeySource::Rowid) => (agg.arg_is_rowid, None),
-                _ => (
-                    agg.arg_expr.as_deref().is_some_and(|prior| {
-                        prior == &exprs[0]
-                            || having_exprs_match(&exprs[0], prior, table, table_alias)
-                    }),
-                    None,
-                ),
+                Some(SortKeySource::Rowid) => agg.arg_is_rowid,
+                _ => agg.arg_expr.as_deref().is_some_and(|prior| {
+                    prior == &exprs[0] || having_exprs_match(&exprs[0], prior, table, table_alias)
+                }),
             };
             if !first_matches || agg.extra_args.len() != exprs.len() - 1 {
                 return false;
@@ -50480,7 +50460,7 @@ fn agg_column_matches_call(
                 || agg.name.eq_ignore_ascii_case("MIN")
                 || agg.name.eq_ignore_ascii_case("MAX");
             if needs_collation {
-                let expected_coll = expr_collation_for_agg(&exprs[0], col_idx, table);
+                let expected_coll = expr_collation_for_agg(&exprs[0], table, table_alias);
                 if agg.collation != expected_coll {
                     return false;
                 }
