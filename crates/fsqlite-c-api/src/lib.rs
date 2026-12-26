@@ -1212,9 +1212,10 @@ fn tail_after_error(sql: &str, error: &ParseError) -> usize {
         return sql.len();
     }
     match error.kind {
-        ParseErrorKind::Tokenizer => start,
+        ParseErrorKind::Tokenizer if error.message.starts_with("unrecognized token: ") => start,
         ParseErrorKind::UnexpectedToken => end,
-        // The error may be about what stands before the token.
+        // A number out of range is a token all the same, and other errors may be
+        // about what stands before the token.
         _ => Lexer::tokenize(&sql[start..])
             .iter()
             .find(|token| token.kind == TokenKind::Semicolon)
@@ -5330,8 +5331,10 @@ mod tests {
                 (c"SELECT a FROM ; SELECT 2", " SELECT 2"),
                 (c"SELECT a FROM", ""),
                 (c"SELECT 1, 'open; SELECT 2", "'open; SELECT 2"),
+                (c"SELECT 1 # 2; SELECT 2", "# 2; SELECT 2"),
                 (c"SELECT 1 LIMIT 1 UNION SELECT 2; SELECT 2", " SELECT 2"),
                 (c"SELECT ?0; SELECT 2", " SELECT 2"),
+                (c"SELECT 0x1234567890abcdef0; SELECT 2", " SELECT 2"),
                 (c"SELECT a FROM t ORDER BY 3; SELECT 2", " SELECT 2"),
                 (c"INSERT INTO t VALUES (1); SELECT 2", " SELECT 2"),
                 (

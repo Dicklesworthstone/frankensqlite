@@ -130,6 +130,78 @@ fn parser_expected_family_and_generic_match_stock_near_x() {
     });
 }
 
+/// A token that SQLite's tokenizer does not know, or a string without an end,
+/// never gets as far as the grammar: it is named as such wherever it stands,
+/// unless the statement went wrong before it.
+#[test]
+fn an_unknown_token_is_named_wherever_it_stands() {
+    const STATEMENTS: &[&str] = &[
+        "SELECT 'it's'",
+        "SELECT 1 ^ 2",
+        "SELECT 1 # 2",
+        "SELECT 1 @ 2",
+        "SELECT 1 ! 2",
+        "SELECT !1",
+        "SELECT 1 \\ 2",
+        "SELECT 1 {2}",
+        "SELECT 1 123abc",
+        "SELECT 1 x'1'",
+        "SELECT 1 \"b",
+        "SELECT 1 `b",
+        "SELECT 1 [b",
+        "SELECT a ^ b FROM t",
+        "SELECT a FROM t WHERE b = 1 ^ 2",
+        "SELECT a FROM t ORDER BY a ^ b",
+        "SELECT a FROM t ^",
+        "SELECT a FROM t ON 1 ^",
+        "SELECT (1 ^ 2)",
+        "SELECT abs(1 ^)",
+        "SELECT CASE 1 ^ END",
+        "SELECT 1 BETWEEN 2 ^ 3",
+        "SELECT 1 COLLATE ^",
+        "SELECT 1 LIMIT 2 ^",
+        "UPDATE t SET a = 1 ^ 2",
+        "UPDATE t SET ^",
+        "INSERT INTO t VALUES (1 ^ 2, 3)",
+        "INSERT INTO ^",
+        "DELETE FROM t WHERE a = 1 $",
+        "CREATE TABLE u(a ^)",
+        "CREATE ^",
+        "DROP ^ t",
+        "PRAGMA ^",
+        "^",
+        // The grammar stops first.
+        "SELECT 'it's fine'",
+        "SELECT FROM ^",
+        "SELECT 1 2 ^",
+        "CREATE FOO ^",
+        // Nothing but tokens SQLite knows.
+        "SELECT ?0",
+        "SELECT 0x1234567890abcdef0",
+        "SELECT 1 0x1234567890abcdef0",
+        "SELECT 1 ?0",
+        "SELECT 1 :b",
+        "SELECT 1 0x1F",
+    ];
+    let stock = rusqlite::Connection::open_in_memory().unwrap();
+    stock.execute_batch("CREATE TABLE t(a, b)").unwrap();
+    asupersync::test_utils::run_test(|| async {
+        let ours = Connection::open(":memory:").await.unwrap();
+        ours.execute("CREATE TABLE t(a, b)").await.unwrap();
+        let mut unknown = 0;
+        for sql in STATEMENTS {
+            let expected = match stock.prepare(sql).map(drop) {
+                Err(rusqlite::Error::SqlInputError { msg, .. }) => msg,
+                other => panic!("{sql}: SQLite says {other:?}"),
+            };
+            unknown += usize::from(expected.starts_with("unrecognized token: "));
+            let error = ours.query(sql).await.expect_err(sql);
+            assert_eq!(error.to_string(), expected, "{sql}");
+        }
+        assert_eq!(unknown, 34);
+    });
+}
+
 /// Run `setup` then attempt `sql`; return the error text (DDL path).
 async fn ddl_err(setup: &[&str], sql: &str) -> String {
     let c = Connection::open(":memory:").await.unwrap();

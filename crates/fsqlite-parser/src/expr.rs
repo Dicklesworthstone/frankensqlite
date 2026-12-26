@@ -4357,9 +4357,7 @@ impl Parser {
         // `incomplete input` at EOF). Tag UnexpectedToken so the connection
         // boundary renders it that way, keyed on the offending token's span.
         // bd-parser-syntax-error-format-6w6kp (Part B).
-        let mut error = ParseError::at(message, self.peek_token());
-        error.kind = crate::parser::ParseErrorKind::UnexpectedToken;
-        error
+        ParseError::unexpected_at(message, self.peek_token())
     }
 
     // ── Prefix (nud) ────────────────────────────────────────────────────

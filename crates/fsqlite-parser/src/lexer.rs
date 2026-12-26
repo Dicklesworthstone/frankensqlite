@@ -820,8 +820,12 @@ impl<'a> Lexer<'a> {
             // matching C SQLite's sqlite3DecOrHexToI64 which rejects
             // hex literals with >16 significant digits.
             let significant = hex_str.trim_start_matches('0');
+            let too_big = || {
+                let literal = String::from_utf8_lossy(&self.src[start..self.pos]);
+                TokenKind::Error(format!("hex literal too big: {literal}"))
+            };
             if significant.len() > 16 {
-                return TokenKind::Error(format!("hex literal out of range at byte {start}"));
+                return too_big();
             }
             let parse_str = if significant.is_empty() {
                 "0"
@@ -836,7 +840,7 @@ impl<'a> Lexer<'a> {
                     let i = v as i64;
                     TokenKind::Integer(i)
                 }
-                Err(_) => TokenKind::Error(format!("hex literal out of range at byte {start}")),
+                Err(_) => too_big(),
             };
         }
 
@@ -1161,7 +1165,7 @@ impl<'a> Lexer<'a> {
             self.advance();
             TokenKind::Ne
         } else {
-            TokenKind::Error("unexpected '!', did you mean '!='?".to_owned())
+            TokenKind::Error("unrecognized token: \"!\"".to_owned())
         }
     }
 
@@ -1634,7 +1638,7 @@ mod tests {
         // not silently truncate to 0.
         let tokens = kinds("0x10000000000000000");
         assert!(
-            matches!(&tokens[0], TokenKind::Error(msg) if msg.contains("out of range")),
+            matches!(&tokens[0], TokenKind::Error(msg) if msg == "hex literal too big: 0x10000000000000000"),
             "expected error for 17-digit hex, got {:?}",
             tokens[0]
         );

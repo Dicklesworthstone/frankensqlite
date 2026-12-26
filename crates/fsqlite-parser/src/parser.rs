@@ -160,8 +160,18 @@ impl ParseError {
     /// connection boundary renders it as stock `near "<lexeme>": syntax error`
     /// (or `incomplete input` when that token is end-of-input / has an empty
     /// span). bd-parser-syntax-error-format-6w6kp (Part B).
+    ///
+    /// A token that stock's tokenizer does not know never gets as far as the
+    /// grammar, so wherever it stands the tokenizer's message is the error.
     #[must_use]
     pub(crate) fn unexpected_at(message: impl Into<String>, token: Option<&Token>) -> Self {
+        if let Some(TokenKind::Error(unknown)) = token.map(|token| &token.kind)
+            && unknown.starts_with("unrecognized token: ")
+        {
+            let mut error = Self::at(unknown, token);
+            error.kind = ParseErrorKind::Tokenizer;
+            return error;
+        }
         let mut error = Self::at(message, token);
         error.kind = ParseErrorKind::UnexpectedToken;
         error
@@ -674,9 +684,7 @@ impl Parser {
         // `near "<offending-token>": syntax error` (or `incomplete input` at
         // EOF). Tag UnexpectedToken so the connection boundary renders it that
         // way. bd-parser-syntax-error-format-6w6kp (Part B).
-        let mut error = ParseError::at(format!("expected {what}"), self.current());
-        error.kind = ParseErrorKind::UnexpectedToken;
-        error
+        ParseError::unexpected_at(format!("expected {what}"), self.current())
     }
 
     pub(crate) fn err_msg(&self, msg: impl Into<String>) -> ParseError {
@@ -688,9 +696,7 @@ impl Parser {
     /// error` (or `incomplete input` at EOF), keyed on the tagged kind.
     /// bd-parser-syntax-error-format-6w6kp (Part B).
     pub(crate) fn err_unexpected(&self, msg: impl Into<String>) -> ParseError {
-        let mut error = ParseError::at(msg, self.current());
-        error.kind = ParseErrorKind::UnexpectedToken;
-        error
+        ParseError::unexpected_at(msg, self.current())
     }
 
     /// A semantic parse-error whose fixed message matches stock SQLite verbatim.
@@ -735,7 +741,10 @@ impl Parser {
             Err(error)
                 if error.span.start < follower_start
                     || (error.span.start == follower_start
-                        && error.kind == ParseErrorKind::UnexpectedToken) =>
+                        && matches!(
+                            error.kind,
+                            ParseErrorKind::UnexpectedToken | ParseErrorKind::Tokenizer
+                        )) =>
             {
                 Err(error)
             }
