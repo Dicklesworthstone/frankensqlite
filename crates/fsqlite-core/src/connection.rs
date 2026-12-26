@@ -119119,10 +119119,13 @@ impl Connection {
             });
             #[cfg(not(test))]
             let injected_reload_busy = false;
+            // bd-w4pr1.13.23: on `:memory:` the mirror's rows are left owed, as
+            // after a commit. Rebuilding them here read every row of the
+            // database at every ROLLBACK (44 ms at 200,000 rows).
             let reload_result = if injected_reload_busy {
                 Err(FrankenError::BusyRecovery)
             } else {
-                self.reload_memdb_from_pager(cx).await
+                self.reload_memdb_from_pager_owing_rows(cx).await
             };
             // bd-zsnac: the pager rollback above is terminal and the MVCC
             // session is released, so this ROLLBACK has happened whatever the
@@ -302468,6 +302471,34 @@ mod autocommit_txn_tests {
             check(&conn, &oracle, JOIN_GROUP).await;
             check(&conn, &oracle, VDBE_READ).await;
             both(&conn, &oracle, "ROLLBACK").await;
+            assert_owed(&conn, "a ROLLBACK");
+            check(&conn, &oracle, VDBE_READ).await;
+            assert_owed(&conn, "a ROLLBACK and a read");
+            check(&conn, &oracle, JOIN_GROUP).await;
+            assert!(
+                conn.memdb_rows_loaded.get() && !conn.memdb_rows_owed.get(),
+                "the fallback after a ROLLBACK must rebuild the owed rows before reading them"
+            );
+
+            // A ROLLBACK that also undoes schema changes, over a mirror whose
+            // rows a fallback inside the transaction may have read.
+            both(&conn, &oracle, "BEGIN").await;
+            both(&conn, &oracle, "DROP TABLE u").await;
+            both(&conn, &oracle, "CREATE TABLE u (a INTEGER, name TEXT)").await;
+            both(&conn, &oracle, "INSERT INTO u VALUES (2, 'other'), (3, 'more')").await;
+            check(&conn, &oracle, JOIN_GROUP).await;
+            both(&conn, &oracle, "ROLLBACK").await;
+            assert_owed(&conn, "a ROLLBACK of DROP and CREATE TABLE");
+            check(&conn, &oracle, VDBE_READ_U).await;
+            check(&conn, &oracle, JOIN_GROUP).await;
+
+            // A ROLLBACK, a write, and only then the fallback: the rows it
+            // reads hold the write and not the rolled-back change.
+            both(&conn, &oracle, "BEGIN").await;
+            both(&conn, &oracle, "DELETE FROM t WHERE id > 20").await;
+            both(&conn, &oracle, "ROLLBACK").await;
+            both(&conn, &oracle, "UPDATE t SET c = c - 1 WHERE a = 3").await;
+            check(&conn, &oracle, JOIN_GROUP).await;
             check(&conn, &oracle, VDBE_READ).await;
             check(&conn, &oracle, JOIN_GROUP).await;
 
@@ -326234,12 +326265,19 @@ mod pager_routing_tests {
                 "ROLLBACK should clear the deferred active-transaction MemDatabase reload bit"
             );
             assert!(
-                conn.memdb_rows_loaded.get(),
-                "ROLLBACK should rebuild the pre-transaction MemDatabase row image for :memory: connections"
+                !conn.memdb_rows_loaded.get() && conn.memdb_rows_owed.get(),
+                "ROLLBACK should owe the pre-transaction MemDatabase rows, not read them back"
+            );
+            // What an in-memory fallback does before it reads them.
+            let cx = conn.op_cx().unwrap();
+            conn.pay_owed_memdb_rows(&cx).await.unwrap();
+            assert!(
+                conn.memdb_rows_loaded.get() && !conn.memdb_rows_owed.get(),
+                "the owed rows should be rebuilt for the first reader of them"
             );
             assert!(
                 conn.memdb_storage_count_shortcuts_safe.get(),
-                "ROLLBACK should restore exact MemDatabase shortcut safety after reloading the committed snapshot"
+                "the rebuilt rows should restore exact MemDatabase shortcut safety"
             );
             assert_eq!(
                 memdb_column_values(&conn, root_page, 1),
