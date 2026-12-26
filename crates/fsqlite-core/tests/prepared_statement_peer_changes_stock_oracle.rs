@@ -307,9 +307,6 @@ enum Known {
     /// `PRAGMA index_info` finds the new index, where SQLite answers with its
     /// old schema, even to a statement prepared after the change.
     FindsTheIndex,
-    /// A SELECT of a bare name that only an attached database holds is not
-    /// prepared, with this error (bd-barea).
-    NotPrepared(&'static str),
     /// A statement prepared on an attached database takes no name in double
     /// quotes for a string: refused with this error until the peer has made a
     /// column of that name (bd-dqstr).
@@ -319,36 +316,12 @@ enum Known {
 /// The errors are written like the statements, with `{q}`.
 fn known(statement: &str, place: Place, run: Run) -> Option<Known> {
     const NO_T: &str = "error: no such table: {q}t";
-    const NO_EARLY: &str = "error: no such table: early";
     const NO_EXTRA: &str = "error: no such column: extra";
     if statement == "PRAGMA {q}index_info(i)" {
         return Some(Known::FindsTheIndex);
     }
     let bare = place.attached && place.qualifier.is_empty();
     match (run, statement) {
-        (Run::Prepared, "SELECT b FROM {q}t" | "SELECT nosuch FROM {q}t") if bare => {
-            Some(Known::NotPrepared(NO_T))
-        }
-        (
-            Run::Prepared,
-            "SELECT x FROM (SELECT extra AS x FROM {q}early)"
-            | "SELECT a FROM {q}early INDEXED BY i WHERE a = 1",
-        )
-        | (
-            Run::Prepared | Run::Held,
-            "SELECT * FROM {q}early" | "SELECT \"extra\" FROM {q}early",
-        )
-        | (Run::Held, "SELECT (SELECT \"extra\") FROM {q}early" | "SELECT a FROM {q}early")
-            if bare =>
-        {
-            Some(Known::NotPrepared(NO_EARLY))
-        }
-        (Run::Prepared, "SELECT n FROM {q}v") if bare => {
-            Some(Known::NotPrepared("error: no such table: v"))
-        }
-        (Run::Prepared, "SELECT a FROM {q}older") if bare => {
-            Some(Known::NotPrepared("error: no such table: older"))
-        }
         (Run::Held, "SELECT \"extra\" FROM {q}early") if place.attached => {
             Some(Known::NoString(NO_EXTRA))
         }
@@ -576,11 +549,6 @@ fn statements_after_a_peers_change_match_stock(mode: &str, run: Run) {
                             };
                             expected[first..first + 2].fill("0|0|a".to_owned());
                         }
-                        Some(Known::NotPrepared(_)) if run == Run::Held => {
-                            expected.remove(1);
-                            expected[1..3].fill("cannot be held".to_owned());
-                        }
-                        Some(Known::NotPrepared(error)) => expected[1..3].fill(written(error)),
                         Some(Known::NoString(error)) => expected[1] = written(error),
                     }
                     assert!(

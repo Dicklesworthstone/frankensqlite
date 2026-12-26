@@ -315,9 +315,26 @@ fn schema_qualified_tvf_and_attached_pragma_table_info_match_stock() {
     });
 }
 
+/// What `frank` answers when the statement is prepared first, as Python and
+/// every C program do it.
+async fn frank_prepared(f: &Connection, sql: &str) -> Vec<Vec<String>> {
+    let answer = match f.prepare(sql).await {
+        Ok(statement) => statement.query().await,
+        Err(e) => Err(e),
+    };
+    match answer {
+        Ok(rows) => rows
+            .iter()
+            .map(|r| r.values().iter().map(tag_f).collect())
+            .collect(),
+        Err(e) => vec![vec![format!("<ERR {e}>")]],
+    }
+}
+
 /// Runs `script` on both engines and reports every statement whose rows or
-/// error differ. A statement that returns no rows runs through `query` (as the
-/// shell runs it) or, with `prepared`, through `execute`, which compiles it.
+/// error differ. Every statement runs through `query`, as the shell runs it.
+/// With `prepared`, one that returns rows is prepared and then queried, and
+/// one that returns none runs through `execute`, which compiles it.
 async fn compare_script(name: &str, script: &[&str], prepared: bool, failures: &mut Vec<String>) {
     let f = Connection::open(":memory:").await.expect("open");
     let r = rusqlite::Connection::open_in_memory().expect("stock open");
@@ -331,6 +348,8 @@ async fn compare_script(name: &str, script: &[&str], prepared: bool, failures: &
                 Err(e) => vec![vec![format!("<ERR {e}>")]],
             };
             (ours, stock(&r, sql))
+        } else if prepared {
+            (frank_prepared(&f, sql).await, stock(&r, sql))
         } else {
             (frank(&f, sql).await, stock(&r, sql))
         };
@@ -523,7 +542,102 @@ fn bare_names_reach_objects_only_an_attached_database_has() {
                 "SELECT b FROM x.t INDEXED BY i WHERE a = 1",
             ],
         ),
+        (
+            "reads",
+            &[
+                "ATTACH ':memory:' AS x",
+                "ATTACH ':memory:' AS y",
+                "CREATE TABLE x.one(o TEXT)",
+                "CREATE TABLE y.one(o TEXT)",
+                "CREATE TABLE y.n(z INTEGER, w)",
+                "CREATE VIEW x.v AS SELECT o || '!' AS loud FROM one",
+                "INSERT INTO one VALUES ('x')",
+                "INSERT INTO y.one VALUES ('y')",
+                "INSERT INTO n VALUES (1, 'a'), (2, 'b'), (3, 'b')",
+                "SELECT * FROM one",
+                "SELECT o FROM one",
+                "SELECT one.o, rowid FROM one",
+                "SELECT x.one.o FROM one",
+                "SELECT y.one.o FROM one",
+                "SELECT * FROM v",
+                "SELECT p.* FROM n AS p WHERE p.z > 1 ORDER BY z",
+                "SELECT w, count(*), max(z) FROM n GROUP BY w ORDER BY w",
+                "SELECT count(*) FROM n",
+                "SELECT DISTINCT w FROM n ORDER BY 1 LIMIT 1 OFFSET 1",
+                "SELECT z, sum(z) OVER (ORDER BY z) FROM n ORDER BY z",
+                "SELECT * FROM one, n WHERE z = 2",
+                "SELECT * FROM (SELECT z FROM n) ORDER BY z",
+                "SELECT (SELECT max(z) FROM n), 2 IN (SELECT z FROM n)",
+                "SELECT z FROM n UNION SELECT o FROM one ORDER BY 1",
+                "WITH c AS (SELECT z FROM n) SELECT * FROM c ORDER BY z",
+                "WITH n(z) AS (SELECT 'shadow') SELECT * FROM n",
+                "CREATE INDEX y.nz ON n(z)",
+                "SELECT w FROM n WHERE z = 2",
+                "SELECT nope FROM n",
+                "SELECT * FROM nowhere",
+                "INSERT INTO n VALUES (4, 'c') RETURNING z, w",
+                "UPDATE n SET w = 'd' WHERE z = 4 RETURNING w",
+                "DELETE FROM n WHERE z = 4 RETURNING *",
+                "DETACH y",
+                "SELECT count(*) FROM n",
+            ],
+        ),
     ]);
+}
+
+/// The meaning of a bare name is looked up again for every execution of a
+/// statement that was prepared before a table of that name came or went. It
+/// then answers as a statement does that SQLite prepares at that moment.
+///
+/// SQLite's own held statement keeps the database its name meant, until the
+/// schema of a database it uses changes: after `CREATE TABLE x.t` it still
+/// reads `y.t`, where the same text prepared anew reads `x.t`.
+#[test]
+fn a_prepared_select_follows_a_bare_name_from_database_to_database() {
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.expect("open");
+        let r = rusqlite::Connection::open_in_memory().expect("stock open");
+        for sql in [
+            "ATTACH ':memory:' AS x",
+            "ATTACH ':memory:' AS y",
+            "CREATE TABLE y.t(a)",
+            "INSERT INTO y.t VALUES ('y')",
+        ] {
+            f.execute(sql).await.expect(sql);
+            r.execute_batch(sql).expect(sql);
+        }
+        let select = "SELECT a FROM t WHERE a > ''";
+        let ours = f.prepare(select).await.expect("prepare");
+        for step in [
+            "SELECT 1",
+            "CREATE TABLE x.t(a)",
+            "INSERT INTO x.t VALUES ('x')",
+            "CREATE TABLE main.t(a)",
+            "INSERT INTO main.t VALUES ('main')",
+            "CREATE TEMP TABLE t(a)",
+            "INSERT INTO temp.t VALUES ('temp')",
+            "DROP TABLE temp.t",
+            "DROP TABLE main.t",
+            "DROP TABLE x.t",
+            "DROP TABLE y.t",
+            "CREATE TABLE y.t(a)",
+            "INSERT INTO y.t VALUES ('again')",
+        ] {
+            f.query(step).await.expect(step);
+            r.execute_batch(step).expect(step);
+            let ours = match ours.query().await {
+                Ok(rows) => rows
+                    .iter()
+                    .map(|row| tag_f(&row.values()[0]))
+                    .collect::<Vec<_>>(),
+                Err(e) => vec![format!("<ERR {e}>")],
+            };
+            let theirs: Vec<String> = stock(&r, select).into_iter().flatten().collect();
+            assert_eq!(ours, theirs, "after `{step}`");
+        }
+        drop(ours);
+        f.close().await.expect("close");
+    });
 }
 
 /// bd-tmpwr: a TEMP table declared WITHOUT ROWID took every INSERT and always
@@ -1428,6 +1542,38 @@ fn a_view_and_a_table_of_one_name_are_told_apart_by_their_database() {
                 "SELECT name FROM main.sqlite_schema",
                 "SELECT * FROM t",
                 "INSERT INTO main.t(a) VALUES (1)",
+            ],
+        ),
+        (
+            // Shapes a prepared statement answers without a program, from the
+            // table with the name.
+            "a TEMP view over a table, read directly",
+            &[
+                "CREATE TABLE p(id INTEGER PRIMARY KEY, a INT, b TEXT)",
+                "CREATE TABLE q(id INTEGER PRIMARY KEY, p_id INT)",
+                "CREATE INDEX pa ON p(a)",
+                "CREATE INDEX qp ON q(p_id)",
+                "INSERT INTO p VALUES (1, 3, 'x'), (2, 2, 'y'), (3, 1, 'z')",
+                "INSERT INTO q VALUES (1, 1), (2, 12)",
+                "SELECT * FROM p",
+                "CREATE TEMP VIEW p AS SELECT id + 10 AS id, a * 10 AS a, 'v' || b AS b FROM main.p",
+                "SELECT * FROM p",
+                "SELECT count(*) FROM p WHERE id > 11",
+                "SELECT count(*), sum(a) FROM p",
+                "SELECT * FROM p ORDER BY a DESC LIMIT 2",
+                "SELECT * FROM p WHERE id = 1",
+                "SELECT a, b FROM p WHERE id = 12",
+                "SELECT * FROM p WHERE a = 20",
+                "SELECT * FROM p WHERE id BETWEEN 2 AND 12",
+                "SELECT count(*) FROM p WHERE b LIKE '%vy%'",
+                "SELECT upper(b) FROM p",
+                "SELECT a, group_concat(b) FROM p GROUP BY a",
+                "SELECT q.id, p.b FROM q JOIN p ON p.id = q.p_id",
+                "SELECT q.id, (SELECT b FROM p WHERE p.id = q.p_id) FROM q LIMIT 2",
+                "SELECT * FROM main.p",
+                "DROP VIEW p",
+                "SELECT * FROM p",
+                "SELECT count(*) FROM p",
             ],
         ),
         (

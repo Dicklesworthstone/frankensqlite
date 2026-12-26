@@ -74304,6 +74304,10 @@ impl Connection {
             || self.has_view_references(select)
             || self.has_sqlite_schema_references(select)
             || select_references_non_main_schema(select)
+            // A bare name that only an attached database holds. The dispatcher
+            // looks for its owner on every execution; the compiler knows the
+            // tables of MAIN and TEMP alone and would call it missing.
+            || self.qualify_unqualified_attached_from_tables(select).is_some()
             || !select.body.compounds.is_empty()
             || has_primary_live_vtab_source
             || (expression_only && has_implicit_aggregate)
@@ -75211,6 +75215,18 @@ impl Connection {
         .any(|(name, arity)| self.application_function_replaces_builtin(name, arity))
         {
             return None;
+        }
+        // Every lane below looks its tables up by name alone, and a TEMP view
+        // hides a table of MAIN with its name.
+        if !self.views.borrow().is_empty() {
+            let mut reads_view = false;
+            let _ = visit_select_qualified_names(&normalized, &mut |name| {
+                reads_view |= self.local_view_index_for_relation(name).is_some();
+                Ok(())
+            });
+            if reads_view {
+                return None;
+            }
         }
         let schema = self.schema.borrow();
         if let Some(plan) = self.top_category_cte_join_plan(&normalized) {
