@@ -292,6 +292,20 @@ const CHANGES: &[(&str, &[&str])] = &[
             "PRAGMA {q}table_info(early)",
         ],
     ),
+    // bd-hdrpr: none of this changes the schema, and `PRAGMA user_version`
+    // answered the number of before.
+    (
+        "PRAGMA user_version = 11; PRAGMA application_id = -7; PRAGMA default_cache_size = 300; \
+         INSERT INTO early VALUES(zeroblob(20000)); DELETE FROM early WHERE a <> 1;",
+        &[
+            "PRAGMA {q}user_version",
+            "PRAGMA {q}application_id",
+            "PRAGMA {q}default_cache_size",
+            "PRAGMA {q}page_count",
+            "PRAGMA {q}freelist_count",
+            "SELECT user_version FROM pragma_user_version",
+        ],
+    ),
 ];
 
 /// Where FrankenSQLite is known to answer otherwise than SQLite, and how. The

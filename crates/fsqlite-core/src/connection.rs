@@ -124839,6 +124839,23 @@ impl Connection {
         {
             txn.record_header_read(field);
         }
+        // bd-hdrpr: a peer can set these numbers without a change to the
+        // schema, so they are read from the database each time, as in stock. A
+        // transaction took them from its own snapshot when it began.
+        if pragma.value.is_none()
+            && matches!(
+                pragma_name.as_str(),
+                "user_version" | "application_id" | "default_cache_size"
+            )
+            && pragma_schema_scope(pragma) != PragmaSchemaScope::Temp
+            && self.active_txn.borrow().is_none()
+            && let Some(header) = self.pragma_database_header().await?
+        {
+            let mut state = self.pragma_state.borrow_mut();
+            state.user_version = i64::from(header.user_version.cast_signed());
+            state.application_id = i64::from(header.application_id.cast_signed());
+            state.default_cache_size = i64::from(header.default_cache_size);
+        }
         // First try connection-level knobs (journal_mode, synchronous, etc.).
         let pragma_schema = pragma
             .name
