@@ -28750,23 +28750,27 @@ where
     /// namespace record give way to creating a new database there, as stock
     /// SQLite does after `rm db db-wal db-shm` (bd-w4pr1.21). A surviving WAL
     /// or journal may hold committed data, so it keeps the open refused, and
-    /// so does any error other than "not found".
+    /// so does any error other than "not found". One of zero length holds
+    /// nothing: a process that died with the database open leaves such a WAL
+    /// after a checkpoint, and `journal_mode=TRUNCATE` such a journal.
     #[cfg(all(feature = "native", any(unix, windows)))]
     fn no_database_state_survives(db_path: &Path) -> bool {
-        let mut wal_path = db_path.as_os_str().to_owned();
-        wal_path.push("-wal");
-        [
-            db_path.to_path_buf(),
-            PathBuf::from(wal_path),
-            Self::journal_path(db_path),
-        ]
-        .iter()
-        .all(|path| {
+        let absent = |path: &Path| {
             matches!(
                 std::fs::symlink_metadata(path),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound
             )
-        })
+        };
+        let empty = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == 0)
+        };
+        let mut wal_path = db_path.as_os_str().to_owned();
+        wal_path.push("-wal");
+        absent(db_path)
+            && [PathBuf::from(wal_path), Self::journal_path(db_path)]
+                .iter()
+                .all(|path| absent(path) || empty(path))
     }
 
     fn ensure_reserved_recovery_artifacts_absent(cx: &Cx, vfs: &V, db_path: &Path) -> Result<()> {

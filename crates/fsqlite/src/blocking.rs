@@ -9482,6 +9482,49 @@ mod tests {
         );
     }
 
+    /// Only the main file was deleted, and what is left of the WAL or the
+    /// journal is empty: a process that died with the database open leaves
+    /// that, and CPython's own `sqlite3` tests delete just the main file. It
+    /// holds nothing, so the path can be used again. One byte in either still
+    /// refuses the open, because it might be committed data.
+    #[test]
+    fn an_empty_wal_or_journal_does_not_block_a_deleted_database() {
+        for suffix in ["-wal", "-journal"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = temp_path(&dir, "left.db");
+            {
+                let conn = Connection::open(&path).unwrap();
+                conn.execute_batch("CREATE TABLE old(x); INSERT INTO old VALUES (1);")
+                    .unwrap();
+            }
+            std::fs::remove_file(&path).unwrap();
+            let left = format!("{path}{suffix}");
+
+            std::fs::write(&left, b"x").unwrap();
+            assert!(
+                Connection::open(&path).is_err(),
+                "a {suffix} with content must refuse the open"
+            );
+            assert!(!std::path::Path::new(&path).exists());
+            assert_eq!(std::fs::read(&left).unwrap(), b"x");
+
+            std::fs::write(&left, b"").unwrap();
+            {
+                let conn = Connection::open(&path)
+                    .unwrap_or_else(|error| panic!("beside an empty {suffix}: {error}"));
+                conn.execute_batch("CREATE TABLE fresh(y); INSERT INTO fresh VALUES (7);")
+                    .unwrap();
+            }
+            let conn = Connection::open(&path).unwrap();
+            let names: String = conn
+                .query_row("SELECT group_concat(name) FROM sqlite_master", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(names, "fresh", "beside an empty {suffix}");
+        }
+    }
+
     #[test]
     fn dropping_a_connection_rolls_back_its_open_transaction() {
         let dir = tempfile::tempdir().unwrap();
