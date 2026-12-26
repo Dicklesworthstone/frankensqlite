@@ -866,6 +866,798 @@ fn test_key_keeps_what_the_header_of_a_new_database_says() {
     });
 }
 
+/// bd-rkeyj: a conversion cut short leaves a key file beside a plain database,
+/// and so does whoever puts another database where an encrypted one lay.
+#[test]
+fn test_a_key_file_beside_a_plain_database_locks_nothing() {
+    run_async(async {
+        let dir = tempdir().expect("tempdir");
+        let other_path = dir.path().join("other.db");
+        let other = Connection::open(other_path.to_str().expect("utf8 path"))
+            .await
+            .expect("open the other db");
+        configure_fast_test_argon2(&other).await;
+        other.query("PRAGMA key = 'other';").await.expect("key");
+        other.close().await.expect("close");
+        let key_of_another =
+            fs::read(key_envelope_path_for_db(&other_path)).expect("key file of the other db");
+
+        for (what, key_file) in [
+            ("the key of another database", key_of_another.as_slice()),
+            ("no key at all", b"rubbish"),
+            ("an empty file", b""),
+        ] {
+            for filled in [true, false] {
+                let case = format!("{what}, filled: {filled}");
+                let dir = tempdir().expect("tempdir");
+                let db_path = dir.path().join("plain.db");
+                let db_str = db_path.to_str().expect("utf8 path");
+                let key_path = key_envelope_path_for_db(&db_path);
+                let conn = Connection::open(db_str).await.expect("open new db");
+                conn.execute("PRAGMA user_version = 5;")
+                    .await
+                    .expect("user version");
+                if filled {
+                    conn.execute("CREATE TABLE t(a);").await.expect("create");
+                    conn.execute("INSERT INTO t VALUES (1);")
+                        .await
+                        .expect("insert");
+                }
+                conn.close().await.expect("close");
+                fs::write(&key_path, key_file).expect("put the key file there");
+
+                let conn = Connection::open(db_str).await.expect("open beside the key");
+                configure_fast_test_argon2(&conn).await;
+                let refused = conn.query("PRAGMA key = 'k';").await;
+                assert!(
+                    matches!(refused, Err(FrankenError::NotADatabase { .. })),
+                    "{case}: {refused:?}"
+                );
+                assert_eq!(
+                    fs::read(&key_path).expect("the key file is still there"),
+                    key_file,
+                    "{case}"
+                );
+                if !filled {
+                    conn.execute("CREATE TABLE t(a);")
+                        .await
+                        .unwrap_or_else(|error| panic!("{case}: {error}"));
+                }
+                conn.execute("INSERT INTO t VALUES (2);")
+                    .await
+                    .unwrap_or_else(|error| panic!("{case}: {error}"));
+
+                // This one says that the database is to be encrypted.
+                conn.query("PRAGMA rekey = 'k';")
+                    .await
+                    .unwrap_or_else(|error| panic!("{case}: rekey: {error}"));
+                conn.close().await.expect("close");
+                let conn = Connection::open(db_str).await.expect("reopen");
+                conn.query("PRAGMA key = 'k';")
+                    .await
+                    .unwrap_or_else(|error| panic!("{case}: the new key: {error}"));
+                let rows = conn
+                    .query("SELECT count(*), max(a) FROM t;")
+                    .await
+                    .expect("read the rows");
+                assert_eq!(
+                    rows[0].values(),
+                    &[
+                        SqliteValue::Integer(1 + i64::from(filled)),
+                        SqliteValue::Integer(2)
+                    ][..],
+                    "{case}"
+                );
+                assert_integrity_ok(&conn).await;
+                conn.close().await.expect("close");
+            }
+        }
+    });
+}
+
+/// bd-rkeyj: a new key for an encrypted database only wraps its data key
+/// anew. A peer may have given the database another data key since.
+#[test]
+fn test_a_new_key_does_not_replace_that_of_a_database_encrypted_anew() {
+    run_async(async {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("anew.db");
+        let db_str = db_path.to_str().expect("utf8 path");
+        let idle = Connection::open(db_str).await.expect("open new db");
+        configure_fast_test_argon2(&idle).await;
+        for statement in [
+            "PRAGMA journal_mode = delete;",
+            "PRAGMA key = 'one';",
+            "CREATE TABLE t(a);",
+            "INSERT INTO t VALUES (1), (2), (3);",
+        ] {
+            idle.query(statement).await.expect(statement);
+        }
+
+        let peer = Connection::open(db_str).await.expect("peer open");
+        configure_fast_test_argon2(&peer).await;
+        for statement in [
+            "PRAGMA key = 'one';",
+            "PRAGMA rekey = '';",
+            "PRAGMA rekey = 'two';",
+        ] {
+            peer.query(statement).await.expect(statement);
+        }
+        peer.close().await.expect("peer close");
+
+        // The key that this connection still has does not open page 1.
+        let refused = idle.query("PRAGMA rekey = 'three';").await;
+        assert!(
+            matches!(refused, Err(FrankenError::DatabaseCorrupt { .. })),
+            "{refused:?}"
+        );
+        drop(idle);
+
+        let conn = Connection::open(db_str).await.expect("reopen");
+        conn.query("PRAGMA key = 'two';")
+            .await
+            .expect("the peer's key opens it");
+        let rows = conn
+            .query("SELECT count(*), sum(a) FROM t;")
+            .await
+            .expect("read the rows");
+        assert_eq!(
+            rows[0].values(),
+            &[SqliteValue::Integer(3), SqliteValue::Integer(6)][..]
+        );
+        conn.close().await.expect("close");
+    });
+}
+
+/// bd-rkeyj: a `PRAGMA rekey` that encrypts or decrypts a database replaces
+/// all of its pages, and its key file comes or goes with them. Whatever ends
+/// that early, one of the two databases has to be left whole, with the key
+/// that opens it.
+///
+/// These tests read the files of an open database, which drops the locks a
+/// process has on them, except those that Linux ties to the open file.
+#[cfg(target_os = "linux")]
+mod conversion_cut_short {
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+    use fsqlite_core::connection::Connection;
+    use fsqlite_error::{FrankenError, Result};
+    use fsqlite_types::LockLevel;
+    use fsqlite_types::cx::Cx;
+    use fsqlite_types::flags::{AccessFlags, SyncFlags, VfsOpenFlags};
+    use fsqlite_types::value::SqliteValue;
+    use fsqlite_vfs::{
+        FileIdentity, ForeignWalParticipation, ShmRegion, SyncKind, UnixFile, UnixVfs, Vfs,
+        VfsFile, WalHeaderLockGuard,
+    };
+    use tempfile::{TempDir, tempdir};
+
+    use super::{assert_integrity_ok, configure_fast_test_argon2, run_async};
+
+    /// The files of a database, by what their names end in.
+    const PARTS: [&str; 4] = ["", "-journal", "-wal", "-key"];
+    const JOURNAL: usize = 1;
+    /// The first so many parts are read again when they are synced.
+    const SYNCED_PARTS: usize = 2;
+
+    /// What each part holds, if it is there.
+    type Disk = [Option<Vec<u8>>; PARTS.len()];
+
+    fn part_of(database: &Path, part: usize) -> PathBuf {
+        let mut path = database.as_os_str().to_owned();
+        path.push(PARTS[part]);
+        PathBuf::from(path)
+    }
+
+    /// Looks on while a database is changed, and can let it fail.
+    #[derive(Default)]
+    struct Watch {
+        database: PathBuf,
+        /// The changing calls made since one was told to fail.
+        calls: usize,
+        /// Which of them fails, and whether all that follow it do.
+        failing: Option<(usize, bool)>,
+        /// Every disk that a crash could have left so far, if that is asked.
+        left: Option<Vec<Disk>>,
+        /// The database and its journal as they were last synced.
+        synced: [Option<Vec<u8>>; SYNCED_PARTS],
+        /// Whether their names were in the folder when that was last synced.
+        named: [bool; SYNCED_PARTS],
+    }
+
+    fn held(watch: &Mutex<Watch>) -> MutexGuard<'_, Watch> {
+        watch.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    impl Watch {
+        fn part(&self, path: &Path) -> Option<usize> {
+            (0..PARTS.len()).find(|part| part_of(&self.database, *part) == path)
+        }
+
+        fn start_recording(&mut self) {
+            self.synced = std::array::from_fn(|part| fs::read(part_of(&self.database, part)).ok());
+            self.folder_synced();
+            self.left = Some(Vec::new());
+            self.note();
+        }
+
+        /// Note what a crash leaves now: all that was written, or of the
+        /// database, its journal or both only what was synced.
+        fn note(&mut self) {
+            let Some(left) = self.left.as_mut() else {
+                return;
+            };
+            let written: Disk =
+                std::array::from_fn(|part| fs::read(part_of(&self.database, part)).ok());
+            for lost in [[false, false], [true, false], [false, true], [true, true]] {
+                let mut disk = written.clone();
+                for (part, lost) in lost.into_iter().enumerate() {
+                    if lost {
+                        disk[part] = self.synced[part].clone().filter(|_| self.named[part]);
+                    }
+                }
+                if !left.contains(&disk) {
+                    left.push(disk);
+                }
+            }
+        }
+
+        /// A call that changes a part is about to be made.
+        fn begin(&mut self) -> Result<()> {
+            self.note();
+            self.calls += 1;
+            match self.failing {
+                Some((nth, for_good)) if self.calls == nth || (for_good && self.calls > nth) => {
+                    Err(FrankenError::Io(std::io::Error::other("the disk fails")))
+                }
+                _ => Ok(()),
+            }
+        }
+
+        fn synced(&mut self, part: usize) {
+            if let Some(synced) = self.synced.get_mut(part) {
+                *synced = fs::read(part_of(&self.database, part)).ok();
+            }
+        }
+
+        /// What was created stays, and what was deleted stays deleted.
+        fn folder_synced(&mut self) {
+            self.named = std::array::from_fn(|part| part_of(&self.database, part).exists());
+            for (synced, named) in self.synced.iter_mut().zip(self.named) {
+                if !named {
+                    *synced = None;
+                }
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct WatchedVfs(Arc<Mutex<Watch>>);
+
+    struct WatchedFile {
+        file: UnixFile,
+        part: Option<usize>,
+        watch: Arc<Mutex<Watch>>,
+    }
+
+    impl WatchedFile {
+        fn change(&mut self, change: impl FnOnce(&mut UnixFile) -> Result<()>) -> Result<()> {
+            if self.part.is_none() {
+                return change(&mut self.file);
+            }
+            held(&self.watch).begin()?;
+            let changed = change(&mut self.file);
+            held(&self.watch).note();
+            changed
+        }
+
+        /// The watch keeps account of what is synced, and nothing here cuts
+        /// the power: the disk itself need not be waited for.
+        fn sync_part(&mut self, sync: impl FnOnce(&mut UnixFile) -> Result<()>) -> Result<()> {
+            let Some(part) = self.part else {
+                return sync(&mut self.file);
+            };
+            let mut watch = held(&self.watch);
+            watch.begin()?;
+            watch.synced(part);
+            Ok(())
+        }
+    }
+
+    impl Vfs for WatchedVfs {
+        type File = WatchedFile;
+
+        fn name(&self) -> &'static str {
+            "watched"
+        }
+
+        fn open(
+            &self,
+            cx: &Cx,
+            path: Option<&Path>,
+            flags: VfsOpenFlags,
+        ) -> Result<(WatchedFile, VfsOpenFlags)> {
+            let part = path.and_then(|path| held(&self.0).part(path));
+            if part == Some(JOURNAL) && flags.contains(VfsOpenFlags::CREATE) {
+                held(&self.0).begin()?;
+            }
+            let (file, flags) = UnixVfs.open(cx, path, flags)?;
+            let watch = Arc::clone(&self.0);
+            Ok((WatchedFile { file, part, watch }, flags))
+        }
+
+        fn delete(&self, cx: &Cx, path: &Path, sync_dir: bool) -> Result<()> {
+            if held(&self.0).part(path).is_none() {
+                return UnixVfs.delete(cx, path, sync_dir);
+            }
+            held(&self.0).begin()?;
+            UnixVfs.delete(cx, path, false)?;
+            let mut watch = held(&self.0);
+            if sync_dir {
+                watch.folder_synced();
+            }
+            watch.note();
+            Ok(())
+        }
+
+        fn sync_parent_directory(&self, cx: &Cx, path: &Path) -> Result<()> {
+            if held(&self.0).part(path).is_none() {
+                return UnixVfs.sync_parent_directory(cx, path);
+            }
+            let mut watch = held(&self.0);
+            watch.begin()?;
+            watch.folder_synced();
+            Ok(())
+        }
+
+        fn access(&self, cx: &Cx, path: &Path, flags: AccessFlags) -> Result<bool> {
+            UnixVfs.access(cx, path, flags)
+        }
+
+        fn path_entry_exists(&self, cx: &Cx, path: &Path) -> Result<bool> {
+            UnixVfs.path_entry_exists(cx, path)
+        }
+
+        fn path_file_identity(&self, cx: &Cx, path: &Path) -> Result<Option<FileIdentity>> {
+            UnixVfs.path_file_identity(cx, path)
+        }
+
+        fn path_file_identity_and_size(
+            &self,
+            cx: &Cx,
+            path: &Path,
+        ) -> Result<Option<(FileIdentity, Option<u64>)>> {
+            UnixVfs.path_file_identity_and_size(cx, path)
+        }
+
+        fn probe_foreign_wal_participation(
+            &self,
+            cx: &Cx,
+            path: &Path,
+        ) -> Result<ForeignWalParticipation> {
+            UnixVfs.probe_foreign_wal_participation(cx, path)
+        }
+
+        fn probe_foreign_shm_attachment(
+            &self,
+            cx: &Cx,
+            path: &Path,
+        ) -> Result<ForeignWalParticipation> {
+            UnixVfs.probe_foreign_shm_attachment(cx, path)
+        }
+
+        fn full_pathname(&self, cx: &Cx, path: &Path) -> Result<PathBuf> {
+            UnixVfs.full_pathname(cx, path)
+        }
+
+        fn randomness(&self, cx: &Cx, buf: &mut [u8]) {
+            UnixVfs.randomness(cx, buf);
+        }
+
+        fn uses_host_filesystem(&self) -> bool {
+            UnixVfs.uses_host_filesystem()
+        }
+
+        fn supports_native_wal_shm(&self) -> bool {
+            UnixVfs.supports_native_wal_shm()
+        }
+    }
+
+    macro_rules! pass_on {
+        ($($name:ident(&self $(, $arg:ident: $ty:ty)*) $(-> $out:ty)?;)*) => {$(
+            fn $name(&self $(, $arg: $ty)*) $(-> $out)? {
+                self.file.$name($($arg),*)
+            }
+        )*};
+        ($($name:ident(&mut self $(, $arg:ident: $ty:ty)*) $(-> $out:ty)?;)*) => {$(
+            fn $name(&mut self $(, $arg: $ty)*) $(-> $out)? {
+                self.file.$name($($arg),*)
+            }
+        )*};
+    }
+
+    impl VfsFile for WatchedFile {
+        async fn read(&self, cx: &Cx, buf: &mut [u8], offset: u64) -> Result<usize> {
+            self.file.read(cx, buf, offset).await
+        }
+
+        /// A crash or a full disk can cut a write at any sector.
+        async fn write(&self, cx: &Cx, buf: &[u8], offset: u64) -> Result<()> {
+            if self.part.is_none() {
+                return self.file.write(cx, buf, offset).await;
+            }
+            let begun = held(&self.watch).begin();
+            let half = buf.len() / 2 / 512 * 512;
+            if half > 0 {
+                self.file.write(cx, &buf[..half], offset).await?;
+                held(&self.watch).note();
+            }
+            begun?;
+            let written = self.file.write(cx, buf, offset).await;
+            held(&self.watch).note();
+            written
+        }
+
+        fn truncate(&mut self, cx: &Cx, size: u64) -> Result<()> {
+            self.change(|file| file.truncate(cx, size))
+        }
+
+        fn sync(&mut self, cx: &Cx, flags: SyncFlags) -> Result<()> {
+            self.sync_part(|file| file.sync(cx, flags))
+        }
+
+        fn durable_sync(&mut self, cx: &Cx, kind: SyncKind) -> Result<()> {
+            self.sync_part(|file| file.durable_sync(cx, kind))
+        }
+
+        async fn acquire_wal_header_lock(
+            &self,
+            cx: &Cx,
+            exclusive: bool,
+        ) -> Result<WalHeaderLockGuard> {
+            self.file.acquire_wal_header_lock(cx, exclusive).await
+        }
+
+        pass_on! {
+            file_identity(&self) -> Result<Option<FileIdentity>>;
+            refresh_file_identity(&self) -> Result<Option<FileIdentity>>;
+            file_size(&self, cx: &Cx) -> Result<u64>;
+            external_wal_append_blocked_by_local_transaction(&self) -> bool;
+            owns_external_wal_append_write(&self, cx: &Cx) -> Result<bool>;
+            wal_write_lock_is_free(&self, cx: &Cx) -> Result<bool>;
+            main_file_attached_elsewhere(&self, cx: &Cx) -> Result<bool>;
+            live_writer_owns_rollback_journal(&self, cx: &Cx) -> Result<bool>;
+            check_reserved_lock(&self, cx: &Cx) -> Result<bool>;
+            locking_downgraded_to_whole_file_flock(&self) -> bool;
+            holds_main_wal_lifetime_read_lock(&self) -> bool;
+            holds_first_attach_exclusive(&self) -> bool;
+            shm_barrier(&self);
+        }
+
+        pass_on! {
+            close(&mut self, cx: &Cx) -> Result<()>;
+            lock(&mut self, cx: &Cx, level: LockLevel) -> Result<()>;
+            unlock(&mut self, cx: &Cx, level: LockLevel) -> Result<()>;
+            lock_external_shared_snapshot(&mut self, cx: &Cx) -> Result<()>;
+            restore_external_shared_snapshot_attempt(&mut self, cx: &Cx) -> Result<()>;
+            lock_external_wal_append(&mut self, cx: &Cx) -> Result<()>;
+            restore_external_wal_append_attempt(&mut self, cx: &Cx) -> Result<()>;
+            lock_external_maintenance(&mut self, cx: &Cx, wal_mode: bool) -> Result<()>;
+            lock_external_rollback_recovery(&mut self, cx: &Cx, wal_mode: bool) -> Result<()>;
+            lock_external_wal_checkpoint(&mut self, cx: &Cx) -> Result<()>;
+            lock_external_wal_passive_checkpoint(&mut self, cx: &Cx) -> Result<()>;
+            lock_external_wal_recovery(&mut self, cx: &Cx) -> Result<()>;
+            restore_external_maintenance_attempt(&mut self, cx: &Cx) -> Result<()>;
+            claim_wal_lifetime_before_join(&mut self, cx: &Cx) -> Result<bool>;
+            promote_held_shared_to_wal_lifetime_claim(&mut self) -> Result<bool>;
+            shm_map(&mut self, cx: &Cx, region: u32, size: u32, extend: bool) -> Result<ShmRegion>;
+            shm_map_attached(&mut self, cx: &Cx, region: u32, size: u32) -> Result<ShmRegion>;
+            mvcc_shm_map(&mut self, cx: &Cx, bytes: u64, create: bool) -> Result<ShmRegion>;
+            shm_lock(&mut self, cx: &Cx, offset: u32, n: u32, flags: u32) -> Result<()>;
+            shm_unmap(&mut self, cx: &Cx, delete: bool) -> Result<()>;
+            request_first_attach_exclusive(&mut self);
+            end_first_attach_exclusive(&mut self, cx: &Cx) -> Result<()>;
+            take_first_attach_shm_was_empty(&mut self) -> bool;
+            wal_reader_mark_exclusive_acquire(&mut self, cx: &Cx, slot: u32) -> Result<()>;
+            try_wal_reader_mark_downgrade_to_shared(&mut self, cx: &Cx, slot: u32) -> Result<bool>;
+            wal_reader_slot_acquire(&mut self, cx: &Cx, mx_frame: u32) -> Result<Option<u32>>;
+            wal_reader_slot_release(&mut self, cx: &Cx, slot: u32) -> Result<()>;
+            wal_private_reader_claim_acquire(&mut self, cx: &Cx) -> Result<()>;
+            wal_private_reader_claim_release(&mut self, cx: &Cx) -> Result<()>;
+            wal_checkpoint_backfill_gate_acquire(&mut self, cx: &Cx) -> Result<bool>;
+            wal_checkpoint_backfill_gate_release(&mut self, cx: &Cx) -> Result<()>;
+            wal_checkpoint_reader_horizon(&mut self, cx: &Cx, mx_frame: u32) -> Result<u32>;
+            wal_checkpoint_reset_gate_acquire(&mut self, cx: &Cx) -> Result<bool>;
+            wal_checkpoint_reset_gate_release(&mut self, cx: &Cx) -> Result<()>;
+            set_busy_timeout_ms(&mut self, ms: u64);
+        }
+    }
+
+    const CONVERSIONS: [(&str, bool); 2] =
+        [("PRAGMA rekey = 'k';", true), ("PRAGMA rekey = '';", false)];
+
+    /// From one journal mode into another.
+    const MODE_CHANGES: [(&str, &str); 2] = [("delete", "wal"), ("wal", "delete")];
+
+    /// The number of rows, and the sums of `a` and of the lengths of `b`.
+    const CONTENT: [i64; 3] = [120, 7_260, 12_000];
+
+    struct Converting {
+        conn: Connection,
+        watch: Arc<Mutex<Watch>>,
+        path: PathBuf,
+        _dir: TempDir,
+    }
+
+    async fn filled_database(journal_mode: &str) -> Converting {
+        let dir = tempdir().expect("tempdir");
+        let path = fs::canonicalize(dir.path())
+            .expect("the folder's own path")
+            .join("cut.db");
+        let watch = Arc::new(Mutex::new(Watch {
+            database: path.clone(),
+            ..Watch::default()
+        }));
+        let conn = Connection::open_with_vfs(
+            path.to_str().expect("utf8 path"),
+            WatchedVfs(Arc::clone(&watch)),
+        )
+        .await
+        .expect("open new db");
+        configure_fast_test_argon2(&conn).await;
+        for statement in [
+            format!("PRAGMA journal_mode = {journal_mode};").as_str(),
+            "CREATE TABLE t(a INTEGER PRIMARY KEY, b);",
+            "CREATE INDEX t_b ON t(b);",
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 120) \
+             INSERT INTO t SELECT i, printf('%0100d', i) FROM n;",
+        ] {
+            conn.query(statement).await.expect(statement);
+        }
+        Converting {
+            conn,
+            watch,
+            path,
+            _dir: dir,
+        }
+    }
+
+    /// Finds every row, without a key or with it. Tells which.
+    async fn read_with_ours(conn: &Connection, case: &str) -> bool {
+        const ROWS: &str = "SELECT count(*), sum(a), sum(length(b)) FROM t;";
+        let is_locked = matches!(
+            conn.query(ROWS).await,
+            Err(FrankenError::NotADatabase { .. })
+        );
+        if is_locked {
+            conn.query("PRAGMA key = 'k';")
+                .await
+                .unwrap_or_else(|error| panic!("{case}: the key: {error}"));
+        }
+        let rows = conn
+            .query(ROWS)
+            .await
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(
+            rows[0].values(),
+            &CONTENT.map(SqliteValue::Integer)[..],
+            "{case}"
+        );
+        assert_integrity_ok(conn).await;
+        is_locked
+    }
+
+    async fn reopen_with_ours(path: &Path, case: &str) -> bool {
+        let conn = Connection::open(path.to_str().expect("utf8 path"))
+            .await
+            .unwrap_or_else(|error| panic!("{case}: open: {error}"));
+        let is_encrypted = read_with_ours(&conn, case).await;
+        conn.close()
+            .await
+            .unwrap_or_else(|error| panic!("{case}: close: {error}"));
+        is_encrypted
+    }
+
+    /// Finds every row, or no database: it is encrypted then.
+    fn read_with_sqlite(path: &Path, case: &str) -> bool {
+        let read = rusqlite::Connection::open(path)
+            .expect("SQLite open")
+            .query_row(
+                "SELECT count(*), sum(a), sum(length(b)), \
+                 (SELECT * FROM pragma_integrity_check) FROM t",
+                [],
+                |row| {
+                    let content: [i64; 3] = [row.get(0)?, row.get(1)?, row.get(2)?];
+                    Ok((content, row.get::<_, String>(3)?))
+                },
+            );
+        match read {
+            Ok(found) => {
+                assert_eq!(found, (CONTENT, "ok".to_owned()), "{case}: SQLite");
+                false
+            }
+            Err(error) => {
+                assert_eq!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::NotADatabase),
+                    "{case}: SQLite: {error}"
+                );
+                true
+            }
+        }
+    }
+
+    /// Puts `disk` into a folder of its own.
+    fn put(disk: &Disk) -> (TempDir, PathBuf) {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("cut.db");
+        for (part, bytes) in disk.iter().enumerate() {
+            if let Some(bytes) = bytes {
+                fs::write(part_of(&path, part), bytes).expect("put a file back");
+            }
+        }
+        (dir, path)
+    }
+
+    #[test]
+    fn a_crash_leaves_one_whole_database() {
+        run_async(async {
+            for journal_mode in ["delete", "wal"] {
+                let converting = filled_database(journal_mode).await;
+                for (statement, encrypts) in CONVERSIONS {
+                    held(&converting.watch).start_recording();
+                    converting.conn.query(statement).await.expect(statement);
+                    let left = held(&converting.watch).left.take().expect("recorded");
+                    let mode = converting
+                        .conn
+                        .query("PRAGMA journal_mode;")
+                        .await
+                        .expect("journal mode");
+                    assert_eq!(
+                        mode[0].values(),
+                        &[SqliteValue::Text(journal_mode.into())][..],
+                        "{statement} returns to the mode it found"
+                    );
+
+                    let mut encrypted = 0;
+                    for (index, disk) in left.iter().enumerate() {
+                        let case = format!("{journal_mode}, {statement} disk {index}");
+                        let (_dir, path) = put(disk);
+                        let by_sqlite = read_with_sqlite(&path, &case);
+                        let (_dir, path) = put(disk);
+                        let by_ours = reopen_with_ours(&path, &case).await;
+                        assert_eq!(by_ours, by_sqlite, "{case}: encrypted");
+                        encrypted += usize::from(by_ours);
+                        if index == 0 {
+                            assert_ne!(by_ours, encrypts, "{case}: nothing has been done yet");
+                        }
+                    }
+                    // Both databases, and more than the ends of the conversion.
+                    let plain = left.len() - encrypted;
+                    let (old, new) = if encrypts {
+                        (plain, encrypted)
+                    } else {
+                        (encrypted, plain)
+                    };
+                    assert!(
+                        old > 20 && new > 0,
+                        "{journal_mode}, {statement} {old} disks with the old, {new} with the new"
+                    );
+                }
+            }
+        });
+    }
+
+    /// A change of journal mode writes page 1 only, but every byte of it if it
+    /// is encrypted. Half of one is no page.
+    #[test]
+    fn a_crash_while_the_journal_mode_changes_leaves_an_encrypted_database_readable() {
+        run_async(async {
+            for (journal_mode, next) in MODE_CHANGES {
+                let changing = filled_database(journal_mode).await;
+                let encrypt = CONVERSIONS[0].0;
+                changing.conn.query(encrypt).await.expect(encrypt);
+
+                let statement = format!("PRAGMA journal_mode = {next};");
+                held(&changing.watch).start_recording();
+                changing.conn.query(&statement).await.expect(next);
+                let left = held(&changing.watch).left.take().expect("recorded");
+                for (index, disk) in left.iter().enumerate() {
+                    let case = format!("{journal_mode}, {statement} disk {index}");
+                    let (_dir, path) = put(disk);
+                    assert!(reopen_with_ours(&path, &case).await, "{case}: plain");
+                }
+                assert!(left.len() > 5, "{statement} only {} disks", left.len());
+            }
+        });
+    }
+
+    /// Lets each call that changes a file fail in turn while `statement` runs,
+    /// once or for good. It is given a database that is encrypted if `before`
+    /// says so, and leaves it as it was or as `after` says. Tells how many
+    /// calls there are.
+    async fn fail_each_call(
+        journal_mode: &str,
+        statement: &str,
+        [before, after]: [bool; 2],
+        for_good: bool,
+    ) -> usize {
+        let mut nth = 0;
+        loop {
+            nth += 1;
+            let case =
+                format!("{journal_mode}, {statement} call {nth} fails, for good: {for_good}");
+            let Converting {
+                conn,
+                watch,
+                path,
+                _dir,
+            } = filled_database(journal_mode).await;
+            if before {
+                conn.query(CONVERSIONS[0].0).await.expect("encrypt");
+            }
+            {
+                let mut watch = held(&watch);
+                watch.calls = 0;
+                watch.failing = Some((nth, for_good));
+            }
+            let done = conn.query(statement).await;
+            let has_failed = held(&watch).calls >= nth;
+            if for_good {
+                // The disk works again for the next one only.
+                drop(conn);
+                held(&watch).failing = None;
+            } else {
+                held(&watch).failing = None;
+                read_with_ours(&conn, &case).await;
+                // The end of a connection says so if frames of the log could
+                // not be synced. It loses nothing by it.
+                if let Err(error) = conn.close().await {
+                    assert!(
+                        done.is_err() && error.to_string().contains("covered by a failed sync"),
+                        "{case}: close: {error}"
+                    );
+                }
+            }
+            let is_encrypted = reopen_with_ours(&path, &case).await;
+            assert!(
+                is_encrypted == after || (done.is_err() && is_encrypted == before),
+                "{case}: encrypted: {is_encrypted}, and it said {done:?}"
+            );
+            if !has_failed {
+                done.unwrap_or_else(|error| panic!("{case}: {error}"));
+                return nth;
+            }
+        }
+    }
+
+    #[test]
+    fn a_failing_disk_leaves_one_whole_database() {
+        run_async(async {
+            for journal_mode in ["delete", "wal"] {
+                for (statement, encrypts) in CONVERSIONS {
+                    for for_good in [false, true] {
+                        let encrypted = [!encrypts, encrypts];
+                        let calls =
+                            fail_each_call(journal_mode, statement, encrypted, for_good).await;
+                        assert!(calls > 20, "{journal_mode}, {statement} only {calls} calls");
+                    }
+                }
+            }
+            for (journal_mode, next) in MODE_CHANGES {
+                let statement = format!("PRAGMA journal_mode = {next};");
+                for for_good in [false, true] {
+                    let calls =
+                        fail_each_call(journal_mode, &statement, [true, true], for_good).await;
+                    assert!(calls > 5, "{statement} only {calls} calls");
+                }
+            }
+        });
+    }
+}
+
 #[test]
 fn test_encrypted_wal_concurrent_mvcc_writers_and_cancellation() {
     run_async(async {

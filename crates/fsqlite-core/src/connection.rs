@@ -246,8 +246,8 @@ use fsqlite_pager::persistent_page_map::PersistentPageMap;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 use fsqlite_pager::{
     Argon2Params, DatabaseId, ENCRYPTION_RESERVED_BYTES, KeyEnvelope, PageEncryptor,
-    decrypt_page_after_read, encrypt_page_for_write, key_envelope_path_for_db, read_key_envelope,
-    remove_key_envelope_if_exists, write_key_envelope_atomic,
+    decrypt_page_after_read, encrypt_page_for_write, key_envelope_path_for_db,
+    pager::RekeyedImage, read_key_envelope, write_key_envelope_atomic,
 };
 use fsqlite_pager::{
     ActivePageCipher, CheckpointMode, JournalMode, PageCacheMetricsSnapshot, PageCachePageSnapshot,
@@ -6554,36 +6554,104 @@ impl PagerBackend {
         }
     }
 
+    /// See [`SimplePager::was_opened_locked`].
     #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
-    async fn replace_file_image_for_rekey(
+    fn was_opened_locked(&self) -> bool {
+        match self {
+            Self::Memory(p) => p.was_opened_locked(),
+            #[cfg(target_os = "linux")]
+            Self::IoUring(p) => p.was_opened_locked(),
+            #[cfg(unix)]
+            Self::Unix(p) => p.was_opened_locked(),
+            #[cfg(target_os = "windows")]
+            Self::Windows(p) => p.was_opened_locked(),
+            Self::Custom(p) => p.was_opened_locked(),
+            Self::Native(_) => false,
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+    async fn capture_rekey_source_image(&self, cx: &Cx) -> Result<DatabaseImageReceipt> {
+        match self {
+            Self::Memory(p) => p.capture_rekey_source_image(cx).await,
+            #[cfg(target_os = "linux")]
+            Self::IoUring(p) => p.capture_rekey_source_image(cx).await,
+            #[cfg(unix)]
+            Self::Unix(p) => p.capture_rekey_source_image(cx).await,
+            #[cfg(target_os = "windows")]
+            Self::Windows(p) => p.capture_rekey_source_image(cx).await,
+            Self::Custom(p) => p.capture_rekey_source_image(cx).await,
+            Self::Native(_) => Err(FrankenError::Unsupported),
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+    async fn seal_rekeyed_database_image(
         &self,
         cx: &Cx,
-        staged_path: &Path,
-        new_cipher: Option<ActivePageCipher>,
-        new_header: &DatabaseHeader,
-    ) -> Result<()> {
+        path: &Path,
+        source: &DatabaseImageReceipt,
+        cipher: Option<ActivePageCipher>,
+    ) -> Result<DatabaseImageReceipt> {
         match self {
             Self::Memory(p) => {
-                p.replace_file_image_for_rekey(cx, staged_path, new_cipher, new_header)
+                p.seal_rekeyed_database_image(cx, path, source, cipher)
                     .await
             }
-            #[cfg(all(feature = "native", target_os = "linux"))]
+            #[cfg(target_os = "linux")]
             Self::IoUring(p) => {
-                p.replace_file_image_for_rekey(cx, staged_path, new_cipher, new_header)
+                p.seal_rekeyed_database_image(cx, path, source, cipher)
                     .await
             }
-            #[cfg(all(feature = "native", unix))]
+            #[cfg(unix)]
             Self::Unix(p) => {
-                p.replace_file_image_for_rekey(cx, staged_path, new_cipher, new_header)
+                p.seal_rekeyed_database_image(cx, path, source, cipher)
                     .await
             }
-            #[cfg(all(feature = "native", target_os = "windows"))]
+            #[cfg(target_os = "windows")]
             Self::Windows(p) => {
-                p.replace_file_image_for_rekey(cx, staged_path, new_cipher, new_header)
+                p.seal_rekeyed_database_image(cx, path, source, cipher)
                     .await
             }
             Self::Custom(p) => {
-                p.replace_file_image_for_rekey(cx, staged_path, new_cipher, new_header)
+                p.seal_rekeyed_database_image(cx, path, source, cipher)
+                    .await
+            }
+            Self::Native(_) => Err(FrankenError::Unsupported),
+        }
+    }
+
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+    async fn publish_rekeyed_database_image(
+        &self,
+        cx: &Cx,
+        path: &Path,
+        source: &DatabaseImageReceipt,
+        candidate: &DatabaseImageReceipt,
+        rekeyed: &RekeyedImage,
+    ) -> Result<()> {
+        match self {
+            Self::Memory(p) => {
+                p.publish_rekeyed_database_image(cx, path, source, candidate, rekeyed)
+                    .await
+            }
+            #[cfg(target_os = "linux")]
+            Self::IoUring(p) => {
+                p.publish_rekeyed_database_image(cx, path, source, candidate, rekeyed)
+                    .await
+            }
+            #[cfg(unix)]
+            Self::Unix(p) => {
+                p.publish_rekeyed_database_image(cx, path, source, candidate, rekeyed)
+                    .await
+            }
+            #[cfg(target_os = "windows")]
+            Self::Windows(p) => {
+                p.publish_rekeyed_database_image(cx, path, source, candidate, rekeyed)
+                    .await
+            }
+            Self::Custom(p) => {
+                p.publish_rekeyed_database_image(cx, path, source, candidate, rekeyed)
                     .await
             }
             Self::Native(_) => Err(FrankenError::Unsupported),
@@ -22293,6 +22361,8 @@ impl Connection {
                 }
             }
         };
+        #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+        let locked_key_envelope = locked_key_envelope.filter(|_| pager.was_opened_locked());
         let file_identity = pager.file_identity(&bootstrap_cx).await?;
         let shared_mvcc_state = shared_mvcc_state_for_canonical_path(
             &path,
@@ -23384,12 +23454,15 @@ impl Connection {
                 )
             })
             .await?;
+            let locked_key_envelope = pager
+                .was_opened_locked()
+                .then_some((key_envelope_path, false));
             return Self::open_with_env_and_pager_impl(
                 path,
                 env,
                 pager,
                 false,
-                Some((key_envelope_path, false)),
+                locked_key_envelope,
                 known_shm_absent,
             )
             .await;
@@ -23481,12 +23554,15 @@ impl Connection {
                     false,
                 )
                 .await?;
+                let locked_key_envelope = pager
+                    .was_opened_locked()
+                    .then(|| (key_envelope_path.clone(), false));
                 Box::pin(Self::open_with_env_and_pager_impl(
                     path.clone(),
                     env.clone(),
                     pager,
                     false,
-                    Some((key_envelope_path.clone(), false)),
+                    locked_key_envelope,
                     known_shm_absent,
                 ))
                 .await
@@ -24471,6 +24547,11 @@ impl Connection {
                         });
                     }
                     let key_path = key_envelope_path_for_db(Path::new(&self.path));
+                    // It may be the key of a database that lay here before.
+                    // `PRAGMA rekey` replaces one a conversion has left.
+                    if key_path.exists() {
+                        return Err(FrankenError::NotADatabase { path: key_path });
+                    }
                     let page_size_u32 = self.pager.page_size().get();
                     let params = self.cipher_argon2_params.borrow().clone();
                     let (envelope, encryptor) = KeyEnvelope::create_new(
@@ -24521,9 +24602,12 @@ impl Connection {
     /// - Unlocked + non-empty key: O(1) KEK re-wrap of `<db>-key` preserving
     ///   both the DEK and `DatabaseId`, touching zero database data pages.
     /// - Plaintext + non-empty key: explicit conversion (`reserved_per_page`
-    ///   `0 -> 40`) via compacted staging image + atomic `<db>-key` write.
+    ///   `0 -> 40`), with a `<db>-key` in place of any that lies there.
     /// - Unlocked + empty key (`''`): explicit conversion (`reserved_per_page`
     ///   `40 -> 0`) into a stock-readable plaintext database + `<db>-key` removal.
+    ///
+    /// Both conversions keep the old database until the new one is complete:
+    /// [`Self::convert_database_encryption_state`].
     #[allow(clippy::too_many_lines)]
     async fn execute_pragma_rekey(
         &self,
@@ -24609,15 +24693,33 @@ impl Connection {
                     envelope,
                     encryptor,
                 } => {
+                    // A peer may have decrypted the database since, and even
+                    // encrypted it anew. What is written here would then take
+                    // the place of the only key that opens it. A read finds
+                    // out, and while it lasts no peer can do either.
+                    self.quiesce_pager_export_state(&cx).await?;
+                    let mut read = self
+                        .begin_pager_txn_with_busy_timeout(
+                            &self.pager,
+                            &cx,
+                            TransactionMode::ReadOnly,
+                            false,
+                        )
+                        .await?;
                     let params = self.cipher_argon2_params.borrow().clone();
-                    let next_envelope =
-                        envelope.rekey_o1(&cx, &encryptor, &new_secret, params.clone())?;
-                    write_key_envelope_atomic(&cx, &key_envelope_path, &next_envelope)?;
+                    let rewrapped = envelope
+                        .rekey_o1(&cx, &encryptor, &new_secret, params.clone())
+                        .and_then(|next_envelope| {
+                            write_key_envelope_atomic(&cx, &key_envelope_path, &next_envelope)?;
+                            Ok(next_envelope)
+                        });
+                    let read_ended = read.rollback(&cx).await;
                     *self.encryption_state.borrow_mut() = ConnectionEncryptionState::Unlocked {
                         key_envelope_path,
-                        envelope: next_envelope,
+                        envelope: rewrapped?,
                         encryptor,
                     };
+                    read_ended?;
                     tracing::info!(
                         target: "fsqlite.encryption",
                         rekey_mode = "o1_kek_rewrap",
@@ -24631,14 +24733,15 @@ impl Connection {
                     }])
                 }
                 RekeyAction::EnableFromPlaintext => {
-                    self.convert_database_encryption_state(&cx, Some(&new_secret), None)
+                    let key_path = key_envelope_path_for_db(Path::new(&self.path));
+                    self.convert_database_encryption_state(&cx, Some(&new_secret), key_path)
                         .await?;
                     Ok(vec![Row {
                         values: vec![SqliteValue::Text("ok".into())],
                     }])
                 }
                 RekeyAction::DisableToPlaintext { key_envelope_path } => {
-                    self.convert_database_encryption_state(&cx, None, Some(key_envelope_path))
+                    self.convert_database_encryption_state(&cx, None, key_envelope_path)
                         .await?;
                     Ok(vec![Row {
                         values: vec![SqliteValue::Text("ok".into())],
@@ -24648,161 +24751,210 @@ impl Connection {
         }
     }
 
-    /// Explicitly convert a database between Plaintext (`reserved_per_page = 0`)
-    /// and Encrypted (`reserved_per_page = 40`) by rebuilding into an isolated
-    /// reserved staging file and atomically replacing the main file image.
+    /// Convert the database between plain (no reserved bytes) and encrypted
+    /// (40 of them per page).
+    ///
+    /// It is built anew in a file of its own and put in its place as a VACUUM
+    /// in rollback mode does it, under a journal and with the key file that
+    /// belongs to it. Whatever fails, and wherever a crash cuts it, one of the
+    /// two databases is there with the key that opens it (bd-rkeyj). One in WAL
+    /// mode leaves it for that long, and returns to it even if this fails.
     #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
-    #[allow(clippy::too_many_lines)]
     async fn convert_database_encryption_state(
         &self,
         cx: &Cx,
         enable_secret: Option<&[u8]>,
-        disable_key_path: Option<PathBuf>,
+        key_path: PathBuf,
     ) -> Result<()> {
         self.quiesce_database_image_publication_state(cx).await?;
+        let page_size = self.pager.page_size();
+        let encryption = enable_secret
+            .map(|secret| {
+                let params = self.cipher_argon2_params.borrow().clone();
+                KeyEnvelope::create_new(
+                    cx,
+                    secret,
+                    page_size.get(),
+                    ENCRYPTION_RESERVED_BYTES,
+                    params,
+                )
+                .map(|(envelope, encryptor)| (envelope, Arc::new(encryptor)))
+            })
+            .transpose()?;
         let was_wal = self.pager.journal_mode() == JournalMode::Wal;
+        let side_file = |suffix: &str| {
+            let mut path = std::ffi::OsString::from(&self.path);
+            path.push(suffix);
+            PathBuf::from(path)
+        };
+        let wal_path = wal_path_for_db_path(&self.path);
+        let mut stale_files = vec![
+            fsqlite_wal::wal_fec_path_for_wal(&wal_path),
+            side_file("-wal-cert"),
+            side_file("-wal-cert-head"),
+        ];
+        // Leaving WAL mode empties the log. One that lies beside a database in
+        // rollback mode may have frames, which SQLite would put over the new
+        // pages. The index holds no pages, and a sibling may have it mapped.
+        if !was_wal {
+            stale_files.push(wal_path);
+        }
+        let rekeyed = RekeyedImage {
+            key_path: key_path.clone(),
+            encryption: encryption.as_ref().map(|(envelope, encryptor)| {
+                (
+                    ActivePageCipher::new(Arc::clone(encryptor), page_size.as_usize()),
+                    envelope.clone(),
+                )
+            }),
+            stale_files,
+        };
+
+        let restore_hydrated_rows = self.memdb_rows_loaded.get();
         if was_wal {
-            // Checkpoint outstanding WAL frames first so WAL retirement
-            // succeeds cleanly before rewriting the physical database image.
+            // The log has to be empty before it can be given up.
             let checkpoint = self.pager.checkpoint(cx, CheckpointMode::Truncate).await?;
             if !checkpoint.completed || checkpoint.effective_mode != CheckpointMode::Truncate {
                 return Err(FrankenError::Busy);
             }
-            let _ = self.pager.set_journal_mode(cx, JournalMode::Delete).await?;
+            self.pager.set_journal_mode(cx, JournalMode::Delete).await?;
+            *self.wal_fec_pipeline.borrow_mut() = None;
         }
 
+        let was_encrypted = self.pager.page_cipher_slot().is_enabled();
+        let replaced = boxed_future(|| self.replace_database_with_rekeyed(cx, &rekeyed)).await;
+        // An error may also come after the commit. What the pager reads the
+        // pages with by now tells which database is there.
+        let committed = self.pager.page_cipher_slot().is_enabled() != was_encrypted;
+        if committed {
+            tracing::info!(
+                target: "fsqlite.encryption",
+                encrypted = encryption.is_some(),
+                "converted the database between plain and encrypted"
+            );
+            *self.encryption_state.borrow_mut() = match encryption {
+                Some((envelope, encryptor)) => ConnectionEncryptionState::Unlocked {
+                    key_envelope_path: key_path,
+                    envelope,
+                    encryptor,
+                },
+                None => ConnectionEncryptionState::Plaintext,
+            };
+        }
+        let in_wal_again = if was_wal {
+            self.return_to_wal_mode().await
+        } else {
+            Ok(())
+        };
+        if committed {
+            self.rebind_after_committed_image_publication(cx, restore_hydrated_rows)
+                .await?;
+            self.sync_change_tracking_context();
+        }
+        replaced.and(in_wal_again)
+    }
+
+    /// Build the database that `rekeyed` describes and publish it. See
+    /// [`Self::convert_database_encryption_state`].
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+    async fn replace_database_with_rekeyed(&self, cx: &Cx, rekeyed: &RekeyedImage) -> Result<()> {
+        // Before the rows are read: a peer's commit from here on, which they
+        // might miss, makes the publication refuse.
+        let source = self.pager.capture_rekey_source_image(cx).await?;
         let source_header = self
             .reload_memdb_from_pager_with_mode(cx, true)
             .await?
             .ok_or_else(|| FrankenError::DatabaseCorrupt {
                 detail: "rekey source has no initialized database header".to_owned(),
             })?;
+        #[cfg(test)]
+        if let Some(hook) = self.vacuum_after_source_receipt_once.borrow_mut().take() {
+            hook();
+        }
         let master_entries = self.sqlite_master_entries_for_rebuild();
-        let schema = self.main_table_schema();
+        let schema = self.tables_for_vacuum();
         let db = self.db.borrow().clone();
         let ddl = self.original_ddl_sql.borrow().clone();
 
-        let mut target_header = source_header.clone();
+        let cipher = rekeyed.encryption.as_ref().map(|(cipher, _)| cipher.clone());
+        let mut target_header = source_header;
         target_header.write_version = 1;
         target_header.read_version = 1;
-        target_header.reserved_per_page = if enable_secret.is_some() {
+        target_header.reserved_per_page = if cipher.is_some() {
             ENCRYPTION_RESERVED_BYTES
         } else {
             0
         };
-        target_header.change_counter = source_header.change_counter.wrapping_add(1).max(1);
-        target_header.schema_cookie = source_header.schema_cookie.wrapping_add(1).max(1);
+        target_header.change_counter = target_header.change_counter.wrapping_add(1).max(1);
+        target_header.schema_cookie = target_header.schema_cookie.wrapping_add(1).max(1);
         target_header.version_valid_for = target_header.change_counter;
-
-        let new_encryption = if let Some(secret) = enable_secret {
-            let params = self.cipher_argon2_params.borrow().clone();
-            let (envelope, encryptor) = KeyEnvelope::create_new(
-                cx,
-                secret,
-                target_header.page_size.get(),
-                ENCRYPTION_RESERVED_BYTES,
-                params,
-            )?;
-            let encryptor = Arc::new(encryptor);
-            let page_size_usize = target_header.page_size.as_usize();
-            let active = ActivePageCipher::new(Arc::clone(&encryptor), page_size_usize);
-            Some((envelope, encryptor, active))
-        } else {
-            None
-        };
 
         let rebuild_target =
             crate::vacuum::reserve_temp_rebuild_target(cx, Path::new(&self.path))?;
         let rebuild_collations = Arc::new(Mutex::new(
             lock_unpoisoned(self.collation_registry.as_ref()).clone(),
         ));
-        let stage_result = crate::vacuum::persist_compacted_database_with_cipher(
-            cx,
-            &rebuild_target,
-            &schema,
-            &db,
-            &target_header,
-            &master_entries,
-            &ddl,
-            new_encryption.as_ref().map(|(_, _, active)| active.clone()),
-            &rebuild_collations,
-        )
-        .await;
-        if let Err(err) = stage_result {
-            rebuild_target.cleanup_after_failure(
+        let published = async {
+            crate::vacuum::persist_compacted_database_with_cipher(
                 cx,
-                "rekey conversion staging failed and temp cleanup was incomplete",
-            );
-            return Err(err);
-        }
-
-        let replace_result = self
-            .pager
-            .replace_file_image_for_rekey(
-                cx,
-                rebuild_target.path(),
-                new_encryption.as_ref().map(|(_, _, active)| active.clone()),
+                &rebuild_target,
+                &schema,
+                &db,
                 &target_header,
+                &master_entries,
+                &ddl,
+                cipher.clone(),
+                &rebuild_collations,
             )
-            .await;
-        let _ = rebuild_target.cleanup_if_owned(cx);
-        replace_result?;
-
-        // Retire any remaining stale WAL/FEC/certificate sidecars from the
-        // previous encryption regime so no plaintext/ciphertext residue survives.
-        cleanup_stale_wal_sidecars_for_rekey(&self.path);
-
-        if let Some((envelope, encryptor, _)) = new_encryption {
-            let key_path = key_envelope_path_for_db(Path::new(&self.path));
-            write_key_envelope_atomic(cx, &key_path, &envelope)?;
-            *self.encryption_state.borrow_mut() = ConnectionEncryptionState::Unlocked {
-                key_envelope_path: key_path,
-                envelope,
-                encryptor,
-            };
-            tracing::info!(
-                target: "fsqlite.encryption",
-                rekey_mode = "enable_conversion",
-                reserved_per_page = ENCRYPTION_RESERVED_BYTES,
-                "converted plaintext database to encrypted format"
-            );
-        } else {
-            if let Some(key_path) = disable_key_path {
-                remove_key_envelope_if_exists(&key_path)?;
-            }
-            *self.encryption_state.borrow_mut() = ConnectionEncryptionState::Plaintext;
-            tracing::info!(
-                target: "fsqlite.encryption",
-                rekey_mode = "disable_conversion",
-                reserved_per_page = 0,
-                "converted encrypted database to plaintext format"
-            );
-        }
-
-        // Reset connection-local cached snapshots/statements so every subsequent
-        // query reads through the newly installed image and WAL generation.
-        let _ = self.cached_read_snapshot.borrow_mut().take();
-        self.cached_autocommit_publication.set(None);
-        let _ = self.cached_write_txn.borrow_mut().take();
-        self.parse_cache.borrow_mut().clear();
-        self.compiled_cache.borrow_mut().clear();
-        self.bump_compiled_cache_mutation_epoch();
-        self.prepared_cache.borrow_mut().clear();
-        self.direct_simple_insert_mru.borrow_mut().take();
-        self.storage_count_cache.borrow_mut().clear();
-        self.prepared_indexed_equality_cache.borrow_mut().clear();
-        let _ = self.table_execution_metadata_cache.borrow_mut().take();
-        self.discard_cached_vdbe_engine();
-        *self.wal_fec_pipeline.borrow_mut() = None;
-
-        if was_wal {
-            "wal".clone_into(&mut self.pragma_state.borrow_mut().journal_mode);
-            self.apply_current_journal_mode_to_pager().await?;
-        }
-        self.reload_memdb_from_pager_with_mode(cx, !self.schema_only_open)
             .await?;
-        self.sync_change_tracking_context();
-        Ok(())
+            let candidate = self
+                .pager
+                .seal_rekeyed_database_image(cx, rebuild_target.path(), &source, cipher)
+                .await?;
+            if candidate.identity() != rebuild_target.identity() {
+                return Err(FrankenError::DatabaseCorrupt {
+                    detail: "rekeyed image no longer has its reserved identity".to_owned(),
+                });
+            }
+            self.pager
+                .publish_rekeyed_database_image(
+                    cx,
+                    rebuild_target.path(),
+                    &source,
+                    &candidate,
+                    rekeyed,
+                )
+                .await
+        }
+        .await;
+        let cleanup_cx = cx.create_child();
+        let _cleanup_mask = cleanup_cx.masked();
+        rebuild_target.cleanup_after_failure(
+            &cleanup_cx,
+            "the image built for a rekey could not be removed completely",
+        );
+        published
+    }
+
+    /// Back into the WAL mode that a conversion has left.
+    #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
+    async fn return_to_wal_mode(&self) -> Result<()> {
+        let entered = self.apply_journal_mode_to_pager("wal").await;
+        let mode = if self.pager.journal_mode() == JournalMode::Wal {
+            "wal"
+        } else {
+            "delete"
+        };
+        mode.clone_into(&mut self.pragma_state.borrow_mut().journal_mode);
+        if let Err(error) = &entered {
+            tracing::warn!(
+                target: "fsqlite.encryption",
+                %error,
+                mode,
+                "a rekey conversion could not return the database to WAL mode"
+            );
+        }
+        entered
     }
 
     /// Return the identity of the main database object held by this connection.
@@ -217739,8 +217891,11 @@ fn parse_pragma_nonnegative_usize(value: &fsqlite_ast::PragmaValue, what: &str) 
     })
 }
 
-/// Detect whether `path` is backed by an encrypted database (`<db>-key`
-/// sidecar present) and extract its nominal page size for locked open.
+/// Whether `path` may be an encrypted database: a key file lies beside it.
+/// Returned with the page size that this file names.
+///
+/// A conversion cut short leaves one beside a plain database (bd-rkeyj), so
+/// what the pager finds decides: `PagerBackend::was_opened_locked`.
 #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
 fn detect_locked_encrypted_database(path: &str) -> Option<(PathBuf, PageSize)> {
     if path.is_empty() || path == ":memory:" {
@@ -217756,34 +217911,6 @@ fn detect_locked_encrypted_database(path: &str) -> Option<(PathBuf, PageSize)> {
         .and_then(|env| PageSize::new(env.page_size()))
         .unwrap_or(PageSize::DEFAULT);
     Some((key_path, page_size))
-}
-
-/// Remove stale WAL/FEC/certificate sidecars after Plaintext <-> Encrypted
-/// conversion so zero cross-regime ciphertext or plaintext residue remains.
-#[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
-fn cleanup_stale_wal_sidecars_for_rekey(db_path: &str) {
-    let wal_path = wal_path_for_db_path(db_path);
-    let fec_path = fsqlite_wal::wal_fec_path_for_wal(&wal_path);
-    let mut candidates = vec![wal_path, fec_path];
-    for suffix in ["-shm", "-wal-cert", "-wal-cert-head"] {
-        let mut s = std::ffi::OsString::from(db_path);
-        s.push(suffix);
-        candidates.push(PathBuf::from(s));
-    }
-    for path in candidates {
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                tracing::warn!(
-                    target: "fsqlite.encryption",
-                    error = %err,
-                    path = %path.display(),
-                    "failed to remove stale WAL sidecar during rekey conversion"
-                );
-            }
-        }
-    }
 }
 
 /// Decode ASCII hexadecimal bytes without logging the input material.
@@ -265812,6 +265939,119 @@ mod tests {
                 .unwrap();
             assert_eq!(values, ["alpha", "beta", "gamma"]);
             assert_eq!(integrity, "ok");
+        });
+    }
+
+    /// bd-rkeyj: the rows of a conversion are read long before its pages take
+    /// the place of the old ones. One that finds a peer's commit in between is
+    /// refused, and run again as long as the connection may wait.
+    #[cfg(feature = "native")]
+    #[test]
+    fn test_rekey_keeps_what_a_peer_commits_while_the_image_is_built() {
+        asupersync::test_utils::run_test(|| async {
+            let _serial = super::fsqlite_core_test_serializer();
+            for journal_mode in ["delete", "wal"] {
+                for (encrypts, waits) in
+                    [(true, false), (true, true), (false, false), (false, true)]
+                {
+                    let case = format!("{journal_mode}, encrypts: {encrypts}, may wait: {waits}");
+                    let dir = tempfile::tempdir().unwrap();
+                    let path = dir.path().join("rekey-source-race.db");
+                    let key_path = super::key_envelope_path_for_db(&path);
+                    let path = path.to_string_lossy().into_owned();
+
+                    let conn = Connection::open(&path).await.unwrap();
+                    for statement in [
+                        "PRAGMA fsqlite.cipher_argon2_m_cost = 1024;",
+                        "PRAGMA fsqlite.cipher_argon2_t_cost = 1;",
+                        "PRAGMA fsqlite.cipher_argon2_p_cost = 1;",
+                    ] {
+                        conn.query(statement).await.expect(statement);
+                    }
+                    if !encrypts {
+                        conn.query("PRAGMA key = 'k';").await.unwrap();
+                    }
+                    for statement in [
+                        format!("PRAGMA journal_mode = {journal_mode};").as_str(),
+                        "CREATE TABLE items(id INTEGER PRIMARY KEY, value TEXT NOT NULL UNIQUE);",
+                        "INSERT INTO items VALUES (1, 'alpha'), (2, 'beta');",
+                    ] {
+                        conn.query(statement).await.expect(statement);
+                    }
+                    if !waits {
+                        conn.query("PRAGMA busy_timeout = 0;").await.unwrap();
+                    }
+
+                    let writer_path = path.clone();
+                    *conn.vacuum_after_source_receipt_once.borrow_mut() =
+                        Some(Box::new(move || {
+                            asupersync::test_utils::run_test(|| async {
+                                let writer = Connection::open(writer_path).await.unwrap();
+                                if !encrypts {
+                                    writer.query("PRAGMA key = 'k';").await.unwrap();
+                                }
+                                writer
+                                    .execute("INSERT INTO items VALUES (3, 'gamma');")
+                                    .await
+                                    .unwrap();
+                                writer.close().await.unwrap();
+                            });
+                        }));
+                    let conversion = if encrypts {
+                        "PRAGMA rekey = 'k';"
+                    } else {
+                        "PRAGMA rekey = '';"
+                    };
+                    let first = conn.query(conversion).await;
+                    assert!(
+                        conn.vacuum_after_source_receipt_once.borrow().is_none(),
+                        "{case}: the peer has written"
+                    );
+                    if waits {
+                        assert!(first.is_ok(), "{case}: {first:?}");
+                    } else {
+                        assert!(
+                            matches!(first, Err(FrankenError::BusySnapshot { .. })),
+                            "{case}: {first:?}"
+                        );
+                    }
+                    let mode = conn.query("PRAGMA journal_mode;").await.unwrap();
+                    assert_eq!(
+                        mode[0].values(),
+                        &[SqliteValue::Text(journal_mode.into())][..],
+                        "{case}"
+                    );
+
+                    // A refused one changes nothing, and asked for again it is
+                    // done.
+                    for converted in [waits, true] {
+                        if converted && !waits {
+                            conn.query(conversion)
+                                .await
+                                .unwrap_or_else(|error| panic!("{case}: {error}"));
+                        }
+                        let is_encrypted = encrypts == converted;
+                        assert_eq!(key_path.exists(), is_encrypted, "{case}: the key file");
+                        let reopened = Connection::open(&path).await.unwrap();
+                        if is_encrypted {
+                            reopened.query("PRAGMA key = 'k';").await.unwrap();
+                        }
+                        for reader in [&conn, &reopened] {
+                            let rows = reader
+                                .query("SELECT group_concat(value) FROM items;")
+                                .await
+                                .unwrap_or_else(|error| panic!("{case}: {error}"));
+                            assert_eq!(
+                                rows[0].values(),
+                                &[SqliteValue::Text("alpha,beta,gamma".into())][..],
+                                "{case}, converted: {converted}"
+                            );
+                        }
+                        reopened.close().await.unwrap();
+                    }
+                    conn.close().await.unwrap();
+                }
+            }
         });
     }
 

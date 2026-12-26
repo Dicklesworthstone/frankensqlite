@@ -21872,6 +21872,8 @@ pub struct SimplePager<V: Vfs> {
     /// `true` if opening this pager saw an empty/newly-created file and
     /// bootstrapped page 1 during open.
     bootstrapped_empty: bool,
+    /// See [`Self::was_opened_locked`].
+    opened_locked: bool,
 }
 
 /// Identity-bound digest of a complete SQLite main-database image.
@@ -22004,9 +22006,12 @@ enum DatabaseImageExtentPolicy {
     AllowTrailingPages,
 }
 
+/// `page_cipher` is the one the image is encrypted with; the header is read
+/// through it. The digest covers the bytes as they are in the file.
 async fn database_image_receipt_for_open_file_with_extent<F: VfsFile>(
     cx: &Cx,
     file: &F,
+    page_cipher: &PageCipherSlot,
     expected_page_size: Option<PageSize>,
     extent_policy: DatabaseImageExtentPolicy,
 ) -> Result<DatabaseImageReceipt> {
@@ -22015,7 +22020,7 @@ async fn database_image_receipt_for_open_file_with_extent<F: VfsFile>(
     })?;
     let file_size = file.file_size(cx)?;
     let mut header_bytes = [0_u8; DATABASE_HEADER_SIZE];
-    let header_read = file.read_fully(cx, &mut header_bytes, 0).await?;
+    let header_read = cipher_read_header(cx, file, page_cipher, &mut header_bytes).await?;
     if header_read != DATABASE_HEADER_SIZE {
         return Err(FrankenError::DatabaseCorrupt {
             detail: format!(
@@ -22116,11 +22121,13 @@ async fn database_image_receipt_for_open_file_with_extent<F: VfsFile>(
 async fn database_image_receipt_for_open_file<F: VfsFile>(
     cx: &Cx,
     file: &F,
+    page_cipher: &PageCipherSlot,
     expected_page_size: Option<PageSize>,
 ) -> Result<DatabaseImageReceipt> {
     database_image_receipt_for_open_file_with_extent(
         cx,
         file,
+        page_cipher,
         expected_page_size,
         DatabaseImageExtentPolicy::Exact,
     )
@@ -22130,15 +22137,99 @@ async fn database_image_receipt_for_open_file<F: VfsFile>(
 async fn vacuum_source_receipt_for_open_file<F: VfsFile>(
     cx: &Cx,
     file: &F,
+    page_cipher: &PageCipherSlot,
     expected_page_size: PageSize,
 ) -> Result<DatabaseImageReceipt> {
     database_image_receipt_for_open_file_with_extent(
         cx,
         file,
+        page_cipher,
         Some(expected_page_size),
         DatabaseImageExtentPolicy::AllowTrailingPages,
     )
     .await
+}
+
+/// What a conversion between plain and encrypted changes beside the pages.
+///
+/// All of it happens while the publication excludes every other program, and
+/// once that has seen that nobody changed the database before: the key file of
+/// a peer that converted the same database in the meantime is not touched.
+///
+/// Whatever a crash leaves, the key file beside it opens it. One beside a
+/// database that is not encrypted means nothing (see
+/// [`SimplePager::was_opened_locked`]), so it is there before the first
+/// encrypted page and goes only after the last one.
+pub struct RekeyedImage {
+    /// `<db>-key`.
+    pub key_path: PathBuf,
+    /// The cipher of the new image and its key file; `None` if it is plain.
+    #[cfg(feature = "encryption")]
+    pub encryption: Option<(ActivePageCipher, crate::KeyEnvelope)>,
+    /// Files of a log the database had before. They hold its pages as they
+    /// were, plain ones too.
+    pub stale_files: Vec<PathBuf>,
+}
+
+#[cfg_attr(
+    not(all(feature = "encryption", not(target_arch = "wasm32"))),
+    allow(clippy::unnecessary_wraps, clippy::unused_self)
+)]
+impl RekeyedImage {
+    /// Before the first page of the new image is written.
+    fn write_key_file(&self, cx: &Cx) -> Result<()> {
+        #[cfg(all(feature = "encryption", not(target_arch = "wasm32")))]
+        if let Some((_, envelope)) = &self.encryption {
+            crate::write_key_envelope_atomic(cx, &self.key_path, envelope)?;
+        }
+        let _ = cx;
+        Ok(())
+    }
+
+    /// The new image has been committed.
+    fn finish<V: Vfs>(&self, cx: &Cx, vfs: &V) {
+        #[cfg(all(feature = "encryption", not(target_arch = "wasm32")))]
+        if self.encryption.is_none() {
+            self.remove_key_file();
+        }
+        for path in &self.stale_files {
+            let removed = vfs.access(cx, path, AccessFlags::EXISTS).and_then(|exists| {
+                if exists {
+                    vfs.delete(cx, path, false)
+                } else {
+                    Ok(())
+                }
+            });
+            if let Err(error) = removed {
+                tracing::warn!(
+                    target: "fsqlite.encryption",
+                    %error,
+                    path = %path.display(),
+                    "failed to remove a stale WAL file during a rekey conversion"
+                );
+            }
+        }
+    }
+
+    /// The old image is in place as it was.
+    fn undo(&self) {
+        #[cfg(all(feature = "encryption", not(target_arch = "wasm32")))]
+        if self.encryption.is_some() {
+            self.remove_key_file();
+        }
+    }
+
+    #[cfg(all(feature = "encryption", not(target_arch = "wasm32")))]
+    fn remove_key_file(&self) {
+        if let Err(error) = crate::remove_key_envelope_if_exists(&self.key_path) {
+            tracing::warn!(
+                target: "fsqlite.encryption",
+                %error,
+                path = %self.key_path.display(),
+                "a key file stays beside a database that is not encrypted"
+            );
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24311,8 +24402,27 @@ where
                                 })?;
                             page1[28..32].copy_from_slice(&page_count.to_be_bytes());
                         }
-                        cipher_write_page(cx, &*db_file, &inner.page_cipher, 1, &page1).await?;
-                        db_file.sync(cx, SyncFlags::FULL)?;
+                        if inner.page_cipher.is_enabled() {
+                            // The bytes that change in a plain page are within
+                            // one sector. Encrypted, all of the page changes,
+                            // and one that a crash has left half written opens
+                            // with no key (bd-rkeyj).
+                            let journal_path = Self::journal_path(&self.db_path);
+                            boxed_future(|| {
+                                SimpleTransaction::<V>::replace_page_one_through_rollback_journal(
+                                    cx,
+                                    &*self.vfs,
+                                    &mut *inner,
+                                    &mut *db_file,
+                                    &journal_path,
+                                    page1,
+                                )
+                            })
+                            .await?;
+                        } else {
+                            db_file.write(cx, &page1, 0).await?;
+                            db_file.sync(cx, SyncFlags::FULL)?;
+                        }
                         inner.commit_seq = commit_seq;
                         inner.committed_db_change_counter = u64::from(new_change_counter);
                     } else {
@@ -25184,6 +25294,17 @@ where
         self.bootstrapped_empty
     }
 
+    /// Whether [`Self::open_locked_for_connection_with_cx_and_page_buffer_max`]
+    /// has found the database encrypted, as the key file beside it said.
+    ///
+    /// Beside a plain one the key file means nothing: a conversion was cut
+    /// short before its first page or undone, or the key file of a decrypted
+    /// database could not be removed. That database is open and needs no key.
+    #[must_use]
+    pub const fn was_opened_locked(&self) -> bool {
+        self.opened_locked
+    }
+
     /// Explicitly close the pager's installed WAL backend (if any) and main
     /// database VFS handle in shutdown order.
     ///
@@ -25683,10 +25804,27 @@ where
         image_path: &Path,
         expected_page_size: Option<PageSize>,
     ) -> Result<DatabaseImageReceipt> {
+        self.inspect_image_through_cipher(
+            cx,
+            image_path,
+            &PageCipherSlot::default(),
+            expected_page_size,
+        )
+        .await
+    }
+
+    async fn inspect_image_through_cipher(
+        &self,
+        cx: &Cx,
+        image_path: &Path,
+        page_cipher: &PageCipherSlot,
+        expected_page_size: Option<PageSize>,
+    ) -> Result<DatabaseImageReceipt> {
         let full_path = self.vfs.full_pathname(cx, image_path)?;
         let flags = VfsOpenFlags::READONLY | VfsOpenFlags::MAIN_DB;
         let (mut file, _) = self.vfs.open(cx, Some(&full_path), flags)?;
-        let result = database_image_receipt_for_open_file(cx, &file, expected_page_size).await;
+        let result =
+            database_image_receipt_for_open_file(cx, &file, page_cipher, expected_page_size).await;
         let close_result = file.close(cx);
         let receipt = result?;
         close_result?;
@@ -25730,7 +25868,13 @@ where
         Self::ensure_vacuum_candidate_is_self_contained_in_vfs(vfs, cx, &full_path)?;
         let flags = VfsOpenFlags::READONLY | VfsOpenFlags::MAIN_DB;
         let (mut file, _) = vfs.open(cx, Some(&full_path), flags)?;
-        let result = database_image_receipt_for_open_file(cx, &file, Some(expected_page_size)).await;
+        let result = database_image_receipt_for_open_file(
+            cx,
+            &file,
+            &PageCipherSlot::default(),
+            Some(expected_page_size),
+        )
+        .await;
         let close_result = file.close(cx);
         let receipt = result?;
         close_result?;
@@ -25785,6 +25929,26 @@ where
         change_counter: u32,
         version_valid_for: u32,
     ) -> Result<DatabaseImageReceipt> {
+        self.restore_candidate_header_counters_through_cipher(
+            cx,
+            image_path,
+            provisional,
+            change_counter,
+            version_valid_for,
+            &PageCipherSlot::default(),
+        )
+        .await
+    }
+
+    async fn restore_candidate_header_counters_through_cipher(
+        &self,
+        cx: &Cx,
+        image_path: &Path,
+        provisional: &DatabaseImageReceipt,
+        change_counter: u32,
+        version_valid_for: u32,
+        page_cipher: &PageCipherSlot,
+    ) -> Result<DatabaseImageReceipt> {
         let full_path = self.vfs.full_pathname(cx, image_path)?;
         let flags = VfsOpenFlags::READWRITE | VfsOpenFlags::MAIN_DB;
         let (mut file, _) =
@@ -25799,6 +25963,7 @@ where
             let current = database_image_receipt_for_open_file(
                 cx,
                 &file,
+                page_cipher,
                 Some(provisional.header.page_size),
             )
             .await?;
@@ -25812,7 +25977,7 @@ where
 
             let page_size = provisional.header.page_size.as_usize();
             let mut page_one = vec![0_u8; page_size];
-            let bytes_read = file.read_fully(cx, &mut page_one, 0).await?;
+            let bytes_read = cipher_read_page(cx, &file, page_cipher, 1, &mut page_one).await?;
             if bytes_read != page_size {
                 return Err(FrankenError::DatabaseCorrupt {
                     detail: format!(
@@ -25824,11 +25989,12 @@ where
             expected_page_one[24..28].copy_from_slice(&change_counter.to_be_bytes());
             expected_page_one[92..96].copy_from_slice(&version_valid_for.to_be_bytes());
 
-            file.write(cx, &expected_page_one, 0).await?;
+            cipher_write_page(cx, &file, page_cipher, 1, &expected_page_one).await?;
             file.durable_sync(cx, SyncKind::FullDurable)?;
 
             let mut verified_page_one = vec![0_u8; page_size];
-            let verified_read = file.read_fully(cx, &mut verified_page_one, 0).await?;
+            let verified_read =
+                cipher_read_page(cx, &file, page_cipher, 1, &mut verified_page_one).await?;
             if verified_read != page_size || verified_page_one != expected_page_one {
                 return Err(FrankenError::DatabaseCorrupt {
                     detail: "VACUUM candidate page 1 changed outside the intended counter fields"
@@ -25839,6 +26005,7 @@ where
             let final_receipt = database_image_receipt_for_open_file(
                 cx,
                 &file,
+                page_cipher,
                 Some(provisional.header.page_size),
             )
             .await?;
@@ -25902,17 +26069,34 @@ where
         if self.is_readonly() {
             return self.capture_vacuum_source_image_readonly(cx).await;
         }
+        // An encrypted source is refused here: page 1 has no plain header.
+        // VACUUM and the backup would write its pages out as plain ones.
+        self.capture_source_image_through_cipher(cx, PageCipherSlot::default())
+            .await
+    }
+
+    async fn capture_source_image_through_cipher(
+        &self,
+        cx: &Cx,
+        mut page_cipher: PageCipherSlot,
+    ) -> Result<DatabaseImageReceipt> {
         // GH#442: the capture only reads the image, so it must not need the
         // whole-image EXCLUSIVE fence that an idle peer's WAL-lifetime SHARED
         // claim refuses. Publication recomputes this receipt under that fence.
         self.with_maintenance_fence(
             cx,
             MaintenanceFence::ImageRead,
-            &mut (),
-            |_, cx, inner, ()| {
+            &mut page_cipher,
+            |_, cx, inner, page_cipher| {
                 Box::pin(async move {
                     let db_file = shared_db_file_read(&inner.db_file, cx).await?;
-                    vacuum_source_receipt_for_open_file(cx, &*db_file, inner.page_size).await
+                    vacuum_source_receipt_for_open_file(
+                        cx,
+                        &*db_file,
+                        page_cipher,
+                        inner.page_size,
+                    )
+                    .await
                 })
             },
         )
@@ -25944,9 +26128,13 @@ where
             |pager, cx, inner, ()| {
                 Box::pin(async move {
                     let db_file = shared_db_file_read(&inner.db_file, cx).await?;
-                    let mut receipt =
-                        vacuum_source_receipt_for_open_file(cx, &*db_file, inner.page_size)
-                            .await?;
+                    let mut receipt = vacuum_source_receipt_for_open_file(
+                        cx,
+                        &*db_file,
+                        &PageCipherSlot::default(),
+                        inner.page_size,
+                    )
+                    .await?;
                     drop(db_file);
                     if inner.journal_mode == JournalMode::Wal {
                         let wal_handle = wal_backend_handle(&pager.wal_backend)?;
@@ -25990,7 +26178,8 @@ where
             (Arc::clone(&inner.db_file), inner.page_size)
         };
         let db_file = shared_db_file_read(&db_file, cx).await?;
-        vacuum_source_receipt_for_open_file(cx, &*db_file, page_size).await
+        vacuum_source_receipt_for_open_file(cx, &*db_file, &PageCipherSlot::default(), page_size)
+            .await
     }
 
     /// Minimum bytes required for a SQLite WAL to carry one complete frame:
@@ -26067,13 +26256,115 @@ where
     /// `quick_check`, and `integrity_check` succeeded. Both receipts are
     /// recomputed from their original open handles inside the exclusive
     /// maintenance epoch before any durable source byte is changed.
-    #[allow(clippy::too_many_lines)]
     pub async fn publish_validated_database_image(
         &self,
         cx: &Cx,
         image_path: &Path,
         source: &DatabaseImageReceipt,
         candidate: &DatabaseImageReceipt,
+    ) -> Result<()> {
+        boxed_future(|| {
+            self.publish_database_image(
+                cx,
+                image_path,
+                source,
+                candidate,
+                self.page_cipher.clone(),
+                None,
+            )
+        })
+        .await
+    }
+
+    /// Capture the database that a conversion between plain and encrypted
+    /// (`PRAGMA rekey`) starts from, encrypted or not. See
+    /// [`Self::capture_vacuum_source_image`].
+    #[cfg(all(feature = "encryption", not(target_arch = "wasm32")))]
+    pub async fn capture_rekey_source_image(&self, cx: &Cx) -> Result<DatabaseImageReceipt> {
+        self.capture_source_image_through_cipher(cx, self.page_cipher.clone())
+            .await
+    }
+
+    /// Give the image built for a conversion the change counter that follows
+    /// the source's, and take its receipt.
+    #[cfg(all(feature = "encryption", not(target_arch = "wasm32")))]
+    pub async fn seal_rekeyed_database_image(
+        &self,
+        cx: &Cx,
+        image_path: &Path,
+        source: &DatabaseImageReceipt,
+        cipher: Option<ActivePageCipher>,
+    ) -> Result<DatabaseImageReceipt> {
+        let page_cipher = PageCipherSlot::new(cipher);
+        let provisional = self
+            .inspect_image_through_cipher(
+                cx,
+                image_path,
+                &page_cipher,
+                Some(source.header.page_size),
+            )
+            .await?;
+        let change_counter = source.header.change_counter.wrapping_add(1).max(1);
+        self.restore_candidate_header_counters_through_cipher(
+            cx,
+            image_path,
+            &provisional,
+            change_counter,
+            change_counter,
+            &page_cipher,
+        )
+        .await
+    }
+
+    /// Put the image built for a conversion in the place of the database, as
+    /// [`Self::publish_validated_database_image`] does, together with the key
+    /// file that belongs to it.
+    ///
+    /// Whatever goes wrong, and wherever a crash cuts it, the database is
+    /// afterwards the old one or the new one, and the key file beside it opens
+    /// it. Until it is played back or deleted, the journal of an encryption
+    /// holds the plain pages.
+    #[cfg(all(feature = "encryption", not(target_arch = "wasm32")))]
+    pub async fn publish_rekeyed_database_image(
+        &self,
+        cx: &Cx,
+        image_path: &Path,
+        source: &DatabaseImageReceipt,
+        candidate: &DatabaseImageReceipt,
+        rekeyed: &RekeyedImage,
+    ) -> Result<()> {
+        if self.is_readonly() {
+            return Err(FrankenError::ReadOnly);
+        }
+        if self.page_cipher.is_enabled() == rekeyed.encryption.is_some() {
+            // The key file of an encrypted database must not be replaced by
+            // one with another data key.
+            return Err(FrankenError::Unsupported);
+        }
+        let candidate_cipher =
+            PageCipherSlot::new(rekeyed.encryption.as_ref().map(|(cipher, _)| cipher.clone()));
+        boxed_future(|| {
+            self.publish_database_image(
+                cx,
+                image_path,
+                source,
+                candidate,
+                candidate_cipher,
+                Some(rekeyed),
+            )
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn publish_database_image(
+        &self,
+        cx: &Cx,
+        image_path: &Path,
+        source: &DatabaseImageReceipt,
+        candidate: &DatabaseImageReceipt,
+        candidate_cipher: PageCipherSlot,
+        rekeyed: Option<&RekeyedImage>,
     ) -> Result<()> {
         if self.vfs.is_memory() {
             return Err(FrankenError::Unsupported);
@@ -26103,27 +26394,45 @@ where
             source.clone(),
             candidate.clone(),
             None::<RollbackRecoveryOwnerId>,
+            candidate_cipher,
+            rekeyed,
         );
         let mut publication_result = self.with_exclusive_maintenance(
             cx,
             &mut publication_state,
             |pager, cx, inner, state| {
-            let (candidate_file, image_full_path, source, candidate, recovery_owner_receipt) = state;
+            let (
+                candidate_file,
+                image_full_path,
+                source,
+                candidate,
+                recovery_owner_receipt,
+                candidate_cipher,
+                rekeyed,
+            ) = state;
             Box::pin(async move {
+            let rekeyed = *rekeyed;
             pager.ensure_vacuum_candidate_is_self_contained(cx, image_full_path)?;
             let shared_db_file = Arc::clone(&inner.db_file);
             let mut db_file = shared_db_file_write(&shared_db_file, cx).await?;
-            let current_source =
-                vacuum_source_receipt_for_open_file(cx, &*db_file, inner.page_size).await?;
+            let current_source = vacuum_source_receipt_for_open_file(
+                cx,
+                &*db_file,
+                &inner.page_cipher,
+                inner.page_size,
+            )
+            .await?;
             if current_source != *source {
+                let what = if rekeyed.is_some() { "rekey" } else { "VACUUM" };
                 return Err(FrankenError::BusySnapshot {
-                    conflicting_pages: "VACUUM source image changed while rebuilding".to_owned(),
+                    conflicting_pages: format!("{what} source image changed while rebuilding"),
                 });
             }
 
             let current_candidate = database_image_receipt_for_open_file(
                 cx,
                 &*candidate_file,
+                candidate_cipher,
                 Some(candidate.header.page_size),
             )
             .await?;
@@ -26312,6 +26621,9 @@ where
                 }
                 journal_file.durable_sync(cx, SyncKind::FullDurable)?;
                 pager.vfs.sync_parent_directory(cx, &journal_path)?;
+                if let Some(rekeyed) = rekeyed {
+                    rekeyed.write_key_file(cx)?;
+                }
 
                 // The final record count is the commit point for the journal,
                 // not for the database. Once this barrier succeeds, recovery
@@ -26378,6 +26690,7 @@ where
                 let published_receipt = database_image_receipt_for_open_file(
                     &cleanup_cx,
                     &*db_file,
+                    candidate_cipher,
                     Some(candidate_page_size),
                 )
                 .await?;
@@ -26395,7 +26708,7 @@ where
                 let rebuilt_freelist = load_freelist_from_disk(
                     &cleanup_cx,
                     &*db_file,
-                    &inner.page_cipher,
+                    candidate_cipher,
                     candidate_page_size,
                     candidate.header.reserved_per_page,
                     new_page_count,
@@ -26516,6 +26829,7 @@ where
                 Err(publication_err) if journal_is_hot && journal_is_recoverable => {
                     let publication_error_detail = publication_err.to_string();
                     let expected_source = source.clone();
+                    let source_cipher = inner.page_cipher.clone();
                     let publication_error_detail = publication_error_detail.clone();
                     let rollback_result = Self::replay_journal_with_validator(
                         &cleanup_cx,
@@ -26527,6 +26841,7 @@ where
                             let restored = database_image_receipt_for_open_file(
                                 validator_cx,
                                 restored_file,
+                                &source_cipher,
                                 Some(page_size),
                             )
                             .await?;
@@ -26543,6 +26858,9 @@ where
                     .await;
                     match rollback_result {
                         Ok(()) => {
+                            if let Some(rekeyed) = rekeyed {
+                                rekeyed.undo();
+                            }
                             inner.transition_rollback_journal_recovery(
                                 recovery_owner,
                                 RollbackJournalRecoveryState::ExternalFinalizationPending,
@@ -26570,6 +26888,9 @@ where
                 }
                 Err(publication_err) => {
                     if !journal_is_hot && pre_hot_artifact_proven_non_hot {
+                        if let Some(rekeyed) = rekeyed {
+                            rekeyed.undo();
+                        }
                         inner.transition_rollback_journal_recovery(
                             recovery_owner,
                             RollbackJournalRecoveryState::ExternalFinalizationPending,
@@ -26587,6 +26908,10 @@ where
                 }
             };
 
+            if let Some(rekeyed) = rekeyed {
+                inner.page_cipher.set(candidate_cipher.get());
+                rekeyed.finish(&cleanup_cx, &*pager.vfs);
+            }
             let next_commit_seq = inner.commit_seq.next();
             pager.cache.reconfigure_page_size(candidate.header.page_size);
             inner.page_size = candidate.header.page_size;
@@ -26683,7 +27008,7 @@ where
             }
         }
 
-        let (mut candidate_file, image_full_path, _, _, _) = publication_state;
+        let (mut candidate_file, image_full_path, ..) = publication_state;
         let close_result = candidate_file.close(cx);
         match publication_result {
             Ok(()) => {
@@ -26757,6 +27082,7 @@ where
             let current_candidate = database_image_receipt_for_open_file(
                 cx,
                 &candidate_file,
+                &PageCipherSlot::default(),
                 Some(expected_page_size),
             )
             .await?;
@@ -26854,8 +27180,13 @@ where
                         (Arc::clone(&inner.db_file), inner.page_size)
                     };
                     let db_file = shared_db_file_read(&db_file, cx).await?;
-                    let mut receipt =
-                        vacuum_source_receipt_for_open_file(cx, &*db_file, live_page_size).await?;
+                    let mut receipt = vacuum_source_receipt_for_open_file(
+                        cx,
+                        &*db_file,
+                        &PageCipherSlot::default(),
+                        live_page_size,
+                    )
+                    .await?;
                     drop(db_file);
                     let wal_handle = wal_backend_handle(&self.wal_backend)?;
                     let wal = async_rwlock_read(&wal_handle, cx, "WAL backend").await?;
@@ -30343,17 +30674,7 @@ where
             None
         };
         let (mut file_size, coherent_header_bytes) =
-            if defer_locked_header {
-                let locked_size = with_main_shared_lock(
-                    cx,
-                    &group_commit_queue,
-                    &db_file,
-                    &mut (),
-                    |cx, db_file, ()| Box::pin(async move { db_file.file_size(cx) }),
-                )
-                .await?;
-                (locked_size, None)
-            } else if reserved_empty_existing_size == Some(0) {
+            if reserved_empty_existing_size == Some(0) {
                 (0, None)
             } else {
                 if reserved_empty_existing_size.is_some() && database_identity != expected_identity
@@ -30380,7 +30701,7 @@ where
                                 RollbackJournalOpenRecoveryContext {
                                     group_commit_queue: &group_commit_queue,
                                     db_file: &db_file,
-                                    page_cipher: Some(&page_cipher),
+                                    page_cipher: (!defer_locked_header).then_some(&page_cipher),
                                     current_db_path: &db_path,
                                     current_db_identity: database_identity,
                                     journal_path: &journal_path,
@@ -30404,8 +30725,10 @@ where
                         }
                     }
 
-                    let promote_wal_lifetime =
-                        path_already_canonical && vfs.supports_native_wal_shm();
+                    // Encrypted, the bytes that name the mode say nothing.
+                    let promote_wal_lifetime = path_already_canonical
+                        && !defer_locked_header
+                        && vfs.supports_native_wal_shm();
                     let mut snapshot_state = (
                         Arc::clone(&vfs),
                         journal_path.clone(),
@@ -30492,6 +30815,13 @@ where
                     recovery_due = true;
                 }
             };
+        // Not before the journal has been played back: that of a conversion cut
+        // short makes the database again what it was (bd-rkeyj).
+        let defer_locked_header = defer_locked_header
+            && coherent_header_bytes
+                .as_ref()
+                .and_then(page_size_from_header_bytes)
+                .is_none();
 
         let page_size = if defer_locked_header {
             requested_page_size
@@ -30939,6 +31269,7 @@ where
             group_commit_queue,
             page_cipher,
             bootstrapped_empty,
+            opened_locked: defer_locked_header,
         };
         if finish_namespace_bootstrap {
             pager.finish_namespace_bootstrap()?;
@@ -30959,7 +31290,6 @@ where
         // exclusive checks. `Connection::open` invokes
         // `sweep_disowned_ledger_on_open` once WAL mode, backend, and
         // namespace bootstrap are active.
-        let _ = defer_locked_header;
         Ok(pager)
     }
 
@@ -31233,108 +31563,90 @@ where
         let db_file = Arc::new(AsyncRwLock::with_name("pager_db_file", db_file));
 
         let journal_path = Self::journal_path(&db_path);
-        let (file_size, header, page_size, reserved_per_page, pointer_map) = if defer_locked_header
-        {
-            let mut locked_state = (db_path.clone(),);
-            let file_size = with_main_shared_lock(
-                cx,
-                &group_commit_queue,
-                &db_file,
-                &mut locked_state,
-                |cx, db_file, state| {
-                    let (db_path,) = state;
-                    Box::pin(async move {
-                        let file_size = db_file.file_size(cx)?;
-                        if file_size == 0 {
+        let mut header_state = (
+            Arc::clone(&vfs),
+            journal_path.clone(),
+            db_path.clone(),
+            Arc::clone(&maintenance_gate),
+            immutable,
+            defer_locked_header,
+        );
+        let (file_size, header_bytes) = with_main_shared_lock(
+            cx,
+            &group_commit_queue,
+            &db_file,
+            &mut header_state,
+            |cx, db_file, state| {
+                let (vfs, journal_path, db_path, maintenance_gate, immutable, defer_locked_header) =
+                    state;
+                Box::pin(async move {
+                    // Read-only and schema-only opens cannot replay. A RESERVED owner
+                    // makes its journal live rather than hot; our retained SHARED
+                    // fence protects the committed image until this header is read.
+                    // An immutable file has no journal to consider: stock opens it
+                    // like a temp file and never looks (bd-j2dtf).
+                    if !*immutable {
+                        Self::verify_readonly_snapshot_journal_state(
+                            cx,
+                            &*vfs,
+                            journal_path,
+                            db_file,
+                            maintenance_gate,
+                        )
+                        .await?;
+                    }
+                    let file_size = db_file.file_size(cx)?;
+                    if file_size == 0 {
+                        if *defer_locked_header {
                             return Err(FrankenError::CannotOpen {
                                 path: db_path.clone(),
                             });
                         }
-                        Ok(file_size)
-                    })
-                },
-            )
-            .await?;
-            (
-                file_size,
-                None,
-                _requested_page_size,
-                40_u8,
-                PointerMapState::ABSENT,
-            )
-        } else {
-            let mut header_state = (
-                Arc::clone(&vfs),
-                journal_path.clone(),
-                db_path.clone(),
-                Arc::clone(&maintenance_gate),
-                immutable,
-            );
-            let (file_size, header_bytes) = with_main_shared_lock(
-                cx,
-                &group_commit_queue,
-                &db_file,
-                &mut header_state,
-                |cx, db_file, state| {
-                    let (vfs, journal_path, db_path, maintenance_gate, immutable) = state;
-                    Box::pin(async move {
-                        // Read-only and schema-only opens cannot replay. A RESERVED owner
-                        // makes its journal live rather than hot; our retained SHARED
-                        // fence protects the committed image until this header is read.
-                        // An immutable file has no journal to consider: stock opens it
-                        // like a temp file and never looks (bd-j2dtf).
+                        // GH#543: stock reads a zero-length main file as
+                        // an empty database (a creator killed before its
+                        // first page-1 write leaves one), and so does this
+                        // pager, which writes nothing. A journal, WAL or
+                        // index beside it is refused instead: stock
+                        // deletes one beside a zero-page database, and a
+                        // reader may neither delete nor replay it. An
+                        // immutable file is the whole database: stock
+                        // never looks for a sidecar.
                         if !*immutable {
-                            Self::verify_readonly_snapshot_journal_state(
+                            Self::ensure_reserved_recovery_artifacts_absent(
                                 cx,
-                                &*vfs,
-                                journal_path,
-                                db_file,
-                                maintenance_gate,
-                            )
-                            .await?;
+                                &**vfs,
+                                db_path.as_path(),
+                            )?;
                         }
-                        let file_size = db_file.file_size(cx)?;
-                        if file_size == 0 {
-                            // GH#543: stock reads a zero-length main file as
-                            // an empty database (a creator killed before its
-                            // first page-1 write leaves one), and so does this
-                            // pager, which writes nothing. A journal, WAL or
-                            // index beside it is refused instead: stock
-                            // deletes one beside a zero-page database, and a
-                            // reader may neither delete nor replay it. An
-                            // immutable file is the whole database: stock
-                            // never looks for a sidecar.
-                            if !*immutable {
-                                Self::ensure_reserved_recovery_artifacts_absent(
-                                    cx,
-                                    &**vfs,
-                                    db_path.as_path(),
-                                )?;
-                            }
-                            return Ok((0, zero_length_main_file_header(PageSize::DEFAULT)?));
-                        }
-                        if file_size < DATABASE_HEADER_SIZE as u64 {
-                            return Err(FrankenError::InvalidDatabaseHeader {
-                                detail: format!(
-                                    "database file too small for header: {file_size} bytes (< {DATABASE_HEADER_SIZE})"
-                                ),
-                            });
-                        }
+                        return Ok((0, zero_length_main_file_header(PageSize::DEFAULT)?));
+                    }
+                    if file_size < DATABASE_HEADER_SIZE as u64 {
+                        return Err(FrankenError::InvalidDatabaseHeader {
+                            detail: format!(
+                                "database file too small for header: {file_size} bytes (< {DATABASE_HEADER_SIZE})"
+                            ),
+                        });
+                    }
 
-                        let mut header_bytes = [0_u8; DATABASE_HEADER_SIZE];
-                        let bytes_read = db_file.read_fully(cx, &mut header_bytes, 0).await?;
-                        if bytes_read != DATABASE_HEADER_SIZE {
-                            return Err(FrankenError::DatabaseCorrupt {
-                                detail: format!(
-                                    "short read fetching database header: got {bytes_read} of {DATABASE_HEADER_SIZE}"
-                                ),
-                            });
-                        }
-                        Ok((file_size, header_bytes))
-                    })
-                },
-            )
-            .await?;
+                    let mut header_bytes = [0_u8; DATABASE_HEADER_SIZE];
+                    let bytes_read = db_file.read_fully(cx, &mut header_bytes, 0).await?;
+                    if bytes_read != DATABASE_HEADER_SIZE {
+                        return Err(FrankenError::DatabaseCorrupt {
+                            detail: format!(
+                                "short read fetching database header: got {bytes_read} of {DATABASE_HEADER_SIZE}"
+                            ),
+                        });
+                    }
+                    Ok((file_size, header_bytes))
+                })
+            },
+        )
+        .await?;
+        let defer_locked_header =
+            defer_locked_header && page_size_from_header_bytes(&header_bytes).is_none();
+        let (header, page_size, reserved_per_page, pointer_map) = if defer_locked_header {
+            (None, _requested_page_size, 40_u8, PointerMapState::ABSENT)
+        } else {
             let (header, page_size) = match DatabaseHeader::from_bytes(&header_bytes) {
                 Ok(header)
                     if !immutable
@@ -31377,7 +31689,7 @@ where
                     header_bytes[67],
                 ]),
             );
-            (file_size, header, page_size, reserved_per_page, pointer_map)
+            (header, page_size, reserved_per_page, pointer_map)
         };
 
         let page_size_u64 = page_size.as_usize() as u64;
@@ -31522,6 +31834,7 @@ where
             group_commit_queue,
             page_cipher,
             bootstrapped_empty: false,
+            opened_locked: defer_locked_header,
         };
         if admission
             == (ReadOnlyAdmission::Namespace {
@@ -32106,161 +32419,6 @@ where
             return Ok(None);
         }
         Ok(Some((Some(header), file_size)))
-    }
-
-    /// Atomically replace the physical main database image from a fully staged
-    /// target image during explicit Plaintext <-> Encrypted conversion (`PRAGMA rekey`).
-    ///
-    /// Preserves the main database file's `FileIdentity` and namespace binding
-    /// while updating the active cipher, `reserved_per_page`, cache, and
-    /// published snapshots.
-    #[allow(clippy::too_many_lines)]
-    pub async fn replace_file_image_for_rekey(
-        &self,
-        cx: &Cx,
-        staged_path: &Path,
-        new_cipher: Option<ActivePageCipher>,
-        new_header: &DatabaseHeader,
-    ) -> Result<()> {
-        cx.checkpoint().map_err(|_| FrankenError::Abort)?;
-        let db_file = {
-            let inner = self
-                .inner
-                .lock()
-                .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
-            if inner.access_mode.is_readonly() {
-                return Err(FrankenError::ReadOnly);
-            }
-            if inner.active_transactions > 0 || inner.checkpoint_active {
-                return Err(FrankenError::Busy);
-            }
-            Arc::clone(&inner.db_file)
-        };
-
-        let mut external_lock =
-            BeginExternalLockState::new(&self.group_commit_queue, Arc::clone(&db_file), cx);
-        external_lock.arm_lock_level(LockLevel::None);
-        shared_db_lock(&db_file, cx, LockLevel::Exclusive).await?;
-        external_lock.mark_lock_level_acquired();
-
-        let copy_result: Result<u64> = async {
-            let full_staged = self.vfs.full_pathname(cx, staged_path)?;
-            let (mut staged_file, _) = self.vfs.open(
-                cx,
-                Some(&full_staged),
-                VfsOpenFlags::READONLY | VfsOpenFlags::MAIN_DB,
-            )?;
-            let staged_len = staged_file.file_size(cx)?;
-            let write_res: Result<()> = async {
-                let mut file = shared_db_file_write(&db_file, cx).await?;
-                let mut buf = vec![0_u8; 64 * 1024];
-                let mut offset = 0_u64;
-                while offset < staged_len {
-                    cx.checkpoint().map_err(|_| FrankenError::Abort)?;
-                    let remaining = usize::try_from(staged_len - offset)
-                        .unwrap_or(buf.len())
-                        .min(buf.len());
-                    let read = staged_file.read_fully(cx, &mut buf[..remaining], offset).await?;
-                    if read != remaining {
-                        return Err(FrankenError::DatabaseCorrupt {
-                            detail: format!(
-                                "short read staging rekey image at offset {offset}: got {read}, expected {remaining}"
-                            ),
-                        });
-                    }
-                    file.write(cx, &buf[..remaining], offset).await?;
-                    offset = offset.saturating_add(remaining as u64);
-                }
-                file.truncate(cx, staged_len)?;
-                file.durable_sync(cx, SyncKind::FullDurable)?;
-                Ok(())
-            }
-            .await;
-            let cleanup_cx = cleanup_child_cx(cx);
-            let _cleanup_mask = cleanup_cx.masked();
-            let close_res = staged_file.close(&cleanup_cx);
-            match (write_res, close_res) {
-                (Ok(()), Ok(())) => Ok(staged_len),
-                (Err(err), _) | (Ok(()), Err(err)) => Err(err),
-            }
-        }
-        .await;
-
-        let restore_result = external_lock.restore().await;
-        let staged_len = match (copy_result, restore_result) {
-            (Ok(len), Ok(())) => len,
-            (Err(err), Ok(())) | (Ok(_), Err(err)) => return Err(err),
-            (Err(copy_err), Err(restore_err)) => {
-                return Err(FrankenError::internal(format!(
-                    "rekey image replacement failed: copy={copy_err}; restore={restore_err}"
-                )));
-            }
-        };
-
-        // Detach any old WAL backend so the caller rebinds a fresh WAL with the
-        // new cipher state if WAL mode is requested.
-        {
-            let mut guard = self
-                .wal_backend
-                .write()
-                .map_err(|_| FrankenError::internal("WAL backend lock poisoned"))?;
-            *guard = None;
-        }
-        self.page_cipher.set(new_cipher);
-        self.cache.reconfigure_page_size(new_header.page_size);
-
-        let new_journal_mode = Self::journal_mode_from_database_header(new_header)?;
-        let page_size_u64 = new_header.page_size.as_usize() as u64;
-        let db_pages = staged_len
-            .checked_div(page_size_u64)
-            .ok_or_else(|| FrankenError::internal("page size must be non-zero"))?;
-        let new_db_size = u32::try_from(db_pages).map_err(|_| FrankenError::OutOfRange {
-            what: "database page count".to_owned(),
-            value: db_pages.to_string(),
-        })?;
-        {
-            let mut inner = self
-                .inner
-                .lock()
-                .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
-            inner.page_size = new_header.page_size;
-            inner.positional_db_reader = PositionalDbReader::Undecided;
-            inner.reserved_per_page = new_header.reserved_per_page;
-            inner.pointer_map = PointerMapState::from_header(
-                new_header.largest_root_page,
-                new_header.incremental_vacuum,
-            );
-            inner.db_size = new_db_size;
-            inner.next_page = if new_db_size >= 2 {
-                new_db_size.saturating_add(1)
-            } else {
-                2
-            };
-            inner.journal_mode = new_journal_mode;
-            inner.freelist.clear();
-            inner.durable_freelist_view.clear();
-            inner.freelist_repair_pending = false;
-            inner.freelist_repair_dropped = 0;
-            inner.commit_seq = inner.commit_seq.next();
-            inner.committed_db_file_size_bytes = staged_len;
-            inner.committed_db_change_counter = u64::from(new_header.change_counter);
-            inner.committed_wal_generation = None;
-            inner.wal_refresh_signature = None;
-            inner.durable_db_size_floor = None;
-            inner.committed_wal_visible_commit_count = 0;
-            self.published.publish_replaced_image(
-                cx,
-                PublishedPagerUpdate {
-                    visible_commit_seq: inner.commit_seq,
-                    db_size: inner.db_size,
-                    journal_mode: inner.journal_mode,
-                    freelist_count: 0,
-                    checkpoint_active: inner.checkpoint_active,
-                },
-            );
-            self.publish_committed_snapshot_from_inner(&inner);
-        }
-        Ok(())
     }
 
     /// Open (or create) a database and return a pager using a detached test context.
@@ -36510,6 +36668,18 @@ struct RollbackJournalCommitInput<'a, S> {
     allocated_from_freelist: &'a [PageNumber],
 }
 
+/// Pages that go into the database through its rollback journal.
+struct JournaledWrite<'a, S> {
+    journal_path: &'a Path,
+    write_set: &'a HashMap<PageNumber, StagedPage, S>,
+    /// The pages whose old content the journal keeps, by their numbers.
+    journal_pages: Vec<PageNumber>,
+    /// The old content of page 1, if it has been read already.
+    page_one_preimage: Option<Vec<u8>>,
+    original_db_size: u32,
+    truncated_db_size: Option<u32>,
+}
+
 impl<V> SimpleTransaction<V>
 where
     V: Vfs + Send,
@@ -36618,9 +36788,6 @@ where
                 .await?;
             }
 
-            let mut nonce_bytes = [0_u8; 4];
-            vfs.randomness(cx, &mut nonce_bytes);
-            let nonce = u32::from_be_bytes(nonce_bytes);
             let page_size = inner.page_size;
             let ps = page_size.as_usize();
             let lock_byte_page = crate::journal::lock_byte_page(page_size);
@@ -36688,7 +36855,7 @@ where
             // journal pre-image below, so the check adds no extra counted I/O
             // (page 1 is always staged in the write_set for a journal commit and
             // the pre-image loop would read it regardless).
-            let mut page_one_preimage: Option<Vec<u8>> = if write_set.contains_key(&PageNumber::ONE)
+            let page_one_preimage: Option<Vec<u8>> = if write_set.contains_key(&PageNumber::ONE)
                 && original_db_size >= PageNumber::ONE.get()
             {
                 let mut raw_image = vec![0u8; ps];
@@ -36789,226 +36956,343 @@ where
                 None
             };
 
-            // Phase 1: Write rollback journal with pre-images. Reserve the
-            // exact identity owner before CREATE/open can mutate the shared
-            // journal path, and store it transaction-locally before the first
-            // subsequent await. Every later transition and cleanup must prove
-            // possession of this same receipt.
-            let recovery_owner = inner.claim_rollback_journal_recovery(
-                RollbackJournalRecoveryState::JournalConstructionPending,
-                journal_path,
-            )?;
-            *owned_recovery = Some(recovery_owner);
-            // bd-sw2k5: reclaim a retained non-hot journal instead of failing
-            // the fail-if-exists EXCLUSIVE create on the next write. truncate and
-            // persist keep the <db>-journal after commit and frank re-opens it
-            // per transaction, so a plain EXCLUSIVE create would reject the 2nd
-            // write on a connection; the helper reuses a non-hot leftover, such
-            // as the one played back above. The `truncate(0)` + header rewrite
-            // below re-initializes whichever handle it returns.
-            let mut jrnl_file =
-                open_rollback_journal_reclaiming_non_hot(cx, &**vfs, journal_path).await?;
+            boxed_future(|| {
+                Self::write_through_rollback_journal(
+                    cx,
+                    &**vfs,
+                    inner,
+                    &mut *db_file,
+                    JournaledWrite {
+                        journal_path,
+                        write_set,
+                        journal_pages,
+                        page_one_preimage,
+                        original_db_size,
+                        truncated_db_size,
+                    },
+                    owned_recovery,
+                )
+            })
+            .await?;
+        }
 
-            let requested_sector_size = db_file.sector_size().max(jrnl_file.sector_size());
-            let sector_size = if (512..=65_536).contains(&requested_sector_size)
-                && requested_sector_size.is_power_of_two()
+        Ok(())
+    }
+
+    /// Write the journal, then the database, and end the journal. The caller
+    /// holds EXCLUSIVE, no journal is hot, and `owned_recovery` is empty.
+    ///
+    /// Once there is an owner in it, the caller has to finish with it: after an
+    /// error by playing the journal back.
+    #[allow(clippy::too_many_lines)]
+    async fn write_through_rollback_journal<S: std::hash::BuildHasher>(
+        cx: &Cx,
+        vfs: &V,
+        inner: &mut PagerInner<V::File>,
+        db_file: &mut V::File,
+        write: JournaledWrite<'_, S>,
+        owned_recovery: &mut Option<RollbackRecoveryOwnerId>,
+    ) -> Result<()> {
+        let JournaledWrite {
+            journal_path,
+            write_set,
+            journal_pages,
+            mut page_one_preimage,
+            original_db_size,
+            truncated_db_size,
+        } = write;
+        let page_size = inner.page_size;
+        let ps = page_size.as_usize();
+        let mut nonce_bytes = [0_u8; 4];
+        vfs.randomness(cx, &mut nonce_bytes);
+        let nonce = u32::from_be_bytes(nonce_bytes);
+
+        // Phase 1: Write rollback journal with pre-images. Reserve the
+        // exact identity owner before CREATE/open can mutate the shared
+        // journal path, and store it transaction-locally before the first
+        // subsequent await. Every later transition and cleanup must prove
+        // possession of this same receipt.
+        let recovery_owner = inner.claim_rollback_journal_recovery(
+            RollbackJournalRecoveryState::JournalConstructionPending,
+            journal_path,
+        )?;
+        *owned_recovery = Some(recovery_owner);
+        // bd-sw2k5: reclaim a retained non-hot journal instead of failing
+        // the fail-if-exists EXCLUSIVE create on the next write. truncate and
+        // persist keep the <db>-journal after commit and frank re-opens it
+        // per transaction, so a plain EXCLUSIVE create would reject the 2nd
+        // write on a connection; the helper reuses a non-hot leftover, such
+        // as one that has just been played back. The `truncate(0)` + header
+        // rewrite below re-initializes whichever handle it returns.
+        let mut jrnl_file = open_rollback_journal_reclaiming_non_hot(cx, vfs, journal_path).await?;
+
+        let requested_sector_size = db_file.sector_size().max(jrnl_file.sector_size());
+        let sector_size = if (512..=65_536).contains(&requested_sector_size)
+            && requested_sector_size.is_power_of_two()
+        {
+            requested_sector_size
+        } else {
+            4096
+        };
+        let header = JournalHeader {
+            // The -1 sentinel derives the count from the exact file
+            // length when the positive i32 field cannot represent it.
+            page_count: i32::try_from(journal_pages.len()).unwrap_or(-1),
+            nonce,
+            initial_db_size: original_db_size,
+            sector_size,
+            page_size: page_size.get(),
+        };
+        let mut hdr_bytes = header.encode_padded();
+        mark_local_journal_header(&mut hdr_bytes);
+        hdr_bytes[..JOURNAL_MAGIC.len()].fill(0);
+        jrnl_file.truncate(cx, 0)?;
+        jrnl_file.write(cx, &hdr_bytes, 0).await?;
+
+        let mut jrnl_offset = hdr_bytes.len() as u64;
+        for &page_no in &journal_pages {
+            // Read current on-disk content as the pre-image. Rollback only
+            // needs images for pages that existed when this transaction
+            // began; pages allocated later may not exist on disk yet even
+            // if in-memory db_size/page-count metadata has already advanced.
+            // A commit has read page 1's image already for its conflict
+            // check; reuse it instead of reading it a second time.
+            let pre_image = if page_no == PageNumber::ONE
+                && let Some(image) = page_one_preimage.take()
             {
-                requested_sector_size
+                image
             } else {
-                4096
+                let mut pre_image = vec![0u8; ps];
+                let disk_offset = u64::from(page_no.get() - 1) * ps as u64;
+                let bytes_read = db_file.read_fully(cx, &mut pre_image, disk_offset).await?;
+                if bytes_read < ps {
+                    return Err(FrankenError::DatabaseCorrupt {
+                        detail: format!(
+                            "short read while journaling pre-image for page {}: got {bytes_read} of {ps}",
+                            page_no.get()
+                        ),
+                    });
+                }
+                pre_image
             };
-            let header = JournalHeader {
-                // The -1 sentinel derives the count from the exact file
-                // length when the positive i32 field cannot represent it.
-                page_count: i32::try_from(journal_pages.len()).unwrap_or(-1),
-                nonce,
-                initial_db_size: original_db_size,
-                sector_size,
-                page_size: page_size.get(),
-            };
-            let mut hdr_bytes = header.encode_padded();
-            mark_local_journal_header(&mut hdr_bytes);
-            hdr_bytes[..JOURNAL_MAGIC.len()].fill(0);
-            jrnl_file.truncate(cx, 0)?;
-            jrnl_file.write(cx, &hdr_bytes, 0).await?;
 
-            let mut jrnl_offset = hdr_bytes.len() as u64;
-            for &page_no in &journal_pages {
-                // Read current on-disk content as the pre-image. Rollback only
-                // needs images for pages that existed when this transaction
-                // began; pages allocated later may not exist on disk yet even
-                // if in-memory db_size/page-count metadata has already advanced.
-                // Page 1's image was already read above for the conflict check;
-                // reuse it instead of reading it a second time.
-                let pre_image = if page_no == PageNumber::ONE
-                    && let Some(image) = page_one_preimage.take()
-                {
-                    image
-                } else {
-                    let mut pre_image = vec![0u8; ps];
-                    let disk_offset = u64::from(page_no.get() - 1) * ps as u64;
-                    let bytes_read = db_file.read_fully(cx, &mut pre_image, disk_offset).await?;
-                    if bytes_read < ps {
-                        return Err(FrankenError::DatabaseCorrupt {
-                            detail: format!(
-                                "short read while journaling pre-image for page {}: got {bytes_read} of {ps}",
-                                page_no.get()
-                            ),
-                        });
-                    }
-                    pre_image
-                };
+            let record = JournalPageRecord::new(page_no.get(), pre_image, nonce);
+            let rec_bytes = record.encode();
+            jrnl_file.write(cx, &rec_bytes, jrnl_offset).await?;
+            jrnl_offset += rec_bytes.len() as u64;
+        }
 
-                let record = JournalPageRecord::new(page_no.get(), pre_image, nonce);
-                let rec_bytes = record.encode();
-                jrnl_file.write(cx, &rec_bytes, jrnl_offset).await?;
-                jrnl_offset += rec_bytes.len() as u64;
-            }
+        // First make the complete pre-image payload durable while the
+        // zero magic keeps the journal non-hot. Then durably install the
+        // final header and directory entry before touching the database.
+        jrnl_file.durable_sync(cx, SyncKind::FullDurable)?;
+        vfs.sync_parent_directory(cx, journal_path)?;
+        let mut final_hdr_bytes = header.encode_padded();
+        mark_local_journal_header(&mut final_hdr_bytes);
+        inner.transition_rollback_journal_recovery(
+            recovery_owner,
+            RollbackJournalRecoveryState::JournalActivationPending,
+        )?;
+        durable_write_and_verify_journal_header(cx, &mut jrnl_file, &final_hdr_bytes).await?;
+        inner.transition_rollback_journal_recovery(
+            recovery_owner,
+            RollbackJournalRecoveryState::ReplayPending,
+        )?;
 
-            // First make the complete pre-image payload durable while the
-            // zero magic keeps the journal non-hot. Then durably install the
-            // final header and directory entry before touching the database.
-            jrnl_file.durable_sync(cx, SyncKind::FullDurable)?;
-            vfs.sync_parent_directory(cx, journal_path)?;
-            let mut final_hdr_bytes = header.encode_padded();
-            mark_local_journal_header(&mut final_hdr_bytes);
-            inner.transition_rollback_journal_recovery(
-                recovery_owner,
-                RollbackJournalRecoveryState::JournalActivationPending,
-            )?;
-            durable_write_and_verify_journal_header(cx, &mut jrnl_file, &final_hdr_bytes).await?;
-            inner.transition_rollback_journal_recovery(
-                recovery_owner,
-                RollbackJournalRecoveryState::ReplayPending,
-            )?;
-
-            // Phase 2: Write dirty pages to database. Once the journal is hot,
-            // cancellation must not interrupt the write, rollback selection,
-            // or durable commit decision.
-            let cleanup_cx = cleanup_child_cx(cx);
-            let _mask = cleanup_cx.masked();
-            let saved_db_size = inner.db_size;
-            // bd-trfah/bd-bjm5d: one batched VFS call instead of one write
-            // (and one blocking-pool hop on Unix) per page. The batch covers
-            // the ENTIRE write_set — not `journal_pages`, which deliberately
-            // excludes newly-allocated pages (they need no pre-image but
-            // must still be written) — sorted so the batch issues
-            // ascending-offset pwrites. Failure semantics are unchanged:
-            // `write_page_batch` short-circuits leaving earlier writes
-            // applied — exactly what the per-page loop did — and the hot
-            // journal already guarantees rollback, so `db_size` is simply
-            // restored on error and advanced only on success.
-            let page_size_bytes = u64::from(inner.page_size.get());
-            let mut db_write_pages: Vec<(PageNumber, &StagedPage)> =
-                write_set.iter().map(|(p, s)| (*p, s)).collect();
-            db_write_pages.sort_unstable_by_key(|(page_no, _)| page_no.get());
-            let mut batched_writes: SmallVec<[(u64, &[u8]); 8]> =
-                SmallVec::with_capacity(db_write_pages.len());
-            for &(page_no, staged) in &db_write_pages {
-                let offset = u64::from(page_no.get() - 1) * page_size_bytes;
-                batched_writes.push((offset, staged.as_page_bytes()));
-            }
-            if let Err(e) = cipher_write_page_batch(
-                &cleanup_cx,
-                &*db_file,
-                &inner.page_cipher,
-                batched_writes.as_slice(),
-            )
-            .await
+        // Phase 2: Write dirty pages to database. Once the journal is hot,
+        // cancellation must not interrupt the write, rollback selection,
+        // or durable commit decision.
+        let cleanup_cx = cleanup_child_cx(cx);
+        let _mask = cleanup_cx.masked();
+        let saved_db_size = inner.db_size;
+        // bd-trfah/bd-bjm5d: one batched VFS call instead of one write
+        // (and one blocking-pool hop on Unix) per page. The batch covers
+        // the ENTIRE write_set — not `journal_pages`, which deliberately
+        // excludes newly-allocated pages (they need no pre-image but
+        // must still be written) — sorted so the batch issues
+        // ascending-offset pwrites. Failure semantics are unchanged:
+        // `write_page_batch` short-circuits leaving earlier writes
+        // applied — exactly what the per-page loop did — and the hot
+        // journal already guarantees rollback, so `db_size` is simply
+        // restored on error and advanced only on success.
+        let page_size_bytes = u64::from(inner.page_size.get());
+        let mut db_write_pages: Vec<(PageNumber, &StagedPage)> =
+            write_set.iter().map(|(p, s)| (*p, s)).collect();
+        db_write_pages.sort_unstable_by_key(|(page_no, _)| page_no.get());
+        let mut batched_writes: SmallVec<[(u64, &[u8]); 8]> =
+            SmallVec::with_capacity(db_write_pages.len());
+        for &(page_no, staged) in &db_write_pages {
+            let offset = u64::from(page_no.get() - 1) * page_size_bytes;
+            batched_writes.push((offset, staged.as_page_bytes()));
+        }
+        if let Err(e) = cipher_write_page_batch(
+            &cleanup_cx,
+            &*db_file,
+            &inner.page_cipher,
+            batched_writes.as_slice(),
+        )
+        .await
+        {
+            inner.db_size = saved_db_size;
+            return Err(e);
+        }
+        for &(page_no, _) in &db_write_pages {
+            inner.db_size = inner.db_size.max(page_no.get());
+        }
+        if let Some(target_db_size) = truncated_db_size {
+            let target_bytes = u64::from(target_db_size) * page_size_bytes;
+            let current_bytes = db_file.file_size(&cleanup_cx)?;
+            if current_bytes > target_bytes
+                && let Err(e) = db_file.truncate(&cleanup_cx, target_bytes)
             {
                 inner.db_size = saved_db_size;
                 return Err(e);
             }
-            for &(page_no, _) in &db_write_pages {
-                inner.db_size = inner.db_size.max(page_no.get());
-            }
-            if let Some(target_db_size) = truncated_db_size {
-                let target_bytes = u64::from(target_db_size) * page_size_bytes;
-                let current_bytes = db_file.file_size(&cleanup_cx)?;
-                if current_bytes > target_bytes
-                    && let Err(e) = db_file.truncate(&cleanup_cx, target_bytes)
-                {
-                    inner.db_size = saved_db_size;
-                    return Err(e);
-                }
-                inner.db_size = target_db_size;
-                inner.next_page = if target_db_size >= 2 {
-                    target_db_size.saturating_add(1)
-                } else {
-                    2
-                };
-            }
+            inner.db_size = target_db_size;
+            inner.next_page = if target_db_size >= 2 {
+                target_db_size.saturating_add(1)
+            } else {
+                2
+            };
+        }
 
-            db_file.durable_sync(&cleanup_cx, SyncKind::FullDurable)?;
+        db_file.durable_sync(&cleanup_cx, SyncKind::FullDurable)?;
 
-            // bd-sw2k5: the PRAGMA journal_mode cleanup strategy (delete /
-            // truncate / persist) selected for this rollback commit.
-            let cleanup = inner.rollback_cleanup;
+        // bd-sw2k5: the PRAGMA journal_mode cleanup strategy (delete /
+        // truncate / persist) selected for this rollback commit.
+        let cleanup = inner.rollback_cleanup;
 
-            // Phase 3: Make the journal non-hot before best-effort deletion.
-            // If invalidation fails, restore and sync the complete hot header
-            // so rollback is definite. Only if restoration itself fails may a
-            // truncate+sync choose the already-durable database as committed.
-            if let Err(invalidate_err) =
-                Self::invalidate_journal_after_commit(&cleanup_cx, &mut jrnl_file, cleanup).await
-            {
-                let restore_result = durable_write_and_verify_journal_header(
+        // Phase 3: Make the journal non-hot before best-effort deletion.
+        // If invalidation fails, restore and sync the complete hot header
+        // so rollback is definite. Only if restoration itself fails may a
+        // truncate+sync choose the already-durable database as committed.
+        if let Err(invalidate_err) =
+            Self::invalidate_journal_after_commit(&cleanup_cx, &mut jrnl_file, cleanup).await
+        {
+            let restore_result = durable_write_and_verify_journal_header(
+                &cleanup_cx,
+                &mut jrnl_file,
+                &final_hdr_bytes,
+            )
+            .await;
+            if let Err(restore_err) = restore_result {
+                let truncate_commit_result = durable_invalidate_journal(
                     &cleanup_cx,
                     &mut jrnl_file,
-                    &final_hdr_bytes,
+                    JournalInvalidation::Truncate,
                 )
                 .await;
-                if let Err(restore_err) = restore_result {
-                    let truncate_commit_result = durable_invalidate_journal(
-                        &cleanup_cx,
-                        &mut jrnl_file,
-                        JournalInvalidation::Truncate,
-                    )
-                    .await;
-                    if let Err(truncate_err) = truncate_commit_result {
-                        return Err(FrankenError::internal(format!(
-                            "rollback-journal commit outcome is indeterminate: invalidate={invalidate_err}; restore={restore_err}; truncate_commit={truncate_err}"
-                        )));
-                    }
-                } else {
+                if let Err(truncate_err) = truncate_commit_result {
                     return Err(FrankenError::internal(format!(
-                        "could not commit rollback journal; restored the hot journal for rollback: {invalidate_err}"
+                        "rollback-journal commit outcome is indeterminate: invalidate={invalidate_err}; restore={restore_err}; truncate_commit={truncate_err}"
                     )));
                 }
-            }
-
-            if let Ok(file_size) = db_file.file_size(&cleanup_cx) {
-                inner.committed_db_file_size_bytes = file_size;
-            }
-            inner.transition_rollback_journal_recovery(
-                recovery_owner,
-                RollbackJournalRecoveryState::DurableCommitFinalizationPending,
-            )?;
-            match jrnl_file.close(&cleanup_cx) {
-                Ok(()) => {
-                    // bd-sw2k5: only `delete` mode unlinks the journal file;
-                    // `truncate`/`persist` keep the (now non-hot) file in place.
-                    if cleanup == RollbackCleanup::Delete
-                        && let Err(delete_err) = vfs.delete(&cleanup_cx, journal_path, true)
-                    {
-                        tracing::warn!(
-                            error = %delete_err,
-                            journal = %journal_path.display(),
-                            "rollback-journal commit left a durable non-hot journal"
-                        );
-                    }
-                }
-                Err(close_err) => {
-                    tracing::warn!(
-                        error = %close_err,
-                        journal = %journal_path.display(),
-                        "rollback-journal commit succeeded but journal close failed"
-                    );
-                }
+            } else {
+                return Err(FrankenError::internal(format!(
+                    "could not commit rollback journal; restored the hot journal for rollback: {invalidate_err}"
+                )));
             }
         }
 
+        if let Ok(file_size) = db_file.file_size(&cleanup_cx) {
+            inner.committed_db_file_size_bytes = file_size;
+        }
+        inner.transition_rollback_journal_recovery(
+            recovery_owner,
+            RollbackJournalRecoveryState::DurableCommitFinalizationPending,
+        )?;
+        match jrnl_file.close(&cleanup_cx) {
+            Ok(()) => {
+                // bd-sw2k5: only `delete` mode unlinks the journal file;
+                // `truncate`/`persist` keep the (now non-hot) file in place.
+                if cleanup == RollbackCleanup::Delete
+                    && let Err(delete_err) = vfs.delete(&cleanup_cx, journal_path, true)
+                {
+                    tracing::warn!(
+                        error = %delete_err,
+                        journal = %journal_path.display(),
+                        "rollback-journal commit left a durable non-hot journal"
+                    );
+                }
+            }
+            Err(close_err) => {
+                tracing::warn!(
+                    error = %close_err,
+                    journal = %journal_path.display(),
+                    "rollback-journal commit succeeded but journal close failed"
+                );
+            }
+        }
         Ok(())
+    }
+
+    /// Replace page 1 outside of a transaction, through the rollback journal,
+    /// while EXCLUSIVE is held and no journal is hot. After an error the old
+    /// page is there, or the next begin brings it back.
+    async fn replace_page_one_through_rollback_journal(
+        cx: &Cx,
+        vfs: &V,
+        inner: &mut PagerInner<V::File>,
+        db_file: &mut V::File,
+        journal_path: &Path,
+        page_one: Vec<u8>,
+    ) -> Result<()> {
+        // Playback gives the file this size again.
+        let pages = db_file
+            .file_size(cx)?
+            .div_ceil(u64::from(inner.page_size.get()));
+        let original_db_size = u32::try_from(pages).map_err(|_| FrankenError::DatabaseCorrupt {
+            detail: format!("a database file of {pages} pages is too large"),
+        })?;
+        let write_set = HashMap::from([(
+            PageNumber::ONE,
+            StagedPage::from_page_data(PageData::from_vec(page_one)),
+        )]);
+        let mut owned_recovery = None;
+        let written = Self::write_through_rollback_journal(
+            cx,
+            vfs,
+            inner,
+            db_file,
+            JournaledWrite {
+                journal_path,
+                write_set: &write_set,
+                journal_pages: vec![PageNumber::ONE],
+                page_one_preimage: None,
+                original_db_size,
+                truncated_db_size: None,
+            },
+            &mut owned_recovery,
+        )
+        .await;
+        let Some(recovery_owner) = owned_recovery else {
+            return written;
+        };
+        if let Err(error) = written {
+            let undone = async {
+                if vfs.access(cx, journal_path, AccessFlags::EXISTS)? {
+                    SimplePager::<V>::replay_journal_with_optional_page_size_validator(
+                        cx,
+                        vfs,
+                        db_file,
+                        journal_path,
+                        Some(inner.page_size),
+                        |_, _, _| Box::pin(async { Ok(()) }),
+                    )
+                    .await?;
+                    SimplePager::<V>::delete_recovered_journal(cx, vfs, journal_path);
+                }
+                inner.finish_rollback_journal_recovery(recovery_owner)
+            }
+            .await;
+            return Err(match undone {
+                Ok(()) => error,
+                Err(rollback) => FrankenError::internal(format!(
+                    "page 1 was not replaced and is still to be rolled back: write={error}; rollback={rollback}"
+                )),
+            });
+        }
+        inner.finish_rollback_journal_recovery(recovery_owner)
     }
 
     async fn flush_write_set_to_db_file_batch<S: std::hash::BuildHasher>(
