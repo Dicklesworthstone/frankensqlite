@@ -10511,17 +10511,232 @@ struct BoundSourceNames {
     named: HashMap<QualifiedName, Option<Vec<String>>>,
 }
 
-#[derive(Clone, Default)]
+/// The table column that a result column of a statement shows, as
+/// `sqlite3_column_origin_name` and its relatives report it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnOrigin {
+    /// The database that has the table, by the name it was attached under.
+    /// `None` for the rows a recursive common table expression has made.
+    pub database: Option<String>,
+    /// The table, not its alias.
+    pub table: String,
+    /// The column by its declared name, or `rowid`.
+    pub column: String,
+}
+
+/// What [`Connection::result_column_sources`] finds out about one column.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResultColumnSource {
+    /// The type the table column was declared with.
+    pub declared_type: Option<String>,
+    /// The table column. `None` for any other expression.
+    pub origin: Option<Arc<ColumnOrigin>>,
+}
+
+/// What `sqlite3_table_column_metadata` tells about a table column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableColumnMetadata {
+    /// The type the column was declared with.
+    pub declared_type: Option<String>,
+    /// The collation that compares its values.
+    pub collation: String,
+    /// Whether it was declared `NOT NULL`, or belongs to the primary key of a
+    /// `WITHOUT ROWID` table.
+    pub not_null: bool,
+    /// Whether it belongs to the primary key.
+    pub primary_key: bool,
+    /// Whether it was declared `AUTOINCREMENT`.
+    pub autoincrement: bool,
+}
+
+/// The rows that a recursive common table expression has made so far, while
+/// the columns of its recursive SELECTs are resolved.
+struct RecursiveCteRows<'scope, 'view> {
+    cte: &'view fsqlite_ast::Cte,
+    columns: Vec<(String, ViewColumnType)>,
+    outer: Option<&'scope Self>,
+}
+
+/// What the names of a query can mean while its columns are resolved.
+#[derive(Clone, Copy)]
+struct ColumnTypeScope<'scope, 'view> {
+    /// The common table expressions in sight, the outermost WITH first.
+    ctes: &'scope [&'view [fsqlite_ast::Cte]],
+    recursive: Option<&'scope RecursiveCteRows<'scope, 'view>>,
+    depth: usize,
+}
+
+impl ColumnTypeScope<'_, '_> {
+    /// The scope of a query that sees no name of another one around it.
+    const fn outermost(depth: usize) -> Self {
+        Self {
+            ctes: &[],
+            recursive: None,
+            depth,
+        }
+    }
+
+    /// The scope of a query one level further down.
+    const fn deeper(self) -> Self {
+        Self {
+            depth: self.depth + 1,
+            ..self
+        }
+    }
+}
+
+/// The SELECT of a compound that speaks for the types of its columns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpeakingSelect {
+    /// That of a whole statement, or of a view to `PRAGMA table_info`.
+    First,
+    /// That of a query in a FROM clause.
+    Last,
+    /// That of a scalar subquery, whose other SELECTs do not even have a say
+    /// in the affinity.
+    LastAlone,
+}
+
+/// The storage classes that an expression's values may have, as stock's
+/// sqlite3ExprDataType guesses them: bit 0 for numbers, bit 1 for text and
+/// bit 2 for blobs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ValueClasses(u8);
+
+impl ValueClasses {
+    const NULL: Self = Self(0);
+    const NUMBER: Self = Self(1);
+    const TEXT: Self = Self(2);
+    const BLOB: Self = Self(4);
+    const ANY: Self = Self(7);
+
+    /// Those of a column, a CAST or a subquery.
+    const fn of_affinity(affinity: Option<TypeAffinity>) -> Self {
+        match affinity {
+            Some(TypeAffinity::Numeric | TypeAffinity::Integer | TypeAffinity::Real) => {
+                Self::NUMBER.or(Self::BLOB)
+            }
+            Some(TypeAffinity::Text) => Self::TEXT.or(Self::BLOB),
+            Some(TypeAffinity::Blob) | None => Self::ANY,
+        }
+    }
+
+    const fn or(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    const fn includes(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+}
+
+#[derive(Clone)]
 struct ViewColumnType {
     declaration: Option<String>,
     affinity: Option<TypeAffinity>,
+    origin: Option<Arc<ColumnOrigin>>,
+    /// Of what a SELECT of a compound returns in this column.
+    classes: ValueClasses,
+}
+
+impl Default for ViewColumnType {
+    fn default() -> Self {
+        Self::of_expression(ValueClasses::ANY)
+    }
 }
 
 impl ViewColumnType {
-    fn from_column(column: &ColumnInfo) -> Self {
+    /// An expression without a type or an affinity of its own.
+    const fn of_expression(classes: ValueClasses) -> Self {
+        Self {
+            declaration: None,
+            affinity: None,
+            origin: None,
+            classes,
+        }
+    }
+
+    /// An expression that has only an affinity.
+    const fn of_affinity(affinity: Option<TypeAffinity>) -> Self {
+        Self {
+            declaration: None,
+            affinity,
+            origin: None,
+            classes: ValueClasses::of_affinity(affinity),
+        }
+    }
+
+    /// The column `column` of the table `table` in `database`.
+    fn from_column(database: &str, table: &str, column: &ColumnInfo) -> Self {
         Self {
             declaration: column.type_name.clone(),
-            affinity: Some(affinity_char_to_type(column.affinity)),
+            origin: Some(Arc::new(ColumnOrigin {
+                database: Some(database.to_owned()),
+                table: table.to_owned(),
+                column: column.name.clone(),
+            })),
+            ..Self::of_affinity(Some(affinity_char_to_type(column.affinity)))
+        }
+    }
+
+    /// The rowid of the table `table`, which has no column for it.
+    fn rowid_of(database: &str, table: &str) -> Self {
+        Self {
+            declaration: Some("INTEGER".to_owned()),
+            origin: Some(Arc::new(ColumnOrigin {
+                database: Some(database.to_owned()),
+                table: table.to_owned(),
+                column: "rowid".to_owned(),
+            })),
+            ..Self::of_affinity(Some(TypeAffinity::Integer))
+        }
+    }
+
+    /// An expression that passes the column's values on.
+    fn without_declaration(self) -> Self {
+        Self {
+            declaration: None,
+            origin: None,
+            ..self
+        }
+    }
+
+    /// The column as the connection sees it that has its database attached
+    /// under the name `database`.
+    fn attached_as(mut self, database: &str) -> Self {
+        if let Some(origin) = &mut self.origin
+            && origin.database.is_some()
+        {
+            Arc::make_mut(origin).database = Some(database.to_owned());
+        }
+        self
+    }
+
+    /// The affinity of a column of a compound SELECT whose arms return `arms`
+    /// in it, as in stock's sqlite3SubqueryColumnTypes: that of the first arm
+    /// that has one, but none (BLOB) if text may meet numbers.
+    fn compound_affinity<'arm>(
+        arms: impl Iterator<Item = &'arm Self>,
+    ) -> Option<TypeAffinity> {
+        let mut affinity = None;
+        let mut others = ValueClasses::NULL;
+        for arm in arms {
+            if affinity.is_none() && arm.affinity.is_some() {
+                affinity = arm.affinity;
+            } else {
+                others = others.or(arm.classes);
+            }
+        }
+        match affinity {
+            Some(TypeAffinity::Text) if others.includes(ValueClasses::NUMBER) => {
+                Some(TypeAffinity::Blob)
+            }
+            Some(TypeAffinity::Numeric | TypeAffinity::Integer | TypeAffinity::Real)
+                if others.includes(ValueClasses::TEXT) =>
+            {
+                Some(TypeAffinity::Blob)
+            }
+            affinity => affinity,
         }
     }
 
@@ -77769,7 +77984,7 @@ impl Connection {
     /// PRIMARY KEY column, else `rowid`. `None` for a view or a WITHOUT
     /// ROWID table.
     fn table_rowid_alias_result_name(&self, name: &QualifiedName) -> Option<String> {
-        self.with_rowid_table_schema(name, &|table| {
+        self.with_rowid_table_schema(name, &|_, table| {
             table
                 .columns
                 .iter()
@@ -77782,71 +77997,191 @@ impl Connection {
     /// `name`: its INTEGER PRIMARY KEY column's declaration, else
     /// `INTEGER`. `None` for a view or a WITHOUT ROWID table.
     fn table_rowid_alias_decltype(&self, name: &QualifiedName) -> Option<ViewColumnType> {
-        self.with_rowid_table_schema(name, &|table| {
+        if let Some(catalog) = ddl_catalog_table(name.schema.as_deref(), &name.name) {
+            let database = match name.schema.as_deref() {
+                Some(schema) => self.declared_database_name(schema),
+                None if catalog == "sqlite_temp_master" => "temp".to_owned(),
+                None => "main".to_owned(),
+            };
+            return Some(ViewColumnType::rowid_of(&database, catalog));
+        }
+        self.with_rowid_table_schema(name, &|database, table| {
             table
                 .columns
                 .iter()
                 .find(|column| column.is_ipk)
                 .map_or_else(
-                    || ViewColumnType {
-                        declaration: Some("INTEGER".to_owned()),
-                        affinity: Some(TypeAffinity::Integer),
-                    },
-                    ViewColumnType::from_column,
+                    || ViewColumnType::rowid_of(database, &table.name),
+                    |column| ViewColumnType::from_column(database, &table.name, column),
                 )
         })
     }
 
-    /// `read` over the schema of the rowid table `name`: TEMP before MAIN
-    /// when unqualified, an attachment's table on its own connection.
-    /// `None` for a view or a WITHOUT ROWID table.
+    /// The name of the database `schema` as its ATTACH wrote it.
+    fn declared_database_name(&self, schema: &str) -> String {
+        self.attached_database_names()
+            .into_iter()
+            .find(|name| name.eq_ignore_ascii_case(schema))
+            .unwrap_or_else(|| schema.to_ascii_lowercase())
+    }
+
+    /// `read` over the database and the schema of the rowid table `name`, as
+    /// [`Self::with_table_schema`] finds it. `None` for a view or a WITHOUT
+    /// ROWID table.
     fn with_rowid_table_schema<T>(
         &self,
         name: &QualifiedName,
-        read: &dyn Fn(&TableSchema) -> T,
+        read: &dyn Fn(&str, &TableSchema) -> T,
     ) -> Option<T> {
-        let scope = match name.schema.as_deref() {
-            None if self.table_exists_for_scope(&name.name, PragmaSchemaScope::Temp) => {
-                PragmaSchemaScope::Temp
-            }
-            None => PragmaSchemaScope::Main,
-            Some(schema) if schema.eq_ignore_ascii_case("main") => PragmaSchemaScope::Main,
-            Some(schema) if schema.eq_ignore_ascii_case("temp") => PragmaSchemaScope::Temp,
-            Some(schema) => {
-                return self
-                    .with_attached_connection(schema, |attached| {
-                        Ok(attached
-                            .with_rowid_table_schema(&QualifiedName::bare(name.name.clone()), read))
-                    })
-                    .ok()
-                    .flatten();
-            }
-        };
-        self.with_local_table_schema(&name.name, scope, |table| {
-            (!table.without_rowid).then(|| read(table))
+        self.with_table_schema(name, &|_, database, table| {
+            (!table.without_rowid).then(|| read(database, table))
         })
         .flatten()
     }
 
-    /// Resolve the source declarations and expression affinities that
-    /// `PRAGMA table_info(<view>)` uses for each output column.
-    fn view_result_column_decltypes<'view>(
+    /// `read` over the table `name`: TEMP's before MAIN's before an attached
+    /// database's when unqualified. It gets the connection that has the table,
+    /// which is another one for an attached database, and the name of the
+    /// database. `None` for a view.
+    fn with_table_schema<T>(
+        &self,
+        name: &QualifiedName,
+        read: &dyn Fn(&Self, &str, &TableSchema) -> T,
+    ) -> Option<T> {
+        let read_local = |conn: &Self, scope: PragmaSchemaScope, database: &str| {
+            conn.with_local_table_schema(&name.name, scope, |table| read(conn, database, table))
+        };
+        let attached = match name.schema.as_deref() {
+            None => self.attached_owner_of_bare_table(&name.name),
+            Some(schema) if is_builtin_schema(schema) => None,
+            Some(schema) => Some(self.declared_database_name(schema)),
+        };
+        if let Some(database) = attached {
+            return self
+                .with_attached_connection(&database, |conn| {
+                    Ok(read_local(conn, PragmaSchemaScope::Main, &database))
+                })
+                .ok()
+                .flatten();
+        }
+        let in_temp = match name.schema.as_deref() {
+            None => self.table_exists_for_scope(&name.name, PragmaSchemaScope::Temp),
+            Some(schema) => schema.eq_ignore_ascii_case("temp"),
+        };
+        if in_temp {
+            read_local(self, PragmaSchemaScope::Temp, "temp")
+        } else {
+            read_local(self, PragmaSchemaScope::Main, "main")
+        }
+    }
+
+    /// The types and the origins of the columns of `query`, which are those of
+    /// the SELECT that `speaking` names, with the affinities that a reader of
+    /// all its rows sees. `cte` is the common table expression whose body the
+    /// query is, with its column names.
+    fn query_column_types<'view>(
         &self,
         query: &'view SelectStatement,
-        outer_ctes: &[&'view [fsqlite_ast::Cte]],
-        depth: usize,
+        cte: Option<(&'view fsqlite_ast::Cte, &[String])>,
+        speaking: SpeakingSelect,
+        scope: ColumnTypeScope<'_, 'view>,
     ) -> Vec<ViewColumnType> {
         // Guard against a pathological source cycle; real views are acyclic.
-        if depth > 16 {
+        if scope.depth > 16 {
             return Vec::new();
         }
-        let SelectCore::Select { columns, from, .. } = &query.body.select else {
-            return Vec::new();
-        };
-        let mut visible_ctes = Cow::Borrowed(outer_ctes);
+        let mut visible_ctes = Cow::Borrowed(scope.ctes);
         if let Some(with) = &query.with {
             visible_ctes.to_mut().push(&with.ctes);
         }
+        let scope = ColumnTypeScope {
+            ctes: &visible_ctes,
+            ..scope
+        };
+        let compounds = &query.body.compounds;
+        if speaking == SpeakingSelect::LastAlone {
+            let last = compounds.last().map_or(&query.body.select, |(_, core)| core);
+            return self.select_core_column_types(last, scope);
+        }
+        let first = self.select_core_column_types(&query.body.select, scope);
+        // What a later SELECT of a recursive query reads from the query
+        // itself has the types of the first one.
+        let made_rows = cte
+            .filter(|_| !compounds.is_empty())
+            .map(|(cte, names)| RecursiveCteRows {
+                cte,
+                columns: names
+                    .iter()
+                    .zip(&first)
+                    .map(|(name, column)| {
+                        let origin = ColumnOrigin {
+                            database: None,
+                            table: cte.name.clone(),
+                            column: name.clone(),
+                        };
+                        let column = ViewColumnType {
+                            origin: Some(Arc::new(origin)),
+                            classes: ValueClasses::of_affinity(column.affinity),
+                            ..column.clone()
+                        };
+                        (name.clone(), column)
+                    })
+                    .collect(),
+                outer: scope.recursive,
+            });
+        let scope = ColumnTypeScope {
+            recursive: made_rows.as_ref().or(scope.recursive),
+            ..scope
+        };
+        let mut selects = vec![first];
+        selects.extend(
+            compounds
+                .iter()
+                .map(|(_, core)| self.select_core_column_types(core, scope)),
+        );
+        let speaker = match speaking {
+            SpeakingSelect::First => selects.first(),
+            SpeakingSelect::Last | SpeakingSelect::LastAlone => selects.last(),
+        };
+        speaker
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(index, column)| {
+                let affinity = ViewColumnType::compound_affinity(
+                    selects.iter().filter_map(|select| select.get(index)),
+                );
+                ViewColumnType {
+                    affinity,
+                    classes: ValueClasses::of_affinity(affinity),
+                    ..column.clone()
+                }
+            })
+            .collect()
+    }
+
+    /// The types, affinities and origins of the columns that one SELECT or
+    /// VALUES returns.
+    fn select_core_column_types<'view>(
+        &self,
+        core: &'view SelectCore,
+        scope: ColumnTypeScope<'_, 'view>,
+    ) -> Vec<ViewColumnType> {
+        let (columns, from) = match core {
+            SelectCore::Select { columns, from, .. } => (columns, from),
+            SelectCore::Values(rows) => {
+                let typed = |expr: &Expr| Self::resolve_view_expr_decltype(expr, &[], &[]);
+                let mut rows = rows.iter();
+                let mut columns: Vec<_> =
+                    rows.next().into_iter().flatten().map(typed).collect();
+                for row in rows {
+                    for (column, expr) in columns.iter_mut().zip(row) {
+                        column.classes = column.classes.or(typed(expr).classes);
+                    }
+                }
+                return columns;
+            }
+        };
         // Each FROM source resolved to (effective name = alias or table name,
         // its output columns as (name, decltype)).
         let mut sources: Vec<ResolvedViewFromSource> = Vec::new();
@@ -77854,17 +78189,13 @@ impl Connection {
         if let Some(from_clause) = from {
             let effective = flatten_leading_paren_join_from(from_clause);
             let mut natural_names: Vec<String> = Vec::new();
-            if let Some(source) =
-                self.resolve_from_source_decltypes(&effective.source, &visible_ctes, depth)
-            {
+            if let Some(source) = self.resolve_from_source_decltypes(&effective.source, scope) {
                 natural_names.extend(source.1.iter().map(|(name, _)| name.clone()));
                 joined_columns.clone_from(&source.1);
                 sources.push(source);
             }
             for join in &effective.joins {
-                if let Some(resolved) =
-                    self.resolve_from_source_decltypes(&join.table, &visible_ctes, depth)
-                {
+                if let Some(resolved) = self.resolve_from_source_decltypes(&join.table, scope) {
                     merge_view_join_column_decltypes(
                         &mut joined_columns,
                         &mut natural_names,
@@ -77905,27 +78236,23 @@ impl Connection {
                             .view_rowid_alias_decltype(
                                 col_ref,
                                 from_clause,
-                                &visible_ctes,
+                                scope,
                                 &sources,
                                 &joined_columns,
                             ),
-                        (Expr::Subquery(subquery, _), _) => {
-                            Some(self.view_scalar_subquery_decltype(
+                        (Expr::Subquery(subquery, _), _) => Some(
+                            self.view_scalar_subquery_decltype(
                                 subquery,
-                                &visible_ctes,
+                                scope,
                                 &sources,
                                 &joined_columns,
-                                depth,
-                            ))
-                        }
+                            ),
+                        ),
                         _ => None,
                     }
                     .map(|column_type| {
                         if collated {
-                            ViewColumnType {
-                                declaration: None,
-                                affinity: column_type.affinity,
-                            }
+                            column_type.without_declaration()
                         } else {
                             column_type
                         }
@@ -77939,12 +78266,14 @@ impl Connection {
         out
     }
 
-    /// The declared type of each column that `statement` returns, as
-    /// `sqlite3_column_decltype` reports it: the type a table column was
-    /// declared with, and `None` for any other expression. Empty for a
-    /// statement whose columns are not a SELECT list or a RETURNING clause.
+    /// The table column that each column of `statement` shows and its declared
+    /// type, as `sqlite3_column_origin_name` and `sqlite3_column_decltype`
+    /// report them. Empty for a statement whose columns are not a SELECT list
+    /// or a RETURNING clause.
     #[must_use]
-    pub fn result_column_decltypes(&self, statement: &Statement) -> Vec<Option<String>> {
+    pub fn result_column_sources(&self, statement: &Statement) -> Vec<ResultColumnSource> {
+        let bound = self.bind_schema_qualified_columns(statement).ok().flatten();
+        let statement = bound.as_ref().unwrap_or(statement);
         // RETURNING sees the changed table alone.
         let returned = |table: &QualifiedName, columns: &[ResultColumn]| {
             (!columns.is_empty()).then(|| {
@@ -77985,48 +78314,130 @@ impl Connection {
         let Some(query) = query else {
             return Vec::new();
         };
-        self.view_result_column_decltypes(&query, &[], 0)
-            .into_iter()
-            .map(|column| column.declaration.filter(|declared| !declared.is_empty()))
-            .collect()
+        self.query_column_types(
+            &query,
+            None,
+            SpeakingSelect::First,
+            ColumnTypeScope::outermost(0),
+        )
+        .into_iter()
+        .map(|column| ResultColumnSource {
+            declared_type: column.declaration.filter(|declared| !declared.is_empty()),
+            origin: column.origin,
+        })
+        .collect()
+    }
+
+    /// What `sqlite3_table_column_metadata` tells about `column` of `table`.
+    /// A `column` of `None` asks whether the table exists, and gets what a
+    /// plain rowid has. The table is looked for in `database`, or in TEMP,
+    /// MAIN and the attached databases. `None` when there is no such table or
+    /// column, or it is a view.
+    #[must_use]
+    pub fn table_column_metadata(
+        &self,
+        database: Option<&str>,
+        table: &str,
+        column: Option<&str>,
+    ) -> Option<TableColumnMetadata> {
+        let name = QualifiedName {
+            schema: database.map(str::to_owned),
+            name: table.to_owned(),
+        };
+        let rowid = || TableColumnMetadata {
+            declared_type: Some("INTEGER".to_owned()),
+            collation: "BINARY".to_owned(),
+            not_null: false,
+            primary_key: true,
+            autoincrement: false,
+        };
+        if ddl_catalog_table(database, table).is_some() {
+            let database_exists = database.is_none_or(|schema| {
+                is_builtin_schema(schema)
+                    || self
+                        .attached_database_names()
+                        .iter()
+                        .any(|name| name.eq_ignore_ascii_case(schema))
+            });
+            let described = match column {
+                None => Some(rowid()),
+                Some(column) => sqlite_master_column_infos()
+                    .into_iter()
+                    .find(|info| info.name.eq_ignore_ascii_case(column))
+                    .map(|info| TableColumnMetadata {
+                        declared_type: info.type_name,
+                        primary_key: false,
+                        ..rowid()
+                    })
+                    .or_else(|| is_rowid_alias(column).then(rowid)),
+            };
+            return described.filter(|_| database_exists);
+        }
+        self.with_table_schema(&name, &|conn, database, schema| {
+            let Some(column) = column else {
+                return Some(rowid());
+            };
+            let columns = &schema.columns;
+            let named = columns
+                .iter()
+                .position(|info| info.name.eq_ignore_ascii_case(column));
+            let index = match named {
+                Some(index) => index,
+                None if schema.declared_without_rowid() || !is_rowid_alias(column) => return None,
+                // The rowid is the INTEGER PRIMARY KEY if there is one.
+                None => match columns.iter().position(|info| info.is_ipk) {
+                    Some(index) => index,
+                    None => return Some(rowid()),
+                },
+            };
+            let info = &columns[index];
+            let in_temp = database.eq_ignore_ascii_case("temp");
+            let primary_key = conn
+                .compute_pk_positions(schema)
+                .get(index)
+                .is_some_and(|position| *position > 0);
+            Some(TableColumnMetadata {
+                declared_type: info.type_name.clone().filter(|declared| !declared.is_empty()),
+                collation: info.collation.clone().unwrap_or_else(|| "BINARY".to_owned()),
+                not_null: info.notnull || (primary_key && schema.declared_without_rowid()),
+                primary_key,
+                autoincrement: info.is_ipk
+                    && conn.is_autoincrement_target(
+                        &schema.name,
+                        Some(if in_temp { "temp" } else { "main" }),
+                    ),
+            })
+        })
+        .flatten()
     }
 
     /// The type of a scalar subquery: that of its result column, which stock's
     /// columnType reads from the last SELECT of a compound. A column the
     /// subquery does not find itself belongs to the query around it.
-    fn view_scalar_subquery_decltype(
+    fn view_scalar_subquery_decltype<'view>(
         &self,
-        subquery: &SelectStatement,
-        visible_ctes: &[&[fsqlite_ast::Cte]],
+        subquery: &'view SelectStatement,
+        scope: ColumnTypeScope<'_, 'view>,
         sources: &[ResolvedViewFromSource],
         joined_columns: &[(String, ViewColumnType)],
-        depth: usize,
     ) -> ViewColumnType {
-        let last_arm;
-        let query = match subquery.body.compounds.last() {
-            None => subquery,
-            Some((_, core)) => {
-                last_arm = SelectStatement {
-                    with: subquery.with.clone(),
-                    body: SelectBody {
-                        select: core.clone(),
-                        compounds: Vec::new(),
-                    },
-                    order_by: Vec::new(),
-                    limit: None,
-                };
-                &last_arm
-            }
-        };
         let own = self
-            .view_result_column_decltypes(query, visible_ctes, depth + 1)
+            .query_column_types(subquery, None, SpeakingSelect::LastAlone, scope.deeper())
             .into_iter()
             .next()
             .unwrap_or_default();
+        let own = ViewColumnType {
+            classes: ValueClasses::of_affinity(own.affinity),
+            ..own
+        };
         if own.affinity.is_some() {
             return own;
         }
-        match &query.body.select {
+        let compounds = &subquery.body.compounds;
+        let last = compounds
+            .last()
+            .map_or(&subquery.body.select, |(_, core)| core);
+        match last {
             SelectCore::Select { columns, .. } => match columns.first() {
                 Some(ResultColumn::Expr {
                     expr: expr @ Expr::Column(..),
@@ -78046,7 +78457,7 @@ impl Connection {
         &self,
         col_ref: &ColumnRef,
         from: &FromClause,
-        visible_ctes: &[&[fsqlite_ast::Cte]],
+        scope: ColumnTypeScope<'_, '_>,
         sources: &[ResolvedViewFromSource],
         joined_columns: &[(String, ViewColumnType)],
     ) -> Option<ViewColumnType> {
@@ -78083,7 +78494,7 @@ impl Connection {
         let TableOrSubquery::Table { name, .. } = source else {
             return None;
         };
-        if name.schema.is_none() && find_cte_definition(visible_ctes, &name.name).is_some() {
+        if name.schema.is_none() && find_cte_definition(scope.ctes, &name.name).is_some() {
             return None;
         }
         self.table_rowid_alias_decltype(name)
@@ -78096,27 +78507,32 @@ impl Connection {
     fn resolve_from_source_decltypes<'view>(
         &self,
         source: &'view TableOrSubquery,
-        visible_ctes: &[&'view [fsqlite_ast::Cte]],
-        depth: usize,
+        scope: ColumnTypeScope<'_, 'view>,
     ) -> Option<ResolvedViewFromSource> {
         match source {
             TableOrSubquery::Table { name, alias, .. } => {
                 let effective = alias.clone().or_else(|| Some(name.name.clone()));
                 if name.schema.is_none()
-                    && let Some((owner, cte)) = find_cte_definition(visible_ctes, &name.name)
+                    && let Some((owner, cte)) = find_cte_definition(scope.ctes, &name.name)
                 {
+                    let made_rows = std::iter::successors(scope.recursive, |rows| rows.outer)
+                        .find(|rows| std::ptr::eq(rows.cte, cte));
+                    if let Some(rows) = made_rows {
+                        return Some((effective, rows.columns.clone()));
+                    }
                     // A reference in an inner query cannot change the names
                     // visible inside the CTE's definition.
-                    let defining_ctes = &visible_ctes[..=owner];
-                    let names = self.cte_result_column_names(
-                        cte,
-                        defining_ctes,
-                        &mut Vec::new(),
-                    );
-                    let types = self.view_result_column_decltypes(
+                    let definition = ColumnTypeScope {
+                        ctes: &scope.ctes[..=owner],
+                        ..scope.deeper()
+                    };
+                    let names =
+                        self.cte_result_column_names(cte, definition.ctes, &mut Vec::new());
+                    let types = self.query_column_types(
                         &cte.query,
-                        defining_ctes,
-                        depth + 1,
+                        Some((cte, &names)),
+                        SpeakingSelect::Last,
+                        definition,
                     );
                     let columns = names
                         .into_iter()
@@ -78124,16 +78540,13 @@ impl Connection {
                         .collect();
                     return Some((effective, columns));
                 }
-                let columns = self.view_relation_decltypes(name, depth + 1)?;
+                let columns = self.view_relation_decltypes(name, scope.depth + 1)?;
                 Some((effective, columns))
             }
             TableOrSubquery::Subquery { query, alias } => {
-                let names = self.select_result_column_names(
-                    query,
-                    visible_ctes,
-                    &mut Vec::new(),
-                );
-                let types = self.view_result_column_decltypes(query, visible_ctes, depth + 1);
+                let names = self.select_result_column_names(query, scope.ctes, &mut Vec::new());
+                let types =
+                    self.query_column_types(query, None, SpeakingSelect::Last, scope.deeper());
                 let cols = names
                     .into_iter()
                     .enumerate()
@@ -78146,13 +78559,16 @@ impl Connection {
                 let cols = visible
                     .into_iter()
                     .map(|col_name| {
-                        (
-                            col_name,
-                            ViewColumnType {
-                                declaration: None,
-                                affinity: Some(TypeAffinity::Blob),
-                            },
-                        )
+                        let origin = ColumnOrigin {
+                            database: Some("main".to_owned()),
+                            table: name.clone(),
+                            column: col_name.clone(),
+                        };
+                        let column_type = ViewColumnType {
+                            origin: Some(Arc::new(origin)),
+                            ..ViewColumnType::of_affinity(Some(TypeAffinity::Blob))
+                        };
+                        (col_name, column_type)
                     })
                     .collect();
                 Some((alias.clone().or_else(|| Some(name.clone())), cols))
@@ -78160,22 +78576,16 @@ impl Connection {
             TableOrSubquery::ParenJoin(inner) => {
                 let unwrapped = unwrap_single_item_paren_join(inner);
                 if unwrapped.joins.is_empty() {
-                    return self.resolve_from_source_decltypes(
-                        &unwrapped.source,
-                        visible_ctes,
-                        depth,
-                    );
+                    return self.resolve_from_source_decltypes(&unwrapped.source, scope);
                 }
                 let effective = flatten_leading_paren_join_from(unwrapped);
                 let mut joined_columns = Vec::new();
                 let mut natural_names = Vec::new();
-                let primary =
-                    self.resolve_from_source_decltypes(&effective.source, visible_ctes, depth)?;
+                let primary = self.resolve_from_source_decltypes(&effective.source, scope)?;
                 natural_names.extend(primary.1.iter().map(|(name, _)| name.clone()));
                 joined_columns.extend(primary.1);
                 for join in &effective.joins {
-                    let resolved =
-                        self.resolve_from_source_decltypes(&join.table, visible_ctes, depth)?;
+                    let resolved = self.resolve_from_source_decltypes(&join.table, scope)?;
                     merge_view_join_column_decltypes(
                         &mut joined_columns,
                         &mut natural_names,
@@ -78194,29 +78604,37 @@ impl Connection {
         depth: usize,
     ) -> Option<Vec<(String, ViewColumnType)>> {
         let name = &relation.name;
-        if let Some(schema) = relation.schema.as_deref() {
-            if schema.eq_ignore_ascii_case("main") {
-                return self.view_local_relation_decltypes(name, PragmaSchemaScope::Main, depth);
-            }
-            if schema.eq_ignore_ascii_case("temp") {
-                return self.view_local_relation_decltypes(name, PragmaSchemaScope::Temp, depth);
-            }
-            return self
-                .with_attached_connection(schema, |child| {
+        let attached = |database: &str| {
+            let columns = self
+                .with_attached_connection(database, |child| {
                     Ok(child.view_local_relation_decltypes(name, PragmaSchemaScope::Main, depth))
                 })
                 .ok()
-                .flatten();
+                .flatten()?;
+            let columns = columns
+                .into_iter()
+                .map(|(name, column)| (name, column.attached_as(database)))
+                .collect();
+            Some(columns)
+        };
+        let scopes: &[PragmaSchemaScope] = match relation.schema.as_deref() {
+            Some(schema) if schema.eq_ignore_ascii_case("main") => &[PragmaSchemaScope::Main],
+            Some(schema) if schema.eq_ignore_ascii_case("temp") => &[PragmaSchemaScope::Temp],
+            Some(schema) => return attached(&self.declared_database_name(schema)),
+            // Every database has its own sqlite_schema; that name is MAIN's.
+            None if is_sqlite_schema_name(name) => &[PragmaSchemaScope::Main],
+            None => &[PragmaSchemaScope::Temp, PragmaSchemaScope::Main],
+        };
+        let local = scopes
+            .iter()
+            .find_map(|scope| self.view_local_relation_decltypes(name, *scope, depth));
+        match local {
+            None if relation.schema.is_none() => self
+                .attached_database_names()
+                .iter()
+                .find_map(|database| attached(database)),
+            local => local,
         }
-        if let Some(columns) = [PragmaSchemaScope::Temp, PragmaSchemaScope::Main]
-            .into_iter()
-            .find_map(|scope| self.view_local_relation_decltypes(name, scope, depth))
-        {
-            return Some(columns);
-        }
-        self.first_attached_catalog_match(|child| {
-            child.view_local_relation_decltypes(name, PragmaSchemaScope::Main, depth)
-        })
     }
 
     fn view_local_relation_decltypes(
@@ -78225,14 +78643,21 @@ impl Connection {
         scope: PragmaSchemaScope,
         depth: usize,
     ) -> Option<Vec<(String, ViewColumnType)>> {
+        let database = if matches!(scope, PragmaSchemaScope::Temp) {
+            "temp"
+        } else {
+            "main"
+        };
+        let typed = |table: &str, column: &ColumnInfo| {
+            let column_type = ViewColumnType::from_column(database, table, column);
+            (column.name.clone(), column_type)
+        };
         if is_schema_relation_in_scope(name, scope) {
+            let catalog = ddl_catalog_table(Some(database), name)?;
             return Some(
                 sqlite_master_column_infos()
-                    .into_iter()
-                    .map(|column| {
-                        let column_type = ViewColumnType::from_column(&column);
-                        (column.name, column_type)
-                    })
+                    .iter()
+                    .map(|column| typed(catalog, column))
                     .collect(),
             );
         }
@@ -78240,7 +78665,7 @@ impl Connection {
             table
                 .columns
                 .iter()
-                .map(|column| (column.name.clone(), ViewColumnType::from_column(column)))
+                .map(|column| typed(&table.name, column))
                 .collect()
         }) {
             return Some(columns);
@@ -78250,7 +78675,12 @@ impl Connection {
         let query = self.view_metadata_query(&view);
         let names = self.view_metadata_names(&view, &query);
         // The stored view body has its own lexical scope.
-        let types = self.view_result_column_decltypes(&query, &[], depth);
+        let types = self.query_column_types(
+            &query,
+            None,
+            SpeakingSelect::Last,
+            ColumnTypeScope::outermost(depth),
+        );
         Some(
             names
                 .into_iter()
@@ -78268,15 +78698,62 @@ impl Connection {
             Expr::Column(col_ref, _) => {
                 Self::resolve_view_column_ref_decltype(col_ref, sources, joined_columns)
             }
-            Expr::Cast { type_name, .. } => ViewColumnType {
-                declaration: None,
-                affinity: Some(type_name.cast_affinity()),
-            },
-            Expr::Collate { expr, .. } => ViewColumnType {
-                declaration: None,
-                affinity: Self::resolve_view_expr_decltype(expr, sources, joined_columns).affinity,
-            },
-            _ => ViewColumnType::default(),
+            Expr::Cast { type_name, .. } => {
+                ViewColumnType::of_affinity(Some(type_name.cast_affinity()))
+            }
+            Expr::Collate { expr, .. } => {
+                Self::resolve_view_expr_decltype(expr, sources, joined_columns)
+                    .without_declaration()
+            }
+            _ => ViewColumnType::of_expression(Self::value_classes(expr, sources, joined_columns)),
+        }
+    }
+
+    /// The storage classes that the values of `expr` may have, as stock's
+    /// sqlite3ExprDataType guesses them.
+    fn value_classes(
+        expr: &Expr,
+        sources: &[ResolvedViewFromSource],
+        joined_columns: &[(String, ViewColumnType)],
+    ) -> ValueClasses {
+        match expr {
+            Expr::Collate { expr, .. }
+            | Expr::UnaryOp {
+                op: fsqlite_ast::UnaryOp::Plus,
+                expr,
+                ..
+            } => Self::value_classes(expr, sources, joined_columns),
+            Expr::Column(..) | Expr::Cast { .. } => {
+                Self::resolve_view_expr_decltype(expr, sources, joined_columns).classes
+            }
+            Expr::Case {
+                whens, else_expr, ..
+            } => whens
+                .iter()
+                .map(|(_, then)| then)
+                .chain(else_expr.as_deref())
+                .fold(ValueClasses::NULL, |classes, value| {
+                    classes.or(Self::value_classes(value, sources, joined_columns))
+                }),
+            Expr::Literal(Literal::Null, _) => ValueClasses::NULL,
+            Expr::Literal(Literal::String(_), _) => ValueClasses::TEXT,
+            Expr::Literal(Literal::Blob(_), _) => ValueClasses::BLOB,
+            Expr::BinaryOp {
+                op: fsqlite_ast::BinaryOp::Concat,
+                ..
+            } => ValueClasses::TEXT.or(ValueClasses::BLOB),
+            Expr::Literal(
+                Literal::CurrentTime | Literal::CurrentDate | Literal::CurrentTimestamp,
+                _,
+            )
+            | Expr::BoundOuterValue { .. }
+            | Expr::FunctionCall { .. }
+            | Expr::JsonAccess { .. }
+            | Expr::Like { not: false, .. }
+            | Expr::Placeholder(..)
+            | Expr::RowValue(..)
+            | Expr::Subquery(..) => ValueClasses::ANY,
+            _ => ValueClasses::NUMBER,
         }
     }
 
@@ -78341,7 +78818,12 @@ impl Connection {
         // Decltypes are computed from the SELECT projection and must align by
         // position with `names`; a length mismatch (e.g. `*` over a non-simple
         // source) falls back to all-empty types rather than misaligning.
-        let mut decltypes = self.view_result_column_decltypes(&query, &[], 0);
+        let mut decltypes = self.query_column_types(
+            &query,
+            None,
+            SpeakingSelect::First,
+            ColumnTypeScope::outermost(0),
+        );
         if decltypes.len() != names.len() {
             decltypes = vec![ViewColumnType::default(); names.len()];
         }
@@ -169342,7 +169824,10 @@ fn merge_view_join_column_decltypes(
                     JoinKind::Right => left_type.clone_from(decltype),
                     JoinKind::Full => {
                         // The merged expression inherits the left column's affinity.
-                        left_type.declaration = None;
+                        *left_type = ViewColumnType {
+                            classes: ValueClasses::ANY,
+                            ..left_type.clone().without_declaration()
+                        };
                     }
                     _ => {}
                 }

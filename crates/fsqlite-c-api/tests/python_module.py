@@ -7,6 +7,7 @@ gets SQLite under that name and one gets LIBRARY. Both run the same calls,
 which must print the same, and each then reads the database file of the other.
 """
 
+import ctypes
 import difflib
 import math
 import os
@@ -265,6 +266,110 @@ def copies(connection):
         copy.close()
 
 
+SOURCES_SCHEMA = """
+CREATE TABLE t(Id INTEGER PRIMARY KEY AUTOINCREMENT, a TEXT NOT NULL, "b c" VARCHAR(10) COLLATE NOCASE, n);
+CREATE TABLE plain(x INT, y);
+CREATE TABLE wr(k TEXT PRIMARY KEY, v REAL) WITHOUT ROWID;
+CREATE VIEW v AS SELECT id AS i, a AS renamed, a || 'x' AS made, "b c" FROM t;
+CREATE VIEW vv(p, q) AS SELECT i, renamed FROM v;
+CREATE VIEW vu AS SELECT a FROM t UNION SELECT x FROM plain;
+CREATE TEMP TABLE scratch(s TEXT, a INT);
+CREATE TEMP VIEW tv AS SELECT a, rowid FROM t;
+CREATE TEMP TABLE other_plain(x INT);
+ATTACH ':memory:' AS Other;
+CREATE TABLE other.t(z BLOB, a REAL);
+CREATE TABLE other.only(o TEXT);
+CREATE VIEW other.ov AS SELECT o AS oo, z FROM only, t;
+"""
+SOURCES = """
+SELECT * FROM t
+SELECT rowid, oid, id, _rowid_ FROM t
+SELECT rowid, x FROM plain
+SELECT t.a, T.ID, main.t.a FROM t
+SELECT u.a, u.rowid FROM t AS u
+SELECT main.t.a, other.t.a, other.t.rowid FROM main.t, other.t
+SELECT * FROM wr
+SELECT a AS q, a + 1, +a, a COLLATE NOCASE, CAST(a AS INT), 'lit', NULL, ?1 FROM t
+SELECT * FROM v
+SELECT * FROM vv
+SELECT q FROM (SELECT * FROM vv)
+SELECT * FROM vu
+SELECT * FROM (SELECT a FROM t UNION ALL SELECT x FROM plain)
+SELECT a FROM t UNION ALL SELECT x FROM plain
+SELECT a FROM t UNION SELECT x FROM plain ORDER BY 1
+SELECT (SELECT a FROM t), (SELECT max(a) FROM t), (SELECT t.a), (SELECT x FROM plain UNION SELECT a FROM t) FROM t
+SELECT scratch.a, t.a FROM scratch JOIN t
+SELECT * FROM tv
+SELECT * FROM temp.scratch
+SELECT * FROM OTHER.t
+SELECT * FROM only
+SELECT * FROM ov
+SELECT a, t.a, o.a FROM t LEFT JOIN other.t AS o USING (a)
+SELECT a, t.a, o.a FROM t RIGHT JOIN other.t AS o USING (a)
+SELECT a, t.a, o.a FROM t FULL JOIN other.t AS o USING (a)
+SELECT * FROM t NATURAL JOIN scratch
+SELECT * FROM t NATURAL FULL JOIN scratch
+WITH c AS (SELECT a, id FROM t) SELECT * FROM c
+WITH c(p, q) AS (SELECT a, id FROM t) SELECT q, p FROM c AS d
+WITH RECURSIVE n(i) AS (SELECT id FROM t UNION ALL SELECT i + 1 FROM n WHERE i < 3) SELECT i FROM n
+WITH RECURSIVE n(i, j) AS (SELECT id, a FROM t UNION ALL SELECT i + 1, j FROM n WHERE i < 3) SELECT i, j FROM n
+SELECT * FROM (VALUES (1, 2))
+VALUES (1, 2)
+SELECT name, type, rowid FROM sqlite_master
+SELECT name FROM sqlite_schema
+SELECT name FROM sqlite_temp_master
+SELECT name FROM other.sqlite_master
+SELECT key, value FROM json_each('[1]')
+SELECT max(a), count(*), a FROM t GROUP BY a
+SELECT a, sum(id) OVER (ORDER BY a) FROM t
+SELECT s.* FROM (SELECT a, n + 1 AS m FROM t) AS s
+SELECT * FROM (t JOIN plain)
+SELECT CASE WHEN 1 THEN a END, (a), ((id)) FROM t
+INSERT INTO t(a) VALUES (1) RETURNING id, a AS z, *, a || 1, rowid
+UPDATE t SET a = 1 RETURNING id, a, "b c"
+DELETE FROM other.t RETURNING a, rowid
+INSERT INTO scratch VALUES (1, 2) RETURNING s
+INSERT INTO t(a) VALUES (1)
+PRAGMA table_info(t)
+""".strip().splitlines()
+TABLE_COLUMNS = [
+    (None, "t", "id"), (None, "T", "a"), (None, "t", "B C"), ("main", "t", None), (None, "t", "rowid"),
+    (None, "plain", "rowid"), (None, "plain", "x"), (None, "plain", "y"), (None, "plain", "nope"),
+    (None, "nope", "x"), (None, "nope", None), (None, "v", "i"), (None, "v", None), (None, "wr", "k"),
+    (None, "wr", "rowid"), (None, "wr", None), ("other", "t", "a"), ("OTHER", "t", "z"), ("nope", "t", "a"), ("temp", "scratch", "s"),
+    (None, "scratch", "a"), (None, "only", "o"), (None, "sqlite_master", "name"), (None, "sqlite_schema", None),
+]
+
+
+def column_sources(_):
+    """Which table columns the result columns show. The module has no way to
+    ask for that, so this calls its library."""
+    library = ctypes.CDLL("libsqlite3.so.0")
+    library.sqlite3_errmsg.restype = ctypes.c_char_p
+    asked = [getattr(library, f"sqlite3_column_{part}")
+             for part in ("name", "decltype", "database_name", "table_name", "origin_name")]
+    for function in asked:
+        function.restype = ctypes.c_char_p
+    database, statement = ctypes.c_void_p(), ctypes.c_void_p()
+    library.sqlite3_open(b":memory:", ctypes.byref(database))
+    show("schema", library.sqlite3_exec(database, SOURCES_SCHEMA.encode(), None, None, None))
+    for sql in SOURCES:
+        show(sql, library.sqlite3_prepare_v2(database, sql.encode(), -1, ctypes.byref(statement), None))
+        for column in range(-1, library.sqlite3_column_count(statement) + 1):
+            show(f"  column {column}", [function(statement, column) for function in asked])
+        library.sqlite3_finalize(statement)
+    for names in TABLE_COLUMNS:
+        texts = [ctypes.c_char_p(), ctypes.c_char_p()]
+        flags = [ctypes.c_int(-1) for _ in range(3)]
+        code = library.sqlite3_table_column_metadata(
+            database, *(name and name.encode() for name in names), *map(ctypes.byref, texts + flags))
+        error = library.sqlite3_errmsg(database) if code else None
+        show(f"metadata of {names}", (code, error, [output.value for output in texts + flags]))
+    show("metadata without outputs",
+         library.sqlite3_table_column_metadata(database, None, b"t", b"a", None, None, None, None, None))
+    library.sqlite3_close(database)
+
+
 def settings(connection):
     if hasattr(connection, "setlimit"):
         show("old limit", connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 20))
@@ -305,7 +410,7 @@ def file_database(path):
 
 
 def client(path):
-    for part in (statements, values, functions, callbacks, blobs, copies, settings):
+    for part in (statements, values, functions, callbacks, blobs, copies, column_sources, settings):
         print(f"-- {part.__name__}")
         connection = sqlite3.connect(":memory:")
         part(connection)

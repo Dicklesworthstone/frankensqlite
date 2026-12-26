@@ -11,7 +11,7 @@ use fsqlite_types::value::SqliteValue;
 
 use super::{
     ConnectionUse, SQLITE_BUSY, SQLITE_DONE, SQLITE_MISUSE, SQLITE_OK, Sqlite3, TemporaryFolder,
-    connection_of, contained, extended_code, is_open, libc_malloc, sqlite3_free,
+    connection_of, contained, error_text, extended_code, is_open, libc_malloc, sqlite3_free,
     usize_to_c_int_saturating,
 };
 
@@ -106,7 +106,7 @@ pub unsafe extern "C" fn sqlite3_backup_step(backup: *mut Sqlite3Backup, pages: 
             Ok(BackupStep::Busy) => SQLITE_BUSY,
             Ok(BackupStep::Done) => SQLITE_DONE,
             Err(error) => {
-                backup.message = error.to_string();
+                backup.message = error_text(&error);
                 extended_code(&error)
             }
         };

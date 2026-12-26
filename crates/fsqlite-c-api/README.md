@@ -50,7 +50,8 @@ for it, except as listed under "Differences from SQLite".
 | Errors | `errcode`, `extended_errcode`, `errmsg`, `errstr` |
 | Statements | `prepare_v2`, `prepare_v3`, `step`, `reset`, `finalize`, `sql`, `expanded_sql`, `db_handle`, `next_stmt`, `stmt_busy`, `stmt_readonly`, `stmt_isexplain` |
 | Parameters | `bind_blob`, `bind_double`, `bind_int`, `bind_int64`, `bind_null`, `bind_text`, `bind_zeroblob`, `bind_parameter_count`, `bind_parameter_index`, `bind_parameter_name`, `clear_bindings` |
-| Result columns | `column_count`, `data_count`, `column_name`, `column_decltype`, `column_type`, `column_int`, `column_int64`, `column_double`, `column_text`, `column_blob`, `column_bytes` |
+| Where columns come from | `column_decltype`, `column_database_name`, `column_table_name`, `column_origin_name`, `table_column_metadata` |
+| Result columns | `column_count`, `data_count`, `column_name`, `column_type`, `column_int`, `column_int64`, `column_double`, `column_text`, `column_blob`, `column_bytes` |
 | Application functions | `create_function`, `create_function_v2`, `create_window_function`, `create_collation`, `create_collation_v2`, `user_data`, `context_db_handle`, `aggregate_context` |
 | Their arguments | `value_type`, `value_numeric_type`, `value_int`, `value_int64`, `value_double`, `value_text`, `value_blob`, `value_bytes` |
 | Their results | `result_null`, `result_int`, `result_int64`, `result_double`, `result_text`, `result_blob`, `result_zeroblob`, `result_value`, `result_error`, `result_error_code`, `result_error_nomem`, `result_error_toobig` |

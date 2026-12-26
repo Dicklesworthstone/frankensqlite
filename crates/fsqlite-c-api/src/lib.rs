@@ -22,7 +22,7 @@ mod backup;
 mod blob;
 mod functions;
 
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_double, c_int, c_uint, c_void};
@@ -34,7 +34,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use backup::*;
 pub use blob::*;
-use fsqlite::{Connection, ConnectionEnv, InterruptHandle, OpenAccess, OpenOptions, RowAction};
+use fsqlite::{
+    Connection, ConnectionEnv, InterruptHandle, OpenAccess, OpenOptions, RowAction,
+    TableColumnMetadata,
+};
 // The C ABI is a hard synchronous boundary: `extern "C"` functions cannot be
 // `async`, and a C caller has no `Cx` to hand down, so the shim drives each
 // engine future itself. It uses the driver of `fsqlite::blocking`, which polls
@@ -178,6 +181,8 @@ pub struct Sqlite3 {
     update_hook_context: Cell<*mut c_void>,
     commit_hook_context: Cell<*mut c_void>,
     rollback_hook_context: Cell<*mut c_void>,
+    /// The strings of the last `sqlite3_table_column_metadata`.
+    column_metadata: RefCell<[Option<CString>; 2]>,
     limits: Cell<[c_int; LIMIT_COUNT]>,
 }
 
@@ -210,6 +215,7 @@ impl Sqlite3 {
             update_hook_context: Cell::new(std::ptr::null_mut()),
             commit_hook_context: Cell::new(std::ptr::null_mut()),
             rollback_hook_context: Cell::new(std::ptr::null_mut()),
+            column_metadata: RefCell::default(),
             limits: Cell::new(DEFAULT_LIMITS),
         }
     }
@@ -231,7 +237,7 @@ impl Sqlite3 {
 
     /// Record `err` as the last error and return its result code.
     fn set_error(&self, err: &FrankenError) -> c_int {
-        self.set_error_message_and_code(&err.to_string(), extended_code(err))
+        self.set_error_message_and_code(&error_text(err), extended_code(err))
     }
 
     /// Record an error that has no other text than that of its result code.
@@ -568,8 +574,8 @@ pub struct Sqlite3Stmt {
     column_names: Vec<CString>,
     /// Reprepare generation whose labels are held in `column_names`.
     column_names_generation: u64,
-    /// Declared types of the result columns, looked up on first use.
-    column_decltypes: OnceCell<Vec<Option<CString>>>,
+    /// Where the result columns come from, looked up on first use.
+    column_sources: OnceCell<Vec<ColumnSource>>,
     /// Cached NUL-terminated buffers for coerced text/blob accessors (kept
     /// alive until next step or finalize to satisfy C lifetime expectations,
     /// including values that contain embedded NUL bytes).
@@ -586,6 +592,14 @@ pub struct Sqlite3Stmt {
     param_names: Vec<Option<CString>>,
     /// Keeps the connection open. Last, so that it is dropped last.
     _connection_use: ConnectionUse,
+}
+
+/// The table column that a result column shows. All `None` for an expression.
+struct ColumnSource {
+    declared_type: Option<CString>,
+    database: Option<CString>,
+    table: Option<CString>,
+    column: Option<CString>,
 }
 
 /// Marks a statement as executing for as long as it exists.
@@ -668,7 +682,7 @@ impl Sqlite3Stmt {
                 .map(|name| c_string_truncate_on_nul(name))
                 .collect();
             self.column_names_generation = generation;
-            self.column_decltypes = OnceCell::new();
+            self.column_sources = OnceCell::new();
         }
     }
 
@@ -697,6 +711,30 @@ type ExecCallback = unsafe extern "C" fn(
 /// The extended result code of `err`.
 fn extended_code(err: &FrankenError) -> c_int {
     parse_embedded_vdbe_result_code(err).unwrap_or_else(|| err.extended_error_code())
+}
+
+/// The text of `err` for `sqlite3_errmsg`. The engine tells more about a lock
+/// or an I/O failure than SQLite, whose programs look for "database is locked"
+/// to learn that they should try again: those have the text of their code.
+fn error_text(err: &FrankenError) -> String {
+    match err {
+        FrankenError::Busy
+        | FrankenError::BusyRecovery
+        | FrankenError::BusySnapshot { .. }
+        | FrankenError::DatabaseLocked { .. }
+        | FrankenError::LockFailed { .. }
+        | FrankenError::WriteConflict { .. }
+        | FrankenError::SerializationFailure { .. }
+        | FrankenError::SnapshotTooOld { .. }
+        | FrankenError::Io(_)
+        | FrankenError::IoRead { .. }
+        | FrankenError::IoWrite { .. }
+        | FrankenError::ShortRead { .. } => {
+            tracing::debug!(target: "fsqlite.compat", error = %err, "lock or I/O failure");
+            ErrorCode::message(extended_code(err)).to_owned()
+        }
+        _ => err.to_string(),
+    }
 }
 
 /// The error with `code` and the text SQLite has for it.
@@ -963,7 +1001,7 @@ unsafe fn compile_statement(
         last_step_code: SQLITE_OK,
         column_count,
         column_names,
-        column_decltypes: OnceCell::new(),
+        column_sources: OnceCell::new(),
         text_cache: Vec::new(),
         bindings: param_info.bindings,
         zeroblobs: Vec::new(),
@@ -1361,7 +1399,7 @@ unsafe fn open_database(
             if matches!(code & 0xff, SQLITE_CANTOPEN | SQLITE_NOTADB) {
                 Sqlite3::without_connection(ErrorCode::message(code), code)
             } else {
-                Sqlite3::without_connection(&error.to_string(), code)
+                Sqlite3::without_connection(&error_text(&error), code)
             }
         });
     handle
@@ -2611,37 +2649,168 @@ pub unsafe extern "C" fn sqlite3_column_decltype(
     stmt: *mut Sqlite3Stmt,
     i_col: c_int,
 ) -> *const c_char {
+    column_source_text(stmt, i_col, |source| source.declared_type.as_ref())
+}
+
+/// The database of the table column that result column `i_col` shows, by the
+/// name it is attached under, or null if the column is an expression.
+///
+/// # Safety
+/// As for [`sqlite3_column_decltype`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_column_database_name(
+    stmt: *mut Sqlite3Stmt,
+    i_col: c_int,
+) -> *const c_char {
+    column_source_text(stmt, i_col, |source| source.database.as_ref())
+}
+
+/// The table, not its alias, whose column result column `i_col` shows, or null
+/// if the column is an expression.
+///
+/// # Safety
+/// As for [`sqlite3_column_decltype`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_column_table_name(
+    stmt: *mut Sqlite3Stmt,
+    i_col: c_int,
+) -> *const c_char {
+    column_source_text(stmt, i_col, |source| source.table.as_ref())
+}
+
+/// The table column that result column `i_col` shows, by the name it was
+/// declared with, or null if the column is an expression.
+///
+/// # Safety
+/// As for [`sqlite3_column_decltype`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_column_origin_name(
+    stmt: *mut Sqlite3Stmt,
+    i_col: c_int,
+) -> *const c_char {
+    column_source_text(stmt, i_col, |source| source.column.as_ref())
+}
+
+/// The `text` of what result column `i_col` shows, owned by the statement.
+unsafe fn column_source_text(
+    stmt: *mut Sqlite3Stmt,
+    i_col: c_int,
+    text: fn(&ColumnSource) -> Option<&CString>,
+) -> *const c_char {
     let (Some(s), Ok(index)) = (stmt.as_ref(), usize::try_from(i_col)) else {
         return std::ptr::null();
     };
-    s.column_decltypes
+    s.column_sources
         .get_or_init(|| {
-            contained("sqlite3_column_decltype", || {
-                Ok(s.look_up_column_decltypes(&*s.db))
+            contained("sqlite3_column_origin_name", || {
+                Ok(s.look_up_column_sources(&*s.db))
             })
             .unwrap_or_default()
         })
         .get(index)
-        .and_then(Option::as_ref)
-        .map_or(std::ptr::null(), |decltype| decltype.as_ptr())
+        .and_then(text)
+        .map_or(std::ptr::null(), |text| text.as_ptr())
+}
+
+/// Describe `column` of `table`: its declared type, its collation, and whether
+/// it is `NOT NULL`, belongs to the primary key, and is `AUTOINCREMENT`. Null
+/// outputs are left out. A null `column` only asks whether the table exists.
+/// The table is looked for in `database`, or in all of them for null.
+///
+/// # Safety
+/// `db` must be a live handle or null, the names null or NUL-terminated, and
+/// the outputs null or valid. The two strings are valid until the next call of
+/// this function on `db`, or until it is closed.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn sqlite3_table_column_metadata(
+    db: *mut Sqlite3,
+    database: *const c_char,
+    table: *const c_char,
+    column: *const c_char,
+    data_type: *mut *const c_char,
+    collation: *mut *const c_char,
+    not_null: *mut c_int,
+    primary_key: *mut c_int,
+    autoincrement: *mut c_int,
+) -> c_int {
+    let name =
+        |text: *const c_char| (!text.is_null()).then(|| CStr::from_ptr(text).to_string_lossy());
+    let (Some(handle), Some(conn), Some(table)) = (db.as_ref(), connection_of(db), name(table))
+    else {
+        return SQLITE_MISUSE;
+    };
+    let (database, column) = (name(database), name(column));
+    let found = contained("sqlite3_table_column_metadata", || {
+        conn.table_column_metadata(database.as_deref(), &table, column.as_deref())
+            .ok_or_else(|| {
+                FrankenError::function_error(format!(
+                    "no such table column: {table}.{}",
+                    column.as_deref().unwrap_or_default()
+                ))
+            })
+    });
+    let code = match &found {
+        Ok(_) => {
+            handle.clear_error();
+            SQLITE_OK
+        }
+        Err(error) => handle.set_error(error),
+    };
+    let found = found.ok();
+    let flag = |of: fn(&TableColumnMetadata) -> bool| c_int::from(found.as_ref().is_some_and(of));
+    for (output, value) in [
+        (not_null, flag(|column| column.not_null)),
+        (primary_key, flag(|column| column.primary_key)),
+        (autoincrement, flag(|column| column.autoincrement)),
+    ] {
+        if let Some(output) = output.as_mut() {
+            *output = value;
+        }
+    }
+    let texts = found.map_or([None, None], |column| {
+        [column.declared_type, Some(column.collation)]
+            .map(|text| text.map(|text| c_string_truncate_on_nul(&text)))
+    });
+    for (output, text) in [data_type, collation].into_iter().zip(&texts) {
+        if let Some(output) = output.as_mut() {
+            *output = text.as_ref().map_or(std::ptr::null(), |text| text.as_ptr());
+        }
+    }
+    // Moving the strings does not move what the caller's pointers point to.
+    handle.column_metadata.replace(texts);
+    code
 }
 
 impl Sqlite3Stmt {
-    fn look_up_column_decltypes(&self, handle: &Sqlite3) -> Vec<Option<CString>> {
+    fn look_up_column_sources(&self, handle: &Sqlite3) -> Vec<ColumnSource> {
         let (Some(conn), Ok(Some((statement, _)))) = (
             handle.conn.as_ref(),
             Parser::from_sql(self.sql()).parse_next_statement_with_tail(),
         ) else {
             return Vec::new();
         };
-        let decltypes = conn.result_column_decltypes(&statement);
+        let sources = conn.result_column_sources(&statement);
         // A list of another length belongs to a schema that has changed.
-        if usize_to_c_int_saturating(decltypes.len()) != self.column_count {
+        if usize_to_c_int_saturating(sources.len()) != self.column_count {
             return Vec::new();
         }
-        decltypes
+        sources
             .iter()
-            .map(|decltype| decltype.as_deref().map(c_string_truncate_on_nul))
+            .map(|source| {
+                let origin = source.origin.as_ref();
+                ColumnSource {
+                    declared_type: source
+                        .declared_type
+                        .as_deref()
+                        .map(c_string_truncate_on_nul),
+                    database: origin
+                        .and_then(|origin| origin.database.as_deref())
+                        .map(c_string_truncate_on_nul),
+                    table: origin.map(|origin| c_string_truncate_on_nul(&origin.table)),
+                    column: origin.map(|origin| c_string_truncate_on_nul(&origin.column)),
+                }
+            })
             .collect()
     }
 
@@ -3529,6 +3698,11 @@ mod tests {
                 let rc = exec(writer, "INSERT INTO t VALUES (2);");
                 let waited = started.elapsed();
                 assert_eq!(rc, SQLITE_BUSY, "busy_timeout={timeout_ms}");
+                // The text that programs look for before they try again.
+                assert_eq!(
+                    CStr::from_ptr(sqlite3_errmsg(writer)).to_bytes(),
+                    b"database is locked"
+                );
                 assert!(
                     waited >= at_least && waited < below,
                     "busy_timeout={timeout_ms} waited {waited:?}"
