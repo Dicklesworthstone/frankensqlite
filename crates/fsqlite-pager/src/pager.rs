@@ -9048,7 +9048,10 @@ struct OrphanedRollbackRecovery {
 struct RollbackJournalOpenRecoveryContext<'a, F> {
     group_commit_queue: &'a Arc<GroupCommitQueue>,
     db_file: &'a SharedDbFile<F>,
-    page_cipher: &'a PageCipherSlot,
+    /// `None` for an encrypted database whose key has yet to be given. Its
+    /// journal holds ciphertext as well, so that it can be played back, but
+    /// what the restored page 1 says cannot be read.
+    page_cipher: Option<&'a PageCipherSlot>,
     current_db_path: &'a Path,
     current_db_identity: Option<FileIdentity>,
     journal_path: &'a Path,
@@ -28828,7 +28831,9 @@ where
 
         let mut maintenance_attempt =
             BeginExternalLockState::new(group_commit_queue, Arc::clone(db_file), cx);
-        maintenance_attempt.acquire_rollback_recovery(cx, false).await?;
+        maintenance_attempt
+            .acquire_rollback_recovery(cx, false)
+            .await?;
         let mut file = shared_db_file_write(db_file, cx).await?;
         let recovery_result = async {
             if let Some(recovery) = orphaned_recovery.as_deref() {
@@ -28850,7 +28855,7 @@ where
                 }
                 return Ok(None);
             }
-            let validator_cipher = page_cipher.clone();
+            let validator_cipher = page_cipher.cloned();
             let outcome = Self::replay_journal_with_optional_page_size_validator(
                 cx,
                 vfs,
@@ -28871,6 +28876,9 @@ where
                                 ),
                             });
                         }
+                        let Some(validator_cipher) = validator_cipher else {
+                            return Ok(());
+                        };
                         let mut header_bytes = [0_u8; DATABASE_HEADER_SIZE];
                         let bytes_read = cipher_read_header(
                             validator_cx,
@@ -28930,10 +28938,11 @@ where
                     }
                 }
             }
-            if let Some(recovery) = orphaned_recovery.as_deref_mut() {
+            if let Some(recovery) = orphaned_recovery.as_deref_mut()
+                && let Some(page_cipher) = page_cipher
+            {
                 recovery.namespace.journal_mode =
-                    Self::journal_mode_from_database_file(cx, &*file, &PageCipherSlot::default())
-                        .await?;
+                    Self::journal_mode_from_database_file(cx, &*file, page_cipher).await?;
             }
             if let Err(error) = vfs.delete(cx, exact_journal_path, true) {
                 tracing::warn!(
@@ -30233,7 +30242,7 @@ where
                     RollbackJournalOpenRecoveryContext {
                         group_commit_queue: &group_commit_queue,
                         db_file: &db_file,
-                        page_cipher: &page_cipher,
+                        page_cipher: (!defer_locked_header).then_some(&page_cipher),
                         current_db_path: &db_path,
                         current_db_identity: database_identity,
                         journal_path: &journal_path,
@@ -30371,7 +30380,7 @@ where
                                 RollbackJournalOpenRecoveryContext {
                                     group_commit_queue: &group_commit_queue,
                                     db_file: &db_file,
-                                    page_cipher: &page_cipher,
+                                    page_cipher: Some(&page_cipher),
                                     current_db_path: &db_path,
                                     current_db_identity: database_identity,
                                     journal_path: &journal_path,
@@ -31738,7 +31747,7 @@ where
                         RollbackJournalOpenRecoveryContext {
                             group_commit_queue: &self.group_commit_queue,
                             db_file: &db_file,
-                            page_cipher: &self.page_cipher,
+                            page_cipher: Some(&self.page_cipher),
                             current_db_path: &self.db_path,
                             current_db_identity: database_identity,
                             journal_path: &self.rollback_journal_path,
@@ -54675,6 +54684,9 @@ mod tests {
         /// Fail the first sync after the hot journal was finished, by clearing
         /// its magic or by truncating it.
         fail_sync_of_finished_journal: bool,
+        /// Fail every write to the database once the hot header was written
+        /// back: those of the playback.
+        fail_playback: bool,
     }
 
     #[derive(Debug)]
@@ -54873,6 +54885,16 @@ mod tests {
                                 corrupted = Some(damaged);
                             }
                         }
+                    }
+                } else if !self.is_target_journal {
+                    let state = self
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if state.armed && state.plan.fail_playback && state.hot_header_writes >= 2 {
+                        return Err(FrankenError::Io(std::io::Error::other(
+                            "write of a page that is played back",
+                        )));
                     }
                 }
 
@@ -56471,6 +56493,91 @@ mod tests {
                     "{cleanup:?}"
                 );
             }
+        });
+    }
+
+    /// bd-lckrc: a commit that fails, and cannot undo itself either, leaves its
+    /// journal to whoever opens the database next in this process. An encrypted
+    /// one has no key yet then, and what the journal restores cannot be read.
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn a_failed_commit_is_undone_before_the_key_is_given() {
+        asupersync::test_utils::run_test(|| async {
+            let cx = Cx::new();
+            let path = PathBuf::from("/undone-while-locked.db");
+            let journal_path = SimplePager::<JournalDurabilityFaultVfs>::journal_path(&path);
+            let vfs = JournalDurabilityFaultVfs::new(journal_path.clone());
+            let encryptor = crate::PageEncryptor::new(
+                &[0x5a; crate::KEY_SIZE],
+                crate::DatabaseId::from_bytes([0x07; crate::DATABASE_ID_SIZE]),
+            );
+            let cipher = ActivePageCipher::new(Arc::new(encryptor), PageSize::DEFAULT.as_usize());
+            let usable =
+                PageSize::DEFAULT.as_usize() - usize::from(crate::ENCRYPTION_RESERVED_BYTES);
+            let content = |seed| {
+                let mut page = sample_page(seed);
+                page[usable..].fill(0);
+                page
+            };
+
+            let pager = SimplePager::open(vfs.clone(), &path, PageSize::DEFAULT)
+                .await
+                .unwrap();
+            vfs.enable_file_backed_protocol();
+            pager
+                .initialize_empty_encrypted_page1(
+                    &cx,
+                    cipher.clone(),
+                    crate::ENCRYPTION_RESERVED_BYTES,
+                )
+                .await
+                .unwrap();
+            let mut seed = pager.begin(&cx, TransactionMode::Immediate).await.unwrap();
+            let page_two = seed.allocate_page(&cx).await.unwrap();
+            seed.write_page(&cx, page_two, &content(0x31))
+                .await
+                .unwrap();
+            seed.commit(&cx).await.unwrap();
+            drop(seed);
+
+            // The commit fails, and so does its own playback.
+            vfs.arm(JournalDurabilityFaultPlan {
+                fail_sync_of_finished_journal: true,
+                fail_playback: true,
+                ..JournalDurabilityFaultPlan::default()
+            });
+            let mut txn = pager.begin(&cx, TransactionMode::Immediate).await.unwrap();
+            txn.write_page(&cx, page_two, &content(0x73)).await.unwrap();
+            let error = txn.commit(&cx).await.unwrap_err().to_string();
+            assert!(
+                error.contains("rollback-journal recovery did not complete"),
+                "{error}"
+            );
+            let gate = Arc::clone(&pager.maintenance_gate);
+            drop(txn);
+            drop(pager);
+            vfs.disarm();
+            assert!(gate.rollback_recovery_owner().is_some());
+            assert!(vfs.access(&cx, &journal_path, AccessFlags::EXISTS).unwrap());
+
+            let pager = SimplePager::open_locked_for_connection_with_cx_and_page_buffer_max(
+                &cx,
+                vfs.clone(),
+                &path,
+                PageSize::DEFAULT,
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(Arc::ptr_eq(&gate, &pager.maintenance_gate));
+            assert_eq!(gate.rollback_recovery_owner(), None);
+            assert!(!vfs.access(&cx, &journal_path, AccessFlags::EXISTS).unwrap());
+            pager.unlock_with_cipher(&cx, cipher).await.unwrap();
+            let reader = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+            let restored = reader.get_page(&cx, page_two).await.unwrap();
+            assert!(restored.as_ref()[..usable] == content(0x31)[..usable]);
         });
     }
 
