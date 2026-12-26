@@ -219,37 +219,49 @@ share on a named workload, a named redesign or bead it waits for, a gate value t
 - Next: the cursors of EXISTS are still numbered from the outer cursor + 128 (bd-w4pr1.38.11).
 - Landed: b3bff48b1.
 
-## 2026-12-24 - KEPT (bd-w4pr1.38, first series: 57 of 167 statement shapes at least 5% cheaper, median 5.99x to 4.76x stock 3.54.1's instructions; still a loss: 13 of 182 shapes at or under stock, 45 over 10x, 4 time out)
+## 2026-12-24 - KEPT (bd-w4pr1.38, first series: 63 of 179 statement shapes at least 5% cheaper, median 5.63x to 4.41x stock 3.54.1's instructions; still a loss: 13 of 183 shapes at or under stock, 48 over 10x, 4 time out)
 
-- Target: the breadth probe of bd-w4pr1.38.39 (`shape_breadth.py`, 182 one-statement shapes over a file database, each
-  answer compared with stock's; not in the repository yet). It counts the user instructions of the shell, net of its
-  start. These are single statements, not whole jobs, and an instruction count says nothing about I/O waits.
-- Arms: before = bf86ce81f (ELF SHA-256 e1e7ae93..), after = the code of this series before its last two corrections
-  (5c17a60f..), stock = the 3.54.1 shell (d4b2b954..). Each of ours ran beside stock in the same invocation, before and
-  after in separate ones, so the table gives ratios to stock. thinkstation1 (Threadripper PRO 5975WX), governor
-  `performance`, shared host. 0 wrong answers. The series as landed (9b8c95bdc; ELF SHA-256 cacece4e.., built from
-  ca200162d, the same code), in a run of its own: 0 wrong answers, the same median, no shape 5% dearer but one: the 500
-  autocommit inserts read 1.97x and then 2.23x, as that run's database was on ZFS (bd-w4pr1.46). On ext4 one of them
-  takes 38.6k instructions before and 38.7k after (35cb4d8e.., the series before its last rebase), stock 21.2k.
-- The same landed shell on a database in DELETE journal mode, stock beside it: median 6.72x, 11 shapes at or under
-  stock, 71 over 10x, 6 time out, 0 wrong answers. There every page is read through the slow path (bd-w4pr1.38.62).
-- What moved, times stock:
+- Target: the breadth probe of bd-w4pr1.38.39 (`scripts/shape_breadth.py`, 183 one-statement shapes over a file
+  database, each answer compared with stock's). It counts the user instructions of the shell, net of a run that reads
+  one table. These are single statements, not whole jobs, and an instruction count says nothing about I/O waits.
+- Arms, measured on 2026-12-26 with the probe as it landed (22f524e7a): before = bf86ce81f (ELF SHA-256 e1e7ae93..),
+  after = the series as landed (9b8c95bdc; ELF SHA-256 cacece4e.., built from ca200162d, the same code), stock = the
+  3.54.1 shell (d4b2b954..). Each of ours ran beside stock in the same invocation, before and after in separate ones, so
+  the table gives ratios to stock. thinkstation1 (Threadripper PRO 5975WX), governor `performance`, shared host, the
+  database on ZFS. Stock against itself differs by at most 0.05%. 0 wrong answers. Medians and counts leave out the
+  shapes that time out.
+
+  | Journal | Arm | median | at or under stock | over 10x | over 50x | time out |
+  |---|---|---|---|---|---|---|
+  | WAL | before | 5.63x | 9 | 63 | 34 | 4 |
+  | WAL | after | 4.41x | 13 | 48 | 21 | 4 |
+  | DELETE | before | 8.57x | 7 | 82 | 37 | 5 |
+  | DELETE | after | 6.39x | 11 | 71 | 23 | 4 |
+
+- The entry read 5.99x to 4.76x at first. The probe then took stock's cost of a cheap shape to be at least 100,000
+  instructions, but not ours, and ran several shells on one file at once.
+- In WAL mode no shape is 5% dearer. In DELETE mode every page is read through the slow path (bd-w4pr1.38.62), and one
+  binary's count for a join varies up to 3 times between runs: that seven shapes, most of them joins, read 1.07 to 1.75
+  times as dear there in one run proves nothing.
+- One autocommit insert on ext4 takes 38.6k instructions before and 38.7k after (35cb4d8e.., the series before its last
+  rebase), stock 21.2k. On ZFS it costs more (bd-w4pr1.46).
+- What moved in WAL mode, times stock:
 
   | Lever | Shape | before | after |
   |---|---|---|---|
-  | .38.3 schema re-read beside a virtual table | insert one row into FTS5 | 3,154 | 2.6 |
-  | | 500 autocommit inserts beside FTS5 | 59.5 | 2.0 |
-  | .38.16, .38.38 index ranges in UPDATE and DELETE | delete, `IS NULL` | 1,687 | 3.1 |
-  | | delete, OR of two indexes | 1,619 | 6.6 |
-  | | update, IN list | 1,333 | 7.3 |
-  | | delete, small index range | 542 | 9.3 |
-  | | update, key range and a term | 499 | 4.8 |
-  | | update, index range | 246 | 6.5 |
-  | .38.1 seek in an index with a collation | INSERT OR REPLACE | 730 | 7.7 |
-  | .38.9 ordered joins | join, ORDER BY, LIMIT | 590 | 4.1 |
-  | .38.5 CROSS JOIN ... ON | count | 262 | 3.8 |
-  | .38.4 chain in the written order | join of three tables | 40.1 | 2.2 |
-  | .38.25 truncate a parent table | delete all rows | 36.7 | 2.2 |
+  | .38.3 schema re-read beside a virtual table | insert one row into FTS5 | 3,163 | 2.6 |
+  | | 500 autocommit inserts beside FTS5 | 59.2 | 2.2 |
+  | .38.16, .38.38 index ranges in UPDATE and DELETE | delete, `IS NULL` | 7,922 | 11.2 |
+  | | delete, OR of two indexes | 1,604 | 6.2 |
+  | | update, IN list | 1,324 | 7.0 |
+  | | delete, small index range | 541 | 9.1 |
+  | | update, key range and a term | 499 | 4.5 |
+  | | update, index range | 246 | 6.4 |
+  | .38.1 seek in an index with a collation | INSERT OR REPLACE | 732 | 7.7 |
+  | .38.9 ordered joins | join, ORDER BY, LIMIT | 589 | 3.7 |
+  | .38.5 CROSS JOIN ... ON | count | 262 | 3.7 |
+  | .38.4 chain in the written order | join of three tables | 40.4 | 2.2 |
+  | .38.25 truncate a parent table | delete all rows | 36.5 | 2.0 |
   | .38.26 shared schema | 1,000 savepoints | 7.5 | 2.9 |
   | .38.23 hashed groups | count(DISTINCT) per group | 3.6 | 0.5 |
   | .38.45 helper cursors | 2,000 selects by rowid | 8.6 | 4.7 |
@@ -271,7 +283,7 @@ share on a named workload, a named redesign or bead it waits for, a gate value t
 - Keepers, all against stock 3.54.1: grouped_output_order_oracle, bd_9gl3w_join_limit,
   join_composite_index_lookup_oracle, bd_gr02y_sync_index_delete_oracle and the DML index suites. Local-only: no CI list
   runs crates/fsqlite-core/tests.
-- Retry condition: a shape in the probe's list of failures at gate 1 (51 in WAL mode now). The largest are correlated
+- Retry condition: a shape in the probe's list of failures (53 in WAL mode at 63a61ecc3). The largest are correlated
   subqueries, joins on OR or a range, UPDATE ... FROM, WITHOUT ROWID key prefixes and `OR` over two indexes in a SELECT;
   each has its bead under bd-w4pr1.38.
 
