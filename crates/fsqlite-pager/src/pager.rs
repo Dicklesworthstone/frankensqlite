@@ -36463,19 +36463,26 @@ where
     V: Vfs + Send,
     V::File: Send + Sync + 'static,
 {
+    /// Commit by making the journal non-hot, and leave it as the journal mode
+    /// wants it (bd-sw2k5): `delete` has the caller unlink it, `persist` keeps
+    /// it, and `truncate` keeps it empty.
+    ///
+    /// The magic is what is cleared and synced in all of them. If that fails,
+    /// the records are still there, and the caller can write the header back
+    /// to roll back by them. After a truncation it would announce records that
+    /// are gone (bd-trsyn).
     async fn invalidate_journal_after_commit(
         cx: &Cx,
         journal_file: &mut V::File,
         cleanup: RollbackCleanup,
     ) -> Result<()> {
-        // bd-sw2k5: `journal_mode=truncate` empties the journal file; `delete`
-        // and `persist` zero the magic header (making it non-hot) — `delete`
-        // then unlinks the file (done by the caller), `persist` keeps it.
-        let invalidation = match cleanup {
-            RollbackCleanup::Truncate => JournalInvalidation::Truncate,
-            RollbackCleanup::Delete | RollbackCleanup::Persist => JournalInvalidation::ZeroMagic,
-        };
-        durable_invalidate_journal(cx, journal_file, invalidation).await
+        durable_invalidate_journal(cx, journal_file, JournalInvalidation::ZeroMagic).await?;
+        if cleanup == RollbackCleanup::Truncate
+            && let Err(error) = journal_file.truncate(cx, 0)
+        {
+            tracing::warn!(%error, "rollback-journal commit left a non-hot journal untruncated");
+        }
+        Ok(())
     }
 
     /// Commit using the rollback journal protocol.
@@ -54622,6 +54629,9 @@ mod tests {
         ignore_truncate: bool,
         corrupt_hot_header_activation: bool,
         corrupt_hot_header_restore: bool,
+        /// Fail the first sync after the hot journal was finished, by clearing
+        /// its magic or by truncating it.
+        fail_sync_of_finished_journal: bool,
     }
 
     #[derive(Debug)]
@@ -54630,6 +54640,9 @@ mod tests {
         plan: JournalDurabilityFaultPlan,
         armed: bool,
         hot_header_writes: usize,
+        /// The hot header last written, and how long the journal was then.
+        journal_at_last_hot_header: Option<(JournalHeader, u64)>,
+        finished: bool,
     }
 
     #[derive(Clone)]
@@ -54648,6 +54661,8 @@ mod tests {
                     plan: JournalDurabilityFaultPlan::default(),
                     armed: false,
                     hot_header_writes: 0,
+                    journal_at_last_hot_header: None,
+                    finished: false,
                 })),
                 memory_fast_path: Arc::new(AtomicBool::new(true)),
             }
@@ -54672,6 +54687,7 @@ mod tests {
             state.plan = plan;
             state.armed = true;
             state.hot_header_writes = 0;
+            state.finished = false;
         }
 
         fn disarm(&self) {
@@ -54785,16 +54801,21 @@ mod tests {
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     if state.armed {
-                        if state.plan.ignore_zero_magic_write
-                            && buf.len() == JOURNAL_MAGIC.len()
-                            && buf.iter().all(|byte| *byte == 0)
-                        {
-                            return Ok(());
+                        if buf.len() == JOURNAL_MAGIC.len() && buf.iter().all(|byte| *byte == 0) {
+                            if state.plan.ignore_zero_magic_write {
+                                return Ok(());
+                            }
+                            state.finished = state.hot_header_writes > 0;
                         }
                         if buf.starts_with(&JOURNAL_MAGIC)
                             && buf.len() > crate::journal::JOURNAL_HEADER_SIZE
                         {
+                            state.finished = false;
                             state.hot_header_writes = state.hot_header_writes.saturating_add(1);
+                            state.journal_at_last_hot_header = Some((
+                                JournalHeader::decode(buf).unwrap(),
+                                self.inner.file_size(cx)?,
+                            ));
                             if state.plan.corrupt_hot_header_activation
                                 && state.hot_header_writes == 1
                             {
@@ -54820,18 +54841,31 @@ mod tests {
 
         fn truncate(&mut self, cx: &Cx, size: u64) -> Result<()> {
             if self.is_target_journal && size == 0 {
-                let state = self
+                let mut state = self
                     .state
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if state.armed && state.plan.ignore_truncate {
                     return Ok(());
                 }
+                state.finished = state.hot_header_writes > 0;
             }
             self.inner.truncate(cx, size)
         }
 
         fn sync(&mut self, cx: &Cx, flags: SyncFlags) -> Result<()> {
+            if self.is_target_journal {
+                let mut state = self
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state.armed && state.finished && state.plan.fail_sync_of_finished_journal {
+                    state.plan.fail_sync_of_finished_journal = false;
+                    return Err(FrankenError::Io(std::io::Error::other(
+                        "sync of the finished journal",
+                    )));
+                }
+            }
             self.inner.sync(cx, flags)
         }
 
@@ -56323,6 +56357,77 @@ mod tests {
                 reader.get_page(&cx, page_two).await.unwrap().into_vec(),
                 vec![0x31; ps]
             );
+        });
+    }
+
+    #[test]
+    fn a_failed_sync_of_the_finished_journal_leaves_its_records() {
+        asupersync::test_utils::run_test(|| async {
+            for cleanup in [
+                RollbackCleanup::Delete,
+                RollbackCleanup::Truncate,
+                RollbackCleanup::Persist,
+            ] {
+                let cx = Cx::new();
+                let path = PathBuf::from(format!("/finished-journal-{cleanup:?}.db"));
+                let journal_path = SimplePager::<JournalDurabilityFaultVfs>::journal_path(&path);
+                let vfs = JournalDurabilityFaultVfs::new(journal_path);
+                let pager = SimplePager::open(vfs.clone(), &path, PageSize::DEFAULT)
+                    .await
+                    .unwrap();
+                vfs.enable_file_backed_protocol();
+                pager.set_rollback_cleanup(cleanup).unwrap();
+
+                let mut seed = pager.begin(&cx, TransactionMode::Immediate).await.unwrap();
+                let page_two = seed.allocate_page(&cx).await.unwrap();
+                seed.write_page(&cx, page_two, &sample_page(0x31))
+                    .await
+                    .unwrap();
+                seed.commit(&cx).await.unwrap();
+
+                vfs.arm(JournalDurabilityFaultPlan {
+                    fail_sync_of_finished_journal: true,
+                    ..JournalDurabilityFaultPlan::default()
+                });
+                let mut txn = pager.begin(&cx, TransactionMode::Immediate).await.unwrap();
+                txn.write_page(&cx, page_two, &sample_page(0x73))
+                    .await
+                    .unwrap();
+                let error = txn.commit(&cx).await.unwrap_err();
+                assert!(
+                    error
+                        .to_string()
+                        .contains("restored the hot journal for rollback"),
+                    "{cleanup:?}: {error}"
+                );
+                // The database is changed when the header is written back, and
+                // whoever takes the journal up from there, this commit or the
+                // next program, has to find what the header announces.
+                let (header, size) = {
+                    let state = vfs.state.lock().unwrap();
+                    assert!(
+                        !state.plan.fail_sync_of_finished_journal && state.hot_header_writes == 2,
+                        "{cleanup:?}: the sync must have failed, and the header been restored"
+                    );
+                    state.journal_at_last_hot_header.unwrap()
+                };
+                vfs.disarm();
+                let records = u64::from(header.page_count.cast_unsigned());
+                assert!(records > 0, "{cleanup:?}");
+                assert_eq!(
+                    size,
+                    u64::from(header.sector_size) + records * (8 + u64::from(header.page_size)),
+                    "{cleanup:?}: {records} records are announced"
+                );
+
+                txn.rollback(&cx).await.unwrap();
+                let reader = pager.begin(&cx, TransactionMode::ReadOnly).await.unwrap();
+                assert_eq!(
+                    reader.get_page(&cx, page_two).await.unwrap().as_ref(),
+                    sample_page(0x31).as_slice(),
+                    "{cleanup:?}"
+                );
+            }
         });
     }
 
