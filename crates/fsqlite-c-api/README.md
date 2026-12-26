@@ -137,8 +137,8 @@ and the page-encryption keys.
   `VACUUM` and for the tables behind a virtual table, nor about `iif()` and
   `if()`, which are a `CASE` here.
 - `sqlite3_db_config` cannot switch off what the engine always does (triggers,
-  views, double-quoted strings, comments), nor on what it does not have. Asking
-  for that fails; asking for the current state succeeds.
+  views, comments), nor on what it does not have. Asking for that fails; asking
+  for the current state succeeds.
 - `sqlite3_txn_state` is `SQLITE_TXN_READ` for the main database from `BEGIN` on,
   which already fixes what the transaction sees, and always `SQLITE_TXN_NONE` for
   `temp`.

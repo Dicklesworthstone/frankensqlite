@@ -4240,6 +4240,23 @@ impl Sqlite3 {
                 }
                 return Ok(Some(c_int::from(!self.checkpoint_on_close.get())));
             }
+            SQLITE_DBCONFIG_DQS_DML | SQLITE_DBCONFIG_DQS_DDL => {
+                let Some(conn) = self.open_connection() else {
+                    return Err(coded_error(SQLITE_MISUSE));
+                };
+                let mut allowed = conn.double_quoted_strings();
+                let switch = if option == SQLITE_DBCONFIG_DQS_DML {
+                    &mut allowed.statements
+                } else {
+                    &mut allowed.definitions
+                };
+                if wanted >= 0 {
+                    *switch = wanted != 0;
+                }
+                let state = c_int::from(*switch);
+                conn.set_double_quoted_strings(allowed);
+                return Ok(Some(state));
+            }
             SQLITE_DBCONFIG_ENABLE_FKEY => "foreign_keys",
             SQLITE_DBCONFIG_WRITABLE_SCHEMA => "writable_schema",
             SQLITE_DBCONFIG_LEGACY_ALTER_TABLE => "legacy_alter_table",
@@ -4249,8 +4266,6 @@ impl Sqlite3 {
                 let fixed = match option {
                     SQLITE_DBCONFIG_FP_DIGITS => 17,
                     SQLITE_DBCONFIG_ENABLE_TRIGGER
-                    | SQLITE_DBCONFIG_DQS_DML
-                    | SQLITE_DBCONFIG_DQS_DDL
                     | SQLITE_DBCONFIG_ENABLE_VIEW
                     | SQLITE_DBCONFIG_ENABLE_ATTACH_CREATE
                     | SQLITE_DBCONFIG_ENABLE_ATTACH_WRITE
@@ -7182,6 +7197,40 @@ mod tests {
             assert_eq!(sqlite3_step(stmt), SQLITE_ROW);
             assert_eq!(sqlite3_column_int(stmt, 0), 1);
             sqlite3_finalize(stmt);
+
+            // Strings in double quotes: one switch for queries and changes, one
+            // for new tables and indexes. A statement prepared before goes by
+            // what is allowed when it runs.
+            assert_eq!(run(db, c"CREATE TABLE t(x)"), SQLITE_OK);
+            assert_eq!(run(db, c"INSERT INTO t VALUES ('a')"), SQLITE_OK);
+            let held = prepare(db, "SELECT \"nope\" FROM t");
+            assert_eq!(sqlite3_step(held), SQLITE_ROW);
+            assert_eq!(sqlite3_reset(held), SQLITE_OK);
+            let query = c"SELECT x FROM t WHERE x = \"nope\"";
+            let table = c"CREATE TABLE checked(x CHECK (x <> \"nope\"))";
+            let column = c"ALTER TABLE t ADD COLUMN y CHECK (y <> \"nope\")";
+            let refused =
+                "no such column: \"nope\" - should this be a string literal in single-quotes?";
+            let (dml, ddl) = (SQLITE_DBCONFIG_DQS_DML, SQLITE_DBCONFIG_DQS_DDL);
+            assert_eq!(sqlite3_db_config(db, dml, 0 as c_int, state), SQLITE_OK);
+            assert_eq!(*state, 0);
+            assert_eq!(sqlite3_db_config(db, ddl, -1 as c_int, state), SQLITE_OK);
+            assert_eq!(*state, 1);
+            assert_eq!(run(db, query), SQLITE_ERROR);
+            assert_eq!(last_error(db).1, refused);
+            assert_eq!(sqlite3_step(held), SQLITE_ERROR);
+            assert_eq!(last_error(db).1, refused);
+            assert_eq!(sqlite3_finalize(held), SQLITE_ERROR);
+            assert_eq!(sqlite3_db_config(db, ddl, 0 as c_int, state), SQLITE_OK);
+            assert_eq!(*state, 0);
+            assert_eq!(sqlite3_db_config(db, dml, 5 as c_int, state), SQLITE_OK);
+            assert_eq!(*state, 1);
+            assert_eq!(run(db, query), SQLITE_OK);
+            assert_eq!(run(db, table), SQLITE_ERROR);
+            assert_eq!(last_error(db).1, refused);
+            assert_eq!(run(db, column), SQLITE_OK);
+            assert_eq!(sqlite3_db_config(db, ddl, 1 as c_int, state), SQLITE_OK);
+            assert_eq!(run(db, table), SQLITE_OK);
 
             // Triggers cannot be switched off, so asking for that must fail.
             let triggers = SQLITE_DBCONFIG_ENABLE_TRIGGER;

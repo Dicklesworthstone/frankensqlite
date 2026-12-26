@@ -3268,14 +3268,16 @@ still serves as an authoritative reference.
   encodings is rejected. This concerns SQLite TEXT encoding; arbitrary bytes
   stored as BLOB values are unaffected.
 - **Legacy SQLite double-quoted-string (DQS) compatibility is a bounded
-  rewrite, not a full fallback.** DQS handling is enabled by default
-  (`PRAGMA fsqlite.dqs = ON|OFF` controls it): the direct `query`/`execute`
-  entry points (including their `_with_params` forms) proactively rewrite
-  supported DQS shapes and retry unresolved double-quoted identifiers as
-  string literals on single-statement SQL. Prepared statements
-  (`Connection::prepare`) get no DQS rewriting, and multi-statement batches
-  get only the proactive rewrite. Prefer single-quoted string literals;
-  ordinary double-quoted identifiers are always supported.
+  rewrite, not a full fallback.** DQS handling is enabled by default:
+  `query`, `execute` (including their `_with_params` forms) and `prepare`
+  read an unresolved double-quoted identifier as a string literal, on
+  single-statement SQL; a multi-statement string passed to them gets only the
+  rewrite of `INSERT ... VALUES` and `DEFAULT`. `PRAGMA fsqlite.dqs = ON|OFF`
+  controls it for everything, and `Connection::set_double_quoted_strings`
+  separately for queries and changes and for new tables and indexes, as
+  SQLite's `SQLITE_DBCONFIG_DQS_DML` and `SQLITE_DBCONFIG_DQS_DDL` do. Prefer
+  single-quoted string literals; ordinary double-quoted identifiers are always
+  supported.
 - **Read-only opens are filesystem-inert; read-write opens still create
   sidecars.** Read-only opens (`OpenFlags::SQLITE_OPEN_READ_ONLY` and
   schema-only opens) are regression-verified to create no `-wal`/`-shm` or

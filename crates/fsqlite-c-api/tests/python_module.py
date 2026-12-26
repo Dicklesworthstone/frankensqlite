@@ -950,6 +950,13 @@ def settings(connection):
         connection.executescript("CREATE TABLE p(id INTEGER PRIMARY KEY); CREATE TABLE c(p REFERENCES p)")
         attempt("foreign key", lambda: rows(connection, "INSERT INTO c VALUES (1)"))
         connection.rollback()
+        queries, tables = sqlite3.SQLITE_DBCONFIG_DQS_DML, sqlite3.SQLITE_DBCONFIG_DQS_DDL
+        changes = ((queries, False), (tables, False), (queries, True), (tables, True))
+        for step, (option, enable) in enumerate(changes):
+            connection.setconfig(option, enable)
+            show("strings in double quotes", (connection.getconfig(queries), connection.getconfig(tables)))
+            attempt("query", lambda: rows(connection, 'SELECT "nope" FROM p'))
+            attempt("index", lambda: rows(connection, f'CREATE INDEX i{step} ON p(id) WHERE id <> "nope"'))
     if hasattr(connection, "enable_load_extension"):
         show("extensions stay off", connection.enable_load_extension(False))
     cursor = connection.execute("SELECT 1")

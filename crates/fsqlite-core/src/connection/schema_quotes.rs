@@ -141,20 +141,51 @@ fn note_string_at(expr: &Expr, spans: &[(u32, u32)], strings: &mut Vec<(Span, St
 }
 
 impl Connection {
-    /// The double-quoted names of `sql` that a new statement may use as
-    /// strings: none with `PRAGMA fsqlite.dqs = OFF`.
+    /// Whether the definition of a new table or index may have strings in
+    /// double quotes. While `PRAGMA writable_schema` is on, the setting for
+    /// other statements is enough, as in SQLite.
+    pub(super) fn dqs_for_definitions(&self) -> bool {
+        self.dqs_in_definitions.get()
+            || (self.dqs_enabled.get() && self.pragma_state.borrow().writable_schema)
+    }
+
+    /// The double-quoted names that a new table or index with the text `sql`
+    /// may use as strings.
     pub(super) fn double_quoted_names<'a>(&self, sql: &'a str) -> DoubleQuotedNames<'a> {
-        if self.dqs_enabled.get() {
+        if self.dqs_for_definitions() {
             DoubleQuotedNames::of_text(sql)
         } else {
             DoubleQuotedNames::default()
         }
     }
 
+    /// Whether a view or a trigger has `name` as a bare name in double quotes.
+    fn stored_body_quotes(&self, name: &str) -> bool {
+        let has_name = |sql: &str, spans: &[(u32, u32)]| {
+            spans.iter().any(|&(start, end)| {
+                sql.get(start as usize..end as usize)
+                    .and_then(|quoted| quoted.strip_prefix('"')?.strip_suffix('"'))
+                    .is_some_and(|quoted| quoted.replace("\"\"", "\"") == name)
+            })
+        };
+        self.views
+            .borrow()
+            .iter()
+            .any(|view| has_name(&view.create_sql, &view.dqs_quoted_spans))
+            || self.triggers.borrow().iter().any(|trigger| {
+                has_name(&trigger.create_sql, &trigger.dqs_quoted_when_spans)
+                    || trigger
+                        .dqs_quoted_body_spans
+                        .iter()
+                        .any(|spans| has_name(&trigger.create_sql, spans))
+            })
+    }
+
     /// `error` as SQLite words it when double-quoted strings are switched off
-    /// and `sql` has the missing column as a bare name in double quotes.
+    /// and `sql`, or the view or trigger it uses, has the missing column as a
+    /// bare name in double quotes.
     pub(super) fn suggest_single_quotes(&self, sql: &str, error: FrankenError) -> FrankenError {
-        if self.dqs_enabled.get() || !sql.contains('"') {
+        if self.dqs_enabled.get() && self.dqs_in_definitions.get() {
             return error;
         }
         let (Some(name), Ok(statements)) = (
@@ -163,16 +194,22 @@ impl Connection {
         ) else {
             return error;
         };
+        let mut written = false;
         let mut double_quoted = false;
         for statement in &statements {
             walk_written_exprs(statement, &mut |expr, _| {
-                if let Expr::Column(column, span) = expr {
+                if let Expr::Column(column, span) = expr
+                    && *column.column == *name
+                {
+                    written = true;
                     double_quoted |= column.table.is_none()
-                        && *column.column == *name
                         && sql.as_bytes().get(span.start as usize) == Some(&b'"');
                 }
                 !double_quoted
             });
+        }
+        if !written && !self.dqs_enabled.get() {
+            double_quoted = self.stored_body_quotes(&name);
         }
         if double_quoted {
             FrankenError::function_error(format!(
@@ -194,7 +231,7 @@ impl Connection {
         let Statement::CreateTable(create) = statement else {
             return None;
         };
-        if !self.dqs_enabled.get() || !sql.contains('"') {
+        if !self.dqs_for_definitions() || !sql.contains('"') {
             return None;
         }
         let mut create = create.clone();
@@ -203,7 +240,8 @@ impl Connection {
     }
 
     /// The column ALTER TABLE ADD COLUMN adds, with its strings bound. `sql` is
-    /// the ALTER's text, or empty.
+    /// the ALTER's text, or empty. No setting forbids them here: SQLite only
+    /// looks at the names when it loads the changed schema.
     pub(super) fn bind_added_column_strings(
         &self,
         column: &fsqlite_ast::ColumnDef,
@@ -216,7 +254,7 @@ impl Connection {
             .iter()
             .find(|table| table.name.eq_ignore_ascii_case(table_name))
         {
-            self.double_quoted_names(sql).bind_column_strings(
+            DoubleQuotedNames::of_text(sql).bind_column_strings(
                 &mut bound,
                 |name| {
                     name.eq_ignore_ascii_case(&column.name) || table.column_index(name).is_some()

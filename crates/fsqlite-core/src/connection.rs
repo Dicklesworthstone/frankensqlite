@@ -10524,6 +10524,18 @@ pub struct ConnectedDatabase {
     pub read_only: bool,
 }
 
+/// Where a name in double quotes that names no column is read as a string, see
+/// [`Connection::set_double_quoted_strings`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DoubleQuotedStrings {
+    /// In queries and changes, those of views and triggers included.
+    pub statements: bool,
+    /// In the CHECK constraints and generated columns of a new table, and in a
+    /// new index. `ALTER TABLE ... ADD COLUMN`, `DEFAULT` and definitions that
+    /// the database already has may always have such strings.
+    pub definitions: bool,
+}
+
 /// How far the transaction of a database has got, see
 /// [`Connection::transaction_state`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -19886,6 +19898,9 @@ pub struct Connection {
     /// column/table falls back to a string literal. Default `true` for
     /// byte-exact parity with the stock CLI; a follow-up PRAGMA flips it.
     dqs_enabled: Cell<bool>,
+    /// The same for the definition of a new table or index, see
+    /// [`DoubleQuotedStrings::definitions`].
+    dqs_in_definitions: Cell<bool>,
     /// bd-w4pr1.13.11: threads one scan of an autocommit read may use, the
     /// connection's own included (`None` resolves lazily to
     /// [`default_parallel_workers`] only when a statement can use parallel
@@ -22755,6 +22770,7 @@ impl Connection {
             txn_replay: TxnReplayState::default(),
             concurrent_mode_default: RefCell::new(true),
             dqs_enabled: Cell::new(true),
+            dqs_in_definitions: Cell::new(true),
             parallel_workers: Cell::new(None),
             temp_store_stats: Arc::new(TempStoreStats::new()),
             temp_store_directory: RefCell::new(None),
@@ -24082,6 +24098,7 @@ impl Connection {
             txn_replay: TxnReplayState::default(),
             concurrent_mode_default: RefCell::new(true),
             dqs_enabled: Cell::new(true),
+            dqs_in_definitions: Cell::new(true),
             parallel_workers: Cell::new(None),
             temp_store_stats: Arc::new(TempStoreStats::new()),
             temp_store_directory: RefCell::new(None),
@@ -29090,7 +29107,7 @@ impl Connection {
     {
         let ddl_source = self.pending_ddl_source.borrow().clone();
         let alter_source = self.pending_alter_source.borrow().clone();
-        let dqs_enabled = self.dqs_enabled.get();
+        let quoted_strings = self.double_quoted_strings();
         // bd-crtfn: the DDL resolves the functions this connection knows (its
         // application functions included) and refuses only a name it does
         // not; the attached connection takes this connection's registry for
@@ -29098,9 +29115,12 @@ impl Connection {
         self.with_attached_connection_async(schema, async move |conn| {
             *conn.pending_ddl_source.borrow_mut() = ddl_source;
             *conn.pending_alter_source.borrow_mut() = alter_source;
-            let own_dqs_enabled = conn.dqs_enabled.replace(dqs_enabled);
+            let own_quoted_strings = conn.double_quoted_strings();
+            conn.dqs_enabled.set(quoted_strings.statements);
+            conn.dqs_in_definitions.set(quoted_strings.definitions);
             let result = f(conn).await;
-            conn.dqs_enabled.set(own_dqs_enabled);
+            conn.dqs_enabled.set(own_quoted_strings.statements);
+            conn.dqs_in_definitions.set(own_quoted_strings.definitions);
             conn.pending_ddl_source.borrow_mut().take();
             conn.pending_alter_source.borrow_mut().take();
             result
@@ -42712,9 +42732,8 @@ impl Connection {
             {
                 Ok(prepared) => break prepared,
                 Err(error) => {
-                    if self.dqs_enabled.get()
-                        && effective_sql.contains('"')
-                        && self.dqs_single_statement(&effective_sql)
+                    if effective_sql.contains('"')
+                        && self.dqs_may_rewrite(&effective_sql)
                         && let Some(rewritten) =
                             self.dqs_rewrite_once(&effective_sql, &error, &mut rewritten_names)
                     {
@@ -43124,12 +43143,28 @@ impl Connection {
         Some(Self::splice_dqs_ranges(sql, &ranges, &name))
     }
 
-    /// True if `sql` parses to exactly one statement — the DQS retry only fires
-    /// here so a committed earlier statement in a batch is never re-executed.
-    fn dqs_single_statement(&self, sql: &str) -> bool {
-        self.cached_parse_multi(sql)
-            .map(|stmts| stmts.len() == 1)
-            .unwrap_or(false)
+    /// True if `sql` parses to exactly one statement that may have strings in
+    /// double quotes — the DQS retry only fires here so a committed earlier
+    /// statement in a batch is never re-executed.
+    fn dqs_may_rewrite(&self, sql: &str) -> bool {
+        (self.dqs_enabled.get() || self.dqs_in_definitions.get())
+            && self.cached_parse_multi(sql).is_ok_and(|statements| {
+                statements.len() == 1 && self.dqs_applies_to(&statements[0])
+            })
+    }
+
+    /// Whether a double-quoted name in `statement` that names no column is a
+    /// string, see [`DoubleQuotedStrings`].
+    fn dqs_applies_to(&self, statement: &Statement) -> bool {
+        match statement {
+            Statement::CreateIndex(_) => self.dqs_for_definitions(),
+            Statement::CreateTable(create)
+                if matches!(create.body, CreateTableBody::Columns { .. }) =>
+            {
+                self.dqs_for_definitions()
+            }
+            _ => self.dqs_enabled.get(),
+        }
     }
 
     /// bd-82jdw (DQS shape 3): rewrite double-quoted INSERT-VALUES value columns.
@@ -43299,7 +43334,7 @@ impl Connection {
                 Ok(v) => break 'dqs Ok(v),
                 Err(e) => e,
             };
-            if !self.dqs_enabled.get() || !self.dqs_single_statement(sql) {
+            if !self.dqs_may_rewrite(sql) {
                 break 'dqs Err(first);
             }
             let mut rewritten = HashSet::new();
@@ -45980,7 +46015,7 @@ impl Connection {
                 Ok(v) => break 'dqs Ok(v),
                 Err(e) => e,
             };
-            if !self.dqs_enabled.get() || !self.dqs_single_statement(sql) {
+            if !self.dqs_may_rewrite(sql) {
                 break 'dqs Err(first);
             }
             let mut rewritten = HashSet::new();
@@ -46282,7 +46317,7 @@ impl Connection {
                 Ok(v) => break 'dqs Ok(v),
                 Err(e) => e,
             };
-            if !self.dqs_enabled.get() || !self.dqs_single_statement(sql) {
+            if !self.dqs_may_rewrite(sql) {
                 break 'dqs Err(first);
             }
             let mut rewritten = HashSet::new();
@@ -46877,7 +46912,7 @@ impl Connection {
                 Ok(v) => break 'dqs Ok(v),
                 Err(e) => e,
             };
-            if !self.dqs_enabled.get() || !self.dqs_single_statement(sql) {
+            if !self.dqs_may_rewrite(sql) {
                 break 'dqs Err(first);
             }
             let mut rewritten = HashSet::new();
@@ -71041,8 +71076,8 @@ impl Connection {
             // A missing column named by a double-quoted token is retried as a
             // string literal by the DQS fallback when the statement runs, so
             // only the run can tell whether the error stands.
-            let dqs_may_retry = self.dqs_enabled.get()
-                && sql.contains('"')
+            let dqs_may_retry = sql.contains('"')
+                && self.dqs_applies_to(statement)
                 && Self::dqs_missing_column_name(&error).is_some();
             if !dqs_may_retry {
                 return Err(error);
@@ -116247,6 +116282,30 @@ impl Connection {
         result
     }
 
+    /// Where a name in double quotes that names no column is read as a string:
+    /// everywhere, unless [`Self::set_double_quoted_strings`] or
+    /// `PRAGMA fsqlite.dqs` changed that.
+    #[must_use]
+    pub fn double_quoted_strings(&self) -> DoubleQuotedStrings {
+        DoubleQuotedStrings {
+            statements: self.dqs_enabled.get(),
+            definitions: self.dqs_in_definitions.get(),
+        }
+    }
+
+    /// Say where a name in double quotes that names no column is read as a
+    /// string. Elsewhere it is an error. These are SQLite's settings
+    /// `SQLITE_DBCONFIG_DQS_DML` and `SQLITE_DBCONFIG_DQS_DDL`.
+    pub fn set_double_quoted_strings(&self, allowed: DoubleQuotedStrings) {
+        if self.double_quoted_strings() == allowed {
+            return;
+        }
+        self.dqs_enabled.set(allowed.statements);
+        self.dqs_in_definitions.set(allowed.definitions);
+        self.trigger_relation_checks.borrow_mut().validated.clear();
+        self.expire_prepared_statements_for_pragma_flag();
+    }
+
     /// How many milliseconds a statement waits at most for the locks of other
     /// connections, by `PRAGMA busy_timeout`.
     #[must_use]
@@ -124982,16 +125041,15 @@ impl Connection {
             // back to a string literal (stock SQLITE_DQS default = 3); OFF
             // restores strict, typo-safe resolution. Frank-native mirror of
             // SQLITE_DBCONFIG_DQS_DDL / SQLITE_DBCONFIG_DQS_DML (stock exposes it
-            // as a dbconfig, not a pragma). Boolean form modeled on
-            // fsqlite.stmt_microbatch; the DQS rewrite-retry engine reads
-            // self.dqs_enabled.get() as its only gate.
+            // as a dbconfig, not a pragma): it sets both, and reads the latter.
+            // Boolean form modeled on fsqlite.stmt_microbatch.
             "fsqlite.dqs" | "dqs" => {
                 if let Some(ref val) = pragma.value {
                     let enabled = parse_pragma_bool(val)?;
-                    if self.dqs_enabled.replace(enabled) != enabled {
-                        self.trigger_relation_checks.borrow_mut().validated.clear();
-                        self.expire_prepared_statements_for_pragma_flag();
-                    }
+                    self.set_double_quoted_strings(DoubleQuotedStrings {
+                        statements: enabled,
+                        definitions: enabled,
+                    });
                     Ok(vec![Row {
                         values: vec![SqliteValue::Integer(i64::from(enabled))],
                     }])

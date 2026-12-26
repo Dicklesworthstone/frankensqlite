@@ -22,8 +22,8 @@ pub use fsqlite_core::connection::{
     PendingDatabaseImagePublication,
 };
 pub use fsqlite_core::connection::{
-    BlobHandle, ColumnOrigin, ConnectedDatabase, InterruptHandle, InterruptibleStatement,
-    ResultColumnSource, RowAction, TableColumnMetadata, TransactionState,
+    BlobHandle, ColumnOrigin, ConnectedDatabase, DoubleQuotedStrings, InterruptHandle,
+    InterruptibleStatement, ResultColumnSource, RowAction, TableColumnMetadata, TransactionState,
 };
 /// Whole-database-image capture, bounded structural proof, and publication.
 ///

@@ -659,3 +659,103 @@ fn stored_strings_keep_their_meaning_without_dqs() {
         ours.close().await.expect("close");
     });
 }
+
+/// SQLite has a setting for the strings of queries and changes
+/// (`SQLITE_DBCONFIG_DQS_DML`) and one for those of new tables and indexes
+/// (`SQLITE_DBCONFIG_DQS_DDL`). Views and triggers go by the first, each time
+/// they are used; what is stored, `DEFAULT` and ADD COLUMN go by neither.
+#[test]
+fn each_setting_for_strings_is_sqlites() {
+    use fsqlite_core::connection::DoubleQuotedStrings;
+    use rusqlite::config::DbConfig;
+    let schema = [
+        "CREATE TABLE t(x, y)",
+        "INSERT INTO t VALUES (1, 2)",
+        "CREATE TABLE old(x CHECK (x <> \"bad\"), y AS (x || \"tail\"))",
+        "CREATE INDEX oldi ON t(x) WHERE x <> \"bad\"",
+        "CREATE VIEW oldv AS SELECT \"text\" AS s FROM t",
+        "CREATE TRIGGER oldt AFTER INSERT ON old BEGIN UPDATE t SET y = \"fired\"; END",
+        "CREATE TABLE guarded(x)",
+        "CREATE TRIGGER oldg AFTER INSERT ON guarded WHEN NEW.x = \"never\" BEGIN SELECT 1; END",
+    ];
+    let statements = [
+        "SELECT \"nope\" FROM t",
+        "SELECT nope FROM t",
+        "SELECT t.\"nope\" FROM t",
+        "SELECT \"x\" FROM t",
+        "SELECT x FROM t WHERE y = \"nope\"",
+        "INSERT INTO t VALUES (\"nope\", 1)",
+        "UPDATE t SET x = \"nope\" WHERE x = 5",
+        "DELETE FROM t WHERE x = \"nope\"",
+        "CREATE TABLE a(x CHECK (x <> \"new\"))",
+        "CREATE TABLE b(x, y AS (x || \"new\"))",
+        "CREATE TABLE c(x DEFAULT \"word\")",
+        "INSERT INTO c DEFAULT VALUES",
+        "SELECT * FROM c",
+        "CREATE INDEX i1 ON t(x) WHERE x <> \"new\"",
+        "CREATE INDEX i2 ON t(x || \"new\")",
+        "CREATE INDEX i3 ON t(\"new\")",
+        "CREATE INDEX i4 ON t(\"y\")",
+        "ALTER TABLE t ADD COLUMN d DEFAULT \"late\"",
+        "ALTER TABLE t ADD COLUMN e CHECK (e <> \"bad\")",
+        "ALTER TABLE t ADD COLUMN f AS (x || \"bad\")",
+        "INSERT INTO t(x, e) VALUES (6, 'bad')",
+        "SELECT * FROM t",
+        "CREATE VIEW v AS SELECT \"nope\" AS s FROM t",
+        "SELECT * FROM v",
+        "SELECT * FROM oldv",
+        "CREATE TABLE copy AS SELECT \"nope\" AS s",
+        "SELECT * FROM copy",
+        "CREATE TRIGGER r AFTER INSERT ON a BEGIN SELECT \"nope\"; END",
+        "INSERT INTO a VALUES (1)",
+        "INSERT INTO old(x) VALUES (3)",
+        "SELECT * FROM old",
+        "INSERT INTO old(x) VALUES ('bad')",
+        "INSERT INTO guarded VALUES (1)",
+        "SELECT x, y FROM t",
+        "PRAGMA writable_schema = ON",
+        "CREATE TABLE w(x CHECK (x <> \"new\"))",
+        "CREATE INDEX i5 ON t(x) WHERE x <> \"newer\"",
+        "SELECT type, name, sql FROM sqlite_schema",
+    ];
+    asupersync::test_utils::run_test(|| async {
+        let mut wrong = Vec::new();
+        for (in_statements, in_definitions) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let stock = stock_open(":memory:");
+            let ours = our_open(":memory:").await;
+            for sql in schema {
+                assert_eq!(our_answer(&ours, sql).await, stock_answer(&stock, sql), "{sql}");
+            }
+            for (setting, wanted) in [
+                (DbConfig::SQLITE_DBCONFIG_DQS_DML, in_statements),
+                (DbConfig::SQLITE_DBCONFIG_DQS_DDL, in_definitions),
+            ] {
+                stock.set_db_config(setting, wanted).expect("a setting");
+            }
+            let allowed = DoubleQuotedStrings {
+                statements: in_statements,
+                definitions: in_definitions,
+            };
+            ours.set_double_quoted_strings(allowed);
+            assert_eq!(ours.double_quoted_strings(), allowed);
+            for sql in statements {
+                let expected = stock_answer(&stock, sql);
+                let answer = our_answer(&ours, sql).await;
+                if answer != expected {
+                    wrong.push(format!(
+                        "[{allowed:?}] {sql}\n--- fsqlite\n{answer}\n--- SQLite\n{expected}"
+                    ));
+                }
+            }
+            ours.close().await.expect("close");
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} answers differ:\n\n{}",
+            wrong.len(),
+            wrong.join("\n\n")
+        );
+    });
+}
