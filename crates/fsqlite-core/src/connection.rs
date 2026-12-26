@@ -177535,6 +177535,22 @@ fn flatten_from_subquery_select(
             Expr::Column(ColumnRef::bare("value"), Span::new(0, 0)),
         );
     }
+    if !flattened_collations_stay_in_place(
+        outer_columns,
+        *outer_distinct != Distinctness::All || !select.order_by.is_empty(),
+        outer_where.as_deref(),
+        &select.order_by,
+        &projection_map,
+    ) || !flattened_columns_stay_binary(
+        conn,
+        outer_columns,
+        outer_where.as_deref(),
+        &select.order_by,
+        &projection_map,
+        &inner_from.source,
+    ) {
+        return None;
+    }
     let flattened_columns = flatten_outer_result_columns(
         outer_columns,
         inner_columns,
@@ -177795,6 +177811,285 @@ fn flatten_inner_expr_is_substitutable(expr: &Expr) -> bool {
         }
         _ => false,
     }
+}
+
+/// bd-aggcl: whether the outer query may hold the expressions of
+/// `projection_map` in place of the subquery's columns although one of them
+/// has a COLLATE in it.
+///
+/// In the subquery that gives the column a collation as a declaration does:
+/// `w = y` compares under the one of `w`, and `y || ''` has none (stock's
+/// `substExpr` clears `EP_Collate`). Written into the outer query it counts
+/// wherever it stands in an operand, and before a declared one. Where the
+/// column is all there is to compare, both mean the same.
+fn flattened_collations_stay_in_place(
+    outer_columns: &[ResultColumn],
+    sorted_or_distinct: bool,
+    outer_where: Option<&Expr>,
+    order_by: &[OrderingTerm],
+    projection_map: &FlattenProjectionMap,
+) -> bool {
+    let mut collated: HashSet<String> = projection_map
+        .columns
+        .iter()
+        .filter(|(_, expr)| first_explicit_collation_name(expr).is_some())
+        .map(|(name, _)| name.clone())
+        .collect();
+    if collated.is_empty() {
+        return true;
+    }
+    // WHERE and ORDER BY may call a result column by its alias, and compare it.
+    let aliases: HashSet<String> = outer_columns
+        .iter()
+        .filter_map(|column| match column {
+            ResultColumn::Expr {
+                expr,
+                alias: Some(alias),
+            } if expr_names_one_of(expr, &collated) => Some(alias.to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    let compared = sorted_or_distinct
+        || outer_where.is_some_and(|predicate| expr_names_one_of(predicate, &aliases));
+    if !outer_columns.iter().all(|column| match column {
+        ResultColumn::Expr { expr, .. } => collated_column_stands_alone(expr, compared, &collated),
+        ResultColumn::Star | ResultColumn::TableStar(_) => true,
+    }) {
+        return false;
+    }
+    collated.extend(aliases);
+    outer_where.is_none_or(|predicate| collated_column_stands_alone(predicate, false, &collated))
+        && order_by
+            .iter()
+            .all(|term| collated_column_stands_alone(&term.expr, true, &collated))
+}
+
+/// bd-aggcl: whether the outer query may hold the computed columns of
+/// `projection_map`, read from `source`, in place of the subquery's.
+///
+/// A column of a subquery has a collation, BINARY if its expression has none:
+/// `y = n` compares without the NOCASE of `n` (stock's `substExpr` adds the
+/// BINARY). The bare expression would leave the choice to `n`.
+fn flattened_columns_stay_binary(
+    conn: &Connection,
+    outer_columns: &[ResultColumn],
+    outer_where: Option<&Expr>,
+    order_by: &[OrderingTerm],
+    projection_map: &FlattenProjectionMap,
+    source: &TableOrSubquery,
+) -> bool {
+    let is_computed = |expr: &Expr| {
+        !matches!(index_declared_collation_source_expr(expr), Expr::Column(..))
+            && first_explicit_collation_name(expr).is_none()
+    };
+    if !projection_map.columns.values().any(is_computed) {
+        return true;
+    }
+    let names_collation = |name: &str| !name.eq_ignore_ascii_case("BINARY");
+    let declares_collation = |column: &ColumnRef| match source {
+        TableOrSubquery::Table { name, .. } => {
+            let scope = match name.schema.as_deref() {
+                None => PragmaSchemaScope::Unqualified,
+                Some(schema) if schema.eq_ignore_ascii_case("main") => PragmaSchemaScope::Main,
+                Some(schema) if schema.eq_ignore_ascii_case("temp") => PragmaSchemaScope::Temp,
+                Some(_) => return true,
+            };
+            let declared = conn.with_local_table_schema(&name.name, scope, |table| {
+                table.columns.iter().any(|declared| {
+                    declared.name.eq_ignore_ascii_case(&column.column)
+                        && declared.collation.as_deref().is_some_and(names_collation)
+                })
+            });
+            // It may do so in a view.
+            declared.unwrap_or(true)
+        }
+        _ => false,
+    };
+    let mut computed = HashSet::new();
+    let mut collating = HashSet::new();
+    for (name, expr) in &projection_map.columns {
+        if is_computed(expr) {
+            computed.insert(name.clone());
+        } else if let Expr::Column(column, _) = index_declared_collation_source_expr(expr)
+            && declares_collation(column)
+        {
+            collating.insert(name.clone());
+        }
+    }
+    let is_one_of = |expr: &Expr, names: &HashSet<String>| {
+        matches!(
+            index_declared_collation_source_expr(expr),
+            Expr::Column(column, _) if names.contains(&column.column.to_ascii_lowercase())
+        )
+    };
+    // WHERE and ORDER BY may call a result column by its alias.
+    let aliases_of = |names: &HashSet<String>| -> Vec<String> {
+        outer_columns
+            .iter()
+            .filter_map(|column| match column {
+                ResultColumn::Expr {
+                    expr,
+                    alias: Some(alias),
+                } if is_one_of(expr, names) => Some(alias.to_ascii_lowercase()),
+                _ => None,
+            })
+            .collect()
+    };
+    computed.extend(aliases_of(&computed));
+    collating.extend(aliases_of(&collating));
+
+    let brings_collation = |expr: &Expr| {
+        is_one_of(expr, &collating)
+            || matches!(
+                index_declared_collation_source_expr(expr),
+                Expr::BoundOuterValue { collation, .. }
+                    if collation.as_name().is_some_and(names_collation)
+            )
+    };
+    // An explicit COLLATE decides wherever the column stands.
+    let leaves_the_choice = |left: &Expr, right: &Expr| {
+        is_one_of(left, &computed)
+            && brings_collation(right)
+            && !expr_contains_explicit_collate(left)
+            && !expr_contains_explicit_collate(right)
+    };
+    let leaves_a_choice = |left: &Expr, right: &Expr| match (left, right) {
+        (Expr::RowValue(left, _), Expr::RowValue(right, _)) => left
+            .iter()
+            .zip(right)
+            .any(|(left, right)| leaves_the_choice(left, right)),
+        _ => leaves_the_choice(left, right),
+    };
+    let compares_otherwise = |expr: &Expr| match expr {
+        Expr::BinaryOp {
+            left,
+            op:
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::Is
+                | BinaryOp::IsNot,
+            right,
+            ..
+        } => leaves_a_choice(left, right),
+        Expr::Between {
+            expr, low, high, ..
+        } => leaves_a_choice(expr, low) || leaves_a_choice(expr, high),
+        Expr::Case {
+            operand: Some(operand),
+            whens,
+            ..
+        } => whens.iter().any(|(when, _)| leaves_a_choice(operand, when)),
+        // These compare under the first of their arguments that has a
+        // collation, where an explicit one has no precedence.
+        Expr::FunctionCall {
+            name,
+            args: FunctionArgs::List(args),
+            ..
+        } if ["nullif", "max", "min"]
+            .iter()
+            .any(|function| name.eq_ignore_ascii_case(function)) =>
+        {
+            let first = args.iter().position(|arg| {
+                expr_contains_explicit_collate(arg)
+                    || matches!(index_declared_collation_source_expr(arg), Expr::Column(..))
+            });
+            first.is_some_and(|first| {
+                is_one_of(&args[first], &computed)
+                    && !expr_contains_explicit_collate(&args[first])
+                    && args[first + 1..]
+                        .iter()
+                        .any(|arg| brings_collation(arg) || expr_contains_explicit_collate(arg))
+            })
+        }
+        _ => false,
+    };
+    let results = outer_columns.iter().filter_map(|column| match column {
+        ResultColumn::Expr { expr, .. } => Some(expr),
+        ResultColumn::Star | ResultColumn::TableStar(_) => None,
+    });
+    !results
+        .chain(outer_where)
+        .chain(order_by.iter().map(|term| &term.expr))
+        .any(|expr| expr_contains_deep_iter(expr, conn, &compares_otherwise))
+}
+
+/// Whether each of `columns` that `expr` names is all there is to compare
+/// where it stands: by itself, against a constant or as an argument.
+/// `compared` says that the value of `expr` is itself compared.
+fn collated_column_stands_alone(expr: &Expr, compared: bool, columns: &HashSet<String>) -> bool {
+    if !expr_names_one_of(expr, columns) {
+        return true;
+    }
+    let alone = |expr: &Expr| collated_column_stands_alone(expr, true, columns);
+    let constant = |expr: &Expr| matches!(expr, Expr::Literal(..) | Expr::Placeholder(..));
+    match expr {
+        Expr::Column(..) => true,
+        Expr::Cast { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::UnaryOp {
+            op: UnaryOp::Plus,
+            expr,
+            ..
+        } => collated_column_stands_alone(expr, compared, columns),
+        _ if compared => false,
+        Expr::IsNull { expr, .. }
+        | Expr::UnaryOp {
+            op: UnaryOp::Not,
+            expr,
+            ..
+        } => collated_column_stands_alone(expr, false, columns),
+        Expr::BinaryOp {
+            left,
+            op: BinaryOp::And | BinaryOp::Or,
+            right,
+            ..
+        } => {
+            collated_column_stands_alone(left, false, columns)
+                && collated_column_stands_alone(right, false, columns)
+        }
+        Expr::BinaryOp {
+            left,
+            op:
+                BinaryOp::Eq
+                | BinaryOp::Ne
+                | BinaryOp::Lt
+                | BinaryOp::Le
+                | BinaryOp::Gt
+                | BinaryOp::Ge
+                | BinaryOp::Is
+                | BinaryOp::IsNot,
+            right,
+            ..
+        } => (alone(left) && constant(right)) || (constant(left) && alone(right)),
+        Expr::Between {
+            expr, low, high, ..
+        } => alone(expr) && constant(low) && constant(high),
+        Expr::In {
+            expr,
+            set: InSet::List(items),
+            ..
+        } => alone(expr) && items.iter().all(constant),
+        Expr::FunctionCall {
+            args: FunctionArgs::List(args),
+            order_by,
+            filter: None,
+            ..
+        } if order_by.is_empty() => args.iter().all(alone),
+        _ => false,
+    }
+}
+
+/// Whether `expr` names one of `columns` (in lower case) outside a subquery.
+fn expr_names_one_of(expr: &Expr, columns: &HashSet<String>) -> bool {
+    let mut found = false;
+    for_each_column_ref_in_expr(expr, &mut |column| {
+        found |= columns.contains(&column.column.to_ascii_lowercase());
+    });
+    found
 }
 
 fn build_flatten_projection_map(columns: &[ResultColumn]) -> Option<FlattenProjectionMap> {
@@ -246033,6 +246328,37 @@ mod tests {
                 .unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(row_values(&rows[0]), vec![SqliteValue::Text("cara".into())]);
+        });
+    }
+
+    /// bd-aggcl: a subquery is kept only where the expression of a computed
+    /// column would be compared under another collation than the column.
+    #[test]
+    fn test_computed_columns_are_flattened_where_they_compare_alike() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.unwrap();
+            conn.execute("CREATE TABLE t (x TEXT, n TEXT COLLATE NOCASE, b TEXT);")
+                .await
+                .unwrap();
+            for (predicate, flattened) in [
+                ("y = 'a'", true),
+                ("y > b AND n = 'a'", true),
+                ("n = y", true),
+                ("y || '' = n", true),
+                ("y = n COLLATE NOCASE", true),
+                ("nullif(b, y) = n", true),
+                ("y = n", false),
+                ("b = 'a' AND NOT (+y < n)", false),
+                ("nullif(y, n) IS NULL", false),
+            ] {
+                let sql =
+                    format!("SELECT y FROM (SELECT x || '' AS y, n, b FROM t) WHERE {predicate}");
+                let Statement::Select(select) = parse_single_statement(&sql).unwrap() else {
+                    panic!("{sql} is a SELECT");
+                };
+                let answer = super::flatten_simple_from_subquery_select(&conn, &select);
+                assert_eq!(answer.is_some(), flattened, "{predicate}");
+            }
         });
     }
 

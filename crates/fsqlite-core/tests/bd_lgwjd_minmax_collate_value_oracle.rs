@@ -181,6 +181,21 @@ const INNER_COLLATIONS: &[&str] = &[
 
 #[test]
 fn an_aggregate_compares_under_a_collation_inside_its_argument() {
+    compare_in_memory_and_on_disk(
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT, a TEXT, n TEXT COLLATE NOCASE, k INT)",
+            "INSERT INTO t VALUES (1, 'B', 'a', 'a', 1), (2, 'a', 'B', 'B', 1), \
+             (3, 'a', 'b', 'a', 2), (4, 'A', 'b', 'b', 2), (5, 'b', 'A', 'A', 2), \
+             (6, 'B', 'B', 'B', 2)",
+        ],
+        "CREATE INDEX t_n ON t (n)",
+        INNER_COLLATIONS,
+    );
+}
+
+/// Ask our engine and stock every query, in memory and in a file, before and
+/// after `index` is made.
+fn compare_in_memory_and_on_disk(setup: &[&str], index: &str, queries: &[&str]) {
     asupersync::test_utils::run_test(|| async {
         let folder = tempfile::tempdir().unwrap();
         let file = folder.path().join("ours.db");
@@ -188,27 +203,22 @@ fn an_aggregate_compares_under_a_collation_inside_its_argument() {
         for path in [":memory:", file.to_str().unwrap()] {
             let stock = rusqlite::Connection::open_in_memory().unwrap();
             let ours = Connection::open(path).await.unwrap();
-            for sql in [
-                "CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT, a TEXT, n TEXT COLLATE NOCASE, \
-                 k INT)",
-                "INSERT INTO t VALUES (1, 'B', 'a', 'a', 1), (2, 'a', 'B', 'B', 1), \
-                 (3, 'a', 'b', 'a', 2), (4, 'A', 'b', 'b', 2), (5, 'b', 'A', 'A', 2), \
-                 (6, 'B', 'B', 'B', 2)",
-            ] {
+            for sql in setup {
                 stock.execute_batch(sql).unwrap();
                 ours.execute(sql).await.unwrap();
             }
-            for index in [None, Some("CREATE INDEX t_n ON t (n)")] {
-                if let Some(sql) = index {
-                    stock.execute_batch(sql).unwrap();
-                    ours.execute(sql).await.unwrap();
+            for indexed in [false, true] {
+                if indexed {
+                    stock.execute_batch(index).unwrap();
+                    ours.execute(index).await.unwrap();
                 }
-                for sql in INNER_COLLATIONS {
+                for sql in queries {
                     let answer = frank_row_text(&ours.query(sql).await.unwrap());
                     let expected = stock_row_text(&stock, sql);
                     if answer != expected {
                         wrong.push(format!(
-                            "{path}, {index:?}: {sql}\n  ours  {answer:?}\n  stock {expected:?}"
+                            "{path}, indexed: {indexed}: {sql}\n  ours  {answer:?}\n  \
+                             stock {expected:?}"
                         ));
                     }
                 }
@@ -222,6 +232,126 @@ fn an_aggregate_compares_under_a_collation_inside_its_argument() {
             wrong.join("\n")
         );
     });
+}
+
+/// bd-aggcl: outside, a column of a view or subquery has the collation written
+/// inside as one with a declared collation has its own. An expression over the
+/// column has none, and `w = y` compares under the one of `w`.
+const COLLATIONS_OF_A_VIEW: &[&str] = &[
+    "SELECT id FROM v WHERE w = y ORDER BY id",
+    "SELECT * FROM v WHERE w = y ORDER BY id",
+    "SELECT count(*) FROM v WHERE w = y",
+    "SELECT id FROM v WHERE NOT (w = y) ORDER BY id",
+    "SELECT id FROM v WHERE y || '' = w ORDER BY id",
+    "SELECT id FROM v WHERE y || '' = 'a' ORDER BY id",
+    "SELECT id FROM v WHERE y || '' IN ('a', 'zz', 'q') ORDER BY id",
+    "SELECT id FROM v WHERE y || '' BETWEEN 'a' AND 'b' ORDER BY id",
+    "SELECT id FROM v WHERE w BETWEEN y AND 'z' ORDER BY id",
+    "SELECT id FROM v WHERE w IN (y) ORDER BY id",
+    "SELECT id FROM v ORDER BY y || '', id",
+    "SELECT DISTINCT y || '' FROM v ORDER BY id",
+    "SELECT y || '' AS z, id FROM v WHERE z = 'a' ORDER BY id",
+    "SELECT y || '' AS z, id FROM v ORDER BY z, id",
+    "SELECT y AS z FROM v WHERE w = z ORDER BY id",
+    "SELECT id, y IS w, w IS y FROM v ORDER BY id",
+    "SELECT id, y = w COLLATE BINARY, y COLLATE BINARY = w, 'A' = y FROM v ORDER BY id",
+    "SELECT id, CASE y || '' WHEN 'a' THEN 1 ELSE 0 END, CASE w WHEN y THEN 1 ELSE 0 END, \
+     CASE y WHEN w THEN 1 ELSE 0 END FROM v ORDER BY id",
+    "SELECT id, nullif(y, 'A'), nullif(y || '', 'A'), nullif(w, y) FROM v ORDER BY id",
+    "SELECT id, max(w, y), min(y || '', w) FROM v ORDER BY id",
+    "SELECT max(y || ''), count(DISTINCT y || ''), count(DISTINCT substr(y, 1)) FROM v",
+    "SELECT max(y || '') FROM v GROUP BY w COLLATE NOCASE ORDER BY 1",
+    "SELECT y || '', count(*) FROM v GROUP BY y || '' ORDER BY 2, 1",
+    "SELECT id FROM (SELECT id, y, w FROM v) WHERE w = y ORDER BY id",
+    "SELECT id FROM (SELECT id, x COLLATE NOCASE || '' AS y, w FROM t) WHERE w = y ORDER BY id",
+    "SELECT id, x FROM t WHERE EXISTS (SELECT 1 FROM v WHERE v.w = t.x AND v.y || '' = 'b') \
+     ORDER BY id",
+    "SELECT id, (SELECT count(*) FROM t AS u WHERE u.w = y) FROM v ORDER BY id",
+    "SELECT v.id, t.id FROM v JOIN t ON v.y || '' = t.x ORDER BY 1, 2",
+    "WITH c AS (SELECT id, x COLLATE NOCASE AS y FROM t) \
+     SELECT group_concat(DISTINCT y || '') FROM c",
+    // The column by itself keeps its collation.
+    "SELECT max(y), count(DISTINCT y), max(+y), count(DISTINCT CAST(y AS TEXT)) FROM v",
+    "SELECT DISTINCT y FROM v ORDER BY id",
+    "SELECT id, y FROM v WHERE y = 'A' ORDER BY y DESC, id LIMIT 2",
+    "SELECT id FROM v WHERE y = w ORDER BY id",
+    "SELECT id FROM v WHERE y IN ('a') ORDER BY id",
+    "SELECT id FROM v ORDER BY y, id",
+    "SELECT y, count(*) FROM v GROUP BY y ORDER BY 2, 1",
+    "SELECT v.id, t.id FROM v JOIN t ON t.x = v.y ORDER BY 1, 2",
+];
+
+#[test]
+fn a_collation_written_in_a_view_is_not_one_of_the_outer_query() {
+    compare_in_memory_and_on_disk(
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT, w TEXT)",
+            "INSERT INTO t VALUES (1, 'B', 'b'), (2, 'a', 'A'), (3, 'a', 'a'), (4, 'A', 'b'), \
+             (5, 'b', 'B'), (6, 'B', 'a')",
+            "CREATE VIEW v AS SELECT id, x COLLATE NOCASE AS y, w FROM t",
+        ],
+        "CREATE INDEX t_x ON t (x COLLATE NOCASE)",
+        COLLATIONS_OF_A_VIEW,
+    );
+}
+
+/// bd-aggcl: a computed column of a view or subquery compares under BINARY, as
+/// a declared one does, and not under the collation of the other operand.
+const COMPUTED_COLUMNS: &[&str] = &[
+    "SELECT id FROM (SELECT id, x || '' AS y, n FROM t) WHERE y = n ORDER BY id",
+    "SELECT id FROM (SELECT id, x || '' AS y, n FROM t) WHERE NOT (y <> n) OR y > n ORDER BY id",
+    "SELECT id, y IS n, y IS NOT n FROM (SELECT id, x || '' AS y, n FROM t) ORDER BY id",
+    "SELECT id, y BETWEEN n AND n FROM (SELECT id, x || '' AS y, n FROM t) ORDER BY id",
+    "SELECT id, CASE y WHEN 'zz' THEN 2 WHEN n THEN 1 ELSE 0 END \
+     FROM (SELECT id, x || '' AS y, n FROM t) ORDER BY id",
+    "SELECT id, nullif(y, n), max(y, n), min('Z', y, n) \
+     FROM (SELECT id, x || '' AS y, n FROM t) ORDER BY id",
+    "SELECT id, nullif(y, 'A' COLLATE NOCASE) FROM (SELECT id, x || '' AS y FROM t) ORDER BY id",
+    "SELECT id, CAST(y AS TEXT) = n, +y = n, y = +n, y = CAST(n AS TEXT) \
+     FROM (SELECT id, x || '' AS y, n FROM t) ORDER BY id",
+    "SELECT id, (y, 1) = (n, 1), (y, id) < (n, 9), (1, y) IS (1, n) \
+     FROM (SELECT id, x || '' AS y, n FROM t) ORDER BY id",
+    "SELECT id, (y, 1) BETWEEN (n, 0) AND (n, 2), CASE (y, 1) WHEN (n, 1) THEN 1 ELSE 0 END \
+     FROM (SELECT id, x || '' AS y, n FROM t) ORDER BY id",
+    "SELECT id, y AS z FROM (SELECT id, x || '' AS y, n FROM t) WHERE z = n ORDER BY id",
+    "SELECT id, n AS m FROM (SELECT id, x || '' AS y, n FROM t) WHERE y = m ORDER BY id",
+    "SELECT id, y = r, y = b FROM (SELECT id, x || '' AS y, r, b FROM t) ORDER BY id",
+    "SELECT id, y = m FROM (SELECT id, CASE WHEN id > 0 THEN x END AS y, +n AS m FROM t) \
+     ORDER BY id",
+    "SELECT id, y = n FROM (SELECT id, 'a' AS y, n FROM t) ORDER BY id",
+    "SELECT id FROM (SELECT id, x || '' AS y, n FROM t) ORDER BY y = n, id",
+    "SELECT count(*), sum(y = n), count(*) FILTER (WHERE y = n) \
+     FROM (SELECT x || '' AS y, n FROM t)",
+    "SELECT id, nullif(y, n) = n FROM (SELECT id, x || '' AS y, n FROM t) ORDER BY id",
+    "SELECT id FROM v WHERE y = n ORDER BY id",
+    "WITH c AS (SELECT id, x || '' AS y, n FROM t) SELECT id FROM c WHERE y = n ORDER BY id",
+    "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM v WHERE v.y = t.n) ORDER BY id",
+    "SELECT id, (SELECT count(*) FROM (SELECT x || '' AS y FROM t) WHERE y = u.n) FROM t AS u \
+     ORDER BY id",
+    // Here the other operand decides, or none has a collation.
+    "SELECT id FROM (SELECT id, x || '' AS y, n FROM t) WHERE n = y ORDER BY id",
+    "SELECT id FROM (SELECT id, x || '' AS y, n FROM t) WHERE y = n COLLATE NOCASE ORDER BY id",
+    "SELECT id, y || '' = n, n IN (y), y IN (n), y IN (n, 'zz') \
+     FROM (SELECT id, x || '' AS y, n FROM t) ORDER BY id",
+    "SELECT id, nullif(n, y), max(n, y), nullif('A' COLLATE NOCASE, y), coalesce(y, n) \
+     FROM (SELECT id, x || '' AS y, n FROM t) ORDER BY id",
+    "SELECT id, y = z, y = 'a', y < 'b' FROM (SELECT id, x || '' AS y, n || '' AS z FROM t) \
+     ORDER BY id",
+];
+
+#[test]
+fn a_computed_column_of_a_subquery_compares_under_binary() {
+    compare_in_memory_and_on_disk(
+        &[
+            "CREATE TABLE t (id INTEGER PRIMARY KEY, x TEXT, n TEXT COLLATE NOCASE, b TEXT, \
+             r TEXT COLLATE RTRIM)",
+            "INSERT INTO t VALUES (1, 'a', 'A', 'A', 'a '), (2, 'B', 'b', 'b', 'B'), \
+             (3, 'c', 'c', 'c', 'c  '), (4, 'd', 'E', 'D', 'x')",
+            "CREATE VIEW v AS SELECT id, x || '' AS y, n FROM t",
+        ],
+        "CREATE INDEX t_n ON t (n)",
+        COMPUTED_COLUMNS,
+    );
 }
 
 #[test]
