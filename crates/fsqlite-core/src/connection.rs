@@ -77317,21 +77317,21 @@ impl Connection {
                 if insert.returning.is_empty() && self.pragma_state.borrow().count_changes {
                     (vec!["rows inserted".to_owned()], Vec::new())
                 } else {
-                    self.returning_result_column_names(&insert.returning, &insert.table.name)
+                    self.returning_result_column_names(&insert.returning, &insert.table)
                 }
             }
             Statement::Update(update) => {
                 if update.returning.is_empty() && self.pragma_state.borrow().count_changes {
                     (vec!["rows updated".to_owned()], Vec::new())
                 } else {
-                    self.returning_result_column_names(&update.returning, &update.table.name.name)
+                    self.returning_result_column_names(&update.returning, &update.table.name)
                 }
             }
             Statement::Delete(delete) => {
                 if delete.returning.is_empty() && self.pragma_state.borrow().count_changes {
                     (vec!["rows deleted".to_owned()], Vec::new())
                 } else {
-                    self.returning_result_column_names(&delete.returning, &delete.table.name.name)
+                    self.returning_result_column_names(&delete.returning, &delete.table.name)
                 }
             }
             _ => (Vec::new(), Vec::new()),
@@ -77625,7 +77625,7 @@ impl Connection {
     fn returning_result_column_names(
         &self,
         returning: &[ResultColumn],
-        table: &str,
+        table: &QualifiedName,
     ) -> (Vec<String>, Vec<usize>) {
         let mut names = Vec::with_capacity(returning.len());
         let mut widths = Vec::with_capacity(returning.len());
@@ -77633,14 +77633,9 @@ impl Connection {
             let start = names.len();
             match column {
                 ResultColumn::Star | ResultColumn::TableStar(_) => {
-                    let schema = self.schema.borrow();
-                    match schema
-                        .iter()
-                        .find(|candidate| candidate.name.eq_ignore_ascii_case(table))
-                    {
-                        Some(target) => {
-                            names.extend(target.columns.iter().map(|info| info.name.clone()));
-                        }
+                    // A view with INSTEAD OF triggers is a target, too.
+                    match self.view_relation_decltypes(table, 0) {
+                        Some(columns) => names.extend(columns.into_iter().map(|(name, _)| name)),
                         None => names.push("*".to_owned()),
                     }
                 }
@@ -77666,34 +77661,25 @@ impl Connection {
     fn returning_column_declared_name(
         &self,
         column_ref: &fsqlite_ast::ColumnRef,
-        table: &str,
+        table: &QualifiedName,
     ) -> Option<String> {
         if column_ref
             .table
             .as_deref()
-            .is_some_and(|qualifier| !qualifier.eq_ignore_ascii_case(table))
+            .is_some_and(|qualifier| !qualifier.eq_ignore_ascii_case(&table.name))
         {
             return None;
         }
         let written = column_ref.column.as_ref();
-        let schema = self.schema.borrow();
-        let target = schema
-            .iter()
-            .find(|candidate| candidate.name.eq_ignore_ascii_case(table))?;
-        if let Some(column) = target
-            .columns
-            .iter()
-            .find(|column| column.name.eq_ignore_ascii_case(written))
-        {
-            return Some(column.name.clone());
+        let declared = self
+            .view_relation_decltypes(table, 0)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .find(|name| name.eq_ignore_ascii_case(written));
+        if declared.is_none() && is_rowid_alias(written) {
+            return self.table_rowid_alias_result_name(table);
         }
-        (is_rowid_alias(written) && !target.without_rowid).then(|| {
-            target
-                .columns
-                .iter()
-                .find(|column| column.is_ipk)
-                .map_or_else(|| "rowid".to_owned(), |column| column.name.clone())
-        })
+        declared
     }
 
     fn select_result_column_names(
@@ -78273,46 +78259,67 @@ impl Connection {
     #[must_use]
     pub fn result_column_sources(&self, statement: &Statement) -> Vec<ResultColumnSource> {
         let bound = self.bind_schema_qualified_columns(statement).ok().flatten();
-        let statement = bound.as_ref().unwrap_or(statement);
-        // RETURNING sees the changed table alone.
-        let returned = |table: &QualifiedName, columns: &[ResultColumn]| {
-            (!columns.is_empty()).then(|| {
-                Cow::Owned(SelectStatement {
-                    with: None,
-                    body: SelectBody {
-                        select: SelectCore::Select {
-                            distinct: Distinctness::All,
-                            columns: columns.to_vec(),
-                            from: Some(FromClause {
-                                source: TableOrSubquery::Table {
-                                    name: table.clone(),
-                                    alias: None,
-                                    index_hint: None,
-                                    time_travel: None,
-                                },
-                                joins: Vec::new(),
-                            }),
-                            where_clause: None,
-                            group_by: Vec::new(),
-                            having: None,
-                            windows: Vec::new(),
-                        },
-                        compounds: Vec::new(),
-                    },
-                    order_by: Vec::new(),
-                    limit: None,
-                })
+        let columns = match bound.as_ref().unwrap_or(statement) {
+            Statement::Select(select) => self.query_column_types(
+                &self.rewrite_bare_pragma_table_functions(select),
+                None,
+                SpeakingSelect::First,
+                ColumnTypeScope::outermost(0),
+            ),
+            Statement::Insert(insert) => {
+                self.returning_column_types(&insert.table, &insert.returning)
+            }
+            Statement::Update(update) => {
+                self.returning_column_types(&update.table.name, &update.returning)
+            }
+            Statement::Delete(delete) => {
+                self.returning_column_types(&delete.table.name, &delete.returning)
+            }
+            _ => Vec::new(),
+        };
+        columns
+            .into_iter()
+            .map(|column| ResultColumnSource {
+                declared_type: column.declaration.filter(|declared| !declared.is_empty()),
+                origin: column.origin,
             })
-        };
-        let query = match statement {
-            Statement::Select(select) => Some(self.rewrite_bare_pragma_table_functions(select)),
-            Statement::Insert(insert) => returned(&insert.table, &insert.returning),
-            Statement::Update(update) => returned(&update.table.name, &update.returning),
-            Statement::Delete(delete) => returned(&delete.table.name, &delete.returning),
-            _ => None,
-        };
-        let Some(query) = query else {
+            .collect()
+    }
+
+    /// The type of each column of a RETURNING clause, which sees the changed
+    /// `table` alone.
+    fn returning_column_types(
+        &self,
+        table: &QualifiedName,
+        returning: &[ResultColumn],
+    ) -> Vec<ViewColumnType> {
+        if returning.is_empty() {
             return Vec::new();
+        }
+        let query = SelectStatement {
+            with: None,
+            body: SelectBody {
+                select: SelectCore::Select {
+                    distinct: Distinctness::All,
+                    columns: returning.to_vec(),
+                    from: Some(FromClause {
+                        source: TableOrSubquery::Table {
+                            name: table.clone(),
+                            alias: None,
+                            index_hint: None,
+                            time_travel: None,
+                        },
+                        joins: Vec::new(),
+                    }),
+                    where_clause: None,
+                    group_by: Vec::new(),
+                    having: None,
+                    windows: Vec::new(),
+                },
+                compounds: Vec::new(),
+            },
+            order_by: Vec::new(),
+            limit: None,
         };
         self.query_column_types(
             &query,
@@ -78320,12 +78327,6 @@ impl Connection {
             SpeakingSelect::First,
             ColumnTypeScope::outermost(0),
         )
-        .into_iter()
-        .map(|column| ResultColumnSource {
-            declared_type: column.declaration.filter(|declared| !declared.is_empty()),
-            origin: column.origin,
-        })
-        .collect()
     }
 
     /// What `sqlite3_table_column_metadata` tells about `column` of `table`.
@@ -112544,6 +112545,15 @@ impl Connection {
             &view_name,
             &column_names,
         )?;
+        // The values of an INSERT into a view are not converted. RETURNING
+        // answers a REAL for a column of REAL affinity all the same: stock's
+        // codeReturningTrigger ends each such column with OP_RealAffinity
+        // (bd-retat). An UPDATE's and a DELETE's values are converted already.
+        let returns_real: Vec<bool> = self
+            .returning_column_types(&insert.table, &insert.returning)
+            .iter()
+            .map(|column| column.affinity == Some(TypeAffinity::Real))
+            .collect();
         self.reset_statement_change_count();
         let event = fsqlite_ast::TriggerEvent::Insert;
         let mut returning_rows = Vec::new();
@@ -112558,13 +112568,19 @@ impl Connection {
             }
             completed += 1;
             if !insert.returning.is_empty() {
-                returning_rows.push(self.project_instead_of_view_returning(
+                let mut row = self.project_instead_of_view_returning(
                     &insert.returning,
                     &column_names,
                     new_values,
                     &view_name,
                     params,
-                )?);
+                )?;
+                for (value, real) in row.values.iter_mut().zip(&returns_real) {
+                    if let (SqliteValue::Integer(integer), true) = (&*value, *real) {
+                        *value = SqliteValue::Float(*integer as f64);
+                    }
+                }
+                returning_rows.push(row);
             }
         }
         Ok((returning_rows, completed))

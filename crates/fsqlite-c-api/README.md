@@ -58,6 +58,7 @@ for it, except as listed under "Differences from SQLite".
 | Copies of a database | `backup_init`, `backup_step`, `backup_remaining`, `backup_pagecount`, `backup_finish`, `serialize`, `deserialize` |
 | Parts of large values | `blob_open`, `blob_reopen`, `blob_bytes`, `blob_read`, `blob_write`, `blob_close` |
 | Watching and stopping | `interrupt`, `is_interrupted`, `progress_handler`, `trace_v2`, `update_hook`, `commit_hook`, `rollback_hook` |
+| Formatted strings | `mprintf`, `vmprintf`, `snprintf`, `vsnprintf`, `str_new`, `str_appendf`, `str_vappendf`, `str_append`, `str_appendall`, `str_appendchar`, `str_reset`, `str_truncate`, `str_errcode`, `str_length`, `str_value`, `str_finish`, `str_free`, `result_str` |
 | Library | `initialize`, `shutdown`, `libversion`, `libversion_number`, `threadsafe`, `sleep`, `complete`, `stricmp`, `strnicmp` |
 | Memory | `malloc`, `malloc64`, `realloc`, `realloc64`, `msize`, `free` |
 | Always refused | `set_authorizer`, `enable_load_extension`, `load_extension` |
@@ -66,8 +67,7 @@ The functions in the last row exist so that programs load, and fail with
 `SQLITE_ERROR` and the text "... is not supported". Switching the authorizer or
 extension loading off succeeds.
 
-Not there yet: the UTF-16 functions, the `sqlite3_mprintf` family,
-`sqlite3_column_value`, `sqlite3_bind_value`, `sqlite3_db_filename`, `sqlite3_wal_hook`,
+Not there yet: the UTF-16 functions, `sqlite3_column_value`, `sqlite3_bind_value`, `sqlite3_db_filename`, `sqlite3_wal_hook`,
 virtual-table modules, and the page-encryption keys.
 
 ## Differences from SQLite

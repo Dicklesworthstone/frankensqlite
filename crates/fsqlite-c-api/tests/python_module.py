@@ -12,8 +12,10 @@ import difflib
 import math
 import os
 from pathlib import Path
+import platform
 import signal
 import sqlite3
+import struct
 import subprocess
 import sys
 import tempfile
@@ -280,6 +282,7 @@ ATTACH ':memory:' AS Other;
 CREATE TABLE other.t(z BLOB, a REAL);
 CREATE TABLE other.only(o TEXT);
 CREATE VIEW other.ov AS SELECT o AS oo, z FROM only, t;
+CREATE TRIGGER into_v INSTEAD OF INSERT ON v BEGIN SELECT 1; END;
 """
 SOURCES = """
 SELECT * FROM t
@@ -328,6 +331,10 @@ SELECT CASE WHEN 1 THEN a END, (a), ((id)) FROM t
 INSERT INTO t(a) VALUES (1) RETURNING id, a AS z, *, a || 1, rowid
 UPDATE t SET a = 1 RETURNING id, a, "b c"
 DELETE FROM other.t RETURNING a, rowid
+DELETE FROM other.t RETURNING *
+INSERT INTO other.only VALUES ('x') RETURNING *, rowid
+UPDATE only SET o = 'y' RETURNING O, *
+INSERT INTO v(i) VALUES (1) RETURNING *, MADE
 INSERT INTO scratch VALUES (1, 2) RETURNING s
 INSERT INTO t(a) VALUES (1)
 PRAGMA table_info(t)
@@ -367,6 +374,92 @@ def column_sources(_):
         show(f"metadata of {names}", (code, error, [output.value for output in texts + flags]))
     show("metadata without outputs",
          library.sqlite3_table_column_metadata(database, None, b"t", b"a", None, None, None, None, None))
+    library.sqlite3_close(database)
+
+
+REAL, WIDE = ctypes.c_double, ctypes.c_longlong
+PRINTED = [
+    (b"plain",), (b"",), (b"%",), (b"100%%|%5%|",), (b"%d %i %u %x %X %o", -5, 7, -1, 255, 255, 8),
+    (b"%ld %lld %lu %llx", WIDE(-2**40), WIDE(-2**63), WIDE(2**40), WIDE(-1)), (b"%d", WIDE(2**32 + 7)),
+    (b"%5d|%-5d|%05d|%+d|% d|%.3d|%,d", 42, 42, -42, 42, 42, 7, 1234567), (b"%#x %#X %#o %#x", 255, 255, 8, 0),
+    (b"%*d|%-*d|%*d|%.*d|%.*d", 6, 42, 6, 42, -6, 42, 4, 42, -4, 42), (b"%050d|%.60d|%,.45d", 1, 2, 3),
+    (b"%f %.3f %10.2f|%+f", REAL(1.5), REAL(2.0), REAL(-3.14159), REAL(0.0)),
+    (b"%e %.2E %g %G %!g %,.2f", *map(REAL, (12345.678, 0.00012, 0.0001, 1e20, 100.0, 1234567.891))),
+    (b"%f %g %05g", REAL(math.inf), REAL(-math.inf), REAL(math.nan)),
+    (b"%s|%10s|%-10s|%.2s|%.*s", b"text", b"right", b"left", b"cut", 3, b"abcdef"), (b"%s|%q|%Q|%w|%z", *[None] * 5),
+    (b"%!.2s|%!5s|%.2s", *["äöü".encode()] * 3), (b"%q|%Q|%w|%.3q|%10Q|", *[b"it's \"x\""] * 5),
+    (b"%c|%5c|%-5c|%.3c", 65, 66, 67, 68), (b"%c%c%c%c", 0xE9, 0x20AC, 0x1F600, 0xD800), (b"%c after", 0),
+    (b"%r %r %r %r %05r %+r", 1, 12, 23, 104, 1, 2), (b"%p", ctypes.c_void_p(0xABCDEF)), (b"%s %y %s", b"before", b"after"),
+    (b"%.5", 1), (b"%-", 1), (b"%l", 1), (b"%T", b"internal"), (b"%s", b"x" * 500), (b"%200d", 5),
+]
+
+
+def printed(_):
+    """The printf family, which the module does not call."""
+    library = ctypes.CDLL("libsqlite3.so.0")
+    library.sqlite3_free.argtypes = [ctypes.c_void_p]
+    library.sqlite3_str_new.restype = ctypes.c_void_p
+    for name in ("mprintf", "vmprintf", "snprintf", "vsnprintf", "str_finish", "str_value"):
+        getattr(library, f"sqlite3_{name}").restype = ctypes.c_void_p
+
+    def taken(text):
+        copy = text and ctypes.string_at(text)
+        library.sqlite3_free(text)
+        return copy
+
+    for format, *arguments in PRINTED:
+        show(f"mprintf {format}", taken(library.sqlite3_mprintf(format, *arguments)))
+        for size in (0, 1, 2, 8, 40, 64):
+            buffer = ctypes.create_string_buffer(b"~" * 80)
+            same = library.sqlite3_snprintf(size, buffer, format, *arguments) == ctypes.addressof(buffer)
+            show(f"  in {size}", (same, buffer.value, buffer.raw[size:] == b"~" * (80 - size) + b"\0"))
+    # SQLite 3.54.1 puts a NUL into such a number near the end of a buffer.
+    show("number on the left", taken(library.sqlite3_mprintf(b"%-10.2f|", REAL(2.5))))
+    given = library.sqlite3_mprintf(b"%s", b"given away")
+    show("%z", taken(library.sqlite3_mprintf(b"<%z>", ctypes.c_void_p(given))))
+    unended = ctypes.create_string_buffer(b"abc", 3)
+    show("no NUL", taken(library.sqlite3_mprintf(b"%.3s|%.*q|%!.2Q", unended, 2, unended, unended)))
+    count = ctypes.c_int()
+    show("%n", (taken(library.sqlite3_mprintf(b"four%n more", ctypes.byref(count))), count.value))
+    if sys.platform == "linux" and platform.machine() == "x86_64":
+        # A va_list whose registers are used up: every argument is in memory.
+        memory = (ctypes.c_uint64 * 3)(2**64 - 3, ctypes.addressof(unended), 0x4000000000000000)
+        ended = ctypes.create_string_buffer(b"list")
+        memory[1] = ctypes.addressof(ended)
+        listed = struct.pack("IIQQ", 48, 176, ctypes.addressof(memory), 0)
+        show("vmprintf", taken(library.sqlite3_vmprintf(b"%d %s %g", ctypes.create_string_buffer(listed))))
+        buffer = ctypes.create_string_buffer(6)
+        library.sqlite3_vsnprintf(6, buffer, b"%d %s %g", ctypes.create_string_buffer(listed))
+        show("vsnprintf", buffer.value)
+
+    def state(string):
+        value = library.sqlite3_str_value(string)
+        return (library.sqlite3_str_errcode(string), library.sqlite3_str_length(string),
+                value and ctypes.string_at(value))
+
+    string = ctypes.c_void_p(library.sqlite3_str_new(None))
+    show("new string", state(string))
+    for step in (("appendf", b"%d-%s", 5, b"five"), ("append", b"abcdef", 3), ("appendall", b" all"),
+                 ("appendchar", 4, ctypes.c_char(b"!")), ("appendf", b"%n", ctypes.byref(count)), ("append", b"", 0),
+                 ("reset",), ("appendf", b"%s", b"again")):
+        getattr(library, f"sqlite3_str_{step[0]}")(string, *step[1:])
+        show(f"str_{step[0]}", (state(string), count.value))
+    show("finish", taken(library.sqlite3_str_finish(string)))
+    show("finish an empty string", taken(library.sqlite3_str_finish(ctypes.c_void_p(library.sqlite3_str_new(None)))))
+    string = ctypes.c_void_p(library.sqlite3_str_new(None))
+    library.sqlite3_str_appendall(string, b"")
+    show("finish after an empty text", taken(library.sqlite3_str_finish(string)))
+    database = ctypes.c_void_p()
+    library.sqlite3_open(b":memory:", ctypes.byref(database))
+    library.sqlite3_limit(database, 0, 40)
+    string = ctypes.c_void_p(library.sqlite3_str_new(database))
+    for count_of in (30, 9, 1, 1):
+        library.sqlite3_str_appendchar(string, count_of, ctypes.c_char(b"x"))
+        show(f"{count_of} more bytes of 40", state(string))
+    library.sqlite3_str_reset(string)
+    library.sqlite3_str_appendall(string, b"late")
+    show("after the error", state(string))
+    show("finish after the error", taken(library.sqlite3_str_finish(string)))
     library.sqlite3_close(database)
 
 
@@ -410,7 +503,7 @@ def file_database(path):
 
 
 def client(path):
-    for part in (statements, values, functions, callbacks, blobs, copies, column_sources, settings):
+    for part in (statements, values, functions, callbacks, blobs, copies, column_sources, printed, settings):
         print(f"-- {part.__name__}")
         connection = sqlite3.connect(":memory:")
         part(connection)

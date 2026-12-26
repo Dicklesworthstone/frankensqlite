@@ -3,7 +3,8 @@
 // Drop-in replacement for the C library's functions via C FFI: everything
 // Python's sqlite3 module links against, and more. This file holds connections,
 // statements and their settings; `functions` application-defined functions and
-// collations; `backup` online backup and serialized databases.
+// collations; `backup` online backup and serialized databases; `blob` reading and
+// writing parts of values; `printf` formatted strings.
 //
 // Tracing: span 'compat_api' with fields api_func, duration_us.
 // Log level: INFO API calls via compat layer, WARN for unsupported features.
@@ -21,6 +22,7 @@
 mod backup;
 mod blob;
 mod functions;
+mod printf;
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::BTreeMap;
@@ -51,6 +53,7 @@ use fsqlite_types::SmallText;
 use fsqlite_types::limits;
 use fsqlite_types::value::{SqliteValue, format_sqlite_float_g};
 pub use functions::*;
+pub use printf::*;
 
 // ── SQLite result codes ─────────────────────────────────────────────
 

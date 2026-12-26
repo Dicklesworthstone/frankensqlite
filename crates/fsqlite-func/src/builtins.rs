@@ -2781,8 +2781,8 @@ impl ScalarFunction for FormatFunc {
         // an empty format (or one whose first byte is NUL) yields '' like any
         // format that renders nothing; only a NULL format or no arguments is
         // NULL. Through 3.53 those were NULL (bd-13ivh).
-        let params = &args[1..];
-        let Some(result) = sqlite_format(fmt, params)? else {
+        let mut values = PrintfValues { values: &args[1..] };
+        let Some(result) = sqlite_printf(fmt, &mut values) else {
             // A result that would reach SQLITE_MAX_LENGTH is SQLITE_TOOBIG: an
             // error since 3.54 (`sqlite3_result_str`), NULL through 3.53
             // (bd-mcgdb). The width/precision folds that decide it are unchanged.
@@ -2810,18 +2810,127 @@ const PRINTF_MAX_LENGTH: usize = 1_000_000_000;
 /// (%f/%e/%g) at this many digits rather than erroring (bd-mcgdb).
 const PRINTF_FLOAT_PRECISION_CAP: usize = 100_000_000;
 
-/// Simplified SQLite format/printf implementation.
-/// Supports: %d, %f, %e, %g, %s, %q, %Q, %w, %j, %J, %%, %n (no-op).
+/// The C type of an integer argument of SQLite's `printf`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrintfInteger {
+    /// `int`, also of a `*` width or precision.
+    Int,
+    /// `unsigned int`
+    Unsigned,
+    /// `long`, by the modifier `l`.
+    Long,
+    /// `unsigned long`
+    UnsignedLong,
+    /// 64 bits, by the modifier `ll`.
+    LongLong,
+    /// An address, for `%p`.
+    Pointer,
+}
+
+/// How much of a text argument of SQLite's `printf` its precision admits. The
+/// memory behind it need not be readable, nor hold a NUL, beyond that.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrintfTextLimit {
+    /// All of it, up to the NUL.
+    Whole,
+    Bytes(usize),
+    /// UTF-8 characters, by the flag `!`.
+    Characters(usize),
+}
+
+/// Whoever calls SQLite's `printf`: the conversions take their arguments from
+/// it, one after the other. SQL passes values, C a `va_list`.
+pub trait PrintfCaller {
+    fn integer(&mut self, kind: PrintfInteger) -> i64;
+
+    fn float(&mut self) -> f64;
+
+    /// The next text, `None` for NULL or a missing argument. `handed_over` says
+    /// that the conversion was `%z`, with which C gives its string away.
+    fn text(&mut self, limit: PrintfTextLimit, handed_over: bool) -> Option<Cow<'_, [u8]>>;
+
+    /// The bytes that one `%c` writes.
+    fn character(&mut self) -> Cow<'_, [u8]>;
+
+    /// `%n`: the result is `length` bytes long so far.
+    fn length_so_far(&mut self, _length: usize) {}
+
+    /// Whether a conversion may use that much memory of its own. The result
+    /// ends before one that may not.
+    fn has_room(&mut self, _bytes: usize) -> bool {
+        true
+    }
+}
+
+/// The arguments of the SQL functions `format()` and `printf()`.
+struct PrintfValues<'a> {
+    values: &'a [SqliteValue],
+}
+
+impl<'a> PrintfValues<'a> {
+    fn next(&mut self) -> Option<&'a SqliteValue> {
+        let (first, rest) = self.values.split_first()?;
+        self.values = rest;
+        Some(first)
+    }
+}
+
+impl PrintfCaller for PrintfValues<'_> {
+    fn integer(&mut self, _kind: PrintfInteger) -> i64 {
+        self.next().map_or(0, SqliteValue::to_integer)
+    }
+
+    fn float(&mut self) -> f64 {
+        self.next().map_or(0.0, SqliteValue::to_float)
+    }
+
+    fn text(&mut self, _limit: PrintfTextLimit, _handed_over: bool) -> Option<Cow<'_, [u8]>> {
+        self.next()
+            .filter(|value| !value.is_null())
+            .map(SqliteValue::text_bytes)
+    }
+
+    /// `%c` takes the first text character (65 becomes '6'), keeping malformed
+    /// bytes. Its UTF-8 buffer holds at most four bytes; empty and NULL
+    /// arguments emit a NUL byte, not empty text.
+    fn character(&mut self) -> Cow<'_, [u8]> {
+        let bytes = self
+            .next()
+            .map_or(Cow::Borrowed(&b""[..]), SqliteValue::text_bytes);
+        let Some(&first) = bytes.first() else {
+            return Cow::Borrowed(b"\0");
+        };
+        let mut end = 1;
+        if first >= 0xC0 {
+            while end < bytes.len().min(4) && bytes[end] & 0xC0 == 0x80 {
+                end += 1;
+            }
+        }
+        match bytes {
+            Cow::Borrowed(bytes) => Cow::Borrowed(&bytes[..end]),
+            Cow::Owned(mut bytes) => {
+                bytes.truncate(end);
+                Cow::Owned(bytes)
+            }
+        }
+    }
+}
+
+/// SQLite's `printf`, for SQL and for C.
+/// Supports: %d, %f, %e, %g, %s, %q, %Q, %w, %j, %J, %%, %n.
 ///
-/// Returns `Ok(None)` when the formatted result would reach `PRINTF_MAX_LENGTH`
+/// Returns `None` when the formatted result would reach `PRINTF_MAX_LENGTH`
 /// bytes; the caller reports that as SQLITE_TOOBIG (bd-mcgdb).
-fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> {
+pub fn sqlite_printf(fmt: &[u8], caller: &mut impl PrintfCaller) -> Option<Vec<u8>> {
+    // Every conversion but %f, %e and %g writes into a buffer of this size
+    // first, or into memory of its own.
+    const BUFFER_SIZE: usize = 70;
+
     // SQLite TEXT need not be valid UTF-8. Both the format and the output are
     // byte sequences; parsing ASCII directives must not decode literal bytes.
     let mut result = Vec::new();
     let chars = fmt;
     let mut i = 0;
-    let mut param_idx = 0;
 
     while i < chars.len() {
         if chars[i] != b'%' {
@@ -2881,8 +2990,7 @@ fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> 
         let width: usize;
         if i < chars.len() && chars[i] == b'*' {
             i += 1;
-            let w = params.get(param_idx).map_or(0, SqliteValue::to_integer);
-            param_idx += 1;
+            let w = caller.integer(PrintfInteger::Int);
             // bd-printf-dynamic-width-i32-3fpd4: C SQLite reads a `*` width as
             // `va_arg(int)` — it CASTS the i64 to i32 first, then a negative value
             // means left-justify with its magnitude, with INT_MIN (no positive
@@ -2917,8 +3025,7 @@ fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> 
             i += 1;
             if i < chars.len() && chars[i] == b'*' {
                 i += 1;
-                let p = params.get(param_idx).map_or(0, SqliteValue::to_integer);
-                param_idx += 1;
+                let p = caller.integer(PrintfInteger::Int);
                 // bd-9zzr0 L1 / bd-77dkj: SQLite takes the ABSOLUTE value of a
                 // negative dynamic precision (unlike C's "no precision") —
                 // printf('%.*d', -3, 42) == printf('%.3d', 42) == '042'. Stock
@@ -2945,14 +3052,25 @@ fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> 
         }
 
         // Length modifier: stock accepts `l` or `ll` before the conversion
-        // (printf.c `case 'l'`). It only selects the C varargs width there; SQL
+        // (printf.c `case 'l'`). It only selects the width of a C argument; SQL
         // arguments are already 64-bit, so `%lld` formats exactly like `%d`.
+        let mut signed_kind = PrintfInteger::Int;
+        let mut unsigned_kind = PrintfInteger::Unsigned;
         if i < chars.len() && chars[i] == b'l' {
             i += 1;
+            signed_kind = PrintfInteger::Long;
+            unsigned_kind = PrintfInteger::UnsignedLong;
             if i < chars.len() && chars[i] == b'l' {
                 i += 1;
+                signed_kind = PrintfInteger::LongLong;
+                unsigned_kind = PrintfInteger::LongLong;
             }
         }
+        let text_limit = match precision {
+            None => PrintfTextLimit::Whole,
+            Some(precision) if alt_form2 => PrintfTextLimit::Characters(precision),
+            Some(precision) => PrintfTextLimit::Bytes(precision),
+        };
 
         if i >= chars.len() {
             // A `%` that consumed flags/width/precision but then hit EOF with no
@@ -2977,7 +3095,7 @@ fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> 
         // this here — before format_integer/pad_string build the padding —
         // avoids allocating the ~GB string just to discard it.
         if width >= PRINTF_MAX_LENGTH {
-            return Ok(None);
+            return None;
         }
         match spec {
             'f' | 'e' | 'E' | 'g' | 'G' => {
@@ -2988,10 +3106,25 @@ fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> 
             'd' | 'i' | 'u' | 'x' | 'X' | 'o' | 'c' | 'p' | 'r'
                 if precision.is_some_and(|p| p >= PRINTF_MAX_LENGTH) =>
             {
-                return Ok(None);
+                return None;
             }
             _ => {}
         }
+        // The memory that an integer takes beside the buffer: none, unless its
+        // precision or its field of zeros asks for many digits.
+        let digit_memory = |has_sign: bool, commas: bool| {
+            let zeros = if zero_pad {
+                width.saturating_sub(usize::from(has_sign))
+            } else {
+                0
+            };
+            let digits = precision.unwrap_or(0).max(zeros);
+            if digits < BUFFER_SIZE - 10 - BUFFER_SIZE / 3 {
+                0
+            } else {
+                digits + 10 + if commas { digits / 3 } else { 0 }
+            }
+        };
 
         match spec {
             // A literal `%` honors the field width like any other conversion
@@ -2999,10 +3132,14 @@ fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> 
             // "%    ". The `0` flag pads with spaces (`%` is not numeric), so
             // pad_string is correct (bd-g27fn).
             '%' => result.extend_from_slice(pad_string("%", width, left_align).as_bytes()),
-            'n' => {} // no-op (security: never writes to memory)
+            // Nothing in SQL; C has the length stored.
+            'n' => caller.length_so_far(result.len()),
             'd' | 'i' => {
-                let val = params.get(param_idx).map_or(0, SqliteValue::to_integer);
-                param_idx += 1;
+                let val = caller.integer(signed_kind);
+                let has_sign = val < 0 || show_sign || space_sign;
+                if !caller.has_room(digit_memory(has_sign, comma_group)) {
+                    break;
+                }
                 let formatted = format_integer(
                     val,
                     width,
@@ -3018,8 +3155,10 @@ fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> 
             'u' => {
                 // Unsigned decimal (bd-jvnwt): reinterpret the i64 bit pattern as
                 // u64, matching C/SQLite %u.
-                let val = params.get(param_idx).map_or(0, SqliteValue::to_integer);
-                param_idx += 1;
+                let val = caller.integer(unsigned_kind);
+                if !caller.has_room(digit_memory(false, comma_group)) {
+                    break;
+                }
                 #[allow(clippy::cast_sign_loss)]
                 let digits = apply_int_precision(&(val as u64).to_string(), precision);
                 let padded = if comma_group {
@@ -3044,8 +3183,7 @@ fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> 
                 result.extend_from_slice(padded.as_bytes());
             }
             'f' => {
-                let val = params.get(param_idx).map_or(0.0, SqliteValue::to_float);
-                param_idx += 1;
+                let val = caller.float();
                 // C SQLite normalizes signed zero for %f/%e/%g: -0.0 renders as
                 // 0 (no minus), and any sign flag then applies to +0.0
                 // (bd-gh-printf-negative-zero-era4w). `-0.0 == 0.0` is true.
@@ -3091,8 +3229,7 @@ fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> 
                 result.extend_from_slice(formatted.as_bytes());
             }
             'e' | 'E' => {
-                let val = params.get(param_idx).map_or(0.0, SqliteValue::to_float);
-                param_idx += 1;
+                let val = caller.float();
                 // Normalize signed zero (bd-gh-printf-negative-zero-era4w).
                 let val = if val == 0.0 { 0.0 } else { val };
                 let prec = precision.unwrap_or(6);
@@ -3129,8 +3266,7 @@ fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> 
                 }
             }
             'g' | 'G' => {
-                let val = params.get(param_idx).map_or(0.0, SqliteValue::to_float);
-                param_idx += 1;
+                let val = caller.float();
                 // Normalize signed zero, incl. the alt-form path that bypasses
                 // format_float_g (bd-gh-printf-negative-zero-era4w).
                 let val = if val == 0.0 { 0.0 } else { val };
@@ -3183,37 +3319,37 @@ fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> 
                 }
             }
             's' | 'z' => {
-                let param = params.get(param_idx);
-                param_idx += 1;
-                let bytes = param.map_or(Cow::Borrowed(&b""[..]), SqliteValue::text_bytes);
+                let bytes = caller
+                    .text(text_limit, spec == 'z')
+                    .unwrap_or(Cow::Borrowed(b""));
                 let truncated = printf_text_prefix(&bytes, precision, alt_form2);
                 if !append_printf_text(&mut result, truncated, width, left_align, alt_form2) {
-                    return Ok(None);
+                    return None;
                 }
             }
             'q' | 'Q' | 'w' => {
                 // Precision applies before escaping, including to the NULL
                 // placeholders. Only a non-NULL %Q argument gets outer quotes.
-                let param = params.get(param_idx);
-                param_idx += 1;
-                let is_null = param.is_none_or(SqliteValue::is_null);
-                let bytes = match param {
-                    Some(value) if !value.is_null() => value.text_bytes(),
-                    _ if spec == 'Q' => Cow::Borrowed(&b"NULL"[..]),
-                    _ => Cow::Borrowed(&b"(NULL)"[..]),
-                };
+                let argument = caller.text(text_limit, false);
+                let is_null = argument.is_none();
+                let bytes = argument.unwrap_or(if spec == 'Q' {
+                    Cow::Borrowed(b"NULL")
+                } else {
+                    Cow::Borrowed(b"(NULL)")
+                });
                 let truncated = printf_text_prefix(&bytes, precision, alt_form2);
                 let surround = spec == 'Q' && !is_null;
                 let escape_controls = alt_form
                     && (spec == 'q'
                         || (surround && truncated.iter().any(|&byte| matches!(byte, 1..=31))));
                 let quote = if spec == 'w' { b'"' } else { b'\'' };
-                let Some(rendered) = quote_sql_bytes(truncated, quote, surround, escape_controls)
-                else {
-                    return Ok(None);
-                };
+                let rendered = quote_sql_bytes(truncated, quote, surround, escape_controls)?;
+                let memory = rendered.len() + if surround && !escape_controls { 1 } else { 3 };
+                if memory > BUFFER_SIZE && !caller.has_room(memory) {
+                    break;
+                }
                 if !append_printf_text(&mut result, &rendered, width, left_align, alt_form2) {
-                    return Ok(None);
+                    return None;
                 }
             }
             // SQLite 3.54 %J / %j: the argument's text as a JSON string literal,
@@ -3223,12 +3359,9 @@ fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> 
             // escaping, and width pads the rendered literal; other flags are
             // ignored (printf.c etESCAPE_J).
             'j' | 'J' => {
-                let param = params.get(param_idx);
-                param_idx += 1;
                 let mut rendered = Vec::new();
-                match param {
-                    Some(value) if !value.is_null() => {
-                        let bytes = value.text_bytes();
+                match caller.text(text_limit, false) {
+                    Some(bytes) => {
                         let truncated = printf_text_prefix(&bytes, precision, alt_form2);
                         if spec == 'J' {
                             rendered.push(b'"');
@@ -3238,19 +3371,25 @@ fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> 
                             rendered.push(b'"');
                         }
                     }
-                    _ if spec == 'J' => rendered.extend_from_slice(b"null"),
-                    _ => {}
+                    None if spec == 'J' => rendered.extend_from_slice(b"null"),
+                    None => {}
                 }
                 if !append_printf_text(&mut result, &rendered, width, left_align, alt_form2) {
-                    return Ok(None);
+                    return None;
                 }
             }
             // %p (pointer) renders identically to %X in SQLite's SQL printf:
             // uppercase hex of the value's u64 bit pattern (255 -> "FF", -1 ->
             // "FFFFFFFFFFFFFFFF", non-integers coerced via to_integer).
             'x' | 'X' | 'p' => {
-                let val = params.get(param_idx).map_or(0, SqliteValue::to_integer);
-                param_idx += 1;
+                let val = caller.integer(if spec == 'p' {
+                    PrintfInteger::Pointer
+                } else {
+                    unsigned_kind
+                });
+                if !caller.has_room(digit_memory(false, false)) {
+                    break;
+                }
                 #[allow(clippy::cast_sign_loss)]
                 let digits = apply_int_precision(
                     &if spec == 'x' {
@@ -3282,8 +3421,10 @@ fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> 
                 result.extend_from_slice(padded.as_bytes());
             }
             'o' => {
-                let val = params.get(param_idx).map_or(0, SqliteValue::to_integer);
-                param_idx += 1;
+                let val = caller.integer(unsigned_kind);
+                if !caller.has_room(digit_memory(false, false)) {
+                    break;
+                }
                 #[allow(clippy::cast_sign_loss)]
                 let digits = apply_int_precision(&format!("{:o}", val as u64), precision);
                 // Alternate form (`#`) prefixes a nonzero value with a leading 0.
@@ -3299,23 +3440,8 @@ fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> 
                 result.extend_from_slice(padded.as_bytes());
             }
             'c' => {
-                let param = params.get(param_idx);
-                param_idx += 1;
-                // %c takes the first text character (65 becomes '6'), keeping
-                // malformed bytes. Its UTF-8 buffer holds at most four bytes;
-                // empty and NULL arguments emit a NUL byte, not empty text.
-                let bytes = param.map_or(Cow::Borrowed(&b""[..]), SqliteValue::text_bytes);
-                let character = if bytes.is_empty() {
-                    &b"\0"[..]
-                } else {
-                    let mut end = 1;
-                    if bytes[0] >= 0xC0 {
-                        while end < bytes.len().min(4) && bytes[end] & 0xC0 == 0x80 {
-                            end += 1;
-                        }
-                    }
-                    &bytes[..end]
-                };
+                let character = caller.character();
+                let character = character.as_ref();
                 let repeats = precision.unwrap_or(1).max(1);
                 let mut final_width = width.saturating_sub(repeats - 1);
                 let leading_pad = if repeats > 1 && !left_align && final_width > 1 {
@@ -3333,7 +3459,7 @@ fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> 
                     .and_then(|len| len.checked_add(final_pad))
                     .and_then(|len| len.checked_add(result.len()));
                 if output_len.is_none_or(|len| len >= PRINTF_MAX_LENGTH) {
-                    return Ok(None);
+                    return None;
                 }
                 // Stock emits the repeated prefix before padding the final
                 // character. That order matters for lone continuation bytes.
@@ -3342,7 +3468,7 @@ fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> 
                     result.extend_from_slice(character);
                 }
                 if !append_printf_text(&mut result, character, final_width, left_align, true) {
-                    return Ok(None);
+                    return None;
                 }
             }
             'r' => {
@@ -3351,8 +3477,21 @@ fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> 
                 // the ABSOLUTE value's last digits, with the 11/12/13 -> "th"
                 // exception. A non-integer arg coerces via to_integer first
                 // (255->'255th', -1->'-1st', 3.5->'3rd', 'x'->'0th', NULL->'0th').
-                let val = params.get(param_idx).map_or(0, SqliteValue::to_integer);
-                param_idx += 1;
+                // Precision and the `0` flag count the suffix among the digits:
+                // '%05r' of 1 is '001st'.
+                let val = caller.integer(signed_kind);
+                let sign = if val < 0 {
+                    "-"
+                } else if show_sign {
+                    "+"
+                } else if space_sign {
+                    " "
+                } else {
+                    ""
+                };
+                if !caller.has_room(digit_memory(!sign.is_empty(), false)) {
+                    break;
+                }
                 let abs = val.unsigned_abs();
                 let suffix = match (abs % 10, abs % 100) {
                     (1, r) if r != 11 => "st",
@@ -3360,7 +3499,11 @@ fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> 
                     (3, r) if r != 13 => "rd",
                     _ => "th",
                 };
-                let body = format!("{val}{suffix}");
+                let mut digits = apply_int_precision(&format!("{abs}{suffix}"), precision);
+                if zero_pad {
+                    digits = apply_int_precision(&digits, width.checked_sub(sign.len()));
+                }
+                let body = format!("{sign}{digits}");
                 result.extend_from_slice(pad_string(&body, width, left_align).as_bytes());
             }
             _ => {
@@ -3383,10 +3526,10 @@ fn sqlite_format(fmt: &[u8], params: &[SqliteValue]) -> Result<Option<Vec<u8>>> 
         // bd-mcgdb: catch cumulative overflow across multiple fields (each field
         // is individually bounded < PRINTF_MAX_LENGTH by the guards above).
         if result.len() >= PRINTF_MAX_LENGTH {
-            return Ok(None);
+            return None;
         }
     }
-    Ok(Some(result))
+    Some(result)
 }
 
 /// Parse a printf width/precision digit run the way C SQLite does: accumulate
@@ -8123,6 +8266,36 @@ mod tests {
         assert_eq!(run(&[txt("%X"), int(3_735_928_559)]), "DEADBEEF");
         assert_eq!(run(&[txt("%,.2f"), flt(1234.5)]), "1,234.50");
         assert_eq!(run(&[txt("%+.2e"), flt(1234.5)]), "+1.23e+03");
+    }
+
+    #[test]
+    fn test_printf_ordinals_with_sign_and_zeros() {
+        // Oracle: sqlite3 3.54.1. The sign flags and leading zeros apply to %r
+        // as to %d, with the suffix counted among the digits.
+        for (spec, value, expected) in [
+            ("%05r", 1, "001st"),
+            ("%05r", -1, "-01st"),
+            ("%+r", 2, "+2nd"),
+            ("% r", 4, " 4th"),
+            ("%.6r", 3, "0003rd"),
+            ("%.3r", -12, "-12th"),
+            ("%+07r", 122, "+0122nd"),
+            ("%-6r|", 11, "11th  |"),
+            ("%6r", 21, "  21st"),
+            ("%,r", 1_000_001, "1000001st"),
+            ("%#r", 5, "5th"),
+            ("%r", i64::MIN, "-9223372036854775808th"),
+        ] {
+            let result = FormatFunc.invoke(&[
+                SqliteValue::Text(SmallText::from_string(spec)),
+                SqliteValue::Integer(value),
+            ]);
+            assert_eq!(
+                result.unwrap(),
+                SqliteValue::Text(SmallText::from_string(expected)),
+                "printf('{spec}', {value})"
+            );
+        }
     }
 
     #[test]

@@ -640,6 +640,88 @@ fn a_prepared_select_follows_a_bare_name_from_database_to_database() {
     });
 }
 
+/// bd-retat: a RETURNING clause has the columns of the table the statement
+/// changes, whichever database has it, also when MAIN has another table of the
+/// same name (`t` here), and those of a view. A prepared `RETURNING *` on any
+/// but a MAIN or TEMP table had one column named `*`, and callers that size
+/// their rows by the names lost the others.
+#[test]
+fn prepared_returning_has_the_columns_of_its_own_target() {
+    asupersync::test_utils::run_test(|| async {
+        let f = Connection::open(":memory:").await.expect("open");
+        let r = rusqlite::Connection::open_in_memory().expect("stock open");
+        for sql in [
+            "CREATE TABLE t(Id INTEGER PRIMARY KEY, a REAL)",
+            "ATTACH ':memory:' AS other",
+            "CREATE TABLE other.o(k INTEGER PRIMARY KEY, a REAL, b TEXT)",
+            "CREATE TABLE other.t(x TEXT, y TEXT)",
+            "CREATE VIEW v AS SELECT Id AS n, a, a || '' AS made FROM t",
+            "CREATE TRIGGER vi INSTEAD OF INSERT ON v
+             BEGIN INSERT INTO t VALUES (NEW.n, NEW.a); END",
+            "CREATE TRIGGER vu INSTEAD OF UPDATE ON v
+             BEGIN UPDATE t SET a = NEW.a WHERE Id = OLD.n; END",
+            "CREATE TRIGGER vd INSTEAD OF DELETE ON v
+             BEGIN DELETE FROM t WHERE Id = OLD.n; END",
+        ] {
+            f.execute(sql).await.expect(sql);
+            r.execute_batch(sql).expect(sql);
+        }
+        let mut wrong = Vec::new();
+        for sql in [
+            "INSERT INTO other.o VALUES (1, 1, 'q') RETURNING *",
+            "INSERT INTO o VALUES (2, 1.5, 'q') RETURNING *",
+            "INSERT INTO o VALUES (3, 1.5, 'q') RETURNING K, B AS bee, *",
+            "INSERT INTO other.t VALUES ('x', 'y') RETURNING *",
+            "INSERT INTO other.t VALUES ('x', 'y') RETURNING X, rowid, x || y",
+            "INSERT INTO t VALUES (7, 8) RETURNING *",
+            "INSERT INTO t VALUES (8, 8) RETURNING ID, rowid, A",
+            "UPDATE other.o SET a = 2 WHERE k = 1 RETURNING *",
+            "UPDATE o SET a = 2 WHERE k = 2 RETURNING rowid, A",
+            "UPDATE other.t SET y = 'z' RETURNING *",
+            "DELETE FROM other.t WHERE rowid = 1 RETURNING *",
+            "DELETE FROM o WHERE k = 1 RETURNING *",
+            // The values of an INSERT into a view reach its trigger as they
+            // are, and RETURNING as the column's type.
+            "INSERT INTO v VALUES (20, 2, 3) RETURNING *",
+            "INSERT INTO v VALUES (21, 2, 3) RETURNING N, A, made, a || 'x', a + 1",
+            "INSERT INTO v(n, a) VALUES (22, '2'), (23, NULL) RETURNING *",
+            "UPDATE v SET a = 5 WHERE n = 20 RETURNING *",
+            "DELETE FROM v WHERE n = 20 RETURNING *",
+            "SELECT * FROM t",
+            "SELECT * FROM other.t",
+            "SELECT * FROM other.o",
+        ] {
+            let ours = f.prepare(sql).await.expect(sql);
+            let mut theirs = r.prepare(sql).expect(sql);
+            let names = theirs.column_names().join(", ");
+            if ours.column_names().join(", ") != names {
+                wrong.push(format!("{sql}: named {:?}, not {names}", ours.column_names()));
+            }
+            let rows: Vec<Vec<String>> = ours
+                .query()
+                .await
+                .expect(sql)
+                .iter()
+                .map(|row| row.values().iter().map(tag_f).collect())
+                .collect();
+            let width = theirs.column_count();
+            let expected: Vec<Vec<String>> = theirs
+                .query_map([], |row| {
+                    (0..width)
+                        .map(|column| row.get(column).map(|value| tag_r(&value)))
+                        .collect()
+                })
+                .and_then(Iterator::collect)
+                .expect(sql);
+            if rows != expected {
+                wrong.push(format!("{sql}: {rows:?}, not {expected:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        f.close().await.expect("close");
+    });
+}
+
 /// bd-tmpwr: a TEMP table declared WITHOUT ROWID took every INSERT and always
 /// read back empty. Scans carry an ORDER BY: the rows are kept in insertion
 /// order, where stock's unordered scan happens to follow the key.
