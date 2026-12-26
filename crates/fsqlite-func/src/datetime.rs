@@ -1337,13 +1337,8 @@ fn iso_week(y: i64, m: i64, d: i64) -> (i64, i64) {
     let thu_jdn = day + (4 - iso_dow);
     let (thu_y, _, _) = day_number_to_ymd(thu_jdn);
 
-    // Jan 4 is always in week 1 (ISO 8601).
-    let jan4_jdn = ymd_to_day_number(thu_y, 1, 4);
-    let jan4_dow = (jan4_jdn + 1) % 7;
-    let jan4_iso_dow = if jan4_dow == 0 { 7 } else { jan4_dow };
-    let week1_start = jan4_jdn - (jan4_iso_dow - 1);
-
-    let week = (thu_jdn - week1_start) / 7 + 1;
+    // Week 1 is the one with the year's first Thursday.
+    let week = (thu_jdn - ymd_to_day_number(thu_y, 1, 1)) / 7 + 1;
     (thu_y, week)
 }
 
@@ -1355,9 +1350,9 @@ fn iso_week(y: i64, m: i64, d: i64) -> (i64, i64) {
 const TIMEDIFF_ZERO_IJD: i64 = 1_486_995_408 * 100_000;
 
 /// One timediff() argument as date.c's computeYMD_HMS leaves it: the instant,
-/// and the year, month, day and time of day that timediffFunc reads. Those
-/// stay as written while the input had no timezone offset (`2023-02-31`
-/// keeps day 31), as in stock.
+/// and the year, month, day and time of day that timediffFunc reads. Its
+/// isDate normalizes a day past the month's end first (`2023-02-31` is
+/// March 3).
 struct TimediffInstant {
     ijd: i64,
     ymd: (i64, i64, i64),
@@ -1368,7 +1363,10 @@ impl TimediffInstant {
     fn new(parsed: &ParsedTimeValue, ijd: i64) -> Self {
         Self {
             ijd,
-            ymd: parsed.ymd.unwrap_or_else(|| ijd_to_ymd(ijd)),
+            ymd: parsed
+                .ymd
+                .filter(|&(_, _, day)| day <= 28)
+                .unwrap_or_else(|| ijd_to_ymd(ijd)),
             time_of_day_ms: parsed
                 .hms
                 .map_or_else(|| (ijd + MS_PER_DAY / 2) % MS_PER_DAY, time_of_day_ms),
@@ -2452,6 +2450,15 @@ mod tests {
         );
         assert_eq!(strf(&[text("%V"), text("2016-01-01")]), s("53"));
         assert_eq!(strf(&[text("%V"), text("2018-12-31")]), s("01"));
+        // Day number 0, in the year whose January has negative ones.
+        assert_eq!(
+            strf(&[text("%G-%V-%u"), SqliteValue::Integer(0)]),
+            s("-4713-48-1")
+        );
+        assert_eq!(
+            strf(&[text("%G-%V-%u"), text("-4713-12-31")]),
+            s("-4712-01-3")
+        );
 
         // julianday is exact for a round value.
         assert_eq!(
@@ -3581,9 +3588,13 @@ mod tests {
                 "2024-01-01 00:00:00",
                 "-0000-00-00 00:00:00.001",
             ),
-            // February 31 is read as written, not as March 3.
+            // February 31 is March 3, on either side.
             ("2023-03-05", "2023-02-31", "+0000-00-02 00:00:00.000"),
             ("2023-02-31", "2023-03-05", "-0000-00-02 00:00:00.000"),
+            ("2023-02-31", "2023-02-01", "+0000-01-02 00:00:00.000"),
+            ("2024-02-30", "2024-01-01", "+0000-02-00 00:00:00.000"),
+            ("2024-01-01", "2024-02-30", "-0000-02-00 00:00:00.000"),
+            ("2024-02-29", "2023-02-29", "+0000-11-28 00:00:00.000"),
             // A timezone offset normalizes the fields first.
             (
                 "2024-01-01 10:00+05:30",

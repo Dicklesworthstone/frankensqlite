@@ -107,6 +107,9 @@ fn timediff_function() {
                 "SELECT timediff('2024-03-31', '2024-02-29'), timediff('2024-05-31', '2024-04-30 23:00')",
                 "SELECT timediff('2023-03-05', '2023-02-31'), timediff('2023-02-31', '2023-03-05')",
                 "SELECT timediff('9999-12-31 23:59:59.999', '-4713-11-24 12:00:00')",
+                // A day past the month's end is the day it stands for.
+                "SELECT timediff('2023-02-31', '2023-02-01'), timediff('2024-02-29', '2023-02-29')",
+                "SELECT timediff('2024-02-30', '2024-01-01'), timediff('2024-01-01', '2024-02-30')",
             ],
             "timediff_function",
         )
