@@ -18,6 +18,11 @@
 //! arm is a literal have no affinity and let TEXT apply; INTEGER and CAST
 //! results keep their own affinity; `IN (SELECT d ...)` keeps its rule.
 //!
+//! bd-h4bns: each bound of `x BETWEEN lo AND hi` is such a comparison too. The
+//! evaluators of joins and grouped statements took the bare value of a subquery
+//! there, so a TEXT column between two numbers of a table matched nothing. Its
+//! control is the same condition as two comparisons, which were right.
+//!
 //! Local-only: no CI workflow runs `crates/fsqlite-core/tests/`.
 
 use fsqlite_core::connection::Connection;
@@ -109,6 +114,69 @@ const DML_STATEMENTS: &[&str] = &[
 ];
 
 const DML_READ: &str = "SELECT a, n FROM t ORDER BY a";
+
+/// A row of `w` for each of `p`, whose columns hold numbers and texts.
+const BETWEEN_SETUP: &[&str] = &[
+    "CREATE TABLE p(id INTEGER PRIMARY KEY, s TEXT, c TEXT COLLATE NOCASE, i INTEGER, \
+     r REAL, b BLOB, d, hits INTEGER DEFAULT 0)",
+    "INSERT INTO p(id, s, c, i, r, b, d) VALUES (1, '10', 'a', 10, 10.0, 10, '10'), \
+     (2, '3', 'B', 3, 3.5, '3', 3), (3, '25', '25', 25, 25.0, x'3235', '25'), \
+     (4, 'abc', 'C', 'abc', 4.0, 'abc', 4), (5, NULL, NULL, NULL, NULL, NULL, NULL)",
+    "CREATE TABLE w(id INTEGER PRIMARY KEY, g INTEGER, t TEXT, f REAL, z)",
+    "INSERT INTO w VALUES (1, 5, '5', 5.5, 5), (2, 20, '20', 20.0, '20'), \
+     (3, 25, '25', 25.0, 25), (4, 3, '3', 3.0, '3'), (5, 12, 'b', 12.5, NULL)",
+];
+
+const BETWEEN_COLUMNS: &[&str] = &["p.s", "p.c", "p.i", "p.r", "p.b", "p.d"];
+
+/// An operand from each kind of column, a NULL, no row, results without an
+/// affinity and with a cast, a collated one and a correlated one.
+const BETWEEN_VALUES: &[&str] = &[
+    "(SELECT g FROM w WHERE id = 2)",
+    "(SELECT t FROM w WHERE id = 2)",
+    "(SELECT f FROM w WHERE id = 2)",
+    "(SELECT z FROM w WHERE id = 2)",
+    "(SELECT z FROM w WHERE id = 3)",
+    "(SELECT z FROM w WHERE id = 5)",
+    "(SELECT g FROM w WHERE id = 99)",
+    "(SELECT max(g) FROM w)",
+    "(SELECT CAST(t AS INTEGER) FROM w WHERE id = 3)",
+    "(SELECT t FROM w WHERE id = 5) COLLATE NOCASE",
+    "(SELECT y.g FROM w AS y WHERE y.id = p.id)",
+];
+
+/// Conditions on a column `{C}` and a subquery `{V}`, each with the same as two
+/// comparisons.
+const BETWEEN_CONDITIONS: &[[&str; 2]] = &[
+    ["{C} BETWEEN 2 AND {V}", "{C} >= 2 AND {C} <= {V}"],
+    ["{C} NOT BETWEEN {V} AND 30", "{C} < {V} OR {C} > 30"],
+    [
+        "{C} BETWEEN (SELECT g FROM w WHERE id = 4) AND {V}",
+        "{C} >= (SELECT g FROM w WHERE id = 4) AND {C} <= {V}",
+    ],
+    ["{V} BETWEEN 3 AND {C}", "{V} >= 3 AND {V} <= {C}"],
+];
+
+/// The places of a condition `{T}`: a scan, a join, an outer join, a group, a
+/// CASE and a result column.
+const BETWEEN_READS: &[&str] = &[
+    "SELECT p.id FROM p WHERE ({T}) AND p.hits = 0 ORDER BY 1",
+    "SELECT p.id FROM p JOIN w ON w.id = p.id WHERE ({T}) AND p.hits = 0 ORDER BY 1",
+    "SELECT p.id, w.id FROM p LEFT JOIN w ON w.id = p.id AND ({T}) ORDER BY 1",
+    "SELECT p.id FROM p JOIN w ON w.id = p.id GROUP BY p.id HAVING {T} ORDER BY 1",
+    "SELECT p.id FROM p JOIN w ON w.id = p.id GROUP BY p.id \
+     HAVING ({T}) AND count(*) > 0 ORDER BY 1",
+    "SELECT p.id, CASE WHEN {T} THEN 'y' ELSE 'n' END FROM p JOIN w ON w.id = p.id ORDER BY 1",
+    "SELECT p.id, ({T}) FROM p JOIN w ON w.id = p.id WHERE p.hits = 0 ORDER BY 1",
+];
+
+/// Statements, each in a transaction of its own that [`BETWEEN_WRITTEN`] ends.
+const BETWEEN_WRITES: &[&str] = &[
+    "UPDATE p SET hits = 1 WHERE ({T}) AND hits = 0",
+    "DELETE FROM p WHERE ({T}) AND hits = 0",
+];
+
+const BETWEEN_WRITTEN: &str = "SELECT id, hits FROM p ORDER BY id";
 
 fn tag_f(value: &SqliteValue) -> String {
     match value {
@@ -252,6 +320,81 @@ fn correlated_and_grouped_subquery_operands_match_stock() {
 #[test]
 fn derived_subquery_donors_match_stock() {
     assert_queries_match_stock(DERIVED_QUERIES);
+}
+
+/// bd-h4bns: every condition of the grid in every place, in memory and in a
+/// file. All answers are compared before any of them fails the test.
+#[test]
+fn a_subquery_operand_of_between_keeps_its_type() {
+    let mut statements = Vec::new();
+    for column in BETWEEN_COLUMNS {
+        for value in BETWEEN_VALUES {
+            for condition in BETWEEN_CONDITIONS.iter().flatten() {
+                let condition = condition.replace("{C}", column).replace("{V}", value);
+                let reads = BETWEEN_READS.iter().map(|sql| (sql, false));
+                let writes = BETWEEN_WRITES.iter().map(|sql| (sql, true));
+                for (sql, writes) in reads.chain(writes) {
+                    statements.push((sql.replace("{T}", &condition), writes));
+                }
+            }
+        }
+    }
+
+    let stock = stock_open(BETWEEN_SETUP);
+    let expected: Vec<Rows> = statements
+        .iter()
+        .map(|(sql, writes)| {
+            if !writes {
+                return stock_rows(&stock, sql);
+            }
+            stock
+                .execute_batch(&format!("BEGIN; {sql}"))
+                .unwrap_or_else(|e| panic!("stock `{sql}`: {e}"));
+            let rows = stock_rows(&stock, BETWEEN_WRITTEN);
+            stock.execute_batch("ROLLBACK").expect("stock ROLLBACK");
+            rows
+        })
+        .collect();
+    // Stock premise: a TEXT column is a number beside a number of a table, and
+    // a text beside a text of one.
+    let join = "SELECT p.id FROM p JOIN w ON w.id = p.id WHERE p.s BETWEEN 2 AND";
+    for (value, rows) in [(BETWEEN_VALUES[0], 1), (BETWEEN_VALUES[1], 0)] {
+        let sql = format!("{join} {value}");
+        assert_eq!(stock_rows(&stock, &sql).len(), rows, "stock premise: {sql}");
+    }
+
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut different = Vec::new();
+        for (case, lane) in ["memory", "file"].into_iter().enumerate() {
+            let conn = frank_open(lane_path(&dir, lane, case), BETWEEN_SETUP, lane).await;
+            for ((sql, writes), expected) in statements.iter().zip(&expected) {
+                if *writes {
+                    for step in ["BEGIN", sql.as_str()] {
+                        conn.execute(step)
+                            .await
+                            .unwrap_or_else(|e| panic!("[{lane}] fsqlite `{step}`: {e}"));
+                    }
+                }
+                let read = if *writes { BETWEEN_WRITTEN } else { sql };
+                let actual = frank_rows(&conn, read, lane).await;
+                if *writes {
+                    conn.execute("ROLLBACK").await.expect("fsqlite ROLLBACK");
+                }
+                if actual != *expected {
+                    different.push(format!("[{lane}] {sql}: {actual:?}, stock {expected:?}"));
+                }
+            }
+            frank_close(conn, lane).await;
+        }
+        assert!(
+            different.is_empty(),
+            "{} of {} answers differ from stock's:\n{}",
+            different.len(),
+            2 * statements.len(),
+            different[..different.len().min(20)].join("\n")
+        );
+    });
 }
 
 #[test]

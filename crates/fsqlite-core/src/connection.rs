@@ -149824,19 +149824,22 @@ impl Connection {
                     not,
                     span,
                 } => {
-                    let inlined = self
-                        .inline_subqueries_in_expr_with_using(inner, row, outer_col_map, using_skip)
-                        .await?;
-                    let low = self
-                        .inline_subqueries_in_expr_with_using(low, row, outer_col_map, using_skip)
-                        .await?;
-                    let high = self
-                        .inline_subqueries_in_expr_with_using(high, row, outer_col_map, using_skip)
-                        .await?;
+                    // Each bound is a comparison with `inner`, to which a
+                    // scalar subquery gives its affinity (bd-h4bns).
+                    let inline = |operand: &'a Expr| {
+                        self.inline_in_comparison_operand(
+                            operand,
+                            row,
+                            outer_col_map,
+                            using_skip,
+                            false,
+                            None,
+                        )
+                    };
                     Ok(Expr::Between {
-                        expr: Box::new(inlined),
-                        low: Box::new(low),
-                        high: Box::new(high),
+                        expr: Box::new(inline(inner).await?),
+                        low: Box::new(inline(low).await?),
+                        high: Box::new(inline(high).await?),
                         not: *not,
                         span: *span,
                     })
@@ -150320,12 +150323,16 @@ impl Connection {
                     using_skip,
                 )
             };
+            // An operand of a comparison: a subquery there keeps the affinity
+            // it gives to the comparison (bd-h4bns).
             let resolve = |operand: &'a Expr| {
-                self.inline_subqueries_in_expr_with_using(
+                self.inline_in_comparison_operand(
                     operand,
                     representative_row,
                     col_map,
                     using_skip,
+                    false,
+                    None,
                 )
             };
             let step = |operand: &Expr| {

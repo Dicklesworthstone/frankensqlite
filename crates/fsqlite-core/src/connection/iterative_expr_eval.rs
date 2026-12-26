@@ -578,10 +578,7 @@ enum EvalCont<'a> {
 
 /// The continuation and the first operand to evaluate of a BETWEEN node, as a
 /// value or, with `truth_sought`, as a condition that seeks that truth.
-fn enter_between(
-    node: ExprNode<'_>,
-    truth_sought: Option<bool>,
-) -> (EvalCont<'_>, ExprNode<'_>) {
+fn enter_between(node: ExprNode<'_>, truth_sought: Option<bool>) -> (EvalCont<'_>, EvalWork<'_>) {
     let (x, low, high, not) = match node {
         ExprNode::Borrowed(Expr::Between {
             expr,
@@ -618,7 +615,21 @@ fn enter_between(
         not,
         truth_sought,
     };
-    (cont, x)
+    (cont, enter_between_operand(x))
+}
+
+/// Evaluate an operand of a BETWEEN. A scalar subquery gives the affinity of
+/// its result column to the comparison, so it becomes a bound value first,
+/// from which `DeliverExpr` completes the continuation (bd-h4bns).
+fn enter_between_operand(operand: ExprNode<'_>) -> EvalWork<'_> {
+    if node_is_collated_subquery(&operand) {
+        EvalWork::InlineOperand {
+            expr: operand,
+            allow_vector: false,
+        }
+    } else {
+        EvalWork::EvalExpr(operand)
+    }
 }
 
 /// Collects a same-operator `AND`/`OR` binary chain without cloning owned nodes.
@@ -1669,9 +1680,9 @@ impl Connection {
                             None => return Err(fsqlite_vdbe::raise_error(action, String::new())),
                         },
                         node if matches!(node.as_expr(), Expr::Between { .. }) => {
-                            let (cont, x) = enter_between(node, None);
+                            let (cont, first) = enter_between(node, None);
                             conts.push(cont);
-                            work = EvalWork::EvalExpr(x);
+                            work = first;
                         }
                         node if matches!(node.as_expr(), Expr::Case { .. }) => {
                             let (operand_opt, whens, else_opt) = match node {
@@ -2335,9 +2346,9 @@ impl Connection {
                     // bd-lexzp: `x BETWEEN lo AND hi` is `x >= lo AND x <= hi`
                     // over one `x`; `hi` runs only when `x >= lo` does not decide.
                     Expr::Between { .. } => {
-                        let (cont, x) = enter_between(expr, Some(seeking_true));
+                        let (cont, first) = enter_between(expr, Some(seeking_true));
                         conts.push(cont);
-                        work = EvalWork::EvalExpr(x);
+                        work = first;
                     }
                     _ => {
                         conts.push(EvalCont::TruthFromValue);
@@ -2767,7 +2778,7 @@ impl Connection {
                                 not,
                                 truth_sought,
                             });
-                            work = EvalWork::EvalExpr(low);
+                            work = enter_between_operand(low);
                         }
                         EvalCont::BetweenAfterLow {
                             e_meta,
@@ -2801,7 +2812,7 @@ impl Connection {
                                 not,
                                 truth_sought,
                             });
-                            work = EvalWork::EvalExpr(high);
+                            work = enter_between_operand(high);
                         }
                         EvalCont::BetweenApply {
                             e_meta,
@@ -3530,6 +3541,20 @@ impl Connection {
                                 active_col_map,
                                 &mut conts,
                             )?;
+                        }
+                        mut between @ (EvalCont::BetweenAfterVal { .. }
+                        | EvalCont::BetweenAfterLow { .. }
+                        | EvalCont::BetweenApply { .. }) => {
+                            if let EvalCont::BetweenAfterVal { e_meta: meta, .. }
+                            | EvalCont::BetweenAfterLow { low_meta: meta, .. }
+                            | EvalCont::BetweenApply {
+                                high_meta: meta, ..
+                            } = &mut between
+                            {
+                                *meta = shallow_expr_meta(&expr);
+                            }
+                            conts.push(between);
+                            work = EvalWork::EvalExpr(ExprNode::Owned(expr));
                         }
                         EvalCont::CaseAfterInlineBase { whens, else_expr } => {
                             let operand_meta = shallow_expr_meta(&expr);
