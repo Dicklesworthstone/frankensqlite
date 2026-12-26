@@ -440,6 +440,142 @@ async fn free_allocated_pages_best_effort<W: PageWriter>(
     }
 }
 
+/// Where a payload continues after the part that its B-tree page holds.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OverflowTail {
+    pub(crate) first: PageNumber,
+    /// Bytes of the payload in the chain.
+    pub(crate) len: usize,
+    pub(crate) usable_size: u32,
+}
+
+impl OverflowTail {
+    fn bytes_per_page(self) -> Result<usize> {
+        match self.usable_size {
+            0..=4 => Err(FrankenError::DatabaseCorrupt {
+                detail: format!(
+                    "invalid usable page size {} for overflow chain",
+                    self.usable_size
+                ),
+            }),
+            usable_size => Ok(usable_size as usize - 4),
+        }
+    }
+}
+
+/// The pages of one row's overflow chain, as far as they have been visited.
+///
+/// Whoever reads or writes parts of a large row keeps one of these, so that
+/// each link is followed once and not once per access. It belongs to one
+/// version of the row: a row that has been written anew needs a new one.
+#[derive(Debug, Default)]
+pub struct OverflowChain {
+    pages: Vec<PageNumber>,
+    links: Option<OverflowReadState>,
+}
+
+impl OverflowChain {
+    /// Follow the chain up to the page that holds its byte `offset`.
+    async fn reach<R: PageReader>(
+        &mut self,
+        cx: &Cx,
+        reader: &R,
+        tail: OverflowTail,
+        offset: usize,
+    ) -> Result<()> {
+        let index = offset / tail.bytes_per_page()?;
+        let links = self
+            .links
+            .get_or_insert_with(|| OverflowReadState::new(tail.usable_size, tail.len));
+        while self.pages.len() <= index {
+            cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+            let page_no = match self.pages.last() {
+                None => tail.first,
+                Some(&last) => {
+                    let page = reader.read_page_data(cx, last).await?;
+                    let (next, _) = links.inspect(page.as_bytes())?;
+                    PageNumber::new(next).ok_or_else(|| FrankenError::DatabaseCorrupt {
+                        detail: "unexpected end of overflow chain".to_owned(),
+                    })?
+                }
+            };
+            links.visit(page_no)?;
+            self.pages.push(page_no);
+        }
+        Ok(())
+    }
+
+    /// Read `buf.len()` bytes of the chain, from its byte `offset` on.
+    pub(crate) async fn read_at<R: PageReader>(
+        &mut self,
+        cx: &Cx,
+        reader: &R,
+        tail: OverflowTail,
+        offset: usize,
+        buf: &mut [u8],
+    ) -> Result<()> {
+        let bytes_per_page = tail.bytes_per_page()?;
+        let mut done = 0;
+        while done < buf.len() {
+            let at = offset + done;
+            self.reach(cx, reader, tail, at).await?;
+            let start = at % bytes_per_page;
+            let len = (bytes_per_page - start).min(buf.len() - done);
+            let page = reader
+                .read_page_data(cx, self.pages[at / bytes_per_page])
+                .await?;
+            let part = page
+                .as_bytes()
+                .get(4 + start..4 + start + len)
+                .ok_or_else(short_overflow_page)?;
+            buf[done..done + len].copy_from_slice(part);
+            done += len;
+        }
+        Ok(())
+    }
+
+    /// Overwrite `bytes.len()` bytes of the chain, from its byte `offset` on.
+    /// The chain keeps its pages and its length.
+    pub(crate) async fn write_at<W: PageWriter>(
+        &mut self,
+        cx: &Cx,
+        writer: &mut W,
+        tail: OverflowTail,
+        offset: usize,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let Some(last) = bytes.len().checked_sub(1) else {
+            return Ok(());
+        };
+        let bytes_per_page = tail.bytes_per_page()?;
+        // A chain that is damaged on the way is reported before any write.
+        self.reach(cx, writer, tail, offset + last).await?;
+        let mut done = 0;
+        while done < bytes.len() {
+            cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+            let at = offset + done;
+            let start = at % bytes_per_page;
+            let len = (bytes_per_page - start).min(bytes.len() - done);
+            let page_no = self.pages[at / bytes_per_page];
+            let mut page = writer.read_page_data(cx, page_no).await?;
+            page.as_bytes_mut()
+                .get_mut(4 + start..4 + start + len)
+                .ok_or_else(short_overflow_page)?
+                .copy_from_slice(&bytes[done..done + len]);
+            writer.write_page_data(cx, page_no, page).await?;
+            done += len;
+        }
+        Ok(())
+    }
+}
+
+#[cold]
+fn short_overflow_page() -> FrankenError {
+    FrankenError::DatabaseCorrupt {
+        detail: "overflow page too small".to_owned(),
+    }
+}
+
 /// Reserve all bookkeeping and the serialization buffer before allocating
 /// database pages. A backend must not hand out the header or the same page
 /// twice; otherwise writing the chain would overwrite unrelated data or

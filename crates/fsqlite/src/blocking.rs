@@ -32,11 +32,12 @@
 //! user-defined scalar, aggregate, and window functions ([`Connection::create_scalar_function`],
 //! [`Connection::create_aggregate_function`], [`Connection::create_window_function`]),
 //! custom collations ([`Connection::create_collation`]),
-//! online [`backup`] and restore, interrupting a statement from another thread
-//! ([`Connection::get_interrupt_handle`]) and progress handlers
-//! ([`Connection::progress_handler`]),
+//! online [`backup`] and restore, incremental [`blob`] I/O, interrupting a
+//! statement from another thread ([`Connection::get_interrupt_handle`]),
+//! progress handlers ([`Connection::progress_handler`]) and the update hook
+//! ([`Connection::update_hook`]),
 //! and an [`Error`] whose variants and [`ErrorCode`]s match rusqlite's. Not
-//! yet: blob I/O, the commit, rollback, update and authorizer hooks, and
+//! yet: the commit, rollback and authorizer hooks, and
 //! the `chrono`/`uuid`/`serde_json` conversions.
 
 use std::borrow::Cow;
@@ -316,6 +317,8 @@ pub enum Error {
     InvalidQuery,
     /// More than one statement where one was expected.
     MultipleStatement,
+    /// A positional read or write beyond the end of a [`blob::Blob`].
+    BlobSizeError,
     /// The number of parameters given, then the number the statement has.
     InvalidParameterCount(usize, usize),
     /// A user-defined function's argument has a type its requested Rust type
@@ -437,6 +440,7 @@ impl fmt::Display for Error {
             Self::ToSqlConversionFailure(error) => write!(f, "{error}"),
             Self::InvalidQuery => f.write_str("Query is not read-only"),
             Self::MultipleStatement => f.write_str("Multiple statements provided"),
+            Self::BlobSizeError => f.write_str("Blob size is insufficient"),
             Self::InvalidParameterCount(given, needed) => write!(
                 f,
                 "Wrong number of parameters passed to query. Got {given}, needed {needed}"
@@ -1666,6 +1670,331 @@ pub mod backup {
     }
 }
 
+/// Incremental BLOB I/O, as in `rusqlite::blob`: reading and overwriting parts
+/// of a large value without loading all of it.
+///
+/// ```ignore
+/// use std::io::{Read, Seek, SeekFrom, Write};
+/// use fsqlite::blocking::{Connection, MAIN_DB, blob::ZeroBlob};
+///
+/// let conn = Connection::open("app.db")?;
+/// conn.execute("INSERT INTO file (content) VALUES (?1)", [ZeroBlob(1 << 20)])?;
+/// let mut blob =
+///     conn.blob_open(MAIN_DB, "file", "content", conn.last_insert_rowid(), false)?;
+/// blob.write_all(b"header")?;
+/// blob.seek(SeekFrom::Start(0))?;
+/// let mut header = [0; 6];
+/// blob.read_exact(&mut header)?;
+/// ```
+///
+/// [`Connection::blob_open`](crate::Connection::blob_open) of the engine says
+/// what ends a handle and when its writes are committed.
+pub mod blob {
+    use std::cell::RefCell;
+    use std::fmt;
+    use std::io;
+    use std::mem::MaybeUninit;
+
+    use super::types::{ToSql, ToSqlOutput, Value};
+    use super::{Connection, Error, Name, Result, block_on, ffi};
+    use crate::BlobHandle;
+
+    /// An open handle on one TEXT or BLOB value.
+    pub struct Blob<'conn> {
+        conn: &'conn Connection,
+        /// `None` once it is closed.
+        handle: RefCell<Option<BlobHandle>>,
+        /// Where [`io::Read`] and [`io::Write`] go on.
+        position: usize,
+    }
+
+    impl fmt::Debug for Blob<'_> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("Blob")
+                .field("handle", &self.handle)
+                .field("position", &self.position)
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl Connection {
+        /// Open the value in `column` of the row `row_id` of `table` in the
+        /// database `db`.
+        pub fn blob_open<D: Name, N: Name>(
+            &self,
+            db: D,
+            table: N,
+            column: N,
+            row_id: i64,
+            read_only: bool,
+        ) -> Result<Blob<'_>> {
+            let handle = block_on(self.as_async().blob_open(
+                Some(&db.as_schema()?),
+                &table.as_schema()?,
+                &column.as_schema()?,
+                row_id,
+                !read_only,
+            ))?;
+            Ok(Blob {
+                conn: self,
+                handle: RefCell::new(Some(handle)),
+                position: 0,
+            })
+        }
+    }
+
+    impl Blob<'_> {
+        /// Move the handle to the same column of another row, and to its first
+        /// byte.
+        pub fn reopen(&mut self, row: i64) -> Result<()> {
+            if let Some(handle) = self.handle.get_mut() {
+                block_on(self.conn.as_async().blob_reopen(handle, row))?;
+            }
+            self.position = 0;
+            Ok(())
+        }
+
+        /// The size of the value in bytes; 0 once the handle has ended.
+        #[must_use]
+        pub fn size(&self) -> i32 {
+            i32::try_from(self.len()).unwrap_or(i32::MAX)
+        }
+
+        /// The size of the value in bytes; 0 once the handle has ended.
+        #[must_use]
+        pub fn len(&self) -> usize {
+            self.handle.borrow().as_ref().map_or(0, BlobHandle::len)
+        }
+
+        /// Whether the value has no bytes, or the handle has ended.
+        #[must_use]
+        pub fn is_empty(&self) -> bool {
+            self.len() == 0
+        }
+
+        /// Close the handle, which dropping it does as well. The last handle
+        /// that is open for writing outside of a transaction commits here, and
+        /// only `close` reports it if that fails.
+        pub fn close(mut self) -> Result<()> {
+            self.close_handle()
+        }
+
+        fn close_handle(&mut self) -> Result<()> {
+            if let Some(handle) = self.handle.get_mut().take() {
+                block_on(self.conn.as_async().blob_close(handle))?;
+            }
+            Ok(())
+        }
+
+        fn read_bytes(&self, start: usize, buf: &mut [u8]) -> Result<()> {
+            if let Some(handle) = self.handle.borrow_mut().as_mut() {
+                block_on(self.conn.as_async().blob_read(handle, start, buf))?;
+            }
+            Ok(())
+        }
+
+        fn write_bytes(&mut self, start: usize, buf: &[u8]) -> Result<()> {
+            if let Some(handle) = self.handle.get_mut() {
+                block_on(self.conn.as_async().blob_write(handle, start, buf))?;
+            }
+            Ok(())
+        }
+
+        /// How many of `wanted` bytes there are from the position on. If the
+        /// handle has ended meanwhile, an attempt at all of them says why.
+        fn within_reach(&self, wanted: usize) -> usize {
+            self.len()
+                .checked_sub(self.position)
+                .map_or(wanted, |left| left.min(wanted))
+        }
+
+        /// Write all of `buf` from the byte `write_start` on, or nothing if
+        /// that goes beyond the end of the value. The position stays as it is.
+        pub fn write_at(&mut self, buf: &[u8], write_start: usize) -> Result<()> {
+            if buf.len().saturating_add(write_start) > self.len() {
+                return Err(Error::BlobSizeError);
+            }
+            self.write_bytes(write_start, buf)
+        }
+
+        /// The same as [`Self::write_at`].
+        pub fn write_all_at(&mut self, buf: &[u8], write_start: usize) -> Result<()> {
+            self.write_at(buf, write_start)
+        }
+
+        /// Read into `buf` from the byte `read_start` on. Returns how many
+        /// bytes there were, which may be fewer than `buf` holds. The position
+        /// stays as it is.
+        pub fn read_at(&self, buf: &mut [u8], read_start: usize) -> Result<usize> {
+            let len = self.len().saturating_sub(read_start).min(buf.len());
+            if len > 0 {
+                self.read_bytes(read_start, &mut buf[..len])?;
+            }
+            Ok(len)
+        }
+
+        /// [`Self::read_at`] into memory that needs no initialization. Returns
+        /// the part of `buf` that was written.
+        pub fn raw_read_at<'a>(
+            &self,
+            buf: &'a mut [MaybeUninit<u8>],
+            read_start: usize,
+        ) -> Result<&'a mut [u8]> {
+            let mut bytes = vec![0; self.len().saturating_sub(read_start).min(buf.len())];
+            let len = self.read_at(&mut bytes, read_start)?;
+            Ok(buf[..len].write_copy_of_slice(&bytes))
+        }
+
+        /// [`Self::read_at`] that fails if it cannot fill `buf`.
+        pub fn read_at_exact(&self, buf: &mut [u8], read_start: usize) -> Result<()> {
+            if self.read_at(buf, read_start)? == buf.len() {
+                Ok(())
+            } else {
+                Err(Error::BlobSizeError)
+            }
+        }
+
+        /// [`Self::raw_read_at`] that fails if it cannot fill `buf`.
+        pub fn raw_read_at_exact<'a>(
+            &self,
+            buf: &'a mut [MaybeUninit<u8>],
+            read_start: usize,
+        ) -> Result<&'a mut [u8]> {
+            let wanted = buf.len();
+            let read = self.raw_read_at(buf, read_start)?;
+            if read.len() == wanted {
+                Ok(read)
+            } else {
+                Err(Error::BlobSizeError)
+            }
+        }
+    }
+
+    impl io::Read for Blob<'_> {
+        /// Returns `Ok(0)` at the end of the value.
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let len = self.within_reach(buf.len());
+            if len > 0 {
+                self.read_bytes(self.position, &mut buf[..len])
+                    .map_err(io::Error::other)?;
+                self.position += len;
+            }
+            Ok(len)
+        }
+    }
+
+    impl io::Write for Blob<'_> {
+        /// Returns `Ok(0)` at the end of the value, which cannot grow.
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let len = self.within_reach(buf.len());
+            if len > 0 {
+                self.write_bytes(self.position, &buf[..len])
+                    .map_err(io::Error::other)?;
+                self.position += len;
+            }
+            Ok(len)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl io::Seek for Blob<'_> {
+        fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+            let from = |base: usize, offset: i64| {
+                i64::try_from(base)
+                    .unwrap_or(i64::MAX)
+                    .saturating_add(offset)
+            };
+            let position = match to {
+                io::SeekFrom::Start(offset) => i64::try_from(offset).unwrap_or(i64::MAX),
+                io::SeekFrom::Current(offset) => from(self.position, offset),
+                io::SeekFrom::End(offset) => from(self.len(), offset),
+            };
+            let refuse = |what: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, what));
+            let Ok(offset) = u64::try_from(position) else {
+                return refuse("invalid seek to negative position");
+            };
+            match usize::try_from(offset) {
+                Ok(position) if position <= self.len() => {
+                    self.position = position;
+                    Ok(offset)
+                }
+                _ => refuse("invalid seek to position past end of blob"),
+            }
+        }
+    }
+
+    impl Drop for Blob<'_> {
+        fn drop(&mut self) {
+            let _ = self.close_handle();
+        }
+    }
+
+    /// A BLOB of this many zero bytes as a parameter, to be filled through a
+    /// [`Blob`].
+    #[derive(Copy, Clone, Debug)]
+    pub struct ZeroBlob(pub u64);
+
+    impl ToSql for ZeroBlob {
+        fn to_sql(&self) -> Result<ToSqlOutput<'_>> {
+            /// SQLite's largest value, `SQLITE_MAX_LENGTH`.
+            const LARGEST: u64 = 1_000_000_000;
+            match usize::try_from(self.0) {
+                Ok(len) if self.0 <= LARGEST => Ok(ToSqlOutput::Owned(Value::Blob(vec![0; len]))),
+                _ => Err(Error::SqliteFailure(
+                    ffi::Error::new(ffi::SQLITE_TOOBIG),
+                    Some("string or blob too big".to_owned()),
+                )),
+            }
+        }
+    }
+}
+
+/// Being told of data changes, as in `rusqlite::hooks`: see
+/// [`Connection::update_hook`].
+pub mod hooks {
+    use fsqlite_core::connection::RowAction;
+
+    /// What happened to a row.
+    #[allow(non_camel_case_types)]
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[repr(i32)]
+    #[non_exhaustive]
+    pub enum Action {
+        /// Unsupported / unexpected action
+        UNKNOWN = -1,
+        /// DELETE command
+        SQLITE_DELETE = 9,
+        /// INSERT command
+        SQLITE_INSERT = 18,
+        /// UPDATE command
+        SQLITE_UPDATE = 23,
+    }
+
+    impl From<i32> for Action {
+        fn from(code: i32) -> Self {
+            match code {
+                9 => Self::SQLITE_DELETE,
+                18 => Self::SQLITE_INSERT,
+                23 => Self::SQLITE_UPDATE,
+                _ => Self::UNKNOWN,
+            }
+        }
+    }
+
+    impl From<RowAction> for Action {
+        fn from(action: RowAction) -> Self {
+            match action {
+                RowAction::Delete => Self::SQLITE_DELETE,
+                RowAction::Insert => Self::SQLITE_INSERT,
+                RowAction::Update => Self::SQLITE_UPDATE,
+            }
+        }
+    }
+}
+
 /// Parameters for a statement, positional or named.
 ///
 /// Positional: `[]`, arrays, tuples, slices of `&dyn ToSql`, [`params!`],
@@ -2185,6 +2514,28 @@ impl Connection {
             }) as Box<dyn FnMut() -> bool + Send>
         });
         self.as_async().set_progress_handler(num_ops, handler);
+        Ok(())
+    }
+
+    /// Call `hook` for each row that a statement inserts, updates or deletes,
+    /// with the names of its database and table and its rowid. `None` removes
+    /// the hook.
+    ///
+    /// The engine's [`set_update_hook`](crate::Connection::set_update_hook)
+    /// says which rows it is told of. A hook that panics lets the statement go
+    /// on.
+    pub fn update_hook<F>(&mut self, hook: Option<F>) -> Result<()>
+    where
+        F: FnMut(hooks::Action, &str, &str, i64) + Send + 'static,
+    {
+        let hook = hook.map(|mut hook| {
+            Box::new(
+                move |action: crate::RowAction, database: &str, table: &str, rowid| {
+                    hook(action.into(), database, table, rowid);
+                },
+            ) as Box<dyn FnMut(crate::RowAction, &str, &str, i64) + Send>
+        });
+        self.as_async().set_update_hook(hook);
         Ok(())
     }
 
@@ -5831,6 +6182,972 @@ mod tests {
         }
         assert_eq!(mine.len(), theirs.len());
         assert!(theirs.iter().any(|line| line == "called often true"));
+    }
+
+    const HOOK_SCHEMA: &[&str] = &[
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a, b UNIQUE)",
+        "CREATE TABLE plain(x, y)",
+        "CREATE INDEX plain_x ON plain(x)",
+        "CREATE TABLE counted(id INTEGER PRIMARY KEY AUTOINCREMENT, v)",
+        "CREATE TABLE keyed(k PRIMARY KEY, v) WITHOUT ROWID",
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY, v)",
+        "CREATE TABLE child(id INTEGER PRIMARY KEY, \
+         p REFERENCES parent(id) ON DELETE CASCADE ON UPDATE CASCADE)",
+        "CREATE TABLE audited(id INTEGER PRIMARY KEY, v)",
+        "CREATE TABLE log(what, n)",
+        "CREATE TRIGGER audited_ai AFTER INSERT ON audited BEGIN \
+         INSERT INTO log VALUES ('insert', new.id); \
+         UPDATE audited SET v = v || '!' WHERE id = new.id; END",
+        "CREATE TRIGGER audited_bd BEFORE DELETE ON audited BEGIN \
+         INSERT INTO log VALUES ('delete', old.id); END",
+        "CREATE VIEW seen AS SELECT id, v FROM audited",
+        "CREATE TRIGGER seen_ii INSTEAD OF INSERT ON seen BEGIN \
+         INSERT INTO plain VALUES (new.id, new.v); END",
+        "CREATE TEMP TABLE scratch(id INTEGER PRIMARY KEY, v UNIQUE)",
+        "CREATE TABLE main.twice(id INTEGER PRIMARY KEY, v)",
+        "CREATE TEMP TABLE twice(id INTEGER PRIMARY KEY, v)",
+        "ATTACH ':memory:' AS Other",
+        "CREATE TABLE other.t(id INTEGER PRIMARY KEY, a, b UNIQUE)",
+        "PRAGMA foreign_keys = ON",
+    ];
+
+    const HOOK_STEPS: &[&str] = &[
+        "INSERT INTO t(a, b) VALUES (1, 100)",
+        "INSERT INTO t VALUES (7, 1, 101), (5, 1, 102), (9, 1, 103)",
+        "INSERT INTO t(a, b) VALUES (2, 104), (2, 105)",
+        "INSERT INTO t(a, b) SELECT a, b + 100 FROM t WHERE id > 5",
+        "INSERT OR IGNORE INTO t VALUES (7, 0, 1), (20, 0, 101), (21, 0, 2)",
+        "INSERT OR REPLACE INTO t VALUES (7, 3, 102)",
+        "REPLACE INTO t(a, b) VALUES (4, 100), (4, 300)",
+        "INSERT INTO t VALUES (21, 9, 9) ON CONFLICT(id) DO UPDATE SET a = excluded.a",
+        "INSERT INTO t VALUES (22, 9, 300) ON CONFLICT(b) DO NOTHING",
+        "INSERT INTO t VALUES (30, 1, 400), (31, 1, 400), (32, 1, 401)",
+        "INSERT INTO t(a, b) VALUES (1, 500) RETURNING id, a",
+        "UPDATE t SET a = a + 1 WHERE id = 7",
+        "UPDATE t SET a = a + 1 WHERE id < 12",
+        "UPDATE t SET a = a WHERE id = 999",
+        "UPDATE t SET id = id + 1000 WHERE id > 20",
+        "UPDATE t SET b = 7 WHERE id = 7",
+        "UPDATE t SET b = 8",
+        "UPDATE OR IGNORE t SET b = 7",
+        "UPDATE OR REPLACE t SET id = 7 WHERE id = 1021",
+        "UPDATE t SET a = p.y FROM (SELECT 7 AS x, 'from' AS y) AS p WHERE t.id = p.x",
+        "UPDATE t SET a = 0 WHERE id = 7 RETURNING id",
+        "DELETE FROM t WHERE id = 7",
+        "DELETE FROM t WHERE a = 2",
+        "DELETE FROM t WHERE id > 1000 RETURNING id",
+        "DELETE FROM t",
+        "INSERT INTO plain VALUES (1, 'a'), (2, 'b'), (2, 'c')",
+        "INSERT INTO plain SELECT x + 10, y FROM plain",
+        "WITH n(i) AS (VALUES (1), (2), (3)) INSERT INTO plain SELECT i, i FROM n",
+        "INSERT INTO plain(rowid, x) VALUES (50, 5), (-3, 6)",
+        "UPDATE plain SET y = upper(y) WHERE x = 2",
+        "UPDATE plain SET x = x + 1 WHERE x BETWEEN 1 AND 3",
+        "DELETE FROM plain WHERE x IN (SELECT x FROM plain WHERE y = 'C')",
+        "INSERT INTO counted(v) VALUES ('a'), ('b')",
+        "UPDATE sqlite_sequence SET seq = 41 WHERE name = 'counted'",
+        "INSERT INTO counted(v) VALUES ('c')",
+        "DELETE FROM counted WHERE v = 'a'",
+        "DELETE FROM sqlite_sequence WHERE name = 'counted'",
+        "INSERT INTO keyed VALUES ('a', 1), ('b', 2)",
+        "UPDATE keyed SET v = 3 WHERE k = 'a'",
+        "DELETE FROM keyed WHERE k = 'b'",
+        "INSERT INTO parent VALUES (1, 'x'), (2, 'y'), (3, 'z')",
+        "INSERT INTO child VALUES (10, 1), (11, 1), (12, 2), (13, 3)",
+        "UPDATE parent SET id = 20 WHERE id = 2",
+        "DELETE FROM parent WHERE id = 1",
+        "INSERT OR REPLACE INTO parent VALUES (3, 'again')",
+        "INSERT INTO child VALUES (14, 77)",
+        "DELETE FROM parent",
+        "INSERT INTO audited VALUES (1, 'v'), (2, 'w')",
+        "REPLACE INTO audited VALUES (2, 'r')",
+        "DELETE FROM audited",
+        "INSERT INTO seen VALUES (8, 'through a view')",
+        "INSERT INTO scratch VALUES (1, 'a'), (2, 'b')",
+        "UPDATE scratch SET v = 'c' WHERE id = 1",
+        "REPLACE INTO scratch VALUES (3, 'c')",
+        "UPDATE OR REPLACE scratch SET v = 'b' WHERE id = 3",
+        "DELETE FROM scratch WHERE id = 3",
+        "INSERT INTO twice VALUES (1, 'temp')",
+        "INSERT INTO main.twice VALUES (2, 'main')",
+        "UPDATE main.twice SET v = 'm' WHERE id = 2",
+        "DELETE FROM twice WHERE id = 1",
+        "INSERT INTO other.t VALUES (1, 'x', 1), (2, 'y', 2)",
+        "INSERT INTO OTHER.t(a, b) SELECT v, id + 10 FROM main.twice",
+        "UPDATE other.t SET a = 'z' WHERE id = 2",
+        "DELETE FROM other.t WHERE id = 1",
+        "BEGIN",
+        "INSERT INTO t(a, b) VALUES (1, 1)",
+        "SAVEPOINT s",
+        "INSERT INTO t(a, b) VALUES (2, 2)",
+        "ROLLBACK TO s",
+        "INSERT INTO t(a, b) VALUES (3, 3)",
+        "COMMIT",
+        "CREATE TABLE copy AS SELECT * FROM t",
+        "CREATE TEMP TABLE temp_copy AS SELECT * FROM t",
+        "INSERT INTO copy VALUES (9, 9, 9)",
+        "ALTER TABLE copy ADD COLUMN extra DEFAULT 5",
+        "ALTER TABLE copy DROP COLUMN a",
+        "ALTER TABLE copy RENAME TO renamed",
+        "UPDATE renamed SET extra = 6",
+        "CREATE INDEX renamed_b ON renamed(b)",
+        "ANALYZE",
+        "REINDEX",
+        "DROP TABLE renamed",
+        "INSERT INTO t(a, b) VALUES (4, 4)",
+    ];
+
+    /// What the update hook is told of each of `HOOK_STEPS`, run as text or
+    /// prepared, and of prepared statements that run again and again.
+    macro_rules! update_hook_scenario {
+        ($m:ident, $path:expr, $prepared:expr) => {{
+            use $m::Connection;
+            use $m::hooks::Action;
+
+            fn outcome<T>(result: $m::Result<T>) -> String {
+                result.map_or_else(
+                    |error| format!("{:?}", error.sqlite_error_code()),
+                    |_| "ok".to_owned(),
+                )
+            }
+            fn step(conn: &Connection, sql: &str, prepared: bool) -> $m::Result<()> {
+                if !prepared {
+                    return conn.execute_batch(sql);
+                }
+                let mut stmt = conn.prepare(sql)?;
+                let mut rows = stmt.query([])?;
+                while rows.next()?.is_some() {}
+                Ok(())
+            }
+
+            let mut conn = Connection::open($path).unwrap();
+            for sql in HOOK_SCHEMA {
+                conn.execute_batch(sql).unwrap();
+            }
+            let told: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+            let take = || std::mem::take(&mut *told.lock().unwrap()).join(", ");
+            let mut trace: Vec<String> = Vec::new();
+
+            let teller = Arc::clone(&told);
+            conn.update_hook(Some(
+                move |action: Action, database: &str, table: &str, rowid: i64| {
+                    let line = format!("{action:?} {database}.{table} {rowid}");
+                    teller.lock().unwrap().push(line);
+                },
+            ))
+            .unwrap();
+            for sql in HOOK_STEPS {
+                let result = outcome(step(&conn, sql, $prepared));
+                trace.push(format!("{sql}: {result} [{}]", take()));
+            }
+
+            // One statement again and again, in a transaction and on its own.
+            for transaction in [false, true] {
+                if transaction {
+                    conn.execute_batch("BEGIN").unwrap();
+                }
+                for (sql, rows) in [
+                    (
+                        "INSERT INTO t(a, b) VALUES (?1, ?2)",
+                        [[1, 21], [2, 22], [3, 23], [4, 24]],
+                    ),
+                    (
+                        "INSERT INTO plain VALUES (?1, ?2)",
+                        [[1, 21], [2, 22], [2, 22], [4, 24]],
+                    ),
+                    (
+                        "INSERT INTO log VALUES (?1, ?2)",
+                        [[1, 21], [2, 22], [2, 22], [4, 24]],
+                    ),
+                    (
+                        "INSERT INTO log(rowid, n) VALUES (?1, ?2)",
+                        [[90, 1], [80, 1], [90, 1], [95, 1]],
+                    ),
+                    (
+                        "UPDATE log SET n = ?2 WHERE rowid = ?1",
+                        [[80, 9], [90, 9], [91, 9], [80, 9]],
+                    ),
+                    (
+                        "UPDATE t SET a = ?2 WHERE b = ?1",
+                        [[21, 5], [22, 5], [99, 5], [21, 6]],
+                    ),
+                    (
+                        "DELETE FROM log WHERE rowid = ?1 AND ?2 = 0",
+                        [[80, 0], [80, 0], [90, 1], [90, 0]],
+                    ),
+                    (
+                        "DELETE FROM log WHERE rowid = ?1 OR rowid = ?2",
+                        [[1, 2], [1, 2], [3, 3], [4, 5]],
+                    ),
+                    (
+                        "DELETE FROM t WHERE b BETWEEN ?1 AND ?2",
+                        [[21, 22], [21, 22], [23, 30], [1, 2]],
+                    ),
+                ] {
+                    let mut stmt = conn.prepare(sql).unwrap();
+                    for row in rows {
+                        let result = outcome(stmt.execute(row));
+                        trace.push(format!(
+                            "{sql} {row:?} ({transaction}): {result} [{}]",
+                            take()
+                        ));
+                    }
+                }
+                let mut one = conn
+                    .prepare("UPDATE log SET n = 0 WHERE rowid = ?1")
+                    .unwrap();
+                conn.execute_batch("INSERT INTO log(rowid, n) VALUES (60, 1), (61, 1)")
+                    .unwrap();
+                take();
+                for rowid in [60, 61, 62] {
+                    let result = outcome(one.execute([rowid]));
+                    trace.push(format!(
+                        "one row {rowid} ({transaction}): {result} [{}]",
+                        take()
+                    ));
+                }
+                let mut gone = conn.prepare("DELETE FROM log WHERE rowid = ?1").unwrap();
+                for rowid in [60, 61, 62] {
+                    let result = outcome(gone.execute([rowid]));
+                    trace.push(format!(
+                        "gone {rowid} ({transaction}): {result} [{}]",
+                        take()
+                    ));
+                }
+                if transaction {
+                    conn.execute_batch("ROLLBACK").unwrap();
+                }
+            }
+
+            // Another hook takes over, even one that panics.
+            conn.update_hook(Some(|_: Action, _: &str, _: &str, rowid: i64| {
+                assert_ne!(rowid, 71, "this panic belongs to the test");
+            }))
+            .unwrap();
+            let result = outcome(
+                conn.execute_batch("INSERT INTO log(rowid, n) VALUES (70, 1), (71, 1), (72, 1)"),
+            );
+            trace.push(format!("a hook that panics: {result} [{}]", take()));
+            conn.update_hook(None::<fn(Action, &str, &str, i64)>)
+                .unwrap();
+            conn.execute_batch("INSERT INTO log(rowid, n) VALUES (73, 1)")
+                .unwrap();
+            trace.push(format!("no hook: [{}]", take()));
+
+            // The rows themselves are what they are without a hook.
+            for table in [
+                "t", "plain", "log", "counted", "child", "scratch", "other.t",
+            ] {
+                let mut stmt = conn
+                    .prepare(&format!("SELECT rowid, * FROM {table} ORDER BY rowid"))
+                    .unwrap();
+                let width = stmt.column_count();
+                let rows: Vec<Vec<$m::types::Value>> = stmt
+                    .query_map([], |row| (0..width).map(|column| row.get(column)).collect())
+                    .unwrap()
+                    .collect::<$m::Result<_>>()
+                    .unwrap();
+                trace.push(format!("{table}: {rows:?}"));
+            }
+            trace
+        }};
+    }
+
+    #[test]
+    fn the_update_hook_is_told_what_rusqlite_is_told() {
+        /// The one known difference, documented on `update_hook`: SQLite looks
+        /// for the parent before it stores the row, this engine after.
+        const ORPHAN: &str = "INSERT INTO child VALUES (14, 77): Some(ConstraintViolation)";
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut orphans = 0;
+        let mut differences = Vec::new();
+        for prepared in [false, true] {
+            for database in [":memory:", "file.db"] {
+                let place = |engine: &str| {
+                    if database == ":memory:" {
+                        database.to_owned()
+                    } else {
+                        temp_path(&dir, &format!("{engine}-{prepared}-{database}"))
+                    }
+                };
+                let theirs = update_hook_scenario!(stock, place("stock"), prepared);
+                let mine = update_hook_scenario!(ours, place("ours"), prepared);
+                assert_eq!(mine.len(), theirs.len());
+                assert!(
+                    theirs[0].ends_with("[SQLITE_INSERT main.t 1]"),
+                    "{}",
+                    theirs[0]
+                );
+                for (expected, actual) in theirs.iter().zip(&mine) {
+                    if expected.starts_with(ORPHAN) {
+                        assert_eq!(*expected, format!("{ORPHAN} []"));
+                        assert_eq!(*actual, format!("{ORPHAN} [SQLITE_INSERT main.child 14]"));
+                        orphans += 1;
+                    } else if actual != expected {
+                        differences.push(format!(
+                            "{database} prepared={prepared}\n  SQLite {expected}\n  ours   {actual}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert_eq!(orphans, 4);
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
+    const BLOB_SCHEMA: &[&str] = &[
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, b, c)",
+        "INSERT INTO t VALUES (1, zeroblob(10), 'one'), (2, x'0102030405', 'two'), \
+         (3, 'some text', 3), (4, 4, 4), (5, 5.5, 5), (6, NULL, 6), (7, x'', 7), \
+         (8, zeroblob(5000), 8), (9, zeroblob(300000), 9)",
+        "ATTACH '{other}' AS Other",
+        "CREATE TABLE other.t(id INTEGER PRIMARY KEY, b)",
+        "INSERT INTO other.t VALUES (1, 'attached'), (2, zeroblob(300000))",
+        "CREATE TEMP TABLE scratch(b, c UNIQUE)",
+        "INSERT INTO scratch VALUES ('temporary', 1), (zeroblob(9000), 2), (3, 3)",
+    ];
+
+    /// Statements, and between them steps with BLOB handles by name:
+    /// `open NAME DATABASE.TABLE.COLUMN ROWID rw|ro`, `reopen NAME ROWID`,
+    /// `len NAME`, `read NAME AT LEN`, `write NAME AT HEX`, `next NAME LEN`
+    /// (through [`std::io::Read`]), `put NAME TEXT` (through
+    /// [`std::io::Write`]), `seek NAME start|current|end OFFSET`,
+    /// `close NAME`, and `peer SQL` for a statement of a second connection.
+    fn blob_scripts() -> Vec<(&'static str, Vec<String>)> {
+        let script = |steps: &[&str]| steps.iter().map(|step| (*step).to_owned()).collect();
+        let mut scripts: Vec<(&'static str, Vec<String>)> = vec![
+            (
+                "one handle",
+                script(&[
+                    "open w main.t.b 1 rw",
+                    "len w",
+                    "put w Clob",
+                    "put w 567890xxxxxx",
+                    "put w 5678",
+                    "seek w start 2",
+                    "next w 5",
+                    "seek w current -1",
+                    "next w 5",
+                    "seek w end -6",
+                    "next w 5",
+                    "seek w current -20",
+                    "seek w end 0",
+                    "seek w current 1",
+                    "next w 5",
+                    "read w 8 5",
+                    "read w 10 5",
+                    "read w 11 5",
+                    "write w 8 010203",
+                    "write w 8 0102",
+                    "write w 10 -",
+                    "write w 11 -",
+                    "reopen w 2",
+                    "len w",
+                    "next w 10",
+                    "reopen w 3",
+                    "next w 20",
+                    "write w 0 53",
+                    "reopen w 99",
+                    "len w",
+                    "next w 1",
+                    "read w 0 1",
+                    "write w 0 01",
+                    "reopen w 1",
+                    "close w",
+                    "open r MAIN.T.B 1 ro",
+                    "write r 0 01",
+                    "put r x",
+                    "read r 0 10",
+                    "next r 10",
+                    "reopen r 4",
+                    "next r 10",
+                    "close r",
+                    "open e main.t.b 7 rw",
+                    "len e",
+                    "next e 5",
+                    "put e x",
+                    "read e 0 1",
+                    "write e 0 01",
+                    "close e",
+                    "SELECT id, typeof(b), b FROM t WHERE id IN (1, 2, 3, 7)",
+                ]),
+            ),
+            (
+                "what cannot be opened",
+                script(&[
+                    "CREATE VIEW v AS SELECT * FROM t",
+                    "CREATE VIRTUAL TABLE f USING fts5(body)",
+                    "INSERT INTO f VALUES ('some words')",
+                    "CREATE TABLE wr(k PRIMARY KEY, b) WITHOUT ROWID",
+                    "INSERT INTO wr VALUES (1, 'x')",
+                    "CREATE TABLE g(b, c AS (b))",
+                    "INSERT INTO g VALUES ('x')",
+                    "CREATE TABLE k(a TEXT PRIMARY KEY, b, c UNIQUE, d, e, \
+                     p INTEGER REFERENCES t(id))",
+                    "INSERT INTO k VALUES ('a', 'b', 'c', 'd', 'e', 'p')",
+                    "PRAGMA foreign_keys = OFF",
+                    "INSERT INTO k VALUES ('a', 'b', 'c', 'd', 'e', 'p')",
+                    "PRAGMA foreign_keys = ON",
+                    "CREATE INDEX k_d ON k(d)",
+                    "CREATE TABLE m(a, b, c)",
+                    "INSERT INTO m VALUES ('a', 'b', 'c')",
+                    "CREATE INDEX m_ab ON m(a, lower(b))",
+                    "open x main.nosuch.b 1 rw",
+                    "open x nosuch.t.b 1 ro",
+                    "open x main.t.nosuch 1 ro",
+                    "open x main.t.nosuch 99 rw",
+                    "open x main.t.b 99 rw",
+                    "open x main.t.b 4 ro",
+                    "open x main.t.b 5 ro",
+                    "open x main.t.b 6 rw",
+                    "open x main.t.id 1 rw",
+                    "open x main.t.id 1 ro",
+                    "open x main.v.b 1 ro",
+                    "open x main.f.body 1 ro",
+                    "open x main.wr.b 1 ro",
+                    "open x main.g.b 1 ro",
+                    "open x temp.t.b 1 ro",
+                    "open x main.scratch.b 1 ro",
+                    "open x temp.scratch.c 1 rw",
+                    "open x other.scratch.b 1 ro",
+                    "open x main.k.a 1 rw",
+                    "open x main.k.a 1 ro",
+                    "read x 0 9",
+                    "open x main.k.b 1 rw",
+                    "write x 0 42",
+                    "open x main.k.c 1 rw",
+                    "open x main.k.d 1 rw",
+                    "open x main.k.d 1 ro",
+                    "open x main.k.p 1 rw",
+                    "open x main.k.p 1 ro",
+                    "PRAGMA foreign_keys = OFF",
+                    "open x main.k.p 1 rw",
+                    "write x 0 50",
+                    "close x",
+                    "PRAGMA foreign_keys = ON",
+                    "open x main.m.a 1 rw",
+                    "open x main.m.c 1 rw",
+                    "open x main.m.c 1 ro",
+                    "read x 0 9",
+                    "close x",
+                    "open x main.f_content.c0 1 ro",
+                    "read x 0 100",
+                    "UPDATE f SET body = 'other words' WHERE rowid = 1",
+                    "read x 0 100",
+                    "close x",
+                    "SELECT * FROM k",
+                ]),
+            ),
+            (
+                "transactions beside a handle for writing",
+                script(&[
+                    "open w main.t.b 2 rw",
+                    "BEGIN",
+                    "INSERT INTO t VALUES (17, x'77', 'seven')",
+                    "COMMIT",
+                    "read w 0 2",
+                    "write w 0 09",
+                    "ROLLBACK",
+                    "read w 0 2",
+                    "len w",
+                    "close w",
+                    "SELECT count(*), (SELECT hex(b) FROM t WHERE id = 2) FROM t",
+                    "BEGIN",
+                    "open w main.t.b 2 rw",
+                    "SAVEPOINT s",
+                    "write w 0 5859",
+                    "ROLLBACK TO s",
+                    "RELEASE s",
+                    "COMMIT",
+                    "read w 0 5",
+                    "close w",
+                    "COMMIT",
+                    "SELECT hex(b) FROM t WHERE id = 2",
+                    "SAVEPOINT s",
+                    "open w main.t.b 2 rw",
+                    "write w 0 6161",
+                    "RELEASE s",
+                    "SAVEPOINT s2",
+                    "ROLLBACK TO s",
+                    "read w 0 2",
+                    "close w",
+                    "RELEASE s",
+                    "SELECT hex(b) FROM t WHERE id = 2",
+                    "open w main.t.b 2 rw",
+                    "COMMIT",
+                    "ROLLBACK",
+                    "write w 0 6262",
+                    "INSERT INTO t VALUES (18, x'78', 'eight')",
+                    "INSERT INTO t VALUES (18, x'78', 'eight')",
+                    "INSERT OR ROLLBACK INTO t VALUES (18, x'78', 'eight')",
+                    "read w 0 2",
+                    "close w",
+                    "SELECT id, hex(b) FROM t WHERE id IN (2, 18)",
+                    "BEGIN",
+                    "open v main.t.b 1 rw",
+                    "open w main.t.b 2 rw",
+                    "write v 0 01",
+                    "write w 0 02",
+                    "close v",
+                    "COMMIT",
+                    "close w",
+                    "ROLLBACK",
+                    "SELECT id, hex(b) FROM t WHERE id IN (1, 2)",
+                ]),
+            ),
+            (
+                "transactions beside a handle for reading",
+                script(&[
+                    "open r main.t.b 2 ro",
+                    "BEGIN",
+                    "INSERT INTO t VALUES (17, x'77', 'seven')",
+                    "COMMIT",
+                    "read r 0 2",
+                    "ROLLBACK",
+                    "read r 1 2",
+                    "BEGIN",
+                    "SAVEPOINT s",
+                    "INSERT INTO t VALUES (18, x'77', 'seven')",
+                    "ROLLBACK TO s",
+                    "read r 0 2",
+                    "RELEASE s",
+                    "COMMIT",
+                    "read r 0 2",
+                    "close r",
+                    "BEGIN",
+                    "UPDATE t SET b = x'0A0B0C' WHERE id = 2",
+                    "open r main.t.b 2 ro",
+                    "read r 0 5",
+                    "COMMIT",
+                    "read r 0 5",
+                    "reopen r 1",
+                    "read r 0 5",
+                    "close r",
+                    "SELECT count(*) FROM t",
+                ]),
+            ),
+            (
+                "several handles",
+                script(&[
+                    "open a main.t.b 2 rw",
+                    "open b main.t.b 2 rw",
+                    "open c main.t.b 2 ro",
+                    "open d main.t.c 2 ro",
+                    "write a 0 3132",
+                    "read b 0 5",
+                    "read c 0 5",
+                    "write b 0 33",
+                    "read a 0 5",
+                    "close a",
+                    "read c 0 5",
+                    "UPDATE t SET c = 'three' WHERE id = 3",
+                    "read d 0 5",
+                    "reopen b 8",
+                    "reopen c 8",
+                    "write b 4090 414243444546",
+                    "read c 4088 10",
+                    "write b 10 31",
+                    "read c 8 4",
+                    "UPDATE t SET c = 'zwei' WHERE id = 2",
+                    "read d 0 5",
+                    "read c 0 5",
+                    "close b",
+                    "close c",
+                    "close d",
+                    "SELECT id, length(b), hex(substr(b, 1, 12)), hex(substr(b, 4089, 10)) \
+                     FROM t WHERE id IN (2, 8)",
+                ]),
+            ),
+            (
+                "attached and temporary tables",
+                script(&[
+                    "open o other.t.b 1 rw",
+                    "DETACH other",
+                    "write o 0 41",
+                    "INSERT INTO other.t VALUES (3, 'three')",
+                    "UPDATE t SET c = 1 WHERE id = 1",
+                    "read o 0 20",
+                    "UPDATE other.t SET b = 'other' WHERE id = 1",
+                    "read o 0 20",
+                    "close o",
+                    "open o OTHER.t.b 2 ro",
+                    "read o 299990 20",
+                    "INSERT INTO other.t VALUES (4, 'four')",
+                    "UPDATE other.t SET b = 'x' WHERE id = 3",
+                    "read o 100000 20",
+                    "DELETE FROM other.t WHERE id = 2",
+                    "read o 0 20",
+                    "close o",
+                    "BEGIN",
+                    "open o other.t.b 1 rw",
+                    "write o 1 5454",
+                    "ROLLBACK",
+                    "read o 0 1",
+                    "close o",
+                    "SELECT id, b FROM other.t",
+                    "open s temp.scratch.b 1 rw",
+                    "write s 0 54",
+                    "read s 0 20",
+                    "INSERT INTO scratch VALUES ('more', 4)",
+                    "read s 0 20",
+                    "UPDATE scratch SET b = 'less' WHERE rowid = 4",
+                    "read s 0 20",
+                    "UPDATE scratch SET c = 5 WHERE rowid = 1",
+                    "read s 0 20",
+                    "close s",
+                    "open s temp.scratch.b 2 rw",
+                    "write s 8998 4142",
+                    "read s 8990 100",
+                    "reopen s 1",
+                    "write s 0 74",
+                    "reopen s 3",
+                    "close s",
+                    "SELECT rowid, length(b), hex(substr(b, -4)), c FROM scratch",
+                    "DETACH other",
+                ]),
+            ),
+        ];
+
+        // What ends a handle, and what does not.
+        let mut endings = script(&[
+            "CREATE TABLE child(id INTEGER PRIMARY KEY, \
+             p REFERENCES t(id) ON DELETE CASCADE, b)",
+            "INSERT INTO child VALUES (2, 9, 'child'), (3, 8, 'child')",
+            "CREATE TRIGGER touch AFTER INSERT ON child BEGIN \
+             UPDATE t SET c = 'touched' WHERE id = new.id; END",
+        ]);
+        for (table, change) in [
+            ("t", "UPDATE t SET c = 'x' WHERE id = 1"),
+            ("t", "UPDATE t SET b = x'ffff' WHERE id = 2"),
+            ("t", "UPDATE t SET c = 'x' WHERE id = 2"),
+            ("t", "UPDATE t SET c = c WHERE id = 2"),
+            ("t", "UPDATE t SET c = 'x' WHERE id = 99"),
+            ("t", "UPDATE t SET c = c"),
+            ("t", "UPDATE t SET c = c WHERE id > 2"),
+            ("t", "DELETE FROM t WHERE id = 1"),
+            (
+                "t",
+                "INSERT OR REPLACE INTO t VALUES (2, x'0102030405', 'new')",
+            ),
+            ("t", "INSERT OR REPLACE INTO t VALUES (3, 'text', 'new')"),
+            ("t", "INSERT OR IGNORE INTO t VALUES (2, x'06', 'newer')"),
+            (
+                "t",
+                "INSERT INTO t VALUES (2, 1, 1) ON CONFLICT(id) DO UPDATE SET c = 'up'",
+            ),
+            ("t", "INSERT INTO t VALUES (10, 1, 1)"),
+            ("t", "UPDATE t SET id = 20 WHERE id = 10"),
+            ("t", "UPDATE t SET id = 21 WHERE id = 2"),
+            ("t", "UPDATE t SET id = 2 WHERE id = 21"),
+            ("t", "INSERT INTO child VALUES (4, 3, 1)"),
+            ("t", "INSERT INTO child VALUES (22, 3, 1)"),
+            ("child", "DELETE FROM t WHERE id = 8"),
+            ("child", "DELETE FROM t WHERE id = 9"),
+            ("t", "CREATE TABLE u(a)"),
+            ("t", "INSERT INTO u SELECT id FROM t"),
+            ("t", "CREATE INDEX i ON t(c)"),
+            ("t", "DROP INDEX i"),
+            ("t", "DROP TABLE u"),
+            ("t", "DROP TABLE nosuch"),
+            ("t", "ALTER TABLE t ADD COLUMN d"),
+            ("t", "PRAGMA user_version = 3"),
+            ("t", "ANALYZE"),
+            ("t", "REINDEX"),
+            ("t", "VACUUM"),
+            ("t", "INSERT INTO t(b) VALUES (zeroblob(100000))"),
+            ("t", "DELETE FROM t WHERE id > 2"),
+            ("t", "DELETE FROM t"),
+        ] {
+            for mode in ["rw", "ro"] {
+                endings.push(format!("open h main.{table}.b 2 {mode}"));
+                endings.push(change.to_owned());
+                for step in [
+                    "read h 0 2",
+                    "write h 0 09",
+                    "read h 0 2",
+                    "len h",
+                    "close h",
+                ] {
+                    endings.push(step.to_owned());
+                }
+            }
+        }
+        scripts.push(("what ends a handle", endings));
+
+        // Many accesses all over large values, with other rows moving about.
+        let mut large = script(&["open w main.t.b 9 rw", "open r main.t.b 9 ro"]);
+        let mut random = 17_u64;
+        let mut below = |limit: u64| {
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (random >> 33) % limit
+        };
+        for round in 0..120 {
+            let at = below(300_000);
+            let bytes: String = (0..=below(40))
+                .map(|_| format!("{:02x}", below(256)))
+                .collect();
+            large.push(format!("write w {at} {bytes}"));
+            large.push(format!(
+                "read r {} {}",
+                at.saturating_sub(5),
+                1 + below(9000)
+            ));
+            large.push(format!("read w {} 30", below(300_000)));
+            match round % 12 {
+                3 => large.push(format!(
+                    "INSERT INTO t(b) VALUES (zeroblob({}))",
+                    below(20_000)
+                )),
+                7 => large.push(format!(
+                    "UPDATE t SET b = zeroblob({}) WHERE id = 8",
+                    below(20_000)
+                )),
+                11 => large.push("DELETE FROM t WHERE id = (SELECT max(id) FROM t)".to_owned()),
+                _ => {}
+            }
+        }
+        large.extend(script(&[
+            "read w 0 300000",
+            "close w",
+            "read r 0 300000",
+            "close r",
+            "open r main.t.b 9 ro",
+            "INSERT INTO t(b) VALUES (zeroblob(50000))",
+            "UPDATE t SET c = 'again' WHERE id = 8",
+            "read r 150000 5000",
+            "reopen r 8",
+            "read r 0 5000",
+            "reopen r 9",
+            "read r 295000 9000",
+            "UPDATE t SET c = 'again' WHERE id = 9",
+            "read r 0 10",
+            "close r",
+            "SELECT id, length(b), hex(substr(b, 1000, 40)) FROM t",
+        ]));
+        scripts.push(("large values", large));
+
+        // A handle for reading keeps the value that it was opened on.
+        scripts.push((
+            "a second connection",
+            script(&[
+                "open r main.t.b 2 ro",
+                "open l main.t.b 9 ro",
+                "peer UPDATE t SET b = x'0909090909' WHERE id = 2",
+                "peer UPDATE t SET b = zeroblob(7) WHERE id = 9",
+                "read r 0 5",
+                "read l 299999 5",
+                "close r",
+                "close l",
+                "SELECT hex(b) FROM t WHERE id = 2",
+                "open w main.t.b 2 rw",
+                "write w 0 01",
+                "INSERT INTO t VALUES (17, x'aa', 'own')",
+                "peer SELECT hex(b), (SELECT count(*) FROM t) FROM t WHERE id = 2",
+                "close w",
+                "peer SELECT hex(b), (SELECT count(*) FROM t) FROM t WHERE id = 2",
+                "peer CREATE TABLE another(a)",
+                "peer INSERT INTO another VALUES (zeroblob(400000))",
+                "open x main.another.a 1 ro",
+                "read x 399990 20",
+                "peer ALTER TABLE another ADD COLUMN b",
+                "read x 0 3",
+                "reopen x 1",
+                "read x 0 3",
+                "close x",
+            ]),
+        ));
+        scripts
+    }
+
+    macro_rules! blob_scenario {
+        ($m:ident, $main:expr, $other:expr, $steps:expr) => {{
+            use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+
+            use $m::Connection;
+            use $m::blob::Blob;
+
+            fn refused(error: &$m::Error) -> String {
+                let code = error.sqlite_error().map(|error| error.extended_code);
+                format!("{code:?} {error}")
+            }
+            fn said<T: fmt::Debug>(result: $m::Result<T>) -> String {
+                result.map_or_else(|error| refused(&error), |value| format!("{value:?}"))
+            }
+            fn io_said<T: fmt::Debug>(result: std::io::Result<T>) -> String {
+                match result {
+                    Ok(value) => format!("{value:?}"),
+                    Err(error) => match error.get_ref().and_then(|inner| inner.downcast_ref()) {
+                        Some(inner) => refused(inner),
+                        None => format!("{:?} {error}", error.kind()),
+                    },
+                }
+            }
+            /// The bytes, or their number and a checksum if there are many.
+            fn show(bytes: &[u8]) -> String {
+                if bytes.len() <= 40 {
+                    return format!("{bytes:02x?}");
+                }
+                let sum = bytes.iter().fold(0_u64, |sum, byte| {
+                    sum.wrapping_mul(1_099_511_628_211)
+                        .wrapping_add(u64::from(*byte) + 1)
+                });
+                format!("{} bytes, {sum:x}", bytes.len())
+            }
+            fn run(conn: &Connection, sql: &str) -> $m::Result<Vec<Vec<$m::types::Value>>> {
+                let mut stmt = conn.prepare(sql)?;
+                let width = stmt.column_count();
+                let mut rows = stmt.query([])?;
+                let mut found = Vec::new();
+                while let Some(row) = rows.next()? {
+                    found.push(
+                        (0..width)
+                            .map(|column| row.get(column))
+                            .collect::<$m::Result<_>>()?,
+                    );
+                }
+                Ok(found)
+            }
+
+            let steps: &[String] = $steps;
+            let conn = Connection::open($main).unwrap();
+            for sql in BLOB_SCHEMA {
+                conn.execute_batch(&sql.replace("{other}", $other)).unwrap();
+            }
+            let peer = Connection::open($main).unwrap();
+            let mut handles: HashMap<&str, Blob<'_>> = HashMap::new();
+            let mut trace: Vec<String> = Vec::new();
+            for step in steps {
+                let words: Vec<&str> = step.split(' ').collect();
+                let answer = match words[..] {
+                    ["open", name, place, rowid, mode] => {
+                        handles.remove(name);
+                        let place: Vec<&str> = place.split('.').collect();
+                        let rowid = rowid.parse().unwrap();
+                        let blob =
+                            conn.blob_open(place[0], place[1], place[2], rowid, mode == "ro");
+                        said(blob.map(|blob| {
+                            let len = blob.len();
+                            handles.insert(name, blob);
+                            len
+                        }))
+                    }
+                    [
+                        "reopen" | "len" | "read" | "write" | "next" | "put" | "seek",
+                        name,
+                        ..,
+                    ] if !handles.contains_key(name) => "no handle".to_owned(),
+                    ["reopen", name, rowid] => {
+                        let blob = handles.get_mut(name).unwrap();
+                        said(blob.reopen(rowid.parse().unwrap()))
+                    }
+                    ["len", name] => {
+                        let blob = &handles[name];
+                        format!("{} {} {}", blob.len(), blob.size(), blob.is_empty())
+                    }
+                    ["read", name, at, len] => {
+                        let mut bytes = vec![0; len.parse().unwrap()];
+                        let read = handles[name].read_at(&mut bytes, at.parse().unwrap());
+                        match read {
+                            Ok(len) => show(&bytes[..len]),
+                            Err(error) => refused(&error),
+                        }
+                    }
+                    ["write", name, at, hex] => {
+                        let bytes: Vec<u8> = (0..hex.len() / 2)
+                            .map(|index| {
+                                u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).unwrap()
+                            })
+                            .collect();
+                        let blob = handles.get_mut(name).unwrap();
+                        said(blob.write_at(&bytes, at.parse().unwrap()))
+                    }
+                    ["next", name, len] => {
+                        let mut bytes = vec![0; len.parse().unwrap()];
+                        match handles.get_mut(name).unwrap().read(&mut bytes) {
+                            Ok(len) => show(&bytes[..len]),
+                            Err(error) => io_said::<()>(Err(error)),
+                        }
+                    }
+                    ["put", name, text] => {
+                        io_said(handles.get_mut(name).unwrap().write(text.as_bytes()))
+                    }
+                    ["seek", name, whence, offset] => {
+                        let offset: i64 = offset.parse().unwrap();
+                        let to = match whence {
+                            "start" => SeekFrom::Start(offset.unsigned_abs()),
+                            "current" => SeekFrom::Current(offset),
+                            _ => SeekFrom::End(offset),
+                        };
+                        io_said(handles.get_mut(name).unwrap().seek(to))
+                    }
+                    ["close", name] => handles
+                        .remove(name)
+                        .map_or_else(|| "no handle".to_owned(), |blob| said(blob.close())),
+                    ["peer", ..] => said(run(&peer, &step["peer ".len()..])),
+                    _ => said(run(&conn, step)),
+                };
+                trace.push(format!("{step}: {answer} [{}]", conn.is_autocommit()));
+            }
+            drop(handles);
+            trace.push(said(run(&conn, "PRAGMA integrity_check")));
+            trace
+        }};
+    }
+
+    /// Every answer of a BLOB handle, and of statements beside it, is
+    /// rusqlite's: in memory, in a WAL file and in a rollback-journal file.
+    #[test]
+    fn blob_handles_do_what_rusqlites_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut differences = Vec::new();
+        for journal in ["memory", "wal", "delete"] {
+            for (number, (title, steps)) in blob_scripts().iter().enumerate() {
+                let peers = steps.iter().any(|step| step.starts_with("peer "));
+                if peers && journal != "wal" {
+                    continue;
+                }
+                let place = |engine: &str, database: &str| {
+                    if journal == "memory" {
+                        ":memory:".to_owned()
+                    } else {
+                        temp_path(&dir, &format!("{engine}-{journal}-{number}-{database}.db"))
+                    }
+                };
+                let paths = ["stock", "ours"].map(|engine| {
+                    ["main", "other"].map(|database| {
+                        let path = place(engine, database);
+                        if journal != "memory" {
+                            let file = rusqlite::Connection::open(&path).unwrap();
+                            file.pragma_update(None, "journal_mode", journal).unwrap();
+                            file.execute_batch("PRAGMA user_version = 1").unwrap();
+                        }
+                        path
+                    })
+                });
+                let theirs =
+                    blob_scenario!(stock, paths[0][0].as_str(), paths[0][1].as_str(), steps);
+                let mine = blob_scenario!(ours, paths[1][0].as_str(), paths[1][1].as_str(), steps);
+                assert_eq!(theirs.len(), steps.len() + 1);
+                assert_eq!(mine.len(), theirs.len());
+                for (index, (expected, actual)) in theirs.iter().zip(&mine).enumerate() {
+                    if actual != expected {
+                        differences.push(format!(
+                            "{journal}, {title}, step {index}\n  SQLite {expected}\n  ours   {actual}"
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            differences.is_empty(),
+            "{} differences\n{}",
+            differences.len(),
+            differences.join("\n")
+        );
     }
 
     /// bd-e64z4: `changes()` and `total_changes()` read the connection's

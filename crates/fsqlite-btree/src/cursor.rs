@@ -17462,6 +17462,152 @@ impl<P: PageWriter> BtCursor<P> {
         result
     }
 
+    /// The payload of the table row this cursor is on.
+    fn current_table_cell(&self) -> Result<(&StackEntry, CellRef)> {
+        let top = self
+            .stack
+            .last()
+            .filter(|top| !self.at_eof && top.header.page_type == BtreePageType::LeafTable)
+            .ok_or_else(|| FrankenError::internal("cursor is not on a table row"))?;
+        // Parsed without the cell-slot cache, as the overwrites above do.
+        Ok((top, self.parse_cell_at_uncached(top, top.cell_idx)?))
+    }
+
+    /// Split `len` bytes at `offset` of the payload `cell` describes into the
+    /// number of them that its page holds and the rest in the overflow chain.
+    fn split_payload_range(
+        &self,
+        cell: &CellRef,
+        offset: usize,
+        len: usize,
+    ) -> Result<(usize, Option<(overflow::OverflowTail, usize)>)> {
+        let total = cell.payload_size as usize;
+        let local = cell.local_size as usize;
+        if offset.checked_add(len).is_none_or(|end| end > total) {
+            return Err(FrankenError::internal(
+                "access beyond the end of a row's payload",
+            ));
+        }
+        let on_page = local.saturating_sub(offset).min(len);
+        if on_page == len {
+            return Ok((on_page, None));
+        }
+        let first = cell
+            .overflow_page
+            .ok_or_else(|| FrankenError::DatabaseCorrupt {
+                detail: "a row continues beyond its page without an overflow page".to_owned(),
+            })?;
+        let tail = overflow::OverflowTail {
+            first,
+            len: total - local,
+            usable_size: self.usable_size,
+        };
+        Ok((on_page, Some((tail, offset + on_page - local))))
+    }
+
+    /// The number of bytes in the payload of the table row this cursor is on.
+    pub fn table_current_payload_len(&self) -> Result<usize> {
+        Ok(self.current_table_cell()?.1.payload_size as usize)
+    }
+
+    /// Read `buf.len()` bytes of the payload of the table row this cursor is
+    /// on, from its byte `offset` on.
+    ///
+    /// `chain` remembers the row's overflow pages from one call to the next.
+    pub async fn table_read_current_payload_at(
+        &self,
+        cx: &Cx,
+        offset: usize,
+        buf: &mut [u8],
+        chain: &mut overflow::OverflowChain,
+    ) -> Result<()> {
+        observe_cursor_cancellation(cx)?;
+        let (top, cell) = self.current_table_cell()?;
+        let (on_page, rest) = self.split_payload_range(&cell, offset, buf.len())?;
+        let (local, in_chain) = buf.split_at_mut(on_page);
+        if on_page > 0 {
+            local.copy_from_slice(
+                &cell.local_payload(top.page_data.as_bytes())[offset..offset + on_page],
+            );
+        }
+        match rest {
+            None => Ok(()),
+            Some((tail, at)) => chain.read_at(cx, &self.pager, tail, at, in_chain).await,
+        }
+    }
+
+    /// Overwrite `bytes.len()` bytes of the payload of the table row this
+    /// cursor is on, from its byte `offset` on. The row keeps its size, its
+    /// cell and its overflow pages; keeping the record valid and the indexes
+    /// right is the caller's job. After an error part of it may be written.
+    ///
+    /// The row's leaf is written even if every byte is on overflow pages.
+    /// Whoever changes or deletes the row writes that leaf, so it is where two
+    /// transactions that work on one row find each other: a chain that a
+    /// concurrent transaction has freed must not be written to.
+    pub async fn table_overwrite_current_payload_at(
+        &mut self,
+        cx: &Cx,
+        offset: usize,
+        bytes: &[u8],
+        chain: &mut overflow::OverflowChain,
+    ) -> Result<()> {
+        let result = self
+            .with_btree_op(cx, BtreeOpType::Insert, async |cursor| {
+                cursor
+                    .overwrite_current_table_payload_at(cx, offset, bytes, chain)
+                    .await
+            })
+            .await;
+        self.bump_row_image_epoch();
+        result
+    }
+
+    async fn overwrite_current_table_payload_at(
+        &mut self,
+        cx: &Cx,
+        offset: usize,
+        bytes: &[u8],
+        chain: &mut overflow::OverflowChain,
+    ) -> Result<()> {
+        observe_cursor_cancellation(cx)?;
+        self.clear_rightmost_leaf_cache();
+        let (top, cell) = self.current_table_cell()?;
+        let leaf_page_no = top.page_no;
+        let (on_page, rest) = self.split_payload_range(&cell, offset, bytes.len())?;
+        let (local, in_chain) = bytes.split_at(on_page);
+        let start = cell.payload_offset + offset;
+        let mut write_local = |page_bytes: &mut [u8]| {
+            if !local.is_empty() {
+                page_bytes[start..start + local.len()].copy_from_slice(local);
+            }
+        };
+        let depth = self.stack.len();
+        if let Some(rewritten) =
+            self.try_rewrite_top_page_in_staged_image(depth, leaf_page_no, &mut write_local)
+        {
+            let entry = &mut self.stack[depth - 1];
+            entry.mutation_counter = Self::page_mutation_counter(&rewritten);
+            entry.page_data = rewritten;
+        } else {
+            let entry = &mut self.stack[depth - 1];
+            write_local(entry.page_data.as_bytes_mut());
+            entry.mutation_counter = Self::page_mutation_counter(&entry.page_data);
+            let staged_page = entry.page_data.clone();
+            self.pager
+                .write_page_data(cx, leaf_page_no, staged_page)
+                .await?;
+        }
+        match rest {
+            None => Ok(()),
+            Some((tail, at)) => {
+                chain
+                    .write_at(cx, &mut self.pager, tail, at, in_chain)
+                    .await
+            }
+        }
+    }
+
     /// Synchronous staged-image fast path for overwriting the currently
     /// positioned leaf-table cell in place (same-size or compact descending
     /// resize, local payload only) without awaiting (bd-fpr5g lever 8).
@@ -30951,6 +31097,85 @@ mod tests {
                 cursor.cell_buf.capacity() >= expected_capacity,
                 "retained-hint overflow encode failure should return the reusable cell buffer"
             );
+        });
+    }
+
+    #[test]
+    fn test_payload_ranges_are_read_and_overwritten_in_place() {
+        run_async(async {
+            let cx = Cx::new();
+            let root = pn(2);
+            let store = PrefetchProbeStore::new(MemPageStore::with_empty_table(root, USABLE));
+            let mut cursor = BtCursor::new(store, root, USABLE, true);
+            // Rows on both sides of a large one, which has a part on the leaf
+            // and the rest on five overflow pages.
+            let mut large: Vec<u8> = (0..20_000_u32).map(|at| (at % 251) as u8).collect();
+            cursor.table_insert(&cx, 1, b"before").await.unwrap();
+            cursor.table_insert(&cx, 2, &large).await.unwrap();
+            cursor.table_insert(&cx, 3, b"after").await.unwrap();
+            let pages = cursor.pager.inner.pages.len();
+
+            assert!(cursor.table_move_to(&cx, 2).await.unwrap().is_found());
+            let local = cursor.current_table_cell().unwrap().1.local_size as usize;
+            let mut chain = overflow::OverflowChain::default();
+            for (turn, (offset, len)) in [
+                (0, 5),
+                (local - 3, 3),
+                (local - 3, 10),
+                (local, 4092),
+                (local + 4090, 5),
+                (19_990, 10),
+                (0, 20_000),
+                (20_000, 0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut read = vec![0; len];
+                cursor
+                    .table_read_current_payload_at(&cx, offset, &mut read, &mut chain)
+                    .await
+                    .unwrap();
+                assert_eq!(read, large[offset..offset + len], "{len} bytes at {offset}");
+
+                let new = vec![0xE0 + turn as u8; len];
+                cursor
+                    .table_overwrite_current_payload_at(&cx, offset, &new, &mut chain)
+                    .await
+                    .unwrap();
+                large[offset..offset + len].copy_from_slice(&new);
+                assert_eq!(cursor.payload(&cx).await.unwrap(), large, "{len} at {offset}");
+            }
+
+            // The chain is known by now: the last page is read without the ones
+            // before it.
+            cursor.pager.clear_probe();
+            cursor
+                .table_read_current_payload_at(&cx, 19_999, &mut [0], &mut chain)
+                .await
+                .unwrap();
+            assert_eq!(cursor.pager.snapshot().read_pages.len(), 1);
+
+            // Nothing beyond the row can be reached.
+            for (offset, len) in [(19_999, 2), (20_001, 0), (usize::MAX, 2)] {
+                cursor
+                    .table_read_current_payload_at(&cx, offset, &mut vec![0; len], &mut chain)
+                    .await
+                    .unwrap_err();
+                cursor
+                    .table_overwrite_current_payload_at(&cx, offset, &vec![1; len], &mut chain)
+                    .await
+                    .unwrap_err();
+            }
+
+            // A new cursor finds the rows as they were left, on the same pages.
+            assert!(cursor.table_move_to(&cx, 1).await.unwrap().is_found());
+            assert_eq!(cursor.payload(&cx).await.unwrap(), b"before");
+            assert!(cursor.next(&cx).await.unwrap());
+            assert_eq!(cursor.payload(&cx).await.unwrap(), large);
+            assert!(cursor.next(&cx).await.unwrap());
+            assert_eq!(cursor.payload(&cx).await.unwrap(), b"after");
+            assert_eq!(cursor.pager.inner.pages.len(), pages);
         });
     }
 

@@ -19,6 +19,7 @@
 )]
 
 mod backup;
+mod blob;
 mod functions;
 
 use std::cell::{Cell, OnceCell};
@@ -32,7 +33,8 @@ use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use backup::*;
-use fsqlite::{Connection, ConnectionEnv, InterruptHandle, OpenAccess, OpenOptions};
+pub use blob::*;
+use fsqlite::{Connection, ConnectionEnv, InterruptHandle, OpenAccess, OpenOptions, RowAction};
 // The C ABI is a hard synchronous boundary: `extern "C"` functions cannot be
 // `async`, and a C caller has no `Cx` to hand down, so the shim drives each
 // engine future itself. It uses the driver of `fsqlite::blocking`, which polls
@@ -172,6 +174,8 @@ pub struct Sqlite3 {
     /// How many statements are executing, one inside a callback of another.
     executing: Cell<u32>,
     trace: Cell<Trace>,
+    /// What `sqlite3_update_hook` returns when it is called again.
+    update_hook_context: Cell<*mut c_void>,
     limits: Cell<[c_int; LIMIT_COUNT]>,
 }
 
@@ -201,6 +205,7 @@ impl Sqlite3 {
             checkpoint_on_close: Cell::new(true),
             executing: Cell::new(0),
             trace: Cell::new(Trace::OFF),
+            update_hook_context: Cell::new(std::ptr::null_mut()),
             limits: Cell::new(DEFAULT_LIMITS),
         }
     }
@@ -1042,9 +1047,8 @@ unsafe fn execute_statement(stmt: *mut Sqlite3Stmt) -> Result<Vec<fsqlite::Row>,
         let Some(conn) = handle.conn.as_ref() else {
             return Err(coded_error(SQLITE_MISUSE));
         };
-        if in_callback
-            && let Some(reason) = s.transaction_use.refusal_in_callback(conn.in_transaction())
-        {
+        let in_transaction = conn.in_transaction() || conn.in_blob_transaction();
+        if in_callback && let Some(reason) = s.transaction_use.refusal_in_callback(in_transaction) {
             return Err(FrankenError::FunctionResultCode {
                 code: SQLITE_BUSY,
                 message: reason.to_owned(),
@@ -2769,6 +2773,61 @@ pub unsafe extern "C" fn sqlite3_progress_handler(
     );
 }
 
+pub const SQLITE_DELETE: c_int = 9;
+pub const SQLITE_INSERT: c_int = 18;
+pub const SQLITE_UPDATE: c_int = 23;
+
+type UpdateHook = unsafe extern "C" fn(
+    context: *mut c_void,
+    action: c_int,
+    database: *const c_char,
+    table: *const c_char,
+    rowid: i64,
+);
+
+/// Call `callback` for each row that a statement inserts, updates or deletes.
+/// A null callback removes the hook. Returns the context of the previous hook.
+///
+/// [`Connection::set_update_hook`] says which rows the hook is told of.
+///
+/// # Safety
+/// `db` must be null or a valid handle. `callback` must be safe to call with
+/// `context` until it is replaced or the connection is closed. It must not use
+/// the connection.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_update_hook(
+    db: *mut Sqlite3,
+    callback: Option<UpdateHook>,
+    context: *mut c_void,
+) -> *mut c_void {
+    let (Some(handle), Some(conn)) = (db.as_ref(), connection_of(db)) else {
+        return std::ptr::null_mut();
+    };
+    let app_context = AppPointer(context);
+    conn.set_update_hook(callback.map(|callback| {
+        // The names of the last row, which are mostly those of the next one.
+        let mut names = [CString::default(), CString::default()];
+        Box::new(
+            move |action: RowAction, database: &str, table: &str, rowid: i64| {
+                for (kept, name) in names.iter_mut().zip([database, table]) {
+                    if kept.as_bytes() != name.as_bytes() {
+                        *kept = c_string_truncate_on_nul(name);
+                    }
+                }
+                let action = match action {
+                    RowAction::Insert => SQLITE_INSERT,
+                    RowAction::Update => SQLITE_UPDATE,
+                    RowAction::Delete => SQLITE_DELETE,
+                };
+                let [database, table] = [names[0].as_ptr(), names[1].as_ptr()];
+                // SAFETY: the caller vouches for the callback and its context.
+                unsafe { callback(app_context.get(), action, database, table, rowid) };
+            },
+        ) as Box<dyn FnMut(RowAction, &str, &str, i64) + Send>
+    }));
+    handle.update_hook_context.replace(context)
+}
+
 /// Call `callback` for the events of `mask`, a set of `SQLITE_TRACE_*` bits.
 /// A null callback or an empty mask turns tracing off.
 ///
@@ -2995,73 +3054,6 @@ pub unsafe extern "C" fn sqlite3_set_authorizer(
         Some(_) if authorizer.is_none() => SQLITE_OK,
         Some(handle) => handle.refuse("an authorizer"),
     }
-}
-
-// ── Incremental BLOB I/O ────────────────────────────────────────────
-
-/// A BLOB opened for incremental I/O. None can exist yet: `sqlite3_blob_open`
-/// fails, and the other functions only meet the null handle it returns.
-#[repr(C)]
-pub struct Sqlite3Blob {
-    _opaque: [u8; 0],
-}
-
-/// Always fails: incremental BLOB I/O is not supported.
-///
-/// # Safety
-/// `db` must be null or a valid handle, and `pp_blob` null or valid for a
-/// write.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn sqlite3_blob_open(
-    db: *mut Sqlite3,
-    _schema: *const c_char,
-    _table: *const c_char,
-    _column: *const c_char,
-    _rowid: i64,
-    _flags: c_int,
-    pp_blob: *mut *mut Sqlite3Blob,
-) -> c_int {
-    if pp_blob.is_null() {
-        return SQLITE_MISUSE;
-    }
-    *pp_blob = std::ptr::null_mut();
-    db.as_ref().map_or(SQLITE_MISUSE, |handle| {
-        handle.refuse("incremental BLOB I/O")
-    })
-}
-
-/// Close a BLOB handle. Does nothing for a null one.
-#[unsafe(no_mangle)]
-pub extern "C" fn sqlite3_blob_close(_blob: *mut Sqlite3Blob) -> c_int {
-    SQLITE_OK
-}
-
-/// The size of an open BLOB, 0 for a null handle.
-#[unsafe(no_mangle)]
-pub extern "C" fn sqlite3_blob_bytes(_blob: *mut Sqlite3Blob) -> c_int {
-    0
-}
-
-/// Read from an open BLOB; a null handle is a misuse.
-#[unsafe(no_mangle)]
-pub extern "C" fn sqlite3_blob_read(
-    _blob: *mut Sqlite3Blob,
-    _buffer: *mut c_void,
-    _length: c_int,
-    _offset: c_int,
-) -> c_int {
-    SQLITE_MISUSE
-}
-
-/// Write to an open BLOB; a null handle is a misuse.
-#[unsafe(no_mangle)]
-pub extern "C" fn sqlite3_blob_write(
-    _blob: *mut Sqlite3Blob,
-    _data: *const c_void,
-    _length: c_int,
-    _offset: c_int,
-) -> c_int {
-    SQLITE_MISUSE
 }
 
 // ── Library functions ───────────────────────────────────────────────
@@ -5849,12 +5841,65 @@ mod tests {
                 c"loading extensions is not supported"
             );
             sqlite3_free(message.cast());
-            let mut blob = ptr::dangling_mut();
-            let (schema, name) = (c"main".as_ptr(), c"t".as_ptr());
-            let rc = sqlite3_blob_open(db, schema, name, name, 1, 0, &raw mut blob);
-            assert_eq!(rc, SQLITE_ERROR);
-            assert!(blob.is_null());
-            assert_eq!(sqlite3_blob_close(blob), SQLITE_OK);
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn test_update_hook_and_its_contexts() {
+        type Told = Vec<(c_int, String, String, i64)>;
+
+        unsafe extern "C" fn note(
+            told: *mut c_void,
+            action: c_int,
+            database: *const c_char,
+            table: *const c_char,
+            rowid: i64,
+        ) {
+            let name = |text| CStr::from_ptr(text).to_str().unwrap().to_owned();
+            let row = (action, name(database), name(table), rowid);
+            (*told.cast::<Told>()).push(row);
+        }
+
+        unsafe {
+            let db = open_memory();
+            let exec = |sql: &CStr| assert_eq!(run(db, sql), SQLITE_OK, "{:?}", last_error(db));
+            exec(c"CREATE TABLE t(a); CREATE TEMP TABLE u(a)");
+            let (mut first, mut second) = (Told::new(), Told::new());
+            let contexts = [
+                (&raw mut first).cast::<c_void>(),
+                (&raw mut second).cast::<c_void>(),
+            ];
+            assert!(sqlite3_update_hook(db, Some(note), contexts[0]).is_null());
+            exec(c"INSERT INTO t VALUES (1), (2); INSERT INTO u VALUES (1)");
+            assert_eq!(
+                sqlite3_update_hook(db, Some(note), contexts[1]),
+                contexts[0]
+            );
+            exec(c"UPDATE t SET a = 3 WHERE a = 2; DELETE FROM t WHERE a = 1");
+            assert_eq!(sqlite3_update_hook(db, None, ptr::null_mut()), contexts[1]);
+            exec(c"INSERT INTO t VALUES (4)");
+            assert!(sqlite3_update_hook(db, None, ptr::null_mut()).is_null());
+            assert!(sqlite3_update_hook(ptr::null_mut(), None, contexts[0]).is_null());
+
+            let row = |action, database: &str, table: &str, rowid| {
+                (action, database.to_owned(), table.to_owned(), rowid)
+            };
+            assert_eq!(
+                first,
+                [
+                    row(SQLITE_INSERT, "main", "t", 1),
+                    row(SQLITE_INSERT, "main", "t", 2),
+                    row(SQLITE_INSERT, "temp", "u", 1),
+                ]
+            );
+            assert_eq!(
+                second,
+                [
+                    row(SQLITE_UPDATE, "main", "t", 2),
+                    row(SQLITE_DELETE, "main", "t", 1),
+                ]
+            );
             assert_eq!(sqlite3_close(db), SQLITE_OK);
         }
     }

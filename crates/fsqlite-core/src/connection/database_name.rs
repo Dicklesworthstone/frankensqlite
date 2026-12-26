@@ -593,6 +593,22 @@ impl Connection {
         })
     }
 
+    /// Another connection to this one's database file, which can only read.
+    pub(super) async fn open_reader_beside(&self) -> Result<Self> {
+        let itself = ResolvedName {
+            location: Location::File(Cow::Borrowed(&self.path)),
+            access: OpenAccess::ReadOnly,
+            immutable: false,
+            readonly_shm: false,
+        };
+        Box::pin(Self::open_location(
+            itself,
+            self.caller_vfs(),
+            self.attach_env.clone(),
+        ))
+        .await
+    }
+
     async fn open_resolved(
         resolved: ResolvedName<'_>,
         options: OpenOptions,

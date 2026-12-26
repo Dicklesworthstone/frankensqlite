@@ -1435,7 +1435,7 @@ impl MemTable {
 
     /// Read row values by `rowid`, transparently loading from the temp spill file
     /// when spilled.
-    fn read_row_values_by_rowid(
+    pub fn read_row_values_by_rowid(
         &self,
         cx: &Cx,
         rowid: i64,
@@ -13222,6 +13222,65 @@ pub struct ReplaceVictim {
     pub rowid: Option<i64>,
 }
 
+/// A change to the rows of a table with rowids, as a [`RowObserver`] is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowChange {
+    Insert {
+        root_page: i32,
+        rowid: i64,
+    },
+    /// The two rowids differ if the UPDATE changed the row's key.
+    Update {
+        root_page: i32,
+        old_rowid: i64,
+        rowid: i64,
+    },
+    Delete {
+        root_page: i32,
+        rowid: i64,
+    },
+    /// The row went to make room for another one: REPLACE.
+    Replace {
+        root_page: i32,
+        rowid: i64,
+    },
+    /// Every row went at once: DELETE without a WHERE.
+    Clear {
+        root_page: i32,
+    },
+}
+
+impl RowChange {
+    /// The row `rowid` was written; an UPDATE wrote it in place of `old_rowid`.
+    #[must_use]
+    pub fn written(root_page: i32, rowid: i64, old_rowid: Option<i64>) -> Self {
+        old_rowid.map_or(Self::Insert { root_page, rowid }, |old_rowid| Self::Update {
+            root_page,
+            old_rowid,
+            rowid,
+        })
+    }
+}
+
+/// Is told of each row a program changes, in the order of the changes, except
+/// that a row's removal by REPLACE may come ahead of the row written before it.
+///
+/// A row that a constraint takes back in the same step (OR IGNORE, or the row
+/// a failing statement stops at) is not reported. Rows a statement changed
+/// before it failed are, although the statement is then undone. The root page
+/// may be that of a table only the program knows.
+pub trait RowObserver: Send + Sync {
+    fn row_changed(&self, change: RowChange);
+}
+
+/// The observer of an engine's program, with the row it is not told of yet.
+struct RowWatch {
+    observer: Arc<dyn RowObserver>,
+    /// The table row written last. Its index entries follow it, and a
+    /// conflict in one of them takes the row back.
+    unsettled: Option<RowChange>,
+}
+
 /// `(index_root_page, encoded_key_bytes)` for a staged REPLACE write.
 pub type StagedIndexEntry = (i32, Vec<u8>);
 
@@ -13646,6 +13705,10 @@ pub struct VdbeEngine {
     builtin_collations_overridden_cache: Option<bool>,
     /// Lazily allocated feature state kept off the hot interpreter footprint.
     cold_state: Option<Box<ColdVdbeState>>,
+    /// Set while the connection wants to know of each row that changes
+    /// ([`Self::set_row_observer`]). Such a program runs without the
+    /// synchronous lanes, so these never look at it.
+    row_watch: Option<Box<RowWatch>>,
     /// Schema cookie value provided by the Connection (bd-3mmj).
     /// Used by `ReadCookie` (p3=1) and `SetCookie` opcodes, and
     /// by `Transaction` for stale-schema detection.
@@ -15574,6 +15637,7 @@ impl VdbeEngine {
             collation_registry: Arc::new(Mutex::new(CollationRegistry::new())),
             builtin_collations_overridden_cache: None,
             cold_state: None,
+            row_watch: None,
             schema_cookie: 0,
             applied_metadata_schema_generation: 0,
             last_compare_result: None,
@@ -15860,8 +15924,72 @@ impl VdbeEngine {
         Ok(())
     }
 
+    /// Tell `observer` of each row that the programs run from now on change.
+    pub fn set_row_observer(&mut self, observer: Option<Arc<dyn RowObserver>>) {
+        self.row_watch = observer.map(|observer| {
+            Box::new(RowWatch {
+                observer,
+                unsettled: None,
+            })
+        });
+    }
+
+    /// The row written last stands: report it.
+    fn settle_watched_row(&mut self) {
+        if let Some(watch) = self.row_watch.as_deref_mut()
+            && let Some(change) = watch.unsettled.take()
+        {
+            watch.observer.row_changed(change);
+        }
+    }
+
+    /// Report a change that no constraint can take back.
+    fn report_row_change(&self, change: RowChange) {
+        if let Some(watch) = self.row_watch.as_deref() {
+            watch.observer.row_changed(change);
+        }
+    }
+
+    /// The table cursor `cursor_id` wrote the row `rowid`; an UPDATE wrote it
+    /// in place of the row `old_rowid`.
+    #[cold]
+    fn watch_row_write(&mut self, cursor_id: i32, rowid: i64, old_rowid: Option<i64>) {
+        self.settle_watched_row();
+        let Some(root_page) = self.table_root_page_of_write_cursor(cursor_id) else {
+            return;
+        };
+        if let Some(watch) = self.row_watch.as_deref_mut() {
+            watch.unsettled = Some(RowChange::written(root_page, rowid, old_rowid));
+        }
+    }
+
+    /// The table cursor `cursor_id` deleted the row `rowid`: for a DELETE, or
+    /// to make room for another row.
+    #[cold]
+    fn watch_row_delete(&mut self, cursor_id: i32, rowid: i64, counted: bool) {
+        self.settle_watched_row();
+        if let Some(root_page) = self.table_root_page_of_write_cursor(cursor_id) {
+            self.report_row_change(if counted {
+                RowChange::Delete { root_page, rowid }
+            } else {
+                RowChange::Replace { root_page, rowid }
+            });
+        }
+    }
+
+    fn table_root_page_of_write_cursor(&self, cursor_id: i32) -> Option<i32> {
+        self.storage_cursors
+            .get(&cursor_id)
+            .map(|cursor| cursor.root_page)
+            .or_else(|| self.cursors.get(&cursor_id).map(|cursor| cursor.root_page))
+    }
+
+    /// The caller takes the row back that was inserted last.
     #[inline]
     fn take_pending_insert_rollback(&mut self) -> Option<PendingInsertRollback> {
+        if let Some(watch) = self.row_watch.as_deref_mut() {
+            watch.unsettled = None;
+        }
         self.cold_state_mut()
             .and_then(|cold_state| cold_state.pending_insert_rollback.take())
     }
@@ -17808,12 +17936,18 @@ impl VdbeEngine {
     /// Leaves only the victim deletions applied so connection-layer DELETE
     /// triggers and inbound FK actions observe the exact stock SQLite pre-write
     /// database state.
-    #[allow(clippy::too_many_lines)]
     pub async fn stash_staged_replace_write(&mut self) -> Result<()> {
         if !self.stage_write_on_replace_victims() || self.replace_victims.is_empty() {
             return Ok(());
         }
+        let stashed = self.stash_final_write().await;
+        // A write that was not taken back stands.
+        self.settle_watched_row();
+        stashed
+    }
 
+    #[allow(clippy::too_many_lines)]
+    async fn stash_final_write(&mut self) -> Result<()> {
         // Case 1: rowid table INSERT or UPDATE (`pending_insert_rollback` set).
         let pending_rollback = self
             .cold_state
@@ -18070,6 +18204,7 @@ impl VdbeEngine {
                         table_root_page,
                     )
                     .await?;
+                let updated_rowid = update_old_delete.as_ref().map(|old| old.old_rowid);
                 if let Some(StagedUpdateOldDelete {
                     old_rowid,
                     old_index_entries,
@@ -18185,6 +18320,7 @@ impl VdbeEngine {
                         );
                     }
                 }
+                self.report_row_change(RowChange::written(table_root_page, rowid, updated_rowid));
                 Ok((1, insert_rowid))
             }
             StagedReplaceWrite::WithoutRowidStorage {
@@ -19313,6 +19449,10 @@ impl VdbeEngine {
                 cursor.position = Some(pos - 1);
             }
             self.replace_victims.push(replace_victim);
+            self.report_row_change(RowChange::Replace {
+                root_page: table_root_page,
+                rowid: conflict_rowid,
+            });
             return Ok(());
         }
 
@@ -19407,6 +19547,10 @@ impl VdbeEngine {
         }
         if let Some(root_page) = deleted_root_page {
             self.clear_verified_rightmost_max_rowids_for_root(root_page, Some(tbl_cursor_id));
+            self.report_row_change(RowChange::Replace {
+                root_page,
+                rowid: conflict_rowid,
+            });
         }
         self.mark_storage_table_dirty(tbl_cursor_id);
         if let Some(replace_victim) = replace_victim {
@@ -20945,6 +21089,16 @@ impl VdbeEngine {
 
     fn finalize_execution_outcome(&mut self, outcome: Result<ExecOutcome>) -> Result<ExecOutcome> {
         self.flush_pending_func_calls();
+        // A REPLACE's row that the caller is about to stage is taken back
+        // first ([`Self::stash_staged_replace_write`]) and reported when it is
+        // written for good.
+        if self.row_watch.is_some()
+            && !(matches!(outcome, Ok(ExecOutcome::Done))
+                && self.stage_write_on_replace_victims()
+                && !self.replace_victims.is_empty())
+        {
+            self.settle_watched_row();
+        }
         // Bead .33: stock's next `OP_NewRowid` is `max(rowid) + 1`, so a
         // failed statement leaves no gap at a rowid it allocated and never
         // kept (a NOT NULL or CHECK failure after `NewRowid`, or a UNIQUE
@@ -20980,6 +21134,7 @@ impl VdbeEngine {
         mut row_handler: Option<&mut ResultRowCallback<'_>>,
     ) -> Result<SyncExecuteAttempt> {
         if self.trace_opcodes
+            || self.row_watch.is_some()
             || vdbe_metrics_enabled()
             || vdbe_jit_enabled()
             || tracing::enabled!(target: "fsqlite_vdbe::statement", tracing::Level::DEBUG)
@@ -21151,7 +21306,8 @@ impl VdbeEngine {
 
         let statement_debug_enabled = resume_state.is_none()
             && tracing::enabled!(target: "fsqlite_vdbe::statement", tracing::Level::DEBUG);
-        let jit_enabled = resume_state.is_none() && vdbe_jit_enabled();
+        let jit_enabled =
+            resume_state.is_none() && self.row_watch.is_none() && vdbe_jit_enabled();
         let jit_debug_enabled =
             jit_enabled && tracing::enabled!(target: "fsqlite_vdbe::jit", tracing::Level::DEBUG);
         let jit_info_enabled =
@@ -21372,8 +21528,10 @@ impl VdbeEngine {
         let mut pc: usize = resume_state.map_or(0, |state| state.pc);
         let mut resumed_first_op = resume_state.is_some();
         // Opcode metrics and opcode tracing are recorded by this loop once per
-        // opcode, so with either on the hot lane hands back after each one.
-        let hot_lane_single_step = collect_vdbe_metrics || self.trace_opcodes;
+        // opcode, so with either on the hot lane hands back after each one. A
+        // watched row is reported by this loop's arms.
+        let hot_lane_single_step =
+            collect_vdbe_metrics || self.trace_opcodes || self.row_watch.is_some();
         // "once" flags: one bit per instruction address (inline SmallVec up to 256 ops).
         let n_ops = ops.len();
         self.once_bits.clear();
@@ -24151,6 +24309,17 @@ impl VdbeEngine {
                         } else if op.p5 & OPFLAG_UPSERT_UPDATE != 0 {
                             self.record_upsert_update();
                         }
+                        if self.row_watch.is_some() {
+                            // An UPDATE without a restore keeps its rowid.
+                            let replaced = match &pending_update_restore {
+                                Some(
+                                    PendingUpdateRestore::Storage { rowid, .. }
+                                    | PendingUpdateRestore::Mem { rowid, .. },
+                                ) => *rowid,
+                                None => rowid,
+                            };
+                            self.watch_row_write(cursor_id, rowid, is_update.then_some(replaced));
+                        }
                         self.record_pending_insert_rollback(PendingInsertRollback {
                             cursor_id,
                             rowid,
@@ -24186,6 +24355,7 @@ impl VdbeEngine {
                     let is_update = (op.p5 & OPFLAG_ISUPDATE) != 0;
                     let keeps_rowid = is_update && (op.p5 & OPFLAG_UPDATE_KEEPS_ROWID) != 0;
                     let mut deleted = false;
+                    let mut deleted_rowid = None;
                     let mut deleted_storage_root_page = None;
                     let mut deferred_rowid = None;
                     let mut update_restore = None;
@@ -24228,17 +24398,19 @@ impl VdbeEngine {
                                 );
                             }
                             deleted = true;
+                            deleted_rowid = Some(current_rowid);
                         }
                     } else if let Some(cursor) = self.cursors.get(&cursor_id) {
                         // Pure in-memory path (Phase 4).
                         if let Some(pos) = cursor.position {
                             let root = cursor.root_page;
-                            let can_delete = self
+                            deleted_rowid = self
                                 .db
                                 .as_ref()
                                 .and_then(|db| db.get_table(root))
-                                .is_some_and(|table| pos < table.rows.len());
-                            if can_delete && let Some(db) = self.db.as_mut() {
+                                .and_then(|table| table.rows.get(pos))
+                                .map(|row| row.rowid);
+                            if deleted_rowid.is_some() && let Some(db) = self.db.as_mut() {
                                 if is_update
                                     && let Some(table) = db.get_table(root)
                                     && let Some(row) = table.rows.get(pos)
@@ -24292,6 +24464,13 @@ impl VdbeEngine {
                         // so only the subsequent Insert counts.
                         if op.p5 & 1 != 0 {
                             self.changes += 1;
+                        }
+                        // An UPDATE's row is reported by its Insert.
+                        if self.row_watch.is_some()
+                            && !is_update
+                            && let Some(rowid) = deleted_rowid
+                        {
+                            self.watch_row_delete(cursor_id, rowid, op.p5 & 1 != 0);
                         }
                         if let Some(rowid) = deferred_rowid {
                             self.ensure_cold_state_for(StatementColdState::CONFLICT_TRACKING)
@@ -26033,6 +26212,7 @@ impl VdbeEngine {
                     if let Some(db) = self.db.as_mut() {
                         db.clear_table(root_page);
                     }
+                    self.report_row_change(RowChange::Clear { root_page });
                     if op.p3 != 0 {
                         self.changes += removed;
                         if op.p3 > 0 {
@@ -30625,6 +30805,9 @@ impl VdbeEngine {
                         self.last_insert_rowid_valid = true;
                         self.last_insert_cursor_id = Some(cursor_id);
                         self.set_conflict_skip_idx(false);
+                        if self.row_watch.is_some() {
+                            self.watch_row_write(cursor_id, rowid, None);
+                        }
                         self.record_pending_insert_rollback(PendingInsertRollback {
                             cursor_id,
                             rowid,
@@ -30712,6 +30895,9 @@ impl VdbeEngine {
                     self.last_insert_rowid_valid = true;
                     self.last_insert_cursor_id = Some(cursor_id);
                     self.set_conflict_skip_idx(false);
+                    if self.row_watch.is_some() {
+                        self.watch_row_write(cursor_id, rowid, None);
+                    }
                     self.record_pending_insert_rollback(PendingInsertRollback {
                         cursor_id,
                         rowid,
@@ -62316,6 +62502,136 @@ mod tests {
                 .expect("probe original rowid=1")
                 .is_found(),
             "original rowid=1 must remain intact"
+        );
+    }
+
+    /// Every change an engine told of, in order.
+    #[derive(Default)]
+    struct RowLog(std::sync::Mutex<Vec<RowChange>>);
+
+    impl RowObserver for RowLog {
+        fn row_changed(&self, change: RowChange) {
+            self.0.lock().expect("row log").push(change);
+        }
+    }
+
+    /// Run a program on `db`; return its outcome and the changes it told of.
+    fn run_watched(
+        db: MemDatabase,
+        build: impl FnOnce(&mut ProgramBuilder),
+    ) -> (Result<ExecOutcome>, Vec<RowChange>) {
+        let mut builder = ProgramBuilder::new();
+        build(&mut builder);
+        builder.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+        let program = builder.finish().expect("program should build");
+        let log = Arc::new(RowLog::default());
+        let observer: Arc<dyn RowObserver> = log.clone();
+        let mut engine = VdbeEngine::new(program.register_count());
+        engine.enable_storage_cursors(true);
+        engine.set_database(db);
+        engine.set_reject_mem_fallback(false);
+        engine.set_row_observer(Some(observer));
+        let outcome = run_async(engine.execute(&program));
+        let changes = std::mem::take(&mut *log.0.lock().expect("row log"));
+        (outcome, changes)
+    }
+
+    #[test]
+    fn test_row_observer_is_not_told_of_a_row_that_a_unique_index_takes_back() {
+        const OE_ABORT: u16 = 2;
+        const OE_IGNORE: u16 = 4;
+
+        let mut db = MemDatabase::new();
+        let root_page = db.create_table(1);
+        let index_root = db.allocate_root_page();
+        let (outcome, changes) = run_watched(db, |b| {
+            b.emit_op(Opcode::OpenWrite, 0, root_page, 0, P4::None, 0);
+            b.emit_op(Opcode::OpenWrite, 1, index_root, 0, P4::None, 0);
+            for (rowid, key, on_conflict) in [
+                (1, 7, OE_ABORT),
+                (2, 7, OE_IGNORE),
+                (3, 8, OE_ABORT),
+                (4, 8, OE_ABORT),
+                (5, 9, OE_ABORT),
+            ] {
+                b.emit_op(Opcode::Integer, rowid, 1, 0, P4::None, 0);
+                b.emit_op(Opcode::Integer, key, 2, 0, P4::None, 0);
+                b.emit_op(Opcode::Integer, rowid, 3, 0, P4::None, 0);
+                b.emit_op(Opcode::MakeRecord, 2, 1, 4, P4::None, 0);
+                b.emit_op(Opcode::Insert, 0, 4, 1, P4::None, 2);
+                b.emit_op(Opcode::MakeRecord, 2, 2, 5, P4::None, 0);
+                b.emit_op(
+                    Opcode::IdxInsert,
+                    1,
+                    5,
+                    1,
+                    P4::Table("t.k".to_owned()),
+                    1 | (on_conflict << 1),
+                );
+            }
+        });
+        assert!(
+            matches!(outcome, Err(FrankenError::UniqueViolation { .. })),
+            "the fourth row must fail: {outcome:?}"
+        );
+        assert_eq!(
+            changes,
+            [1, 3].map(|rowid| RowChange::Insert { root_page, rowid })
+        );
+    }
+
+    #[test]
+    fn test_row_observer_tells_updates_deletes_and_replaced_rows_apart() {
+        let mut db = MemDatabase::new();
+        let root_page = db.create_table(1);
+        let table = db.get_table_mut(root_page).expect("the new table");
+        for rowid in 1..=4 {
+            table.insert(rowid, vec![SqliteValue::Integer(10 * rowid)]);
+        }
+        let (outcome, changes) = run_watched(db, |b| {
+            let missing = b.emit_label();
+            b.emit_op(Opcode::OpenWrite, 0, root_page, 0, P4::None, 0);
+            b.emit_op(Opcode::Integer, 77, 2, 0, P4::None, 0);
+            b.emit_op(Opcode::MakeRecord, 2, 1, 3, P4::None, 0);
+            for (old_rowid, rowid) in [(1, 1), (2, 9)] {
+                b.emit_op(Opcode::Integer, old_rowid, 1, 0, P4::None, 0);
+                b.emit_jump_to_label(Opcode::NotExists, 0, 1, missing, P4::None, 0);
+                b.emit_op(Opcode::Delete, 0, 0, 0, P4::None, OPFLAG_ISUPDATE);
+                b.emit_op(Opcode::Integer, rowid, 1, 0, P4::None, 0);
+                b.emit_op(Opcode::Insert, 0, 3, 1, P4::None, OPFLAG_ISUPDATE | 2);
+            }
+            for (rowid, counted) in [(3, 1), (4, 0)] {
+                b.emit_op(Opcode::Integer, rowid, 1, 0, P4::None, 0);
+                b.emit_jump_to_label(Opcode::NotExists, 0, 1, missing, P4::None, 0);
+                b.emit_op(Opcode::Delete, 0, 0, 0, P4::None, counted);
+            }
+            b.emit_op(Opcode::Clear, root_page, 1, 0, P4::None, 0);
+            b.resolve_label(missing);
+        });
+        assert_eq!(outcome.expect("the program should run"), ExecOutcome::Done);
+        assert_eq!(
+            changes,
+            [
+                RowChange::Update {
+                    root_page,
+                    old_rowid: 1,
+                    rowid: 1
+                },
+                RowChange::Update {
+                    root_page,
+                    old_rowid: 2,
+                    rowid: 9
+                },
+                RowChange::Delete {
+                    root_page,
+                    rowid: 3
+                },
+                RowChange::Replace {
+                    root_page,
+                    rowid: 4
+                },
+                RowChange::Clear { root_page },
+            ]
         );
     }
 

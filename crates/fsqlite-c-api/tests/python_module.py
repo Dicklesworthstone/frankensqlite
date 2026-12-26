@@ -206,6 +206,37 @@ def callbacks(connection):
     show("traced", traced)
 
 
+def blobs(connection):
+    if not hasattr(connection, "blobopen"):
+        return
+    connection.executescript("CREATE TABLE file(id INTEGER PRIMARY KEY, name TEXT UNIQUE, content BLOB);"
+                             " INSERT INTO file VALUES (1, 'a', zeroblob(12)), (2, 'b', x'0102'), (3, 'c', 3)")
+    with connection.blobopen("file", "content", 1) as blob:
+        blob.write(b"hello")
+        blob.seek(2, os.SEEK_CUR)
+        show("size and position", (len(blob), blob.tell()))
+        blob[0] = ord("H")
+        blob[8:12] = b"tail"
+        show("parts", (blob[0], blob[1:5], blob[-4:], blob[::4]))
+        attempt("write beyond the end", lambda: blob.write(b"x" * 20))
+        show("rest", blob.read())
+        show("in transaction", connection.in_transaction)
+        connection.execute("INSERT INTO file(name, content) VALUES ('d', x'07')")
+        show("after another row's change", blob[0:5])
+        connection.execute("UPDATE file SET name = 'z' WHERE id = 1")
+        attempt("after its row's change", lambda: blob[0:5])
+    connection.commit()
+    attempt("closed blob", lambda: len(blob))
+    show("stored", rows(connection, "SELECT id, name, content FROM file"))
+    with connection.blobopen("file", "content", 2, readonly=True) as blob:
+        attempt("write to a read-only blob", lambda: blob.write(b"x"))
+        show("read-only", blob.read(1))
+    for place in (("nowhere", "content", 1), ("file", "nothing", 1), ("file", "content", 9),
+                  ("file", "content", 3), ("file", "name", 1)):
+        attempt(f"open {place}", lambda: connection.blobopen(*place).close())
+    attempt("open in an unknown database", lambda: connection.blobopen("file", "content", 1, name="nowhere"))
+
+
 def copies(connection):
     connection.executescript("CREATE TABLE big(x); WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL"
                              " SELECT x + 1 FROM c WHERE x < 400) INSERT INTO big"
@@ -274,7 +305,7 @@ def file_database(path):
 
 
 def client(path):
-    for part in (statements, values, functions, callbacks, copies, settings):
+    for part in (statements, values, functions, callbacks, blobs, copies, settings):
         print(f"-- {part.__name__}")
         connection = sqlite3.connect(":memory:")
         part(connection)

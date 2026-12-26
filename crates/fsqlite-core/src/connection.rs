@@ -31,6 +31,8 @@
     )
 )]
 
+mod blob_io;
+pub use blob_io::BlobHandle;
 mod bounded_stacks;
 mod conformal_retry;
 mod cte_cursor_budget;
@@ -38,6 +40,8 @@ mod database_name;
 pub use database_name::{OpenAccess, OpenOptions};
 #[cfg(all(test, feature = "native", unix))]
 mod hole_reclaim_tests;
+mod hooks;
+pub use hooks::RowAction;
 mod insert_batch;
 mod interrupt;
 pub use interrupt::{InterruptHandle, InterruptibleStatement};
@@ -317,8 +321,8 @@ use fsqlite_vdbe::codegen::{
 use fsqlite_vdbe::engine::set_vdbe_metrics_enabled;
 use fsqlite_vdbe::engine::{
     ConstraintFailureAction, ExactResultRowOutcome, ExecOutcome, MemDatabase, MemDbVersionToken,
-    MemRowValues, MemTable, ReplaceVictim, ReusableTableExecutionStateRef, SharedTxnPageIo,
-    StagedReplaceWrite, SyncExecuteAttempt, SyncResumeState, VdbeEngine,
+    MemRowValues, MemTable, ReplaceVictim, ReusableTableExecutionStateRef, RowChange,
+    SharedTxnPageIo, StagedReplaceWrite, SyncExecuteAttempt, SyncResumeState, VdbeEngine,
     VdbeMetricsSnapshot, reset_vdbe_metrics, vdbe_metrics_snapshot,
 };
 #[cfg(feature = "diagnostic-pragmas")]
@@ -10890,6 +10894,9 @@ impl PreparedUpdateDeleteFastPath {
             record_prepared_update_delete_fallback(reason);
             return false;
         }
+        if conn.rows_are_watched() {
+            return false;
+        }
         if self.foreign_key_work && conn.fk_cascade_propagation_enabled() {
             record_prepared_update_delete_fallback(PreparedUpdateDeleteFallbackReason::ForeignKey);
             return false;
@@ -20197,6 +20204,10 @@ pub struct Connection {
     /// Shared with interrupt handles and the progress handler, and empty
     /// until one of them exists.
     interrupts: OnceCell<Arc<interrupt::InterruptState>>,
+    /// Who is told of the rows this connection changes, and empty until
+    /// somebody asks.
+    row_events: OnceCell<Arc<hooks::RowEvents>>,
+    transaction_numbers: blob_io::TransactionNumbers,
     /// Connection-scoped e-process oracle for adaptive cancellation decisions.
     eprocess_oracle: Arc<EProcessOracle>,
     /// Counter for throttling e-process oracle refresh (every 64 statements).
@@ -22649,6 +22660,8 @@ impl Connection {
             root_cx,
             operation_cx_override: RefCell::new(None),
             interrupts: OnceCell::new(),
+            row_events: OnceCell::new(),
+            transaction_numbers: blob_io::TransactionNumbers::default(),
             eprocess_oracle,
             statement_count_since_oracle_refresh: Cell::new(0),
             version_store: OnceCell::new(),
@@ -23974,6 +23987,8 @@ impl Connection {
             root_cx,
             operation_cx_override: RefCell::new(None),
             interrupts: OnceCell::new(),
+            row_events: OnceCell::new(),
+            transaction_numbers: blob_io::TransactionNumbers::default(),
             eprocess_oracle,
             statement_count_since_oracle_refresh: Cell::new(0),
             // MVCC version-chain reclamation (bd-3wop3.5)
@@ -28780,6 +28795,7 @@ impl Connection {
             self.native_program_depth(),
         );
         conn.inherit_connection_flags(self);
+        conn.inherit_row_events(self, schema);
         f(conn.as_ref())
     }
 
@@ -28801,6 +28817,7 @@ impl Connection {
             self.native_program_depth(),
         );
         conn.inherit_connection_flags(self);
+        conn.inherit_row_events(self, schema);
         // bd-atttx: inside a transaction, a statement that reaches an attached
         // database runs in that database's transaction, which the first such
         // statement opens, as in stock. Its reads then share one snapshot, and
@@ -43483,7 +43500,8 @@ impl Connection {
             || self.fused_entry_control_mode.get() == FusedEntryControlMode::ForcedFallback
             || tracing::enabled!(target: "fsqlite.statement", tracing::Level::DEBUG)
             || tracing::enabled!(target: "fsqlite.statement_reuse", tracing::Level::INFO)
-            || self.trace_registration.borrow().is_some())
+            || self.trace_registration.borrow().is_some()
+            || self.rows_are_watched())
     }
 
     #[inline]
@@ -44485,6 +44503,7 @@ impl Connection {
         self.db.borrow_mut().begin_undo();
         *self.txn_snapshot.borrow_mut() = Some(self.transaction_snapshot());
         self.in_transaction.set(true);
+        self.transaction_numbers.note_start();
         self.set_fast_path_bit(fast_path_gate::IN_TRANSACTION, true);
         self.concurrent_txn.set(true);
         self.txn_metrics_mark_started();
@@ -44563,6 +44582,7 @@ impl Connection {
             || !self.pending_memdb_direct_upserts.borrow().is_empty()
             || !self.autoincrement_tables.borrow().is_empty()
             || self.has_differential_subscribers()
+            || self.has_open_blobs()
         {
             return Outcome::Fallback;
         }
@@ -46385,6 +46405,7 @@ impl Connection {
                 .await
                 .map(|_| ()),
             SyncExplicitCommitOutcome::Fallback => {
+                self.check_beside_open_blobs(&Statement::Commit)?;
                 let cx = self.op_cx_after_background_status();
                 self.execute_commit_with_attached_participants(&cx).await
             }
@@ -46395,6 +46416,12 @@ impl Connection {
     pub async fn rollback_transaction(&self) -> Result<()> {
         self.background_status()?;
         self.pending_transaction_cleanup.set(false);
+        if self.in_blob_transaction() {
+            // A BLOB handle's transaction is not the caller's.
+            return Err(FrankenError::function_error(
+                "cannot rollback - no transaction is active",
+            ));
+        }
         let cx = self.op_cx_after_background_status();
         self.execute_rollback_with_cx(&cx, &fsqlite_ast::RollbackStatement { to_savepoint: None })
             .await
@@ -46429,6 +46456,11 @@ impl Connection {
         // Every public entry point passes here first, holding no guard.
         #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
         self.yield_to_wal_fec_worker().await;
+        if self.in_blob_transaction() {
+            // The handles that wrote in it may have been dropped.
+            let cx = self.op_cx_after_background_status();
+            self.settle_blob_transaction(&cx).await?;
+        }
         if !self.pending_transaction_cleanup.get() {
             return Ok(());
         }
@@ -46775,6 +46807,7 @@ impl Connection {
             && self.db_text_encoding.get().is_write_supported()
             && self.fused_entry_control_mode.get() != FusedEntryControlMode::ForcedFallback
             && self.trace_registration.borrow().is_none()
+            && !self.rows_are_watched()
             && !tracing::enabled!(target: "fsqlite.statement", tracing::Level::DEBUG)
             && !tracing::enabled!(target: "fsqlite.statement_reuse", tracing::Level::INFO)
             && !tracing::enabled!(target: "fsqlite.execute_path", tracing::Level::DEBUG)
@@ -51566,6 +51599,7 @@ impl Connection {
             || !matches!(post_write_action, PreparedInsertPostWriteAction::None)
             || self.in_transaction.get()
             || self.active_txn.borrow().is_some()
+            || self.rows_are_watched()
         {
             return None;
         }
@@ -51695,6 +51729,7 @@ impl Connection {
             && !stmt.may_observe_change_tracking
             && self.in_transaction.get()
             && self.active_txn.borrow().is_some()
+            && !self.rows_are_watched()
             && !Self::direct_simple_insert_prefers_reusable_table_program(direct))
         .then_some(direct)
     }
@@ -53182,6 +53217,12 @@ impl Connection {
         direct: &PreparedDirectSimpleInsert,
         params: Option<&[SqliteValue]>,
     ) -> Result<Option<i64>> {
+        if self.rows_are_watched() {
+            // The caller runs the statement's program instead.
+            return Err(FrankenError::NotImplemented(
+                "a row written past the program that would report it".to_owned(),
+            ));
+        }
         if let SyncDirectInsertOutcome::Completed(last_insert_rowid) = self
             .try_execute_prepared_direct_simple_insert_sync(
                 execution_cx,
@@ -55578,6 +55619,7 @@ impl Connection {
             || self.active_txn.borrow().is_some()
             || !skip_statement_savepoint_in_explicit_txn
             || rollback_on_constraint_violation
+            || self.rows_are_watched()
         {
             return None;
         }
@@ -55750,6 +55792,7 @@ impl Connection {
             && fused_auto
             && tracing_off
             && !tracing::enabled!(target: "fsqlite.statement_reuse", tracing::Level::INFO)
+            && !self.rows_are_watched()
             && let Some(fast_path) = stmt.prepared_update_delete_fast_path()
         {
             match kind {
@@ -59428,6 +59471,7 @@ impl Connection {
         #[cfg(test)]
         record_trigger_stack_probe(trigger_probe_site::DISPATCH_IMPL);
         ensure_nested_statement_headroom(self.statement_exec_depth.get())?;
+        self.check_beside_open_blobs(statement)?;
         let _record_profile_scope = enter_record_profile_scope(RecordProfileScope::CoreConnection);
         self.clear_table_program_error_state();
         self.reset_top_level_statement_tracking();
@@ -62870,7 +62914,9 @@ impl Connection {
                     .attached_connections
                     .borrow()
                     .get(&key)
-                    .is_some_and(|child| child.in_transaction.get())
+                    .is_some_and(|child| {
+                        child.in_transaction.get() || child.has_open_blobs_of_its_own()
+                    })
                 {
                     return Err(FrankenError::function_error(format!(
                         "database {schema_name} is locked"
@@ -64710,9 +64756,11 @@ impl Connection {
                 self.total_changes.get(),
                 self.last_insert_rowid.get(),
             );
+            let unreported = self.leave_rows_unreported();
             let replayed = self
                 .execute_insert_select_materialized_rows_outcome(&insert, &rows)
                 .await;
+            drop(unreported);
             self.restore_change_tracking_state(
                 previous_changes.0,
                 previous_changes.1,
@@ -64902,9 +64950,11 @@ impl Connection {
                     self.total_changes.get(),
                     self.last_insert_rowid.get(),
                 );
+                let unreported = self.leave_rows_unreported();
                 let replayed = self
                     .execute_insert_select_materialized_rows_outcome(&insert, &rows)
                     .await;
+                drop(unreported);
                 self.restore_change_tracking_state(
                     previous_changes.0,
                     previous_changes.1,
@@ -93940,6 +93990,7 @@ impl Connection {
         // this one can move b-tree pages to other page numbers mid-transaction,
         // so a hinted leaf page may no longer be that leaf (bd-o7leh).
         self.clear_prepared_direct_insert_append_hint();
+        self.note_moved_blob_pages();
         let max_pages: u32 = match pragma.value.as_ref() {
             None => 0,
             Some(PragmaValue::Assign(expr) | PragmaValue::Call(expr)) => {
@@ -96602,6 +96653,7 @@ impl Connection {
         collect_result_rows: bool,
         max_collected_result_rows: Option<usize>,
     ) -> Result<()> {
+        self.attach_row_observer(engine, program);
         let owned_func_guard = func_registry_override
             .is_none()
             .then(|| self.func_registry.borrow());
@@ -108886,6 +108938,9 @@ impl Connection {
                 db.insert_index_entry(index_root_page, key_bytes);
             }
             drop(db);
+            if let Some(observer) = self.row_observer(None) {
+                observer.row_changed(RowChange::written(table_root_page, rowid, update_old_rowid));
+            }
             if let Some(rid) = insert_rowid {
                 self.set_last_insert_rowid_without_sync(rid);
             }
@@ -110906,6 +110961,7 @@ impl Connection {
     /// observed. The batched order is kept only when it is provably
     /// indistinguishable, since a per-row replay costs a statement per row:
     ///
+    /// - no update hook is told of the rows;
     /// - only one of BEFORE / AFTER DELETE triggers exists (with both, their
     ///   side effects would interleave differently);
     /// - the table is not an FK parent with actions to propagate;
@@ -110927,7 +110983,7 @@ impl Connection {
         has_after: bool,
     ) -> bool {
         let table_name = target.name.as_str();
-        if has_before && has_after {
+        if self.has_update_hook() || (has_before && has_after) {
             return true;
         }
         if self.fk_cascade_propagation_enabled() && self.table_is_foreign_key_parent(table_name) {
@@ -115358,9 +115414,10 @@ impl Connection {
 
     // ── Transaction control ──────────────────────────────────────────────
 
-    /// Returns `true` if an explicit transaction is active.
+    /// Returns `true` if an explicit transaction is active. The one that a
+    /// [`BlobHandle`] for writing keeps open is not.
     pub fn in_transaction(&self) -> bool {
-        self.in_transaction.get()
+        self.in_transaction.get() && !self.in_blob_transaction()
     }
 
     /// Take a snapshot of the current database + schema state.
@@ -115618,6 +115675,9 @@ impl Connection {
 
     /// Handle BEGIN [DEFERRED|IMMEDIATE|EXCLUSIVE|CONCURRENT].
     async fn execute_begin(&self, begin: fsqlite_ast::BeginStatement) -> Result<()> {
+        if self.adopt_blob_transaction() {
+            return Ok(());
+        }
         if self.in_transaction.get() {
             // Stock emits this verbatim under SQLITE_ERROR; Internal would add
             // an "internal error:" prefix and report SQLITE_INTERNAL. bd-3nppp.
@@ -115889,6 +115949,7 @@ impl Connection {
         self.db.borrow_mut().begin_undo();
         *self.txn_snapshot.borrow_mut() = Some(self.transaction_snapshot());
         self.in_transaction.set(true);
+        self.transaction_numbers.note_start();
         // IMPL-28 / AG-O3: explicit transaction now active — open the
         // IN_TRANSACTION gate bit. Composite `fast_paths_enabled()` also
         // requires NO_STATEMENT_SAVEPOINT / TRACING_DISABLED / SCHEMA_STABLE
@@ -118765,6 +118826,7 @@ impl Connection {
                     entry.rowid_alloc_mark.clone(),
                 )
             };
+            self.note_blobs_rolled_back();
 
             let concurrent_session_id = if concurrent_snap.is_some() {
                 let session_id = self.concurrent_session_id.borrow().ok_or_else(|| {
@@ -119231,6 +119293,7 @@ impl Connection {
             self.db.borrow_mut().begin_undo();
             *self.txn_snapshot.borrow_mut() = Some(self.snapshot());
             self.in_transaction.set(true);
+            self.transaction_numbers.note_start();
             // IMPL-28 / AG-O3: SAVEPOINT implicitly started a transaction —
             // open the IN_TRANSACTION gate bit. `implicit_txn=true` below
             // means RELEASE of the outermost savepoint will auto-commit;
@@ -127133,13 +127196,17 @@ impl Connection {
                 .await?;
             txn.rollback(&cx).await?;
         }
-        let peer_changes = self.pager.peer_change_epoch().unwrap_or_else(|| {
+        // Never 0, which a caller may use for "not read yet".
+        Ok(self.peer_changes().saturating_add(1))
+    }
+
+    /// How many commits of others this connection has taken in.
+    fn peer_changes(&self) -> u64 {
+        self.pager.peer_change_epoch().unwrap_or_else(|| {
             self.data_version_global
                 .load(AtomicOrdering::Acquire)
                 .saturating_sub(self.data_version_own_commits.get())
-        });
-        // Never 0, which a caller may use for "not read yet".
-        Ok(peer_changes.saturating_add(1))
+        })
     }
 
     async fn pragma_database_header(&self) -> Result<Option<DatabaseHeader>> {

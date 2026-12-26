@@ -55,19 +55,20 @@ for it, except as listed under "Differences from SQLite".
 | Their arguments | `value_type`, `value_numeric_type`, `value_int`, `value_int64`, `value_double`, `value_text`, `value_blob`, `value_bytes` |
 | Their results | `result_null`, `result_int`, `result_int64`, `result_double`, `result_text`, `result_blob`, `result_zeroblob`, `result_value`, `result_error`, `result_error_code`, `result_error_nomem`, `result_error_toobig` |
 | Copies of a database | `backup_init`, `backup_step`, `backup_remaining`, `backup_pagecount`, `backup_finish`, `serialize`, `deserialize` |
-| Watching and stopping | `interrupt`, `is_interrupted`, `progress_handler`, `trace_v2` |
+| Parts of large values | `blob_open`, `blob_reopen`, `blob_bytes`, `blob_read`, `blob_write`, `blob_close` |
+| Watching and stopping | `interrupt`, `is_interrupted`, `progress_handler`, `trace_v2`, `update_hook` |
 | Library | `initialize`, `shutdown`, `libversion`, `libversion_number`, `threadsafe`, `sleep`, `complete`, `stricmp`, `strnicmp` |
 | Memory | `malloc`, `malloc64`, `realloc`, `realloc64`, `msize`, `free` |
-| Always refused | `set_authorizer`, `enable_load_extension`, `load_extension`, `blob_open` (with `blob_read`, `blob_write`, `blob_bytes`, `blob_close`) |
+| Always refused | `set_authorizer`, `enable_load_extension`, `load_extension` |
 
 The functions in the last row exist so that programs load, and fail with
 `SQLITE_ERROR` and the text "... is not supported". Switching the authorizer or
 extension loading off succeeds.
 
 Not there yet: the UTF-16 functions, the `sqlite3_mprintf` family,
-`sqlite3_column_value`, `sqlite3_bind_value`, `sqlite3_db_filename`, the hooks
-(`update_hook`, `commit_hook`, `rollback_hook`, `wal_hook`), virtual-table
-modules, and the page-encryption keys.
+`sqlite3_column_value`, `sqlite3_bind_value`, `sqlite3_db_filename`, the other
+hooks (`commit_hook`, `rollback_hook`, `wal_hook`), virtual-table modules, and
+the page-encryption keys.
 
 ## Differences from SQLite
 
@@ -93,7 +94,18 @@ modules, and the page-encryption keys.
 - The only VFS names are `unix` (`win32` on Windows) and, in a URI, `memdb`.
 - A callback of a running statement cannot use that statement's transaction. In
   one, it may not write, commit, roll back or use savepoints, and outside of one
-  it may not begin one: `SQLITE_BUSY`. SQLite allows most of that.
+  it may not begin one: `SQLITE_BUSY`. SQLite allows most of that. Nor can a
+  callback open a value for writing or write to one with `sqlite3_blob_write`.
+- A value that is open for writing with `sqlite3_blob_open` does not keep other
+  connections from writing. Where SQLite would have made them wait, a conflict
+  shows when the last such handle outside of a transaction is closed:
+  `sqlite3_blob_close` then returns `SQLITE_BUSY_SNAPSHOT`, and what was written
+  since the first of them was opened is undone.
+- A handle for reading that was opened inside a transaction ends with it
+  (`SQLITE_ABORT`) if another connection has committed meanwhile. The schema
+  table cannot be opened with `sqlite3_blob_open`.
+- `sqlite3_update_hook` is also told of a single row whose `INSERT` a foreign key
+  then refuses.
 - `sqlite3_db_config` cannot switch off what the engine always does (triggers,
   views, double-quoted strings, comments), nor on what it does not have. Asking
   for that fails; asking for the current state succeeds.

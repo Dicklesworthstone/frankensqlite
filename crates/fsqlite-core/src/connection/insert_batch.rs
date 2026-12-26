@@ -446,6 +446,7 @@ impl Connection {
                 .contains(&original.table.name.to_ascii_lowercase())
             || !self.active_txn_is_open_or_borrowed()
             || self.internal_statement_savepoint_depth.get() == 0
+            || self.rows_are_watched()
         {
             return Ok(None);
         }
@@ -2305,9 +2306,10 @@ impl Connection {
     /// that the kernel does not: compile without the cache, enforce foreign
     /// keys through its validation scope, retry at an autocommit boundary,
     /// refresh committed pager state, refuse an encryption-locked database,
-    /// or emit per-statement trace events.
+    /// emit per-statement trace events, or report the rows it changes.
     pub(super) fn trigger_body_kernel_allowed(&self) -> bool {
         !self.pragma_state.borrow().foreign_keys
+            && !self.rows_are_watched()
             && !self.bypass_compiled_cache.get()
             && !self.autocommit_conflict_retry_boundary()
             && !self.committed_pager_refresh_allowed()
