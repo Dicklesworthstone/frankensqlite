@@ -176,6 +176,8 @@ pub struct Sqlite3 {
     trace: Cell<Trace>,
     /// What `sqlite3_update_hook` returns when it is called again.
     update_hook_context: Cell<*mut c_void>,
+    commit_hook_context: Cell<*mut c_void>,
+    rollback_hook_context: Cell<*mut c_void>,
     limits: Cell<[c_int; LIMIT_COUNT]>,
 }
 
@@ -206,6 +208,8 @@ impl Sqlite3 {
             executing: Cell::new(0),
             trace: Cell::new(Trace::OFF),
             update_hook_context: Cell::new(std::ptr::null_mut()),
+            commit_hook_context: Cell::new(std::ptr::null_mut()),
+            rollback_hook_context: Cell::new(std::ptr::null_mut()),
             limits: Cell::new(DEFAULT_LIMITS),
         }
     }
@@ -2826,6 +2830,62 @@ pub unsafe extern "C" fn sqlite3_update_hook(
         ) as Box<dyn FnMut(RowAction, &str, &str, i64) + Send>
     }));
     handle.update_hook_context.replace(context)
+}
+
+/// Call `callback` each time a transaction that writes is about to commit. If
+/// it returns a value other than zero, the transaction is rolled back instead
+/// (`SQLITE_CONSTRAINT_COMMITHOOK`). A null callback removes the hook. Returns
+/// the context of the previous hook.
+///
+/// [`Connection::set_commit_hook`] says which transactions those are.
+///
+/// # Safety
+/// `db` must be null or a valid handle. `callback` must be safe to call with
+/// `context` until it is replaced or the connection is closed. It must not use
+/// the connection.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_commit_hook(
+    db: *mut Sqlite3,
+    callback: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
+    context: *mut c_void,
+) -> *mut c_void {
+    let (Some(handle), Some(conn)) = (db.as_ref(), connection_of(db)) else {
+        return std::ptr::null_mut();
+    };
+    let app_context = AppPointer(context);
+    conn.set_commit_hook(callback.map(|callback| {
+        // SAFETY: the caller vouches for the callback and its context.
+        Box::new(move || unsafe { callback(app_context.get()) != 0 })
+            as Box<dyn FnMut() -> bool + Send>
+    }));
+    handle.commit_hook_context.replace(context)
+}
+
+/// Call `callback` each time a transaction has been rolled back, but not for
+/// `ROLLBACK TO`. A null callback removes the hook. Returns the context of the
+/// previous hook.
+///
+/// [`Connection::set_rollback_hook`] says more about it.
+///
+/// # Safety
+/// `db` must be null or a valid handle. `callback` must be safe to call with
+/// `context` until it is replaced or the connection is closed. It must not use
+/// the connection.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_rollback_hook(
+    db: *mut Sqlite3,
+    callback: Option<unsafe extern "C" fn(*mut c_void)>,
+    context: *mut c_void,
+) -> *mut c_void {
+    let (Some(handle), Some(conn)) = (db.as_ref(), connection_of(db)) else {
+        return std::ptr::null_mut();
+    };
+    let app_context = AppPointer(context);
+    conn.set_rollback_hook(callback.map(|callback| {
+        // SAFETY: the caller vouches for the callback and its context.
+        Box::new(move || unsafe { callback(app_context.get()) }) as Box<dyn FnMut() + Send>
+    }));
+    handle.rollback_hook_context.replace(context)
 }
 
 /// Call `callback` for the events of `mask`, a set of `SQLITE_TRACE_*` bits.
@@ -5900,6 +5960,63 @@ mod tests {
                     row(SQLITE_DELETE, "main", "t", 1),
                 ]
             );
+            assert_eq!(sqlite3_close(db), SQLITE_OK);
+        }
+    }
+
+    #[test]
+    fn test_commit_and_rollback_hook_and_their_contexts() {
+        /// `context` counts the calls down; the last one refuses the commit.
+        unsafe extern "C" fn refuse_at_zero(context: *mut c_void) -> c_int {
+            let left = &mut *context.cast::<c_int>();
+            *left -= 1;
+            c_int::from(*left == 0)
+        }
+        unsafe extern "C" fn count(context: *mut c_void) {
+            *context.cast::<c_int>() += 1;
+        }
+        const REFUSED: c_int = 531;
+
+        unsafe {
+            let db = open_memory();
+            assert_eq!(run(db, c"CREATE TABLE t(a)"), SQLITE_OK);
+            let (mut commits_left, mut rollbacks): (c_int, c_int) = (3, 0);
+            let commits = (&raw mut commits_left).cast::<c_void>();
+            let rolled_back = (&raw mut rollbacks).cast::<c_void>();
+            assert!(sqlite3_commit_hook(db, Some(refuse_at_zero), commits).is_null());
+            assert!(sqlite3_rollback_hook(db, Some(count), rolled_back).is_null());
+
+            assert_eq!(run(db, c"INSERT INTO t VALUES (1)"), SQLITE_OK);
+            assert_eq!(run(db, c"SELECT * FROM t"), SQLITE_OK);
+            assert_eq!(
+                run(db, c"BEGIN; INSERT INTO t VALUES (2); COMMIT"),
+                SQLITE_OK
+            );
+            let calls = || (*commits.cast::<c_int>(), *rolled_back.cast::<c_int>());
+            assert_eq!(calls(), (1, 0));
+            // The two rows of the refused statement are gone, see below.
+            assert_eq!(run(db, c"INSERT INTO t VALUES (3), (4)"), SQLITE_CONSTRAINT);
+            assert_eq!(last_error(db), (REFUSED, "constraint failed".to_owned()));
+            assert_eq!(calls(), (0, 1));
+            assert_eq!(sqlite3_get_autocommit(db), 1);
+
+            assert_eq!(sqlite3_commit_hook(db, None, ptr::null_mut()), commits);
+            assert!(sqlite3_commit_hook(db, None, ptr::null_mut()).is_null());
+            assert_eq!(
+                run(db, c"INSERT INTO t SELECT count(*) + 10 FROM t"),
+                SQLITE_OK
+            );
+            assert_eq!(run(db, c"CREATE UNIQUE INDEX i ON t(a)"), SQLITE_OK);
+            assert_eq!(run(db, c"INSERT INTO t VALUES (12)"), SQLITE_CONSTRAINT);
+            assert_eq!(*rolled_back.cast::<c_int>(), 2);
+            assert_eq!(
+                sqlite3_rollback_hook(db, None, ptr::null_mut()),
+                rolled_back
+            );
+            assert_eq!(run(db, c"BEGIN; ROLLBACK"), SQLITE_OK);
+            assert_eq!(*rolled_back.cast::<c_int>(), 2);
+            assert!(sqlite3_commit_hook(ptr::null_mut(), None, commits).is_null());
+            assert!(sqlite3_rollback_hook(ptr::null_mut(), None, commits).is_null());
             assert_eq!(sqlite3_close(db), SQLITE_OK);
         }
     }

@@ -34,11 +34,11 @@
 //! custom collations ([`Connection::create_collation`]),
 //! online [`backup`] and restore, incremental [`blob`] I/O, interrupting a
 //! statement from another thread ([`Connection::get_interrupt_handle`]),
-//! progress handlers ([`Connection::progress_handler`]) and the update hook
-//! ([`Connection::update_hook`]),
+//! progress handlers ([`Connection::progress_handler`]), the update, commit
+//! and rollback hooks ([`Connection::update_hook`],
+//! [`Connection::commit_hook`], [`Connection::rollback_hook`]),
 //! and an [`Error`] whose variants and [`ErrorCode`]s match rusqlite's. Not
-//! yet: the commit, rollback and authorizer hooks, and
-//! the `chrono`/`uuid`/`serde_json` conversions.
+//! yet: the authorizer and the `chrono`/`uuid`/`serde_json` conversions.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -2536,6 +2536,34 @@ impl Connection {
             ) as Box<dyn FnMut(crate::RowAction, &str, &str, i64) + Send>
         });
         self.as_async().set_update_hook(hook);
+        Ok(())
+    }
+
+    /// Call `hook` each time a transaction that writes is about to commit, a
+    /// statement's own included. The transaction is rolled back instead when
+    /// it returns `true`. `None` removes the hook.
+    ///
+    /// The engine's [`set_commit_hook`](crate::Connection::set_commit_hook)
+    /// says which transactions those are. A hook that panics lets the
+    /// transaction commit.
+    pub fn commit_hook<F>(&mut self, hook: Option<F>) -> Result<()>
+    where
+        F: FnMut() -> bool + Send + 'static,
+    {
+        let hook = hook.map(|hook| Box::new(hook) as Box<dyn FnMut() -> bool + Send>);
+        self.as_async().set_commit_hook(hook);
+        Ok(())
+    }
+
+    /// Call `hook` each time a transaction has been rolled back, a statement's
+    /// own included. `None` removes the hook. See the engine's
+    /// [`set_rollback_hook`](crate::Connection::set_rollback_hook).
+    pub fn rollback_hook<F>(&mut self, hook: Option<F>) -> Result<()>
+    where
+        F: FnMut() + Send + 'static,
+    {
+        let hook = hook.map(|hook| Box::new(hook) as Box<dyn FnMut() + Send>);
+        self.as_async().set_rollback_hook(hook);
         Ok(())
     }
 
@@ -6493,6 +6521,453 @@ mod tests {
             }
         }
         assert_eq!(orphans, 4);
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
+    const TRANSACTION_SCHEMA: &[&str] = &[
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b UNIQUE)",
+        "CREATE TABLE p(x INTEGER PRIMARY KEY)",
+        "CREATE TABLE c(x REFERENCES p DEFERRABLE INITIALLY DEFERRED)",
+        "CREATE TABLE bytes(id INTEGER PRIMARY KEY, data)",
+        "CREATE TABLE log(n)",
+        "CREATE TRIGGER t_ai AFTER INSERT ON t WHEN new.a > 90 BEGIN \
+         INSERT INTO log VALUES (new.a); \
+         SELECT raise(FAIL, 'too large') WHERE new.a = 98; \
+         SELECT raise(ROLLBACK, 'far too large') WHERE new.a = 99; END",
+        "INSERT INTO t VALUES (1, 1), (2, 2)",
+        "INSERT INTO bytes VALUES (1, x'0102030405')",
+        "PRAGMA foreign_keys = ON",
+        "ATTACH ':memory:' AS aux",
+        "CREATE TABLE aux.u(a)",
+    ];
+
+    const TRANSACTION_STEPS: &[&str] = &[
+        "SELECT * FROM t",
+        "SELECT abs(-9223372036854775807 - 1)",
+        "INSERT INTO t VALUES (3, 3)",
+        "INSERT INTO t VALUES (3, 4)",
+        "INSERT OR IGNORE INTO t VALUES (3, 4)",
+        "INSERT OR FAIL INTO t VALUES (4, 4), (3, 5), (6, 6)",
+        "INSERT OR ROLLBACK INTO t VALUES (7, 7), (3, 5)",
+        "INSERT INTO t VALUES (97, 'logged')",
+        "INSERT INTO t VALUES (91, 'kept'), (98, 'fails'), (92, 'never')",
+        "INSERT INTO t VALUES (91, 'gone'), (99, 'rolls back')",
+        "DELETE FROM t WHERE a > 90",
+        "INSERT INTO nosuch VALUES (1)",
+        "UPDATE t SET b = 9 WHERE a = 99",
+        "UPDATE t SET b = b",
+        "UPDATE t SET b = 1",
+        "DELETE FROM t WHERE 0",
+        "DELETE FROM t WHERE a = 4",
+        "INSERT INTO t SELECT 5, 5 WHERE 0",
+        "INSERT INTO t SELECT a + 50, b + 50 FROM t",
+        "INSERT INTO t(a, b) VALUES (8, 8) RETURNING a",
+        "UPDATE t SET b = -b WHERE a = 8 RETURNING b",
+        "INSERT INTO t VALUES (9, 9) ON CONFLICT DO NOTHING",
+        "INSERT INTO t VALUES (9, 9) ON CONFLICT(a) DO UPDATE SET b = 10",
+        "CREATE TABLE IF NOT EXISTS t(z)",
+        "CREATE TABLE t(z)",
+        "DROP TABLE IF EXISTS nosuch",
+        "CREATE INDEX IF NOT EXISTS i ON t(b)",
+        "CREATE INDEX IF NOT EXISTS i ON t(b)",
+        "CREATE UNIQUE INDEX j ON p(x + 0)",
+        "CREATE VIEW v AS SELECT 1",
+        "CREATE TEMP TABLE tt(a)",
+        "INSERT INTO tt VALUES (1)",
+        "INSERT INTO tt VALUES (2), (3)",
+        "UPDATE tt SET a = 2 WHERE a = 77",
+        "UPDATE tt SET a = a + 10",
+        "DELETE FROM tt WHERE a = 11",
+        "CREATE TEMP VIEW tv AS SELECT 1",
+        "CREATE TEMP TRIGGER tg AFTER INSERT ON t BEGIN SELECT 1; END",
+        "CREATE TEMP TABLE filled AS SELECT * FROM t",
+        "CREATE INDEX temp.filled_a ON filled(a)",
+        "ALTER TABLE filled RENAME TO renamed",
+        "DROP TABLE IF EXISTS renamed",
+        "DROP TRIGGER IF EXISTS tg",
+        "DROP VIEW tv",
+        "DROP TABLE tt",
+        "CREATE TABLE cts AS SELECT * FROM t",
+        "CREATE UNIQUE INDEX dup ON cts(a > 0)",
+        "ALTER TABLE cts RENAME TO cts2",
+        "ALTER TABLE cts2 ADD COLUMN n",
+        "ALTER TABLE cts2 DROP COLUMN n",
+        "DROP TABLE cts2",
+        "INSERT INTO aux.u VALUES (1)",
+        "INSERT INTO aux.u SELECT a FROM t",
+        "UPDATE aux.u SET a = 3 WHERE a = 77",
+        "DELETE FROM aux.u WHERE a > 2",
+        "CREATE TABLE aux.w(a)",
+        "DROP TABLE aux.w",
+        "PRAGMA user_version = 5",
+        "PRAGMA user_version = 5",
+        "PRAGMA user_version",
+        "PRAGMA application_id = 7",
+        "PRAGMA aux.user_version = 6",
+        "PRAGMA aux.user_version = 8",
+        "PRAGMA cache_size = 100",
+        "PRAGMA journal_mode",
+        "REINDEX",
+        "REINDEX t",
+        "ANALYZE",
+        "PRAGMA optimize",
+        "VACUUM",
+        "BEGIN",
+        "COMMIT",
+        "BEGIN",
+        "SELECT * FROM t",
+        "WITH q AS MATERIALIZED (SELECT a FROM t) SELECT * FROM q JOIN q AS r USING (a)",
+        "WITH RECURSIVE n(i) AS (SELECT 1 UNION SELECT i + 1 FROM n WHERE i < 9) \
+         SELECT i, (SELECT count(*) FROM t WHERE a < i) FROM n GROUP BY i % 3 ORDER BY 2",
+        "SELECT a, sum(a) OVER (ORDER BY b) FROM (SELECT DISTINCT a, b FROM t UNION SELECT 5, 5)",
+        "COMMIT",
+        "BEGIN",
+        "ROLLBACK",
+        "BEGIN",
+        "INSERT INTO t VALUES (20, 20)",
+        "INSERT INTO t VALUES (20, 20)",
+        "COMMIT",
+        "BEGIN",
+        "INSERT INTO t VALUES (21, 21)",
+        "ROLLBACK",
+        "BEGIN",
+        "UPDATE t SET b = 9 WHERE a = 99",
+        "COMMIT",
+        "BEGIN IMMEDIATE",
+        "COMMIT",
+        "BEGIN IMMEDIATE",
+        "ROLLBACK",
+        "BEGIN EXCLUSIVE",
+        "COMMIT",
+        "BEGIN",
+        "INSERT INTO t VALUES (22, 22)",
+        "INSERT OR ROLLBACK INTO t VALUES (22, 23)",
+        "COMMIT",
+        "BEGIN",
+        "INSERT INTO c VALUES (5)",
+        "COMMIT",
+        "DELETE FROM c",
+        "COMMIT",
+        "INSERT INTO c VALUES (5)",
+        "BEGIN",
+        "CREATE TEMP TABLE inside(a)",
+        "INSERT INTO inside VALUES (1)",
+        "COMMIT",
+        "DROP TABLE IF EXISTS inside",
+        "BEGIN",
+        "INSERT INTO t VALUES (30, 30)",
+        "INSERT INTO aux.u VALUES (30)",
+        "COMMIT",
+        "BEGIN",
+        "INSERT INTO aux.u VALUES (31)",
+        "COMMIT",
+        "BEGIN",
+        "INSERT INTO aux.u VALUES (32)",
+        "PRAGMA aux.user_version = 32",
+        "PRAGMA user_version = 32",
+        "ROLLBACK",
+        "SAVEPOINT s",
+        "INSERT INTO t VALUES (40, 40)",
+        "SAVEPOINT s2",
+        "INSERT INTO t VALUES (41, 41)",
+        "ROLLBACK TO s2",
+        "RELEASE s2",
+        "RELEASE s",
+        "COMMIT",
+        "SAVEPOINT s",
+        "RELEASE s",
+        "SAVEPOINT s",
+        "INSERT INTO t VALUES (42, 42)",
+        "ROLLBACK TO s",
+        "RELEASE s",
+        "COMMIT",
+        "ROLLBACK",
+        "DELETE FROM t WHERE a > 10",
+        "DELETE FROM t",
+        "INSERT INTO t WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n \
+         WHERE i < 5) SELECT i, i FROM n",
+        "WITH q AS (SELECT 1) DELETE FROM t WHERE a IN q",
+        "REPLACE INTO t VALUES (2, 3)",
+        "CREATE VIRTUAL TABLE f USING fts5(x)",
+        "INSERT INTO f VALUES ('hello')",
+        "INSERT INTO f VALUES ('hello again')",
+        "UPDATE f SET x = 'bye' WHERE rowid = 77",
+        "SELECT * FROM f('hello')",
+        "INSERT INTO f(f) VALUES ('integrity-check')",
+        "DROP TABLE f",
+        "DETACH aux",
+        "PRAGMA incremental_vacuum",
+        "INSERT INTO t VALUES (60, 60)",
+        "INSERT INTO t VALUES (61, 61)",
+    ];
+
+    /// What the commit and the rollback hook hear of `TRANSACTION_STEPS`, run
+    /// as text or prepared, and what the steps leave behind. The commit hook
+    /// refuses each second commit, beginning with number `$refuse`.
+    macro_rules! transaction_hook_scenario {
+        ($m:ident, $path:expr, $prepared:expr, $refuse:expr) => {{
+            use std::io::Write as _;
+
+            use $m::Connection;
+
+            fn said<T: fmt::Debug>(result: $m::Result<T>) -> String {
+                result.map_or_else(
+                    |error| {
+                        let code = error.sqlite_error().map(|error| error.extended_code);
+                        format!("{code:?} {error}")
+                    },
+                    |value| format!("{value:?}"),
+                )
+            }
+            fn run(conn: &Connection, sql: &str, prepared: bool) -> $m::Result<()> {
+                if !prepared {
+                    return conn.execute_batch(sql);
+                }
+                let mut stmt = conn.prepare(sql)?;
+                let mut rows = stmt.query([])?;
+                while rows.next()?.is_some() {}
+                Ok(())
+            }
+            /// What can be seen of the tables, with no write of its own.
+            fn state(conn: &Connection) -> String {
+                [
+                    "SELECT group_concat(a || '=' || b, ' ') FROM (SELECT * FROM t ORDER BY a)",
+                    "SELECT count(*) || ' ' || total(n) FROM log",
+                    "SELECT group_concat(a, ' ') FROM (SELECT a FROM temp.tt ORDER BY a)",
+                    "SELECT group_concat(a, ' ') FROM (SELECT a FROM aux.u ORDER BY a)",
+                    "SELECT group_concat(name, ' ') FROM (SELECT name FROM sqlite_master \
+                     UNION ALL SELECT name FROM aux.sqlite_master ORDER BY name)",
+                    "SELECT group_concat(name, ' ') FROM \
+                     (SELECT name FROM sqlite_temp_master ORDER BY name)",
+                    "SELECT * FROM pragma_user_version",
+                    "SELECT * FROM pragma_application_id",
+                ]
+                .map(|sql| {
+                    conn.query_row(sql, [], |row| row.get::<_, $m::types::Value>(0))
+                        .map_or_else(|_| "none".to_owned(), |value| format!("{value:?}"))
+                })
+                .join(" | ")
+            }
+
+            let mut conn = Connection::open($path).unwrap();
+            for sql in TRANSACTION_SCHEMA {
+                conn.execute_batch(sql).unwrap();
+            }
+            let told: Arc<std::sync::Mutex<Vec<&'static str>>> = Arc::default();
+            let take = || std::mem::take(&mut *told.lock().unwrap()).join(", ");
+            let mut trace: Vec<String> = Vec::new();
+
+            let refuse: Option<u32> = $refuse;
+            let teller = Arc::clone(&told);
+            let mut asked = 0;
+            conn.commit_hook(Some(move || {
+                let refused = refuse.is_some_and(|first| asked % 2 == first % 2);
+                asked += 1;
+                let line = if refused { "commit refused" } else { "commit" };
+                teller.lock().unwrap().push(line);
+                refused
+            }))
+            .unwrap();
+            let teller = Arc::clone(&told);
+            conn.rollback_hook(Some(move || teller.lock().unwrap().push("rollback")))
+                .unwrap();
+            for sql in TRANSACTION_STEPS {
+                let result = said(run(&conn, sql, $prepared));
+                trace.push(format!(
+                    "{sql}: {result} [{}] autocommit {}\n         {}",
+                    take(),
+                    conn.is_autocommit(),
+                    state(&conn)
+                ));
+            }
+
+            // One statement again and again, on its own and in a transaction.
+            for transaction in [false, true] {
+                if transaction {
+                    conn.execute_batch("BEGIN").unwrap();
+                }
+                for (sql, rows) in [
+                    (
+                        "INSERT INTO t(a, b) VALUES (?1, ?2)",
+                        [[71, 71], [72, 72], [73, 73], [71, 74]],
+                    ),
+                    (
+                        "INSERT INTO p VALUES (?1 * 100 + ?2)",
+                        [[1, 1], [1, 2], [1, 3], [1, 4]],
+                    ),
+                    (
+                        "UPDATE t SET b = ?2 WHERE a = ?1",
+                        [[71, 81], [72, 82], [99, 83], [72, 84]],
+                    ),
+                    (
+                        "UPDATE log SET n = ?2 WHERE rowid = ?1",
+                        [[1, 5], [1, 6], [7, 7], [1, 8]],
+                    ),
+                    (
+                        "DELETE FROM log WHERE rowid = ?1 AND ?2 = 0",
+                        [[1, 1], [1, 1], [1, 0], [1, 0]],
+                    ),
+                    (
+                        "DELETE FROM p WHERE x BETWEEN ?1 AND ?2",
+                        [[101, 101], [102, 102], [103, 110], [1, 2]],
+                    ),
+                ] {
+                    let mut stmt = conn.prepare(sql).unwrap();
+                    for row in rows {
+                        let result = said(stmt.execute(row));
+                        trace.push(format!(
+                            "{sql} {row:?} ({transaction}): {result} [{}]\n         {}",
+                            take(),
+                            state(&conn)
+                        ));
+                    }
+                }
+                if transaction {
+                    trace.push(format!(
+                        "COMMIT after them: {} [{}]\n         {}",
+                        said(conn.execute_batch("COMMIT")),
+                        take(),
+                        state(&conn)
+                    ));
+                }
+            }
+
+            // Handles for writing commit when the last of them is closed.
+            for byte in [0xA0, 0xB0] {
+                let mut blob = conn.blob_open("main", "bytes", "data", 1, false).unwrap();
+                blob.write_all(&[byte]).unwrap();
+                let open = take();
+                let closed = said(blob.close());
+                trace.push(format!(
+                    "blob: [{open}] {closed} [{}] {}",
+                    take(),
+                    said(conn.query_row("SELECT hex(data) FROM bytes", [], |row| {
+                        row.get::<_, String>(0)
+                    }))
+                ));
+            }
+
+            // Hooks that panic leave everything as it is.
+            conn.commit_hook(Some(|| -> bool {
+                std::panic::resume_unwind(Box::new("from a commit hook"))
+            }))
+            .unwrap();
+            conn.rollback_hook(Some(|| {
+                std::panic::resume_unwind(Box::new("from a rollback hook"))
+            }))
+            .unwrap();
+            for sql in [
+                "INSERT INTO t VALUES (80, 80)",
+                "INSERT INTO t VALUES (80, 80)",
+                "BEGIN; INSERT INTO t VALUES (81, 81); ROLLBACK",
+            ] {
+                let result = said(conn.execute_batch(sql));
+                trace.push(format!("panics, {sql}: {result} {}", state(&conn)));
+            }
+
+            // Without the one the other goes on.
+            let teller = Arc::clone(&told);
+            conn.rollback_hook(Some(move || teller.lock().unwrap().push("rollback")))
+                .unwrap();
+            conn.commit_hook(None::<fn() -> bool>).unwrap();
+            for sql in [
+                "INSERT INTO t VALUES (82, 82)",
+                "INSERT INTO t VALUES (82, 82)",
+                "INSERT INTO nosuch VALUES (82)",
+            ] {
+                let result = said(conn.execute_batch(sql));
+                trace.push(format!("rollback hook only, {sql}: {result} [{}]", take()));
+            }
+            let teller = Arc::clone(&told);
+            conn.commit_hook(Some(move || {
+                teller.lock().unwrap().push("commit refused");
+                true
+            }))
+            .unwrap();
+            conn.rollback_hook(None::<fn()>).unwrap();
+            for sql in [
+                "INSERT INTO t VALUES (83, 83)",
+                "BEGIN; INSERT INTO t VALUES (84, 84); COMMIT",
+                "CREATE TABLE never(a)",
+            ] {
+                let result = said(conn.execute_batch(sql));
+                trace.push(format!(
+                    "commit hook only, {sql}: {result} [{}] {}",
+                    take(),
+                    state(&conn)
+                ));
+            }
+            conn.commit_hook(None::<fn() -> bool>).unwrap();
+            let result = said(conn.execute_batch("INSERT INTO t VALUES (85, 85)"));
+            trace.push(format!("no hook: {result} [{}] {}", take(), state(&conn)));
+
+            // Closing a connection rolls back what is open.
+            let teller = Arc::clone(&told);
+            conn.rollback_hook(Some(move || teller.lock().unwrap().push("rollback")))
+                .unwrap();
+            conn.execute_batch("BEGIN; INSERT INTO t VALUES (86, 86)")
+                .unwrap();
+            let closed = conn.close().is_ok();
+            trace.push(format!("closed {closed} [{}]", take()));
+            trace
+        }};
+    }
+
+    #[test]
+    fn the_commit_and_the_rollback_hook_hear_what_rusqlites_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut differences = Vec::new();
+        let mut refused_releases = 0;
+        for prepared in [false, true] {
+            for database in [":memory:", "file.db"] {
+                for refuse in [None, Some(0), Some(1)] {
+                    let place = |engine: &str| {
+                        if database == ":memory:" {
+                            database.to_owned()
+                        } else {
+                            temp_path(&dir, &format!("{engine}-{prepared}-{refuse:?}-{database}"))
+                        }
+                    };
+                    let theirs =
+                        transaction_hook_scenario!(stock, place("stock"), prepared, refuse);
+                    let mine = transaction_hook_scenario!(ours, place("ours"), prepared, refuse);
+                    assert_eq!(mine.len(), theirs.len());
+                    let refusals = |trace: &[String]| {
+                        trace.iter().filter(|line| line.contains("refused")).count()
+                    };
+                    assert!(refuse.is_none() || refusals(&theirs) > 30, "{theirs:#?}");
+                    // Where SQLite refuses the RELEASE that would have
+                    // committed, it leaves autocommit off with nothing open,
+                    // so that the next COMMIT finds something to end.
+                    let mut after_refused_release = false;
+                    for (expected, actual) in theirs.iter().zip(&mine) {
+                        let mut expected = expected.clone();
+                        if after_refused_release {
+                            assert!(expected.starts_with("COMMIT: () [] autocommit true"));
+                            expected = expected.replacen(
+                                "()",
+                                "Some(1) cannot commit - no transaction is active",
+                                1,
+                            );
+                        }
+                        after_refused_release =
+                            expected.starts_with("RELEASE s: Some(531) constraint failed");
+                        if after_refused_release {
+                            refused_releases += 1;
+                            assert!(expected.contains("autocommit false"), "{expected}");
+                            expected = expected.replacen("autocommit false", "autocommit true", 1);
+                        }
+                        if *actual != expected {
+                            differences.push(format!(
+                                "{database} prepared={prepared} refuse={refuse:?}\n  \
+                                 SQLite {expected}\n  ours   {actual}"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(refused_releases, 8);
         assert!(differences.is_empty(), "{}", differences.join("\n"));
     }
 

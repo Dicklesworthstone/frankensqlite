@@ -1,5 +1,6 @@
-//! Telling a connection's owner what happens to its rows (bd-aoopz): the
-//! update hook, as `sqlite3_update_hook`.
+//! Telling a connection's owner what happens to its rows and transactions
+//! (bd-aoopz): the hooks of `sqlite3_update_hook`, `sqlite3_commit_hook` and
+//! `sqlite3_rollback_hook`.
 //!
 //! The engine reports each row that a program changes ([`RowObserver`]).
 //! While someone is listening, every row therefore has to go through a
@@ -7,6 +8,13 @@
 //! see [`Connection::rows_are_watched`]. Until the first hook is set, or the
 //! first BLOB handle opened, there is no [`RowEvents`], and a statement pays
 //! for one load.
+//!
+//! A commit hook can refuse a commit, and then everything has to be put back,
+//! in TEMP and attached databases too. ROLLBACK does that. So while a commit
+//! or a rollback hook is set, a statement that writes in autocommit runs in a
+//! transaction of its own ([`Connection::begin_statement_transaction`]), which
+//! COMMIT's and ROLLBACK's code ends. The hooks are called there and nowhere
+//! else.
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
@@ -25,38 +33,59 @@ pub enum RowAction {
 }
 
 type UpdateCallback = Box<dyn FnMut(RowAction, &str, &str, i64) + Send>;
+type CommitCallback = Box<dyn FnMut() -> bool + Send>;
+type RollbackCallback = Box<dyn FnMut() + Send>;
+
+/// Where a hook is kept. To call it, take the inner `Arc` out first: no lock
+/// but the callback's own may be held while the caller's code runs.
+type Slot<T> = Mutex<Option<Arc<Mutex<T>>>>;
+
+/// Put `callback` into `slot`. The one it replaces, whose destructor is the
+/// caller's code, is dropped with no lock held.
+fn replace_hook<T>(slot: &Slot<T>, callback: Option<T>) {
+    let callback = callback.map(|callback| Arc::new(Mutex::new(callback)));
+    let previous = std::mem::replace(&mut *lock(slot), callback);
+    drop(previous);
+}
+
+/// Call the hook in `slot`, if there is one. As in rusqlite, a panic ends the
+/// call and not the statement, which could not put its transaction back.
+fn call_hook<T, R>(slot: &Slot<T>, call: impl FnOnce(&mut T) -> R) -> Option<R> {
+    let hook = lock(slot).clone()?;
+    let mut callback = match hook.try_lock() {
+        Ok(callback) => callback,
+        Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        // The callback itself used the connection, which SQLite forbids.
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    catch_unwind(AssertUnwindSafe(|| call(&mut callback))).ok()
+}
+
+/// The commit and the rollback hook of a connection. An attached database's
+/// connection has none, since it commits as a part of the one it belongs to.
+#[derive(Default)]
+pub(super) struct TransactionHooks {
+    commit: Slot<CommitCallback>,
+    rollback: Slot<RollbackCallback>,
+    /// Whether either is set, to be read without the locks.
+    any: Cell<bool>,
+    /// A prepared statement is at work in a transaction of its own.
+    running: Cell<bool>,
+}
+
+/// `SQLITE_CONSTRAINT_COMMITHOOK`.
+const COMMIT_REFUSED: i32 = 19 | (2 << 8);
 
 /// What a connection and the connections of its attached databases share.
 #[derive(Default)]
 struct Listeners {
-    update_hook: Mutex<Option<Arc<Mutex<UpdateCallback>>>>,
+    update_hook: Slot<UpdateCallback>,
     /// Whether `update_hook` holds one, to be read without the lock.
     watching: AtomicBool,
     /// Above zero while the connection writes rows on its own account.
     muted: AtomicUsize,
     /// These end when their rows change.
     blobs: Arc<OpenBlobs>,
-}
-
-impl Listeners {
-    fn row_changed(&self, action: RowAction, database: &str, table: &str, rowid: i64) {
-        // No lock but the callback's own is held while the caller's code runs.
-        let hook = lock(&self.update_hook).clone();
-        let Some(hook) = hook else {
-            return;
-        };
-        let mut callback = match hook.try_lock() {
-            Ok(callback) => callback,
-            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
-            // The callback itself changed a row, which SQLite forbids.
-            Err(TryLockError::WouldBlock) => return,
-        };
-        // As in rusqlite, a panic ends the call and not the statement, which
-        // could not put its transaction back.
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            (*callback)(action, database, table, rowid);
-        }));
-    }
 }
 
 pub(super) fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -154,8 +183,9 @@ impl RowObserver for RowEvents {
         let table = lock(&self.tables).by_root_page.get(&root_page).cloned();
         if let Some(table) = table {
             let database = if table.temp { "temp" } else { &self.database };
-            self.listeners
-                .row_changed(action, database, &table.name, rowid);
+            call_hook(&self.listeners.update_hook, |hook| {
+                hook(action, database, &table.name, rowid);
+            });
         }
     }
 }
@@ -190,10 +220,202 @@ impl Connection {
         listeners
             .watching
             .store(hook.is_some(), AtomicOrdering::Relaxed);
-        let hook = hook.map(|callback| Arc::new(Mutex::new(callback)));
-        let previous = std::mem::replace(&mut *lock(&listeners.update_hook), hook);
-        // The old hook's destructor is the caller's code: no lock is held.
-        drop(previous);
+        replace_hook(&listeners.update_hook, hook);
+    }
+
+    /// Ask `hook` each time a transaction that writes is about to commit, a
+    /// statement's own in autocommit included. If it returns `true`, the
+    /// transaction is rolled back instead, and the COMMIT or the statement
+    /// fails with `SQLITE_CONSTRAINT_COMMITHOOK`. `None` removes the hook.
+    ///
+    /// As in SQLite a transaction counts as writing from its first `INSERT`,
+    /// `UPDATE` or `DELETE`, even if that finds no row to change, and a
+    /// `BEGIN IMMEDIATE` does so at once. The hook must not use this
+    /// connection. Unlike SQLite's, it is not asked when
+    /// `PRAGMA journal_mode` or `PRAGMA auto_vacuum` rewrites the file's
+    /// header. A transaction that has to be repeated, because another
+    /// connection's commit came first, asks and tells its hooks for each try.
+    pub fn set_commit_hook(&self, hook: Option<CommitCallback>) {
+        replace_hook(&self.transaction_hooks.commit, hook);
+        self.note_transaction_hooks();
+    }
+
+    /// Call `hook` each time a transaction has been rolled back: by a
+    /// `ROLLBACK`, by a commit hook, by a statement that fails in autocommit
+    /// after it began to write, or because the connection is closed. It is
+    /// not told of `ROLLBACK TO`. `None` removes the hook, which must not use
+    /// this connection.
+    pub fn set_rollback_hook(&self, hook: Option<RollbackCallback>) {
+        replace_hook(&self.transaction_hooks.rollback, hook);
+        self.note_transaction_hooks();
+    }
+
+    fn note_transaction_hooks(&self) {
+        let hooks = &self.transaction_hooks;
+        let any = lock(&hooks.commit).is_some() || lock(&hooks.rollback).is_some();
+        hooks.any.set(any);
+    }
+
+    /// Whether a commit or a rollback hook is set.
+    #[inline]
+    pub(super) fn has_transaction_hooks(&self) -> bool {
+        self.transaction_hooks.any.get()
+    }
+
+    /// Open a transaction for a single statement that writes in autocommit,
+    /// so that whatever it does can still be put back when the commit hook
+    /// refuses it. For everybody else the connection remains in autocommit.
+    pub(super) async fn begin_statement_transaction(
+        &self,
+        mode: TransactionMode,
+        cx: &Cx,
+    ) -> Result<()> {
+        let mode = if mode == TransactionMode::Concurrent {
+            fsqlite_ast::TransactionMode::Concurrent
+        } else {
+            fsqlite_ast::TransactionMode::Immediate
+        };
+        let begin = fsqlite_ast::BeginStatement { mode: Some(mode) };
+        self.execute_begin(begin).await?;
+        self.transaction_numbers.note_statement();
+        // As before any statement in a transaction, but not when it is there
+        // to repair the schema.
+        if !self.pragma_state.borrow().writable_schema
+            && let Err(error) = self.refresh_memdb_from_active_txn_if_dirty(cx).await
+        {
+            self.roll_back_hidden_transaction(cx).await?;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Keep [`Self::statement_transaction_is_abandoned`] from ending the
+    /// transaction of a prepared statement while the guard lives. For any
+    /// other statement the depth of the dispatcher does that.
+    pub(super) fn note_running_prepared_dml(&self) -> Option<BoolCellRestoreGuard<'_>> {
+        self.has_transaction_hooks()
+            .then(|| BoolCellRestoreGuard::new(&self.transaction_hooks.running, true))
+    }
+
+    /// Whether a statement's own transaction is open although the statement
+    /// is gone: the caller dropped its future.
+    pub(super) fn statement_transaction_is_abandoned(&self) -> bool {
+        self.in_statement_transaction()
+            && self.statement_exec_depth.get() == 0
+            && !self.transaction_hooks.running.get()
+    }
+
+    /// End the transaction of [`Self::begin_statement_transaction`].
+    pub(super) async fn end_statement_transaction(&self, commit: bool, cx: &Cx) -> Result<()> {
+        if commit {
+            self.commit_hidden_transaction(cx).await
+        } else {
+            self.roll_back_hidden_transaction(cx).await
+        }
+    }
+
+    /// Commit a transaction that nobody but this module or a BLOB handle knows
+    /// of. If that fails there is no one to try again, so it is rolled back.
+    pub(super) async fn commit_hidden_transaction(&self, cx: &Cx) -> Result<()> {
+        let committed = boxed_future(|| self.execute_commit_with_attached_participants(cx)).await;
+        if committed.is_err()
+            && self.in_transaction.get()
+            && let Err(error) = self.roll_back_hidden_transaction(cx).await
+        {
+            tracing::warn!(%error, "rolling back after a refused commit failed");
+        }
+        committed
+    }
+
+    async fn roll_back_hidden_transaction(&self, cx: &Cx) -> Result<()> {
+        let everything = fsqlite_ast::RollbackStatement { to_savepoint: None };
+        let ended = boxed_future(|| self.execute_rollback_with_cx(cx, &everything)).await;
+        if ended.is_err() && self.in_transaction.get() {
+            // The next statement has to do it.
+            self.mark_transaction_cleanup_required();
+        }
+        ended
+    }
+
+    /// Note that SQLite would have a write transaction by now.
+    #[inline]
+    pub(super) fn note_transaction_write(&self) {
+        self.transaction_numbers.note_write();
+    }
+
+    /// Note what `statement` did to the open transaction, now that it has
+    /// ended with `result`. `catalog_before` is the [`Self::catalog_version`]
+    /// from before a statement that changes the schema of TEMP, whose tables
+    /// no pager transaction knows of.
+    pub(super) fn note_statement_writes(
+        &self,
+        statement: &Statement,
+        catalog_before: Option<u64>,
+        result: &Result<Vec<Row>>,
+    ) {
+        let writes = match (statement, result) {
+            (Statement::Select(_), _) => false,
+            // SQLite finds most faults of a statement before it writes. A
+            // constraint is only checked while it does.
+            (_, Err(error)) => error.extended_error_code() & 0xFF == 19,
+            (
+                Statement::Insert(_)
+                | Statement::Update(_)
+                | Statement::Delete(_)
+                | Statement::Analyze(_),
+                Ok(_),
+            ) => true,
+            (Statement::Pragma(pragma), Ok(_)) => pragma_writes_header(pragma),
+            // A schema change of MAIN or an attached database shows in the
+            // pages that it writes.
+            (_, Ok(_)) => catalog_before.is_some_and(|before| before != self.catalog_version()),
+        };
+        if writes {
+            self.note_transaction_write();
+        }
+    }
+
+    /// Whether SQLite would have made the open transaction a write transaction.
+    fn transaction_writes(&self) -> bool {
+        let has_pages = |conn: &Self| {
+            let txn = conn.active_txn.borrow();
+            txn.as_ref().is_some_and(|txn| txn.has_pending_writes())
+        };
+        self.in_written_transaction()
+            || has_pages(self)
+            || self
+                .attached_connections
+                .borrow()
+                .values()
+                .any(|attached| has_pages(attached))
+    }
+
+    /// Let the commit hook refuse to commit the open transaction.
+    pub(super) fn ask_commit_hook(&self) -> Result<()> {
+        if self.has_transaction_hooks()
+            && self.transaction_writes()
+            && call_hook(&self.transaction_hooks.commit, |hook| hook()) == Some(true)
+        {
+            return Err(FrankenError::FunctionResultCode {
+                code: COMMIT_REFUSED,
+                message: "constraint failed".to_owned(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether the rollback hook is told if the open transaction is rolled
+    /// back now. A statement's own is only worth a word if it wrote.
+    pub(super) fn rollback_is_told(&self) -> bool {
+        self.has_transaction_hooks()
+            && self.in_transaction.get()
+            && (!self.in_statement_transaction() || self.transaction_writes())
+    }
+
+    /// Tell the rollback hook of a rollback for which
+    /// [`Self::rollback_is_told`] held.
+    pub(super) fn tell_rollback_hook(&self) {
+        call_hook(&self.transaction_hooks.rollback, |hook| hook());
     }
 
     /// What this connection reports its rows to, from the first call on.
@@ -209,10 +431,16 @@ impl Connection {
             .is_some_and(|events| events.listeners.watching.load(AtomicOrdering::Relaxed))
     }
 
-    /// Whether someone is told of the rows this connection changes, so that
-    /// each of them has to be written by a program.
+    /// Whether each row has to be written by a program, in a transaction that
+    /// was opened with [`Self::ensure_autocommit_txn`] or by a BEGIN: someone
+    /// is told of the rows this connection changes, or of its transactions.
     #[inline]
     pub(super) fn rows_are_watched(&self) -> bool {
+        self.has_transaction_hooks() || self.has_row_listeners()
+    }
+
+    #[inline]
+    fn has_row_listeners(&self) -> bool {
         self.row_events.get().is_some_and(|events| {
             events.listeners.watching.load(AtomicOrdering::Relaxed) || events.blobs().any()
         })
@@ -226,6 +454,9 @@ impl Connection {
         engine: &mut VdbeEngine,
         program: Option<&VdbeProgram>,
     ) {
+        if self.has_transaction_hooks() && program.is_none_or(takes_write_lock) {
+            self.note_transaction_write();
+        }
         // Without events there never was an observer to detach either.
         if self.row_events.get().is_some() {
             engine.set_row_observer(self.row_observer(program));
@@ -237,7 +468,7 @@ impl Connection {
         program: Option<&VdbeProgram>,
     ) -> Option<Arc<dyn RowObserver>> {
         let events = self.row_events.get()?;
-        if !self.rows_are_watched() || !program.is_none_or(changes_rows) {
+        if !self.has_row_listeners() || !program.is_none_or(changes_rows) {
             return None;
         }
         events.learn_tables(self);
@@ -269,6 +500,27 @@ impl Connection {
         listeners.muted.fetch_add(1, AtomicOrdering::Relaxed);
         Some(UnreportedRows(listeners))
     }
+}
+
+/// Whether `pragma` writes the header of a database, or takes the write lock
+/// for it.
+pub(super) fn pragma_writes_header(pragma: &fsqlite_ast::PragmaStatement) -> bool {
+    let is = |name: &str| pragma.name.name.eq_ignore_ascii_case(name);
+    let sets_one_of = |names: &[&str]| pragma.value.is_some() && names.iter().any(|name| is(name));
+    is("incremental_vacuum")
+        || sets_one_of(&[
+            "user_version",
+            "application_id",
+            "schema_version",
+            "default_cache_size",
+        ])
+}
+
+/// Whether `program` starts the way SQLite's do that need the write lock.
+fn takes_write_lock(program: &VdbeProgram) -> bool {
+    let mut ops = program.ops().iter();
+    ops.find(|op| op.opcode == Opcode::Transaction)
+        .is_some_and(|op| op.p2 != 0)
 }
 
 fn changes_rows(program: &VdbeProgram) -> bool {

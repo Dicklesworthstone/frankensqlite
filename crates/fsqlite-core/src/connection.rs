@@ -20208,6 +20208,7 @@ pub struct Connection {
     /// somebody asks.
     row_events: OnceCell<Arc<hooks::RowEvents>>,
     transaction_numbers: blob_io::TransactionNumbers,
+    transaction_hooks: hooks::TransactionHooks,
     /// Connection-scoped e-process oracle for adaptive cancellation decisions.
     eprocess_oracle: Arc<EProcessOracle>,
     /// Counter for throttling e-process oracle refresh (every 64 statements).
@@ -22662,6 +22663,7 @@ impl Connection {
             interrupts: OnceCell::new(),
             row_events: OnceCell::new(),
             transaction_numbers: blob_io::TransactionNumbers::default(),
+            transaction_hooks: hooks::TransactionHooks::default(),
             eprocess_oracle,
             statement_count_since_oracle_refresh: Cell::new(0),
             version_store: OnceCell::new(),
@@ -23989,6 +23991,7 @@ impl Connection {
             interrupts: OnceCell::new(),
             row_events: OnceCell::new(),
             transaction_numbers: blob_io::TransactionNumbers::default(),
+            transaction_hooks: hooks::TransactionHooks::default(),
             eprocess_oracle,
             statement_count_since_oracle_refresh: Cell::new(0),
             // MVCC version-chain reclamation (bd-3wop3.5)
@@ -30453,12 +30456,13 @@ impl Connection {
                         && pragma.value.is_some();
                     let cache_header_write_forbidden = writes_cache_header
                         && self.pragma_state.borrow().query_only;
-                    if writes_cache_header
+                    if hooks::pragma_writes_header(pragma)
                         && !cache_header_write_forbidden
                         && self.in_transaction.get()
                     {
-                        // Its header write belongs to the outer transaction;
-                        // its runtime cache suggestion survives a rollback.
+                        // What it writes to the file belongs to the outer
+                        // transaction. The runtime cache suggestion of
+                        // `default_cache_size` survives a rollback.
                         self.ensure_attached_child_transaction(&target_schema).await?;
                     }
                     let optimizes = pragma.name.name.eq_ignore_ascii_case("optimize");
@@ -40682,6 +40686,7 @@ impl Connection {
         let txn_was_open = *self.in_transaction.get_mut() || had_active_txn || live_vtab_txn_open;
 
         if txn_was_open {
+            let rollback_is_told = self.rollback_is_told();
             // Rollback the active transaction first, then release the mutable
             // borrow so that `self.live_vtab_rollback_all` can borrow below.
             if let Some(txn) = self.active_txn.get_mut().as_mut() {
@@ -40730,6 +40735,9 @@ impl Connection {
             self.end_transaction_catalog_cells();
             self.savepoints.get_mut().clear();
             self.db.borrow_mut().commit_undo();
+            if rollback_is_told {
+                self.tell_rollback_hook();
+            }
         }
 
         let live_vtab_instances = std::mem::take(self.vtab_instances.get_mut());
@@ -44583,6 +44591,7 @@ impl Connection {
             || !self.autoincrement_tables.borrow().is_empty()
             || self.has_differential_subscribers()
             || self.has_open_blobs()
+            || self.has_transaction_hooks()
         {
             return Outcome::Fallback;
         }
@@ -46456,17 +46465,20 @@ impl Connection {
         // Every public entry point passes here first, holding no guard.
         #[cfg(all(not(target_arch = "wasm32"), feature = "native"))]
         self.yield_to_wal_fec_worker().await;
-        if self.in_blob_transaction() {
-            // The handles that wrote in it may have been dropped.
-            let cx = self.op_cx_after_background_status();
-            self.settle_blob_transaction(&cx).await?;
+        if self.statement_transaction_is_abandoned() {
+            self.mark_transaction_cleanup_required();
         }
         if !self.pending_transaction_cleanup.get() {
+            if self.in_blob_transaction() {
+                // The handles that wrote in it may have been dropped.
+                let cx = self.op_cx_after_background_status();
+                self.settle_blob_transaction(&cx).await?;
+            }
             return Ok(());
         }
         // An explicit commit/rollback may already have closed it, or the
         // wrapper may have been dropped after finalizing.
-        if !self.in_transaction() {
+        if !self.in_transaction.get() {
             self.pending_transaction_cleanup.set(false);
             return Ok(());
         }
@@ -51152,6 +51164,7 @@ impl Connection {
             && self.active_txn.borrow().is_none()
             && !self.in_transaction.get();
         let autocommit_begin_start = direct_insert_autocommit_candidate.then(Instant::now);
+        let _running = self.note_running_prepared_dml();
         let was_auto = match self
             .begin_prepared_dml(stmt, execution_cx, prebound_publication)
             .await
@@ -59392,7 +59405,15 @@ impl Connection {
             if select.with.is_none()
                 && is_expression_only_select(select)
                 && !expression_only_has_subquery(select));
-        let was_auto = if is_txn_control || storage_free_select {
+        // Two kinds of statements write without a transaction of MAIN to do it
+        // in, or begin one themselves. For a hook they need one all the same.
+        let hooked_write = self.has_transaction_hooks()
+            && (temp_only_ddl
+                || matches!(statement, Statement::Pragma(pragma)
+                    if hooks::pragma_writes_header(pragma)));
+        let was_auto = if hooked_write {
+            self.ensure_autocommit_txn_with_cx(&op_cx).await?
+        } else if is_txn_control || storage_free_select {
             false // transaction-control manages its own transactions
         } else if is_write
             && schema_change_boundary
@@ -59770,6 +59791,9 @@ impl Connection {
         // so inner VDBE statements never truncate their TEMP undo records while
         // the outer autocommit DML statement is still in flight.
         let memdb_stmt_guard = is_dml_statement.then(|| MemDbStatementGuard::enter(&self.db));
+        let hooked_temp_catalog = (self.has_transaction_hooks()
+            && self.statement_is_temp_only_ddl(statement.as_ref()))
+        .then(|| self.catalog_version());
         let execute_body_start = hot_path_profile_enabled().then(Instant::now);
         let result = if use_statement_savepoint {
             self.with_internal_statement_savepoint_and_cx(
@@ -59800,6 +59824,9 @@ impl Connection {
             .await
         };
         record_hot_path_duration(&FSQLITE_EXECUTE_BODY_TIME_NS, execute_body_start);
+        if self.has_transaction_hooks() {
+            self.note_statement_writes(statement.as_ref(), hooked_temp_catalog, &result);
+        }
         let mut preserved_constraint_failure_rows = false;
         let result = match result {
             Ok(rows) => {
@@ -90116,6 +90143,10 @@ impl Connection {
         if self.autocommit_begin_is_noop() {
             return Ok(false);
         }
+        if self.has_transaction_hooks() && mode != TransactionMode::ReadOnly {
+            boxed_future(|| self.begin_statement_transaction(mode, cx)).await?;
+            return Ok(true);
+        }
         // A read-only database has no write lock to take. What gets here writes
         // TEMP or an attached database, and reads main at most. On `:memory:`
         // a concurrent begin takes the write lock too, further down.
@@ -92598,6 +92629,9 @@ impl Connection {
     ) -> Result<()> {
         if !was_auto {
             return Ok(());
+        }
+        if self.in_statement_transaction() {
+            return boxed_future(|| self.end_statement_transaction(ok, cx)).await;
         }
         // DDL/schema boundaries must publish immediately even when historical
         // time-travel capture is disabled. The caller's flag means "this
@@ -115419,9 +115453,10 @@ impl Connection {
     // ── Transaction control ──────────────────────────────────────────────
 
     /// Returns `true` if an explicit transaction is active. The one that a
-    /// [`BlobHandle`] for writing keeps open is not.
+    /// [`BlobHandle`] for writing keeps open is not, nor is the one in which a
+    /// statement runs for a commit or a rollback hook.
     pub fn in_transaction(&self) -> bool {
-        self.in_transaction.get() && !self.in_blob_transaction()
+        self.in_transaction.get() && !self.in_blob_transaction() && !self.in_statement_transaction()
     }
 
     /// Take a snapshot of the current database + schema state.
@@ -115954,6 +115989,12 @@ impl Connection {
         *self.txn_snapshot.borrow_mut() = Some(self.transaction_snapshot());
         self.in_transaction.set(true);
         self.transaction_numbers.note_start();
+        if matches!(
+            begin.mode,
+            Some(fsqlite_ast::TransactionMode::Immediate | fsqlite_ast::TransactionMode::Exclusive)
+        ) {
+            self.note_transaction_write();
+        }
         // IMPL-28 / AG-O3: explicit transaction now active — open the
         // IN_TRANSACTION gate bit. Composite `fast_paths_enabled()` also
         // requires NO_STATEMENT_SAVEPOINT / TRACING_DISABLED / SCHEMA_STABLE
@@ -117740,6 +117781,7 @@ impl Connection {
                 .borrow()
                 .as_ref()
                 .is_some_and(|txn| txn.has_pending_writes());
+            let rollback_is_told = self.rollback_is_told();
 
             if self.concurrent_txn.get() {
                 self.abort_current_concurrent_session();
@@ -117790,6 +117832,9 @@ impl Connection {
             // be reseeded on next consultation.
             self.invalidate_qfs_on_rollback();
             self.maybe_gc_tick();
+            if rollback_is_told {
+                self.tell_rollback_hook();
+            }
 
             rollback_result?;
             reload_result?;
@@ -117803,6 +117848,7 @@ impl Connection {
             self.rollback_attached_participants(cx).await;
             return Err(sync_error);
         }
+        self.ask_commit_hook()?;
 
         let is_concurrent_txn = self.concurrent_txn.get();
         let txn_begin_visible_commit_seq = self
@@ -118990,6 +119036,7 @@ impl Connection {
                     "cannot rollback - no transaction is active".to_owned(),
                 ));
             }
+            let rollback_is_told = self.rollback_is_told();
 
             // Roll back the pager transaction: discard all dirty pages and
             // release writer locks. After this, the pager reflects the
@@ -119185,6 +119232,9 @@ impl Connection {
             self.invalidate_qfs_on_rollback();
             // End undo tracking (no longer needed since we reload from pager).
             self.db.borrow_mut().commit_undo();
+            if rollback_is_told {
+                self.tell_rollback_hook();
+            }
 
             rollback_result?;
             reload_result?;

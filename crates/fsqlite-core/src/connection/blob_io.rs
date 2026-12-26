@@ -153,11 +153,27 @@ pub(super) struct TransactionNumbers {
     started: Cell<u64>,
     /// The one that a BLOB handle started, if any.
     of_blobs: Cell<u64>,
+    /// The one that a statement in autocommit started for a commit or a
+    /// rollback hook, if any.
+    of_statement: Cell<u64>,
+    /// The last one that SQLite would have made a write transaction.
+    written: Cell<u64>,
 }
 
 impl TransactionNumbers {
     pub(super) fn note_start(&self) {
         self.started.set(self.started.get().wrapping_add(1));
+    }
+
+    /// The transaction that has just been started is a statement's own, and
+    /// what the statement does is yet to be seen.
+    pub(super) fn note_statement(&self) {
+        self.of_statement.set(self.started.get());
+        self.written.set(0);
+    }
+
+    pub(super) fn note_write(&self) {
+        self.written.set(self.started.get());
     }
 }
 
@@ -641,17 +657,7 @@ impl Connection {
         {
             return Ok(());
         }
-        let committed = boxed_future(|| self.execute_commit_with_attached_participants(cx)).await;
-        if committed.is_err() && self.in_blob_transaction() {
-            // Nobody knows of this transaction who could try again.
-            let everything = fsqlite_ast::RollbackStatement { to_savepoint: None };
-            if let Err(error) =
-                boxed_future(|| self.execute_rollback_with_cx(cx, &everything)).await
-            {
-                tracing::warn!(%error, "rolling back a BLOB handle's transaction failed");
-            }
-        }
-        committed
+        self.commit_hidden_transaction(cx).await
     }
 
     /// The number of the open transaction, an outer SAVEPOINT's included.
@@ -666,6 +672,17 @@ impl Connection {
     #[must_use]
     pub fn in_blob_transaction(&self) -> bool {
         self.transaction_number() == Some(self.transaction_numbers.of_blobs.get())
+    }
+
+    /// Whether the open transaction is that of the running statement, see
+    /// [`Self::begin_statement_transaction`].
+    pub(super) fn in_statement_transaction(&self) -> bool {
+        self.transaction_number() == Some(self.transaction_numbers.of_statement.get())
+    }
+
+    /// Whether something was noted to write in the open transaction.
+    pub(super) fn in_written_transaction(&self) -> bool {
+        self.transaction_number() == Some(self.transaction_numbers.written.get())
     }
 
     /// Let BEGIN have the transaction that a BLOB handle has started. Returns
@@ -968,6 +985,7 @@ impl Connection {
                 .of_blobs
                 .set(self.transaction_numbers.started.get());
         }
+        self.transaction_numbers.note_write();
         // The record of the transaction's statements has no place for this.
         self.txn_replay_poison();
         if let Some(schema) = schema {

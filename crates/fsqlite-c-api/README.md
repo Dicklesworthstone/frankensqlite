@@ -56,7 +56,7 @@ for it, except as listed under "Differences from SQLite".
 | Their results | `result_null`, `result_int`, `result_int64`, `result_double`, `result_text`, `result_blob`, `result_zeroblob`, `result_value`, `result_error`, `result_error_code`, `result_error_nomem`, `result_error_toobig` |
 | Copies of a database | `backup_init`, `backup_step`, `backup_remaining`, `backup_pagecount`, `backup_finish`, `serialize`, `deserialize` |
 | Parts of large values | `blob_open`, `blob_reopen`, `blob_bytes`, `blob_read`, `blob_write`, `blob_close` |
-| Watching and stopping | `interrupt`, `is_interrupted`, `progress_handler`, `trace_v2`, `update_hook` |
+| Watching and stopping | `interrupt`, `is_interrupted`, `progress_handler`, `trace_v2`, `update_hook`, `commit_hook`, `rollback_hook` |
 | Library | `initialize`, `shutdown`, `libversion`, `libversion_number`, `threadsafe`, `sleep`, `complete`, `stricmp`, `strnicmp` |
 | Memory | `malloc`, `malloc64`, `realloc`, `realloc64`, `msize`, `free` |
 | Always refused | `set_authorizer`, `enable_load_extension`, `load_extension` |
@@ -66,9 +66,8 @@ The functions in the last row exist so that programs load, and fail with
 extension loading off succeeds.
 
 Not there yet: the UTF-16 functions, the `sqlite3_mprintf` family,
-`sqlite3_column_value`, `sqlite3_bind_value`, `sqlite3_db_filename`, the other
-hooks (`commit_hook`, `rollback_hook`, `wal_hook`), virtual-table modules, and
-the page-encryption keys.
+`sqlite3_column_value`, `sqlite3_bind_value`, `sqlite3_db_filename`, `sqlite3_wal_hook`,
+virtual-table modules, and the page-encryption keys.
 
 ## Differences from SQLite
 
@@ -106,6 +105,12 @@ the page-encryption keys.
   table cannot be opened with `sqlite3_blob_open`.
 - `sqlite3_update_hook` is also told of a single row whose `INSERT` a foreign key
   then refuses.
+- The hook of `sqlite3_commit_hook` is not asked when `PRAGMA journal_mode` or
+  `PRAGMA auto_vacuum` rewrites the header of a file. If another connection's
+  commit makes the engine repeat a transaction, that hook and the one of
+  `sqlite3_rollback_hook` are called for each try. A hook that refuses the
+  `RELEASE` of the outermost savepoint ends the transaction for good; SQLite then
+  still waits for a `COMMIT` or `ROLLBACK`.
 - `sqlite3_db_config` cannot switch off what the engine always does (triggers,
   views, double-quoted strings, comments), nor on what it does not have. Asking
   for that fails; asking for the current state succeeds.

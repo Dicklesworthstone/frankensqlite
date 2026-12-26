@@ -31144,7 +31144,11 @@ mod tests {
                     .await
                     .unwrap();
                 large[offset..offset + len].copy_from_slice(&new);
-                assert_eq!(cursor.payload(&cx).await.unwrap(), large, "{len} at {offset}");
+                assert_eq!(
+                    cursor.payload(&cx).await.unwrap(),
+                    large,
+                    "{len} at {offset}"
+                );
             }
 
             // The chain is known by now: the last page is read without the ones
