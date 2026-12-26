@@ -1998,14 +1998,7 @@ fn emit_sqlite_value(
             b.emit_op(Opcode::Real, 0, reg, 0, P4::Real(*value), 0);
         }
         SqliteValue::Text(value) => {
-            b.emit_op(
-                Opcode::String8,
-                0,
-                reg,
-                0,
-                P4::Str(value.as_str().to_owned()),
-                0,
-            );
+            b.emit_op(Opcode::String8, 0, reg, 0, P4::text(value), 0);
         }
         SqliteValue::Blob(value) => {
             let len = i32::try_from(value.len()).map_err(|_| {

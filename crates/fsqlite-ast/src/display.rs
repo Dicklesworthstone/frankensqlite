@@ -1407,7 +1407,14 @@ fn write_sqlite_value_literal(f: &mut fmt::Formatter<'_>, value: &SqliteValue) -
         SqliteValue::Null => f.write_str("NULL"),
         SqliteValue::Integer(value) => write!(f, "{value}"),
         SqliteValue::Float(value) => write_sqlite_float_literal(f, *value),
-        SqliteValue::Text(value) => write_sql_string_literal(f, value.as_str()),
+        SqliteValue::Text(value) => {
+            let Some(bytes) = value.bytes_beyond_str() else {
+                return write_sql_string_literal(f, value.as_str());
+            };
+            f.write_str("CAST(")?;
+            write_sql_blob_literal(f, bytes)?;
+            f.write_str(" AS TEXT)")
+        }
         SqliteValue::Blob(value) => write_sql_blob_literal(f, value),
     }
 }
@@ -3404,6 +3411,14 @@ mod expr_display_tests {
             bound(SqliteValue::Blob(vec![0x00, 0xAB].into())).to_string(),
             "X'00AB'"
         );
+        // No string literal holds these two texts, and each has its own SQL.
+        for (byte, sql) in [
+            (0xFF, "CAST(X'61FF' AS TEXT)"),
+            (0xFE, "CAST(X'61FE' AS TEXT)"),
+        ] {
+            let text = fsqlite_types::SmallText::from_bytes(&[b'a', byte]);
+            assert_eq!(bound(SqliteValue::Text(text)).to_string(), sql);
+        }
     }
 
     #[test]

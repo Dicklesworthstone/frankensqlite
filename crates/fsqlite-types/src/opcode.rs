@@ -1255,6 +1255,8 @@ pub enum P4 {
     Real(f64),
     /// A string value.
     Str(String),
+    /// A TEXT value that no string holds, for `String8` ([`P4::text`]).
+    RawText(SmallText),
     /// A blob value.
     Blob(Vec<u8>),
     /// A collation sequence name.
@@ -1279,12 +1281,25 @@ pub enum P4 {
     TimeTravelTimestamp(String),
 }
 
+impl P4 {
+    /// The operand of a `String8` that loads exactly `text`.
+    #[must_use]
+    pub fn text(text: &SmallText) -> Self {
+        if text.bytes_beyond_str().is_some() {
+            Self::RawText(text.clone())
+        } else {
+            Self::Str(text.as_str().to_owned())
+        }
+    }
+}
+
 // ── VDBE Program Builder ────────────────────────────────────────────────────
 //
 // NOTE: These types intentionally live in `fsqlite-types` so that the planner
 // (Layer 3) can generate VDBE bytecode without depending on `fsqlite-vdbe`
 // (Layer 5). This is enforced by the workspace layering tests (bd-1wwc).
 
+use crate::value::SmallText;
 use fsqlite_error::{FrankenError, Result};
 use smallvec::SmallVec;
 
@@ -1702,6 +1717,7 @@ impl VdbeProgram {
                 P4::Int64(v) => format!("(i64){v}"),
                 P4::Real(v) => format!("(real){v}"),
                 P4::Str(s) => format!("(str){s}"),
+                P4::RawText(s) => format!("(str){s}"),
                 P4::Blob(b) => format!("(blob)[{}B]", b.len()),
                 P4::Collation(c) => format!("(coll){c}"),
                 P4::FuncName(f) => format!("(func){f}"),
@@ -1856,5 +1872,34 @@ mod tests {
 
         let p4 = P4::Real(3.14);
         assert_eq!(p4, P4::Real(3.14));
+    }
+
+    #[test]
+    fn a_text_operand_keeps_the_bytes_no_string_holds() {
+        use crate::TextEncoding::{self, Utf8, Utf16le};
+
+        // The first two read alike as strings, and so do the next two.
+        let beyond_str: [(&[u8], TextEncoding); 4] = [
+            (b"a\xFF", Utf8),
+            (b"a\xFE", Utf8),
+            (b"a\0\0\xD8", Utf16le),
+            (b"a\0\0\xDC", Utf16le),
+        ];
+        for (bytes, encoding) in beyond_str {
+            let text = SmallText::from_record_text_bytes(bytes, encoding);
+            assert_eq!(text.bytes_beyond_str(), Some(bytes));
+            let P4::RawText(kept) = P4::text(&text) else {
+                panic!("{bytes:?} must not become a string");
+            };
+            assert_eq!(&*kept.to_record_text_bytes(encoding), bytes);
+        }
+        // U+FFFD itself is a character like any other.
+        let replacement: [(&[u8], TextEncoding); 2] =
+            [(b"a\xEF\xBF\xBD", Utf8), (b"a\0\xFD\xFF", Utf16le)];
+        for (bytes, encoding) in replacement {
+            let text = SmallText::from_record_text_bytes(bytes, encoding);
+            assert_eq!(text.bytes_beyond_str(), None);
+            assert_eq!(P4::text(&text), P4::Str("a\u{FFFD}".to_owned()));
+        }
     }
 }

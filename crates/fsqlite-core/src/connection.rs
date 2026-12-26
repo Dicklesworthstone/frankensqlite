@@ -55964,9 +55964,10 @@ impl Connection {
 
     /// Append `value`'s text to the `||` chain that began at byte `start` of
     /// `text`. Returns `false`, appending nothing, when the value's bytes are
-    /// not UTF-8 (a BLOB, or TEXT held as raw bytes): stock appends them
-    /// unchanged, and a `String` cannot hold them, so the caller builds the
-    /// chain from exact bytes instead (bd-6zqj4).
+    /// not UTF-8 (a BLOB, or TEXT held as raw bytes), or are a BLOB's in a
+    /// UTF-16 database: stock appends them unchanged, and a `String` cannot
+    /// hold them, so the caller builds the chain from exact bytes instead
+    /// (bd-6zqj4, bd-rawtx).
     fn append_prepared_direct_simple_insert_text(
         text: &mut String,
         start: usize,
@@ -55983,8 +55984,14 @@ impl Connection {
                 Self::push_direct_insert_concat_piece(text, start, &format_sqlite_float(*float))?;
                 return Ok(true);
             }
-            SqliteValue::Text(segment_text) => segment_text.as_str_checked(),
-            SqliteValue::Blob(bytes) => std::str::from_utf8(bytes).ok(),
+            SqliteValue::Text(segment_text) => segment_text
+                .bytes_beyond_str()
+                .is_none()
+                .then(|| segment_text.as_str()),
+            SqliteValue::Blob(bytes) => match statement_text_encoding() {
+                TextEncoding::Utf8 => std::str::from_utf8(bytes).ok(),
+                TextEncoding::Utf16le | TextEncoding::Utf16be => None,
+            },
         };
         let Some(piece) = piece else {
             return Ok(false);
@@ -56711,7 +56718,7 @@ impl Connection {
     }
 
     /// The `||` chain built from each segment's exact value, for a chain with
-    /// a segment that is not UTF-8 (bd-6zqj4): folded left to right with
+    /// a segment that a `String` cannot hold (bd-6zqj4): folded left to right with
     /// `sql_concat`, as OP_Concat evaluates `a || b || c` (NULL first, the
     /// length limit at each step). Every segment kind is deterministic, so
     /// evaluating them again gives the values the `String` path saw.
@@ -56736,7 +56743,7 @@ impl Connection {
             };
             chain = Some(match chain {
                 None => value,
-                Some(left) => left.sql_concat(&value)?,
+                Some(left) => left.sql_concat(&value, statement_text_encoding())?,
             });
         }
         Ok(chain.unwrap_or(SqliteValue::Null))
@@ -73399,6 +73406,9 @@ impl Connection {
         }
     }
 
+    /// The segments of `a || b || c`. A chain in parentheses on the right stays
+    /// one segment: joining an odd number of bytes drops one in a UTF-16
+    /// database, so there `x'61' || (x'62' || 'c')` is not the flat chain.
     fn collect_prepared_direct_simple_insert_concat_segments(
         expr: &Expr,
         segments: &mut Vec<PreparedDirectSimpleConcatSegment>,
@@ -73411,7 +73421,9 @@ impl Connection {
                 ..
             } => {
                 Self::collect_prepared_direct_simple_insert_concat_segments(left, segments)?;
-                Self::collect_prepared_direct_simple_insert_concat_segments(right, segments)?;
+                segments.push(Self::compile_prepared_direct_simple_insert_concat_segment(
+                    right,
+                )?);
                 Some(())
             }
             _ => {
@@ -82293,7 +82305,7 @@ impl Connection {
             .into_iter()
             .map(|value| match params.as_deref_mut() {
                 Some(params) => insert_batch::freeze_value(value, params),
-                None => value_to_literal_expr(value),
+                None => literal_expr(&value, Span::ZERO),
             })
             .collect();
         self.build_update_replay_locator_filter(
@@ -83298,7 +83310,7 @@ impl Connection {
         if let [key] = locator_columns {
             let values = locator_rows
                 .into_iter()
-                .map(|row| row.into_iter().next().map(value_to_literal_expr))
+                .map(|row| row.first().map(|value| literal_expr(value, Span::ZERO)))
                 .collect::<Option<Vec<_>>>()
                 .ok_or_else(|| {
                     FrankenError::Internal("DML row locator is missing its key".to_owned())
@@ -83316,7 +83328,7 @@ impl Connection {
                 self.build_update_replay_locator_filter(
                     table_ref,
                     locator_columns,
-                    row.into_iter().map(value_to_literal_expr).collect(),
+                    literal_exprs(&row),
                     collation,
                 )
             })
@@ -83466,7 +83478,7 @@ impl Connection {
             let literal_select = self.build_update_row_set_select(
                 update,
                 locator_columns,
-                locator_row.iter().cloned().map(value_to_literal_expr).collect(),
+                literal_exprs(locator_row),
             )?;
             self.execute_statement(&literal_select, params).await?
         };
@@ -83856,8 +83868,8 @@ impl Connection {
                     let built = self.build_dml_replay_row_statement(
                         statement,
                         locator_columns,
-                        locator_values.iter().cloned().map(value_to_literal_expr).collect(),
-                        set_values.iter().cloned().map(value_to_literal_expr).collect(),
+                        literal_exprs(locator_values),
+                        literal_exprs(set_values),
                     )?;
                     literal_statement = built;
                     (&literal_statement, params)
@@ -83972,25 +83984,8 @@ impl Connection {
                     let rows = self
                         .execute_statement(&Statement::Select(subquery.as_ref().clone()), None)
                         .await?;
-                    let value = rows
-                        .first()
-                        .and_then(|r| r.values().first().cloned())
-                        .unwrap_or(SqliteValue::Null);
-                    *expr = match value {
-                        SqliteValue::Null => Expr::Literal(Literal::Null, fsqlite_ast::Span::ZERO),
-                        SqliteValue::Integer(n) => {
-                            Expr::Literal(Literal::Integer(n), fsqlite_ast::Span::ZERO)
-                        }
-                        SqliteValue::Float(f) => {
-                            Expr::Literal(Literal::Float(f), fsqlite_ast::Span::ZERO)
-                        }
-                        SqliteValue::Text(s) => {
-                            Expr::Literal(Literal::String(s.to_string()), fsqlite_ast::Span::ZERO)
-                        }
-                        SqliteValue::Blob(b) => {
-                            Expr::Literal(Literal::Blob(b.to_vec()), fsqlite_ast::Span::ZERO)
-                        }
-                    };
+                    let value = rows.first().and_then(|r| r.values().first());
+                    *expr = literal_expr(value.unwrap_or(&SqliteValue::Null), Span::ZERO);
                     Ok(())
                 }
                 Expr::BinaryOp { left, right, .. } => {
@@ -89613,7 +89608,7 @@ impl Connection {
                         Span::ZERO,
                     )
                 }
-                None => value_to_literal_expr(value),
+                None => literal_expr(&value, Span::ZERO),
             })
         };
         for assignment in assignments {
@@ -113949,11 +113944,7 @@ impl Connection {
                         &update.table,
                         &column_names,
                         &set_pairs,
-                        old_values
-                            .iter()
-                            .cloned()
-                            .map(value_to_literal_expr)
-                            .collect(),
+                        literal_exprs(old_values),
                     );
                     &literal_select
                 };
@@ -116082,11 +116073,8 @@ impl Connection {
         let first = rows.into_iter().next();
         let values = (0..width)
             .map(|index| {
-                let value = first
-                    .as_ref()
-                    .and_then(|row| row.values.get(index))
-                    .map_or(Literal::Null, sqlite_value_to_literal);
-                Expr::Literal(value, span)
+                let value = first.as_ref().and_then(|row| row.values.get(index));
+                literal_expr(value.unwrap_or(&SqliteValue::Null), span)
             })
             .collect();
         assignment.value = Expr::RowValue(values, span);
@@ -125040,7 +125028,9 @@ impl Connection {
                                     Arc::clone(custom_aggregate_keys),
                                     || -> Result<IntegrityExpectedKey> {
                                         let _index_expression_guard =
-                                            IndexExpressionEvaluationGuard::push(TextEncoding::Utf8);
+                                            IndexExpressionEvaluationGuard::push(
+                                                self.db_text_encoding.get(),
+                                            );
                                         let _collation_guard = integrity_eval_collation_context
                                             .as_ref()
                                             .map(|context| {
@@ -125048,8 +125038,9 @@ impl Connection {
                                                     Arc::clone(context),
                                                 )
                                             });
-                                        // Canonical (DB-encoded) recompute: fixes
-                                        // encoding-insensitive text exprs like lower(y).
+                                        // Canonical (DB-encoded) recompute, as the
+                                        // engine computes the key: also for text
+                                        // exprs like lower(y), CAST(y AS BLOB) || z.
                                         let encoding_canonical =
                                             Self::build_expected_index_key_for_integrity(
                                                 table,
@@ -125067,7 +125058,11 @@ impl Connection {
                                         // Utf8 serialization is byte-identical to
                                         // serialize_record, so raw values round-trip
                                         // their stored bytes verbatim.
-                                        let byte_preserving =
+                                        let byte_preserving = {
+                                            let _raw_bytes_guard =
+                                                IndexExpressionEvaluationGuard::push(
+                                                    TextEncoding::Utf8,
+                                                );
                                             Self::build_expected_index_key_for_integrity(
                                                 table,
                                                 &index_spec.index.name,
@@ -125077,7 +125072,8 @@ impl Connection {
                                                 &index_spec.key_expressions,
                                                 rowid_alias_col_idx,
                                                 TextEncoding::Utf8,
-                                            )?;
+                                            )?
+                                        };
                                         let real_column_storage = [&row_values_real, &row_values_stored]
                                             .into_iter()
                                             .filter_map(Option::as_deref)
@@ -153589,7 +153585,7 @@ impl Connection {
                                 span: *span,
                             })
                         } else {
-                            Ok(materialized_expr(sqlite_value_to_literal(&val), *span))
+                            Ok(materialized_expr(&val, *span))
                         }
                     } else {
                         Ok(expr.clone())
@@ -154217,7 +154213,7 @@ impl Connection {
                         .next()
                         .and_then(|r| r.values.into_iter().next())
                         .unwrap_or(SqliteValue::Null);
-                    Ok(materialized_expr(sqlite_value_to_literal(&val), *span))
+                    Ok(materialized_expr(&val, *span))
                 }
                 Expr::Exists {
                     subquery,
@@ -154228,7 +154224,7 @@ impl Connection {
                         self.try_direct_exists_probe(subquery, *not, row, outer_col_map)
                     {
                         let value = probe_result?;
-                        return Ok(Expr::Literal(sqlite_value_to_literal(&value), *span));
+                        return Ok(literal_expr(&value, *span));
                     }
                     let mut sub_clone = subquery.as_ref().clone();
                     self.substitute_outer_refs_for_current_schema(
@@ -155922,6 +155918,7 @@ impl Connection {
                     P4::Int64(v) => format!("{v}"),
                     P4::Real(v) => format!("{v}"),
                     P4::Str(s) => s.clone(),
+                    P4::RawText(s) => s.to_string(),
                     P4::Blob(b) => format!("x'{}'", hex_encode(b)),
                     P4::Collation(c) => c.clone(),
                     P4::FuncName(f) => f.clone(),
@@ -166927,7 +166924,7 @@ fn window_result_literal_expr(value: &SqliteValue, subtype: u32, default_span: S
         let _ = subtype;
         default_span
     };
-    materialized_expr(sqlite_value_to_literal(value), span)
+    materialized_expr(value, span)
 }
 
 struct WindowOuterStageSpec<'a> {
@@ -187502,7 +187499,7 @@ fn resolve_outer_column_expr(
         return replacements.get(index).cloned();
     }
     if column.table.is_none() && lookup.probe_unqualified_external_ref {
-        return Some(value_to_literal_expr(SqliteValue::Null));
+        return Some(Expr::Literal(Literal::Null, Span::ZERO));
     }
     // bd-7s1zz: without a skip set (a correlated subquery in the join's
     // WHERE), an unqualified USING column appears once per joined side, so
@@ -187517,7 +187514,7 @@ fn resolve_outer_column_expr(
     {
         let value = projection.value(lookup.row);
         if lookup.column_collations.is_none() {
-            return Some(materialized_expr(sqlite_value_to_literal(&value), span));
+            return Some(materialized_expr(&value, span));
         }
         // As below: a computed column has no affinity, a declared BLOB one does.
         let has_affinity = projection.affinity != TypeAffinity::Blob
@@ -187542,7 +187539,7 @@ fn resolve_outer_column_expr(
         .column_collations
         .and_then(|collations| collations.get(semantic_index))
     else {
-        return Some(materialized_expr(sqlite_value_to_literal(&value), span));
+        return Some(materialized_expr(&value, span));
     };
     let affinity = lookup
         .column_affinities
@@ -188045,7 +188042,8 @@ fn relax_bound_outer_expr_for_column(
     {
         return None;
     }
-    Some(value_to_literal_expr(val))
+    let folded = literal_expr(&val, Span::ZERO);
+    matches!(folded, Expr::Literal(..)).then_some(folded)
 }
 
 fn expr_is_pure_bound_outer_const_expr(expr: &Expr) -> bool {
@@ -188172,7 +188170,8 @@ fn bound_outer_relaxable_to_literal(
     if !affinity_ok {
         return None;
     }
-    Some(value_to_literal_expr(value.clone()))
+    let relaxed = literal_expr(value, Span::ZERO);
+    matches!(relaxed, Expr::Literal(..)).then_some(relaxed)
 }
 
 /// The collation a frozen row key is compared under when it is matched
@@ -188192,27 +188191,45 @@ enum LocatorCollation {
 /// Treating it as a numeric token would turn `-(SELECT 0.0)` into
 /// the signed literal `-0.0` (bd-xth2k). Preserve the original lack
 /// of affinity and collation. Explicit seek-key literals stay literals.
-fn materialized_expr(literal: Literal, span: Span) -> Expr {
-    match literal {
-        Literal::Float(f) => Expr::BoundOuterValue {
-            value: SqliteValue::Float(f),
-            affinity: None,
-            collation: BoundCollation::Unspecified,
-            span,
-        },
-        other => Expr::Literal(other, span),
+fn materialized_expr(value: &SqliteValue, span: Span) -> Expr {
+    match value {
+        SqliteValue::Float(_) => computed_value_expr(value, span),
+        _ => literal_expr(value, span),
     }
 }
 
-fn value_to_literal_expr(val: SqliteValue) -> Expr {
-    use fsqlite_ast::Span;
-    match val {
-        SqliteValue::Integer(i) => Expr::Literal(Literal::Integer(i), Span::ZERO),
-        SqliteValue::Float(f) => Expr::Literal(Literal::Float(f), Span::ZERO),
-        SqliteValue::Text(s) => Expr::Literal(Literal::String(s.to_string()), Span::ZERO),
-        SqliteValue::Blob(b) => Expr::Literal(Literal::Blob(b.to_vec()), Span::ZERO),
-        SqliteValue::Null => Expr::Literal(Literal::Null, Span::ZERO),
+/// `value` itself as an expression without affinity or collation.
+fn computed_value_expr(value: &SqliteValue, span: Span) -> Expr {
+    Expr::BoundOuterValue {
+        value: value.clone(),
+        affinity: None,
+        collation: BoundCollation::Unspecified,
+        span,
     }
+}
+
+/// `value` as a literal. A text whose bytes no string literal holds stays a
+/// value: as a literal it would read U+FFFD in their place (bd-rawtx).
+fn literal_expr(value: &SqliteValue, span: Span) -> Expr {
+    let literal = match value {
+        SqliteValue::Null => Literal::Null,
+        SqliteValue::Integer(v) => Literal::Integer(*v),
+        SqliteValue::Float(v) => Literal::Float(*v),
+        SqliteValue::Text(v) if v.bytes_beyond_str().is_some() => {
+            return computed_value_expr(value, span);
+        }
+        SqliteValue::Text(v) => Literal::String(v.to_string()),
+        SqliteValue::Blob(v) => Literal::Blob(v.to_vec()),
+    };
+    Expr::Literal(literal, span)
+}
+
+/// Each of `values` as [`literal_expr`] writes it.
+fn literal_exprs(values: &[SqliteValue]) -> Vec<Expr> {
+    values
+        .iter()
+        .map(|value| literal_expr(value, Span::ZERO))
+        .collect()
 }
 
 /// bd-y7old: give every `excluded.<name>` in an upsert's DO UPDATE `expr` the
@@ -200200,7 +200217,7 @@ fn evaluate_having_value(
                 fsqlite_ast::BinaryOp::Multiply => lv.sql_mul(&rv),
                 fsqlite_ast::BinaryOp::Divide => lv.sql_div(&rv),
                 fsqlite_ast::BinaryOp::Modulo => lv.sql_rem(&rv),
-                fsqlite_ast::BinaryOp::Concat => lv.sql_concat(&rv)?,
+                fsqlite_ast::BinaryOp::Concat => concat_values(&lv, &rv)?,
                 fsqlite_ast::BinaryOp::BitAnd => {
                     if is_null_op {
                         SqliteValue::Null
@@ -206078,7 +206095,7 @@ fn hidden_rowid_bound_outer_literal(expr: &Expr) -> Option<Expr> {
         affinity,
         Some(TypeAffinity::Integer | TypeAffinity::Numeric | TypeAffinity::Real)
     )
-    .then(|| value_to_literal_expr(value.clone()))
+    .then(|| literal_expr(value, Span::ZERO))
 }
 
 fn eqp_detail_is_scan_or_search(detail: &str) -> bool {
@@ -223061,14 +223078,7 @@ fn emit_sqlite_value(builder: &mut ProgramBuilder, value: &SqliteValue, target_r
             builder.emit_op(Opcode::Real, 0, target_reg, 0, P4::Real(*value), 0);
         }
         SqliteValue::Text(value) => {
-            builder.emit_op(
-                Opcode::String8,
-                0,
-                target_reg,
-                0,
-                P4::Str(value.to_string()),
-                0,
-            );
+            builder.emit_op(Opcode::String8, 0, target_reg, 0, P4::text(value), 0);
         }
         SqliteValue::Blob(value) => {
             builder.emit_op(Opcode::Blob, 0, target_reg, 0, P4::Blob(value.to_vec()), 0);
@@ -223787,17 +223797,18 @@ fn bind_placeholders_in_from_clause(
 
 fn bind_placeholder_to_literal(
     placeholder: &PlaceholderType,
+    span: Span,
     bind_state: &mut BindParamState,
     params: &[SqliteValue],
-) -> Result<Literal> {
+) -> Result<Expr> {
     let param_index = placeholder_to_index(placeholder, bind_state)?;
     let one_based = usize::try_from(param_index).map_err(|_| FrankenError::OutOfRange {
         what: "bind parameter index".to_owned(),
         value: param_index.to_string(),
     })?;
     match one_based.checked_sub(1).map(|slot| params.get(slot)) {
-        Some(Some(value)) => Ok(sqlite_value_to_literal(value)),
-        Some(None) if bind_state.unbound_reads_null => Ok(Literal::Null),
+        Some(Some(value)) => Ok(literal_expr(value, span)),
+        Some(None) if bind_state.unbound_reads_null => Ok(Expr::Literal(Literal::Null, span)),
         _ => Err(FrankenError::OutOfRange {
             what: "bind parameter index".to_owned(),
             value: param_index.to_string(),
@@ -223850,16 +223861,6 @@ fn values_row_param_slots(row: &[Expr], param_count: usize) -> Option<SmallVec<[
             _ => None,
         })
         .collect()
-}
-
-fn sqlite_value_to_literal(value: &SqliteValue) -> Literal {
-    match value {
-        SqliteValue::Null => Literal::Null,
-        SqliteValue::Integer(v) => Literal::Integer(*v),
-        SqliteValue::Float(v) => Literal::Float(*v),
-        SqliteValue::Text(v) => Literal::String(v.to_string()),
-        SqliteValue::Blob(v) => Literal::Blob(v.to_vec()),
-    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -224113,7 +224114,7 @@ fn expand_trigger_pseudo_table_star(
                 .lookup_value(Some(prefix), column_name)
                 .map(|value| ResultColumn::Expr {
                     expr: trigger_bound_param(Some(prefix), column_name, &value)
-                        .unwrap_or_else(|| value_to_literal_expr(value)),
+                        .unwrap_or_else(|| literal_expr(&value, Span::ZERO)),
                     alias: Some(column_name.clone()),
                 })
         })
@@ -230073,7 +230074,7 @@ fn collect_scan_template_slots(
 /// GH#419: fill the template's outer-column leaves from `row`, visiting
 /// leaves in the order `collect_scan_template_slots` recorded them. A filled
 /// leaf equals what substitution builds for that value: a bound value keeps
-/// its metadata, and a literal is rebuilt by `value_to_literal_expr`.
+/// its metadata, and a literal is rebuilt by `literal_expr`.
 fn refill_scan_template_slots(
     expr: &mut Expr,
     slots: &[Option<usize>],
@@ -230096,7 +230097,7 @@ fn refill_scan_template_slots(
             if let Expr::BoundOuterValue { value: bound, .. } = expr {
                 *bound = value.clone();
             } else {
-                *expr = value_to_literal_expr(value.clone());
+                *expr = literal_expr(value, Span::ZERO);
             }
             true
         }
@@ -235727,7 +235728,7 @@ fn eval_binary_op(left: &SqliteValue, op: BinaryOp, right: &SqliteValue) -> Resu
         BinaryOp::Multiply => left.sql_mul(right),
         BinaryOp::Divide => left.sql_div(right),
         BinaryOp::Modulo => left.sql_rem(right),
-        BinaryOp::Concat => left.sql_concat(right)?,
+        BinaryOp::Concat => concat_values(left, right)?,
         BinaryOp::Is => {
             let eq = match (left.is_null(), right.is_null()) {
                 (true, true) => true,
@@ -236015,6 +236016,13 @@ fn apply_cast(val: SqliteValue, affinity: TypeAffinity) -> SqliteValue {
         _ => None,
     };
     val.cast_to(affinity, encoding.unwrap_or_else(statement_text_encoding))
+}
+
+/// `left || right` in the encoding in which [`apply_cast`] makes a BLOB of a
+/// text, so that `CAST(a AS BLOB) || b` is `a || b`.
+fn concat_values(left: &SqliteValue, right: &SqliteValue) -> Result<SqliteValue> {
+    let encoding = INDEX_EXPRESSION_ENCODING.get();
+    left.sql_concat(right, encoding.unwrap_or_else(statement_text_encoding))
 }
 
 /// Convert a `SqliteValue` to its text representation.

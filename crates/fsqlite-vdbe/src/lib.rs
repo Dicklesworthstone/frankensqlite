@@ -2262,6 +2262,7 @@ impl VdbeProgram {
                 P4::Int64(v) => format!("(i64){v}"),
                 P4::Real(v) => format!("(real){v}"),
                 P4::Str(s) => format!("(str){s}"),
+                P4::RawText(s) => format!("(str){s}"),
                 P4::Blob(b) => format!("(blob)[{}B]", b.len()),
                 P4::Collation(c) => format!("(coll){c}"),
                 P4::FuncName(f) => format!("(func){f}"),

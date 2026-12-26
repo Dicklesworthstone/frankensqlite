@@ -648,6 +648,26 @@ impl SmallText {
         }
     }
 
+    /// Whether the BINARY collation finds the two texts equal.
+    ///
+    /// Texts that differ in an unpaired surrogate can share their UTF-8 form
+    /// (`D800 0063` and `DC00 0063` both read as U+10063), so equal UTF-8 bytes
+    /// alone do not decide it.
+    #[inline]
+    #[must_use]
+    pub fn is_same_binary_text(&self, other: &Self) -> bool {
+        self.as_bytes_direct() == other.as_bytes_direct() && self.cmp_utf16_identity(other).is_eq()
+    }
+
+    /// The UTF-16BE bytes of a text with an unpaired surrogate, which its
+    /// UTF-8 form does not tell from every other text.
+    #[inline]
+    #[must_use]
+    pub fn unpaired_utf16_bytes(&self) -> Option<Cow<'_, [u8]>> {
+        matches!(self.repr, SmallTextRepr::RawUtf16(_))
+            .then(|| self.to_record_text_bytes(TextEncoding::Utf16be))
+    }
+
     #[inline]
     fn from_raw_bytes(bytes: Arc<[u8]>) -> Self {
         debug_assert!(simdutf8::basic::from_utf8(&bytes).is_err());
@@ -737,6 +757,21 @@ impl SmallText {
             SmallTextRepr::Raw { .. } => false,
             SmallTextRepr::RawUtf16(raw) => std::str::from_utf8(&raw.utf8).is_ok(),
             _ => true,
+        }
+    }
+
+    /// The bytes of a text that [`Self::as_str`] only approximates: invalid
+    /// UTF-8, or UTF-16 with an unpaired surrogate.
+    ///
+    /// No string literal holds such a text. `CAST(x'…' AS TEXT)` of these
+    /// bytes does (bd-rawtx).
+    #[inline]
+    #[must_use]
+    pub fn bytes_beyond_str(&self) -> Option<&[u8]> {
+        match &self.repr {
+            SmallTextRepr::Raw { bytes, .. } => Some(bytes),
+            SmallTextRepr::RawUtf16(raw) => Some(&raw.bytes),
+            _ => None,
         }
     }
 
@@ -1648,23 +1683,26 @@ impl SqliteValue {
         }
     }
 
-    /// SQL `self || rhs`.
+    /// SQL `self || rhs` in a database whose text is stored in `encoding`.
     ///
     /// NULL if either operand is NULL; otherwise TEXT holding the text bytes of
     /// `self` followed by those of `rhs`. A BLOB operand contributes its raw
     /// bytes, so `x'00ff' || x'aa'` is the three bytes `00 FF AA`, as in SQLite.
+    /// In UTF-16 all bytes are that encoding's: `x'6100' || 'b'` is `ab`
+    /// (UTF-16le), an unpaired surrogate stays one, and an odd last byte is
+    /// dropped.
     ///
     /// # Errors
     ///
     /// [`TooBig`](fsqlite_error::FrankenError::TooBig) when the result would
     /// be longer than [`MAX_LENGTH`](crate::limits::MAX_LENGTH), checked
     /// before anything is allocated, as OP_Concat does.
-    pub fn sql_concat(&self, rhs: &Self) -> fsqlite_error::Result<Self> {
+    pub fn sql_concat(&self, rhs: &Self, encoding: TextEncoding) -> fsqlite_error::Result<Self> {
         if self.is_null() || rhs.is_null() {
             return Ok(Self::Null);
         }
         self.check_concat_length(rhs)?;
-        Ok(self.concat_non_null(rhs))
+        Ok(self.concat_non_null(rhs, encoding))
     }
 
     /// OP_Concat's SQLITE_TOOBIG test: the summed text bytes of both operands
@@ -1722,19 +1760,19 @@ impl SqliteValue {
 
     /// `self || rhs` for two non-NULL operands whose result is within the
     /// length limit.
-    fn concat_non_null(&self, rhs: &Self) -> Self {
+    fn concat_non_null(&self, rhs: &Self, encoding: TextEncoding) -> Self {
         let byte_exact = |v: &Self| match v {
             Self::Blob(_) => true,
-            Self::Text(t) => !t.is_valid_utf8(),
+            Self::Text(t) => t.bytes_beyond_str().is_some(),
             _ => false,
         };
         if byte_exact(self) || byte_exact(rhs) {
-            let left = self.text_bytes();
-            let right = rhs.text_bytes();
+            let left = self.text_bytes_in(encoding);
+            let right = rhs.text_bytes_in(encoding);
             let mut bytes = Vec::with_capacity(left.len() + right.len());
             bytes.extend_from_slice(&left);
             bytes.extend_from_slice(&right);
-            return Self::Text(SmallText::from_bytes(&bytes));
+            return Self::Text(SmallText::from_record_text_bytes(&bytes, encoding));
         }
         // Both operands render as valid UTF-8. A TEXT or INTEGER pair whose
         // result fits inline is built in place: no String for the integer's
@@ -1775,6 +1813,19 @@ impl SqliteValue {
                 s.push_str(&r.to_text());
                 Self::Text(s.into())
             }
+        }
+    }
+
+    /// The bytes `||` takes from this value in a database of `encoding`: a
+    /// BLOB's own, and a TEXT's or a number's text in that encoding.
+    fn text_bytes_in(&self, encoding: TextEncoding) -> Cow<'_, [u8]> {
+        match self {
+            Self::Text(text) => text.to_record_text_bytes(encoding),
+            Self::Integer(_) | Self::Float(_) => {
+                let text = SmallText::from(self.to_text());
+                Cow::Owned(text.to_record_text_bytes(encoding).into_owned())
+            }
+            Self::Null | Self::Blob(_) => self.text_bytes(),
         }
     }
 
@@ -4187,7 +4238,9 @@ mod tests {
     #[test]
     fn test_sql_concat_blob_operands_keep_exact_bytes() {
         let blob = |b: &[u8]| SqliteValue::Blob(b.to_vec().into());
-        let joined = blob(&[0x00, 0xFF]).sql_concat(&blob(&[0xAA])).unwrap();
+        let joined = blob(&[0x00, 0xFF])
+            .sql_concat(&blob(&[0xAA]), TextEncoding::Utf8)
+            .unwrap();
         let SqliteValue::Text(text) = &joined else {
             panic!("blob || blob must be TEXT, got {joined:?}");
         };
@@ -4196,7 +4249,7 @@ mod tests {
         assert!(!text.is_valid_utf8());
 
         let mixed = blob(&[0xC0, 0xFF, 0xEE])
-            .sql_concat(&SqliteValue::Text("x".into()))
+            .sql_concat(&SqliteValue::Text("x".into()), TextEncoding::Utf8)
             .unwrap();
         let SqliteValue::Text(text) = &mixed else {
             panic!("blob || text must be TEXT");
@@ -4204,8 +4257,63 @@ mod tests {
         assert_eq!(text.as_bytes_direct(), &[0xC0, 0xFF, 0xEE, b'x']);
 
         // Valid UTF-8 blob bytes become ordinary text.
-        let ascii = blob(b"ab").sql_concat(&SqliteValue::Integer(7)).unwrap();
+        let ascii = blob(b"ab")
+            .sql_concat(&SqliteValue::Integer(7), TextEncoding::Utf8)
+            .unwrap();
         assert_eq!(ascii, SqliteValue::Text("ab7".into()));
+    }
+
+    #[test]
+    fn test_sql_concat_joins_native_bytes_in_utf16() {
+        let blob = |b: &[u8]| SqliteValue::Blob(b.to_vec().into());
+        let text = |s: &str| SqliteValue::Text(s.into());
+        // Little-endian units; the other byte order swaps each pair of them.
+        let cases: [(SqliteValue, SqliteValue, &[u16]); 8] = [
+            (text("é"), text("b"), &[0xE9, 0x62]),
+            (text("a"), SqliteValue::Integer(7), &[0x61, 0x37]),
+            (blob(&[0x61, 0]), text("b"), &[0x61, 0x62]),
+            (SqliteValue::Integer(7), blob(&[0x61, 0]), &[0x37, 0x61]),
+            // An unpaired surrogate does not take the next unit with it...
+            (blob(&[0, 0xD8]), text("b"), &[0xD800, 0x62]),
+            (
+                blob(&[0, 0xDC]),
+                SqliteValue::Float(2.5),
+                &[0xDC00, 0x32, 0x2E, 0x35],
+            ),
+            // ...unless that is its other half.
+            (blob(&[0, 0xD8]), blob(&[0, 0xDC]), &[0xD800, 0xDC00]),
+            (blob(&[]), text("b"), &[0x62]),
+        ];
+        for (left, right, units) in cases {
+            for encoding in [TextEncoding::Utf16le, TextEncoding::Utf16be] {
+                let bytes = |unit: &u16| match encoding {
+                    TextEncoding::Utf16be => unit.to_be_bytes(),
+                    _ => unit.to_le_bytes(),
+                };
+                // The BLOBs above are little-endian text.
+                let native = |value: &SqliteValue| match value {
+                    SqliteValue::Blob(blob) if encoding == TextEncoding::Utf16be => {
+                        let (pairs, _) = blob.as_chunks::<2>();
+                        SqliteValue::Blob(pairs.iter().flat_map(|&[a, b]| [b, a]).collect())
+                    }
+                    other => other.clone(),
+                };
+                let (left, right) = (native(&left), native(&right));
+                let joined = left.sql_concat(&right, encoding).unwrap();
+                let SqliteValue::Text(joined) = &joined else {
+                    panic!("{left:?} || {right:?} must be TEXT, got {joined:?}");
+                };
+                let expected: Vec<u8> = units.iter().flat_map(bytes).collect();
+                assert_eq!(
+                    joined.to_record_text_bytes(encoding).as_ref(),
+                    expected.as_slice(),
+                    "{left:?} || {right:?} in {encoding:?}"
+                );
+            }
+        }
+        // An odd last byte is no character of its own: 61 | 63 00.
+        let odd = blob(&[0x61]).sql_concat(&text("c"), TextEncoding::Utf16le);
+        assert_eq!(odd.unwrap(), text("\u{6361}"));
     }
 
     #[test]
@@ -4217,16 +4325,19 @@ mod tests {
         // bd_0f4rg_length_limit_oracle.
         let half = SqliteValue::Blob(Arc::from(vec![0_u8; 500_000_001]));
         assert!(matches!(
-            half.sql_concat(&half),
+            half.sql_concat(&half, TextEncoding::Utf8),
             Err(fsqlite_error::FrankenError::TooBig)
         ));
         // NULL wins before the length test, as in OP_Concat.
         assert_eq!(
-            half.sql_concat(&SqliteValue::Null).unwrap(),
+            half.sql_concat(&SqliteValue::Null, TextEncoding::Utf8)
+                .unwrap(),
             SqliteValue::Null
         );
         assert_eq!(
-            SqliteValue::Null.sql_concat(&half).unwrap(),
+            SqliteValue::Null
+                .sql_concat(&half, TextEncoding::Utf8)
+                .unwrap(),
             SqliteValue::Null
         );
     }
@@ -4234,26 +4345,21 @@ mod tests {
     #[test]
     fn test_sql_concat_text_numbers_and_null() {
         let t = |s: &str| SqliteValue::Text(s.into());
-        assert_eq!(t("a").sql_concat(&t("b")).unwrap(), t("ab"));
+        let concat = |left: &SqliteValue, right: &SqliteValue| {
+            left.sql_concat(right, TextEncoding::Utf8).unwrap()
+        };
+        assert_eq!(concat(&t("a"), &t("b")), t("ab"));
         assert_eq!(
-            SqliteValue::Integer(1)
-                .sql_concat(&SqliteValue::Float(2.5))
-                .unwrap(),
+            concat(&SqliteValue::Integer(1), &SqliteValue::Float(2.5)),
             t("12.5")
         );
-        assert_eq!(
-            t("x").sql_concat(&SqliteValue::Null).unwrap(),
-            SqliteValue::Null
-        );
-        assert_eq!(
-            SqliteValue::Null.sql_concat(&t("x")).unwrap(),
-            SqliteValue::Null
-        );
-        assert_eq!(t("").sql_concat(&t("")).unwrap(), t(""));
+        assert_eq!(concat(&t("x"), &SqliteValue::Null), SqliteValue::Null);
+        assert_eq!(concat(&SqliteValue::Null, &t("x")), SqliteValue::Null);
+        assert_eq!(concat(&t(""), &t("")), t(""));
 
         // Invalid UTF-8 TEXT stays byte-exact through concatenation.
         let raw = SqliteValue::Text(SmallText::from_bytes(&[0x80, 0x81]));
-        let SqliteValue::Text(out) = raw.sql_concat(&t("z")).unwrap() else {
+        let SqliteValue::Text(out) = concat(&raw, &t("z")) else {
             panic!("text || text must be TEXT");
         };
         assert_eq!(out.as_bytes_direct(), &[0x80, 0x81, b'z']);
@@ -4328,7 +4434,7 @@ mod tests {
         };
         for left in &operands {
             for right in &operands {
-                let joined = left.sql_concat(right).unwrap();
+                let joined = left.sql_concat(right, TextEncoding::Utf8).unwrap();
                 if left.is_null() || right.is_null() {
                     assert_eq!(joined, SqliteValue::Null, "{left:?} || {right:?}");
                     continue;

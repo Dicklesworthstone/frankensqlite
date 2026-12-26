@@ -246,6 +246,60 @@ fn cast_blob_writes_searchable_index_entries_in_the_database_encoding() {
     });
 }
 
+/// `||` in index terms and predicates joins the text's stored bytes, also with
+/// a BLOB or a lone surrogate (bd-rawtx). fsqlite accepts stock's file, and
+/// stock finds every row in fsqlite's.
+#[test]
+fn a_concatenation_in_an_index_has_the_keys_of_stock() {
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::TempDir::new().unwrap();
+        for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+            let script = format!(
+                "PRAGMA encoding = '{encoding}';
+                 CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT, b);
+                 CREATE INDEX i1 ON t(a || b);
+                 CREATE INDEX i2 ON t(CAST(a AS BLOB) || b);
+                 CREATE INDEX i3 ON t(b || 'x') WHERE a || b > 'a';
+                 CREATE TABLE w(a TEXT PRIMARY KEY, b) WITHOUT ROWID;
+                 CREATE INDEX j1 ON w(a || b);
+                 CREATE INDEX j2 ON w(CAST(a AS BLOB) || b);
+                 INSERT INTO t VALUES (1, 'a', 'b'), (2, 'é', 7), (3, 'c', x'6400'),
+                     (4, 'd', x'00d8'), (5, CAST(x'00d8' AS TEXT), 'e'), (6, 'f', 2.5),
+                     (7, 'g', x'61'), (8, CAST(x'd800' AS TEXT), x'dc00');
+                 INSERT INTO w SELECT a, b FROM t;
+                 CREATE INDEX i4 ON t('q' || b, a);
+                 UPDATE t SET b = b || x'6500' WHERE id > 4;"
+            );
+            let stock_path = dir.path().join(format!("{encoding}-stock.db"));
+            rusqlite::Connection::open(&stock_path)
+                .unwrap()
+                .execute_batch(&script)
+                .unwrap();
+            assert_stock_premise(&stock_path, encoding);
+            assert_fsqlite_integrity_ok(&stock_path, encoding).await;
+
+            let own_path = dir.path().join(format!("{encoding}-own.db"));
+            let own = Connection::open(own_path.to_str().unwrap()).await.unwrap();
+            own.execute_batch(&script).await.unwrap();
+            assert_eq!(integrity_check(&own).await, ["ok"], "{encoding}");
+            own.close().await.unwrap();
+            assert_stock_premise(&own_path, encoding);
+
+            let keys = |path: &Path| -> String {
+                let db = rusqlite::Connection::open(path).unwrap();
+                db.query_row(
+                    "SELECT group_concat(id || ':' || hex(a || b), ' ' ORDER BY id) \
+                     FROM t INDEXED BY i1 WHERE a || b > ''",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap()
+            };
+            assert_eq!(keys(&own_path), keys(&stock_path), "{encoding}");
+        }
+    });
+}
+
 // --- P2: stock-legal unpaired surrogate in a plain-indexed column ----------
 
 /// UTF-16le fixture with an unpaired high surrogate (U+D800) in an indexed TEXT

@@ -1993,11 +1993,12 @@ fn bind_placeholders_walk(
                         None
                     };
                     if let Some((param, param_span, span)) = placeholder_info {
-                        let literal = bind_placeholder_to_literal(&param, bind_state, params)?;
+                        let value =
+                            bind_placeholder_to_literal(&param, param_span, bind_state, params)?;
                         *expr = Expr::BinaryOp {
                             left: Box::new(Expr::Literal(Literal::Integer(0), span)),
                             op: BinaryOp::Subtract,
-                            right: Box::new(Expr::Literal(literal, param_span)),
+                            right: Box::new(value),
                             span,
                         };
                     } else if let Expr::UnaryOp { expr: inner, .. } = expr {
@@ -2005,8 +2006,7 @@ fn bind_placeholders_walk(
                     }
                 }
                 Expr::Placeholder(placeholder, span) => {
-                    let literal = bind_placeholder_to_literal(placeholder, bind_state, params)?;
-                    *expr = Expr::Literal(literal, *span);
+                    *expr = bind_placeholder_to_literal(placeholder, *span, bind_state, params)?;
                 }
                 _ => push_mut_expr_children(expr, &mut stack),
             },
@@ -4679,7 +4679,7 @@ async fn rewrite_bottom_up(
                         span,
                     }
                 } else {
-                    materialized_expr(sqlite_value_to_literal(&val), span)
+                    materialized_expr(&val, span)
                 };
                 out_exprs.push(folded);
             }
@@ -6185,9 +6185,7 @@ fn bind_trigger_columns_walk(root: TrigBindTask<'_>, frame: &TriggerFrame<'_>) {
                             && let Some(value) = frame.lookup_value(table_prefix, &column_name)
                         {
                             let bound = trigger_bound_param(table_prefix, &column_name, &value)
-                                .unwrap_or_else(|| {
-                                    materialized_expr(sqlite_value_to_literal(&value), *span)
-                                });
+                                .unwrap_or_else(|| materialized_expr(&value, *span));
                             *expr = if frame.names_rowid(&column_name) {
                                 let span = bound.span();
                                 Expr::Cast {

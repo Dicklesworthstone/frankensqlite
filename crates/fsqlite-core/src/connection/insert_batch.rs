@@ -328,7 +328,7 @@ pub(super) fn freeze_value(value: SqliteValue, params: &mut Vec<SqliteValue>) ->
             params.push(value);
             Expr::Placeholder(PlaceholderType::Numbered(slot), Span::ZERO)
         }
-        _ => value_to_literal_expr(value),
+        _ => literal_expr(&value, Span::ZERO),
     }
 }
 
@@ -4014,7 +4014,7 @@ impl Connection {
                     None => return None,
                 };
                 Some(if literals {
-                    materialized_expr(sqlite_value_to_literal(&value), span)
+                    materialized_expr(&value, span)
                 } else {
                     freeze_value(value, &mut params)
                 })
@@ -4086,7 +4086,7 @@ impl Connection {
                 op: BinaryOp::Is,
                 right: Box::new(match params.as_deref_mut() {
                     Some(params) => freeze_value(value, params),
-                    None => value_to_literal_expr(value),
+                    None => literal_expr(&value, Span::ZERO),
                 }),
                 span: Span::ZERO,
             })

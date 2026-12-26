@@ -2896,9 +2896,7 @@ fn sorter_run_keys_equal(lhs: &[SqliteValue], rhs: &[SqliteValue]) -> bool {
         && lhs.iter().zip(rhs).all(|pair| match pair {
             (SqliteValue::Null, SqliteValue::Null) => true,
             (SqliteValue::Integer(lhs), SqliteValue::Integer(rhs)) => lhs == rhs,
-            (SqliteValue::Text(lhs), SqliteValue::Text(rhs)) => {
-                lhs.as_bytes_direct() == rhs.as_bytes_direct()
-            }
+            (SqliteValue::Text(lhs), SqliteValue::Text(rhs)) => lhs.is_same_binary_text(rhs),
             (SqliteValue::Blob(lhs), SqliteValue::Blob(rhs)) => lhs == rhs,
             _ => false,
         })
@@ -13118,6 +13116,14 @@ fn hash_program(program: &VdbeProgram) -> u64 {
                 mix_len(hash, value.len());
                 mix(hash, value.as_bytes());
             }
+            P4::RawText(value) => {
+                let bytes = value
+                    .bytes_beyond_str()
+                    .unwrap_or_else(|| value.as_bytes_direct());
+                mix(hash, &[15]);
+                mix_len(hash, bytes.len());
+                mix(hash, bytes);
+            }
             P4::Blob(value) => {
                 mix(hash, &[5]);
                 mix_len(hash, value.len());
@@ -14869,9 +14875,7 @@ fn hash_group_key_hash(
 fn hash_group_keys_equal(lhs: &[SqliteValue], rhs: &[SqliteValue]) -> bool {
     lhs.len() == rhs.len()
         && lhs.iter().zip(rhs).all(|pair| match pair {
-            (SqliteValue::Text(lhs), SqliteValue::Text(rhs)) => {
-                lhs.as_bytes_direct() == rhs.as_bytes_direct()
-            }
+            (SqliteValue::Text(lhs), SqliteValue::Text(rhs)) => lhs.is_same_binary_text(rhs),
             (lhs, rhs) => lhs.cmp(rhs) == Ordering::Equal,
         })
 }
@@ -15612,6 +15616,12 @@ fn distinct_key_collated(args: &[SqliteValue], collation: Option<&str>) -> Disti
                     #[allow(clippy::cast_possible_truncation)]
                     key.extend_from_slice(&(text_bytes.len() as u64).to_le_bytes());
                     key.extend_from_slice(text_bytes);
+                    if let Some(units) = s.unpaired_utf16_bytes() {
+                        key.push(5);
+                        #[allow(clippy::cast_possible_truncation)]
+                        key.extend_from_slice(&(units.len() as u64).to_le_bytes());
+                        key.extend_from_slice(&units);
+                    }
                 }
             }
             SqliteValue::Blob(b) => {
@@ -21857,6 +21867,7 @@ impl VdbeEngine {
                     // register's existing String buffer when possible.
                     match &op.p4 {
                         P4::Str(s) => self.write_text_to_reg(op.p2, s),
+                        P4::RawText(s) => self.set_reg(op.p2, SqliteValue::Text(s.clone())),
                         _ => self.set_reg_fast(op.p2, SqliteValue::Text(SmallText::new(""))),
                     }
                     pc += 1;
@@ -29026,6 +29037,7 @@ impl VdbeEngine {
                 Opcode::String8 => {
                     match &op.p4 {
                         P4::Str(s) => self.write_text_to_reg(op.p2, s),
+                        P4::RawText(s) => self.set_reg(op.p2, SqliteValue::Text(s.clone())),
                         _ => self.set_reg_fast(op.p2, SqliteValue::Text(SmallText::new(""))),
                     }
                     at += 1;
@@ -29765,11 +29777,12 @@ impl VdbeEngine {
     fn execute_concat(&mut self, op: &VdbeOp) -> Result<()> {
         // Concatenate p1 and p2 into p3.
         // SQLite concat order: result = b || a  (p2 first, then p1).
-        // BLOB operands contribute their raw bytes (no U+FFFD). A result past
-        // the length limit is SQLITE_TOOBIG before it is built (bd-0f4rg).
+        // BLOB operands contribute their raw bytes (no U+FFFD), which are text
+        // in the database's encoding. A result past the length limit is
+        // SQLITE_TOOBIG before it is built (bd-0f4rg).
         let a = self.get_reg(op.p1);
         let b = self.get_reg(op.p2);
-        let result = b.sql_concat(a)?;
+        let result = b.sql_concat(a, self.text_encoding)?;
         self.set_reg_fast(op.p3, result);
         Ok(())
     }
@@ -54300,6 +54313,46 @@ mod tests {
         );
     }
 
+    /// Three UTF-16 texts with one UTF-8 form, U+10063: a high surrogate with
+    /// no other half before `c`, a low one before `c`, and the valid pair.
+    /// BINARY tells them apart; NOCASE, which compares UTF-8, does not.
+    #[test]
+    fn test_group_and_distinct_keys_tell_unpaired_surrogates_apart() {
+        let text = |units: [u16; 2], encoding: TextEncoding| {
+            let bytes = units.map(|unit| match encoding {
+                TextEncoding::Utf16be => unit.to_be_bytes(),
+                _ => unit.to_le_bytes(),
+            });
+            let text = SmallText::from_record_text_bytes(bytes.as_flattened(), encoding);
+            assert_eq!(text.as_bytes_direct(), "\u{10063}".as_bytes(), "{units:x?}");
+            [SqliteValue::Text(text)]
+        };
+        let texts = [[0xD800, 0x63], [0xDC00, 0x63], [0xD800, 0xDC63]];
+        for (i, &lhs) in texts.iter().enumerate() {
+            for (j, &rhs) in texts.iter().enumerate() {
+                // The same units are the same text in either byte order.
+                for encoding in [TextEncoding::Utf16le, TextEncoding::Utf16be] {
+                    let lhs = text(lhs, TextEncoding::Utf16le);
+                    let rhs = text(rhs, encoding);
+                    let same = i == j;
+                    let label = format!("{i}, {j}, {encoding:?}");
+                    assert_eq!(sorter_run_keys_equal(&lhs, &rhs), same, "sorter: {label}");
+                    assert_eq!(hash_group_keys_equal(&lhs, &rhs), same, "group: {label}");
+                    assert_eq!(
+                        distinct_key_collated(&lhs, None) == distinct_key_collated(&rhs, None),
+                        same,
+                        "DISTINCT: {label}"
+                    );
+                    assert_eq!(
+                        distinct_key_collated(&lhs, Some("NOCASE")),
+                        distinct_key_collated(&rhs, Some("NOCASE")),
+                        "DISTINCT NOCASE: {label}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_open_storage_cursor_write_init_failure_does_not_fallback_to_mem() {
         use fsqlite_mvcc::{ConcurrentRegistry, InProcessPageLockTable};
@@ -60152,7 +60205,8 @@ mod tests {
                 32767, 32768, 8_388_608, two47 - 1, two47, i64::MAX,
             ] {
                 let integer = Integer(n);
-                engine.set_reg(1, Text("λ\0".into()).sql_concat(&integer).unwrap());
+                let joined = Text("λ\0".into()).sql_concat(&integer, TextEncoding::Utf8);
+                engine.set_reg(1, joined.unwrap());
                 engine.set_reg(2, integer.clone());
                 engine.set_reg(3, integer.sql_mul(&Float(1.0)));
                 engine.set_reg(4, integer);

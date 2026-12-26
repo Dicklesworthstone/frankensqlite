@@ -123,7 +123,7 @@ fn test_not_in_subquery_null_semantics() {
 ///
 /// bd-wwqen.2: This is the mirror of test_not_in_subquery_null_semantics
 /// for the positive IN case. The eager materialization path
-/// (rewrite_in_expr → value_to_literal_expr) converts subquery NULLs
+/// (rewrite_in_expr → literal_expr) converts subquery NULLs
 /// to Literal::Null entries in InSet::List. The evaluator must handle
 /// these correctly per SQL three-valued logic.
 #[test]
