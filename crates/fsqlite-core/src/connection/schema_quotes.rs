@@ -259,7 +259,7 @@ impl Connection {
                 |name| {
                     name.eq_ignore_ascii_case(&column.name) || table.column_index(name).is_some()
                 },
-                !table.without_rowid,
+                !table.declared_without_rowid(),
             );
         }
         bound

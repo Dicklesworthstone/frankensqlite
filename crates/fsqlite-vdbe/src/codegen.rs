@@ -1224,9 +1224,14 @@ impl TableSchema {
         )
     }
 
+    /// Whether `name` means the rowid of this table's rows. A table declared
+    /// WITHOUT ROWID has none to name, not even a TEMP one, whose rows are
+    /// stored with rowids ([`Self::declared_without_rowid`]).
     #[must_use]
     pub fn resolves_to_hidden_rowid(&self, name: &str) -> bool {
-        !self.without_rowid && self.column_index(name).is_none() && is_hidden_rowid_alias_name(name)
+        is_hidden_rowid_alias_name(name)
+            && !self.declared_without_rowid()
+            && self.column_index(name).is_none()
     }
 
     /// The INTEGER PRIMARY KEY column that is another name for the rowid. A
@@ -1329,7 +1334,7 @@ pub fn bind_index_names(
     quoted.bind_index_strings(
         stmt,
         |name| table.column_index(name).is_some(),
-        !table.without_rowid,
+        !table.declared_without_rowid(),
     );
     Ok(())
 }
@@ -3310,12 +3315,12 @@ impl UpsertConflict {
 
 /// The columns whose values name one row of `table` where its rowid cannot.
 ///
-/// They are the PRIMARY KEY of a WITHOUT ROWID table, or every stored column
-/// when columns of a rowid table take all three names of its rowid. `None`
-/// when the rowid names the row.
+/// They are the PRIMARY KEY of a table declared WITHOUT ROWID, or every stored
+/// column when columns of a rowid table take all three names of its rowid.
+/// `None` when the rowid names the row.
 #[must_use]
 pub fn row_key_columns(table: &TableSchema) -> Option<Vec<usize>> {
-    if table.without_rowid {
+    if table.declared_without_rowid() {
         return without_rowid_pk_indices(table).ok();
     }
     let names_rowid = table.columns.iter().any(|column| column.is_ipk)
@@ -87469,6 +87474,16 @@ mod tests {
 
         table.without_rowid = true;
         table.primary_key_constraints = vec![vec!["_rowid_".to_owned(), "rowid".to_owned()]];
+        assert_eq!(row_key_columns(&table), Some(vec![2, 0]));
+
+        // A TEMP table declared WITHOUT ROWID is stored with rowids, which no
+        // name reaches (bd-ru70p). A rowid table keeps its free names.
+        table.without_rowid = false;
+        table.columns[1] = ColumnInfo::basic("b", 'B', false);
+        assert!(table.resolves_to_hidden_rowid("oid"));
+        assert_eq!(row_key_columns(&table), None, "`oid` is left");
+        table.without_rowid_pk_terms = vec![(None, SortDirection::Asc); 2];
+        assert!(!table.resolves_to_hidden_rowid("oid"));
         assert_eq!(row_key_columns(&table), Some(vec![2, 0]));
     }
 

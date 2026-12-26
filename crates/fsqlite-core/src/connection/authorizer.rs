@@ -1091,7 +1091,7 @@ impl<'a> Walk<'a> {
                                 .iter()
                                 .map(|column| Column::visible(column.name.clone()))
                                 .collect::<Vec<_>>(),
-                            (!table.without_rowid).then(|| {
+                            (!table.declared_without_rowid()).then(|| {
                                 table
                                     .columns
                                     .iter()

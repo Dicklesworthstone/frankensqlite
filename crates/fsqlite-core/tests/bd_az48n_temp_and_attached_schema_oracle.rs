@@ -923,6 +923,293 @@ fn a_temp_without_rowid_key_is_the_table_in_the_catalog() {
     ]);
 }
 
+/// Statements that call the rowid of the table `{t}` by the name `{n}`.
+const ROWID_NAMED: &[&str] = &[
+    "SELECT {n} FROM {t}",
+    "SELECT {t}.{n}, a FROM {t} WHERE n < 9",
+    "SELECT a FROM {t} WHERE {n} = 1",
+    "SELECT a FROM {t} WHERE a = 'x' AND {t}.{n} = 1",
+    "SELECT a FROM {t} WHERE {n} IN (1, 2)",
+    "SELECT a FROM {t} ORDER BY {n} DESC",
+    "SELECT count(*) FROM {t} GROUP BY {n}",
+    "SELECT max({n}), count(*) FROM {t}",
+    "SELECT row_number() OVER (ORDER BY {n}) FROM {t}",
+    "SELECT (SELECT {n} FROM {t} LIMIT 1)",
+    "SELECT (SELECT {t}.{n}) FROM {t}",
+    "SELECT v FROM s WHERE EXISTS (SELECT 1 FROM {t} WHERE {t}.{n} = s.v)",
+    "SELECT q FROM (SELECT {n} AS q FROM {t})",
+    "WITH c AS (SELECT {n} AS q FROM {t}) SELECT sum(q) FROM c",
+    "SELECT {n} FROM {t} UNION SELECT 7",
+    "SELECT {t}.{n}, s.v FROM {t} JOIN s ON s.v = {t}.n",
+    "SELECT {t}.a FROM {t} JOIN s ON s.rowid = {t}.{n}",
+    "SELECT s.v FROM s LEFT JOIN {t} ON {t}.{n} = s.v",
+    "SELECT a FROM {t}, (SELECT 1) WHERE {n} = 2",
+    "INSERT INTO s SELECT {n} + 100 FROM {t}",
+    "CREATE TABLE made AS SELECT {n} AS q FROM {t}",
+    "UPDATE {t} SET n = 20 WHERE {n} = 1",
+    "UPDATE {t} SET n = {n} + 30",
+    "UPDATE {t} SET {n} = 50 WHERE a = 'y'",
+    "UPDATE {t} SET n = {t}.{n} FROM s WHERE s.v = 1",
+    "UPDATE {t} SET n = 9 WHERE a = 'x' RETURNING {n}",
+    "INSERT INTO {t} VALUES ('x', 5) ON CONFLICT (a) DO UPDATE SET n = {t}.{n} + 1",
+    "INSERT INTO {t} VALUES ('x', 5) ON CONFLICT (a) DO UPDATE SET n = 7 WHERE {n} = 1",
+    "INSERT INTO {t} VALUES ('z', 5) RETURNING {n}",
+    "CREATE INDEX temp.part ON {t} (n) WHERE {n} > 1",
+    "DELETE FROM {t} WHERE {n} = 50",
+    "DELETE FROM {t} WHERE n IN (SELECT {n} FROM {t})",
+    "INSERT INTO {t} SELECT 't', max({n}) FROM {t}",
+    "DELETE FROM {t} RETURNING {n}",
+];
+
+/// bd-ru70p: a TEMP table declared WITHOUT ROWID is stored with rowids, and
+/// `rowid`, `_rowid_` and `oid` reached them. SQLite knows no such column: the
+/// statement is refused and changes nothing. A TEMP table with a rowid answers
+/// every one of the same statements.
+#[test]
+fn a_temp_table_without_rowid_has_no_name_for_one() {
+    asupersync::test_utils::run_test(|| async {
+        let mut failures = Vec::new();
+        for (table, options) in [("w", " WITHOUT ROWID"), ("r", "")] {
+            for name in ["rowid", "_rowid_", "oid"] {
+                let mut script = vec![
+                    "CREATE TABLE s (v)".to_owned(),
+                    "INSERT INTO s VALUES (1), (2), (3)".to_owned(),
+                    format!("CREATE TEMP TABLE {table} (a TEXT PRIMARY KEY, n){options}"),
+                    format!("INSERT INTO {table} VALUES ('x', 1), ('y', 2)"),
+                ];
+                let reference = rusqlite::Connection::open_in_memory().expect("stock open");
+                for sql in &script {
+                    assert_eq!(stock(&reference, sql), Vec::<Vec<String>>::new(), "{sql}");
+                }
+                for template in ROWID_NAMED {
+                    let sql = template.replace("{t}", table).replace("{n}", name);
+                    let answer = stock(&reference, &sql);
+                    let refused = answer
+                        .first()
+                        .and_then(|row| row.first())
+                        .is_some_and(|value| value.starts_with("<ERR no such column: "));
+                    assert_eq!(refused, table == "w", "`{sql}` in SQLite: {answer:?}");
+                    script.push(sql);
+                    script.push(format!("SELECT * FROM {table} ORDER BY a"));
+                    script.push("SELECT v FROM s ORDER BY v".to_owned());
+                }
+                let script: Vec<&str> = script.iter().map(String::as_str).collect();
+                for prepared in [false, true] {
+                    Box::pin(compare_script(name, &script, prepared, &mut failures)).await;
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} differences from SQLite:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    });
+}
+
+/// bd-ru70p: `rowid` in a join means the one table that has a rowid. A TEMP
+/// table WITHOUT ROWID beside it made the name ambiguous, or took it over in a
+/// subquery; and a TEMP table was judged by the MAIN table of its name.
+#[test]
+fn a_rowid_is_looked_for_past_a_temp_table_without_one() {
+    assert_scripts_match_stock(&[
+        (
+            "beside a table that has one",
+            &[
+                "CREATE TABLE s (a TEXT, v)",
+                "INSERT INTO s VALUES ('b', 100), ('z', 200), ('a', 300)",
+                "CREATE TABLE m (a TEXT PRIMARY KEY, n) WITHOUT ROWID",
+                "INSERT INTO m VALUES ('a', 1), ('z', 2)",
+                "CREATE TEMP TABLE w (a TEXT PRIMARY KEY, n) WITHOUT ROWID",
+                "INSERT INTO w VALUES ('a', 1), ('z', 2), ('q', 3)",
+                "SELECT rowid, w.a FROM w JOIN s ON s.a = w.a ORDER BY 1",
+                "SELECT _rowid_, w.a FROM s JOIN w ON s.a = w.a ORDER BY 1",
+                "SELECT rowid, a FROM w JOIN s USING (a) ORDER BY 1",
+                "SELECT rowid, w.a FROM w NATURAL JOIN s ORDER BY 1",
+                "SELECT oid, w.n FROM s LEFT JOIN w ON w.a = s.a ORDER BY 1",
+                "SELECT rowid IS NULL, w.n FROM w LEFT JOIN s ON w.a = s.a ORDER BY w.n",
+                "SELECT max(rowid), count(*) FROM w JOIN s ON s.a = w.a",
+                "SELECT w.n, count(rowid) FROM w LEFT JOIN s ON s.a = w.a GROUP BY w.n ORDER BY 1",
+                "SELECT w.a, row_number() OVER (ORDER BY rowid) FROM w JOIN s ON s.a = w.a \
+                 ORDER BY 2",
+                "SELECT (SELECT rowid FROM w WHERE w.a = s.a) FROM s ORDER BY 1",
+                "SELECT s.a, rowid FROM s WHERE EXISTS (SELECT 1 FROM w WHERE rowid = w.n) \
+                 ORDER BY 1",
+                "SELECT v FROM s WHERE v IN (SELECT rowid * 100 FROM w) ORDER BY 1",
+                "SELECT oid FROM m, w",
+                "SELECT oid FROM m LEFT JOIN w ON w.a = m.a",
+                "SELECT oid IS NULL FROM (SELECT 1) LEFT JOIN w",
+                "SELECT s.a FROM s JOIN w ON w.rowid = s.v",
+                "UPDATE w SET n = rowid * 10 FROM s WHERE s.a = w.a",
+                "SELECT * FROM w ORDER BY a",
+                "SELECT last_insert_rowid()",
+            ],
+        ),
+        (
+            "beside the main table of its name",
+            &[
+                "CREATE TABLE s (a TEXT, v)",
+                "INSERT INTO s VALUES ('b', 100), ('z', 200), ('a', 300)",
+                "CREATE TABLE t (a TEXT PRIMARY KEY, n) WITHOUT ROWID",
+                "INSERT INTO t VALUES ('main', 1)",
+                "CREATE TEMP TABLE t (a TEXT, n)",
+                "INSERT INTO t VALUES ('one', 1), ('two', 2)",
+                "SELECT rowid, a FROM t",
+                "SELECT t.rowid, t.a, s.a FROM t JOIN s ON s.v = t.n * 100 ORDER BY 1",
+                "SELECT main.t.rowid FROM main.t",
+                "SELECT q.rowid FROM main.t AS q JOIN s ON s.v = q.n * 100",
+                "UPDATE t SET n = s.v FROM s WHERE s.v = t.n * 100",
+                "SELECT rowid, * FROM t",
+                "SELECT * FROM main.t",
+                "CREATE TABLE y (a TEXT, n)",
+                "INSERT INTO y VALUES ('main', 1)",
+                "CREATE TEMP TABLE y (a TEXT PRIMARY KEY, n) WITHOUT ROWID",
+                "INSERT INTO y VALUES ('one', 1), ('two', 2)",
+                "SELECT y.rowid, y.a FROM y JOIN s ON s.v = y.n * 100",
+                "SELECT q.rowid, q.a FROM main.y AS q JOIN s ON s.v = q.n * 100",
+                "UPDATE y SET n = s.v FROM s WHERE s.v = y.n * 100",
+                "SELECT * FROM y ORDER BY a",
+                "SELECT rowid, * FROM main.y",
+                "SELECT rowid, y.a FROM s JOIN y ON s.v = y.n ORDER BY 1",
+            ],
+        ),
+        (
+            "a column of that name",
+            &[
+                "CREATE TEMP TABLE w (a TEXT PRIMARY KEY, n) WITHOUT ROWID",
+                "INSERT INTO w VALUES ('x', 1), ('y', 2)",
+                "ALTER TABLE w ADD COLUMN z CHECK (rowid > 0)",
+                "ALTER TABLE w ADD COLUMN g AS (oid + 1)",
+                "ALTER TABLE w ADD COLUMN rowid DEFAULT 7",
+                "SELECT rowid, a FROM w ORDER BY a",
+                "UPDATE w SET rowid = 8 WHERE a = 'x' RETURNING rowid",
+                "SELECT oid FROM w",
+                "ALTER TABLE w RENAME COLUMN rowid TO oid",
+                "SELECT oid, a FROM w ORDER BY a",
+                "ALTER TABLE w RENAME COLUMN n TO _rowid_",
+                "SELECT _rowid_, oid FROM w ORDER BY a",
+                "ALTER TABLE w DROP COLUMN oid",
+                "SELECT * FROM w ORDER BY a",
+                "SELECT oid FROM w",
+                "CREATE TEMP TABLE named (rowid TEXT PRIMARY KEY, n) WITHOUT ROWID",
+                "INSERT INTO named VALUES ('own', 1)",
+                "SELECT rowid, n FROM named",
+                "SELECT oid FROM named",
+                "UPDATE named SET n = 2 WHERE rowid = 'own' RETURNING rowid, n",
+                "CREATE TEMP TABLE r (a TEXT PRIMARY KEY, n)",
+                "ALTER TABLE r ADD COLUMN rowid DEFAULT 7",
+                "ALTER TABLE r RENAME COLUMN n TO oid",
+            ],
+        ),
+    ]);
+}
+
+/// bd-ru70p: the rows of a TEMP table WITHOUT ROWID are changed one after the
+/// other in the order of its PRIMARY KEY, which is the order its triggers see.
+/// They ran in the order the rows had been inserted in. A trigger that names
+/// the rowid of such a table fails when it runs.
+///
+/// The DELETE returns nothing here: a RETURNING lists the rows as the table is
+/// scanned, which is still the order they came in (bd-temp-wr-order-593sn).
+#[test]
+fn triggers_of_a_temp_table_without_rowid_run_in_key_order() {
+    assert_scripts_match_stock(&[
+        (
+            "a key of two columns",
+            &[
+                "CREATE TEMP TABLE w (a TEXT, b INT, n, PRIMARY KEY (b DESC, a COLLATE NOCASE)) \
+                 WITHOUT ROWID",
+                "INSERT INTO w VALUES \
+                 ('z', 1, 1), ('a', 3, 2), ('M', 2, 3), ('b', 2, 4), ('C', 2, 5)",
+                "CREATE TEMP TABLE lg (i INTEGER PRIMARY KEY, t)",
+                "CREATE TEMP TRIGGER wu AFTER UPDATE ON w \
+                 BEGIN INSERT INTO lg (t) VALUES ('u' || old.a || new.n); END",
+                "CREATE TEMP TRIGGER wd BEFORE DELETE ON w \
+                 BEGIN INSERT INTO lg (t) VALUES ('d' || old.a); END",
+                "CREATE TABLE s (a TEXT, v)",
+                "INSERT INTO s VALUES ('b', 100), ('z', 200), ('a', 300)",
+                "UPDATE w SET n = n * 10",
+                "UPDATE w SET n = s.v FROM s WHERE s.a = w.a",
+                "UPDATE w SET n = 7 WHERE b = 2 RETURNING a, n",
+                "DELETE FROM w WHERE b < 3",
+                "SELECT i, t FROM lg ORDER BY i",
+                "SELECT * FROM w",
+            ],
+        ),
+        (
+            "the rowid in a trigger",
+            &[
+                "CREATE TABLE s (v)",
+                "CREATE TEMP TABLE w (a TEXT PRIMARY KEY, n) WITHOUT ROWID",
+                "INSERT INTO w VALUES ('x', 1)",
+                "CREATE TEMP TRIGGER g AFTER INSERT ON w \
+                 BEGIN INSERT INTO s VALUES (new.rowid); END",
+                "INSERT INTO w VALUES ('y', 2)",
+                "DROP TRIGGER g",
+                "CREATE TEMP TRIGGER g BEFORE UPDATE ON w \
+                 BEGIN INSERT INTO s VALUES (old._rowid_); END",
+                "UPDATE w SET n = 3",
+                "DROP TRIGGER g",
+                "CREATE TEMP TRIGGER g AFTER DELETE ON w WHEN old.oid > 0 BEGIN SELECT 1; END",
+                "DELETE FROM w",
+                "DROP TRIGGER g",
+                "SELECT * FROM w",
+                "SELECT * FROM s",
+                "CREATE TEMP TABLE r (a TEXT PRIMARY KEY, n)",
+                "CREATE TEMP TRIGGER h AFTER INSERT ON r \
+                 BEGIN INSERT INTO s VALUES (new.rowid), (new._rowid_), (new.oid); END",
+                "INSERT INTO r VALUES ('x', 1), ('y', 2)",
+                "SELECT * FROM s",
+                "CREATE TEMP TRIGGER k AFTER UPDATE ON r BEGIN DELETE FROM w WHERE rowid = 1; END",
+                "UPDATE r SET n = 3",
+                "SELECT * FROM r",
+                "SELECT * FROM w",
+            ],
+        ),
+    ]);
+}
+
+/// bd-ru70p: a UNIQUE index over a VIRTUAL column that ALTER TABLE added to a
+/// TEMP table looks at the values of the rows there are. They were read by the
+/// table's rowid name, so a table whose columns take all three names could not
+/// have such an index; and the refusal named the column without its table.
+#[test]
+fn a_unique_index_reads_the_added_virtual_column_of_a_temp_table() {
+    assert_scripts_match_stock(&[(
+        "added after the rows",
+        &[
+            "CREATE TEMP TABLE w (a TEXT PRIMARY KEY, n) WITHOUT ROWID",
+            "INSERT INTO w VALUES ('b', 2), ('a', 1), ('c', 2)",
+            "ALTER TABLE w ADD COLUMN u AS (n * 3)",
+            "CREATE UNIQUE INDEX temp.wu ON w (u)",
+            "CREATE UNIQUE INDEX temp.wau ON w (a, u)",
+            "INSERT INTO w VALUES ('b', 7)",
+            "CREATE TEMP TABLE c (a TEXT COLLATE NOCASE, n)",
+            "INSERT INTO c VALUES ('abc', 1), ('ABC', 2)",
+            "ALTER TABLE c ADD COLUMN u AS (a = 'Abc')",
+            "CREATE UNIQUE INDEX temp.cu ON c (u)",
+            "CREATE TEMP TABLE k (id INTEGER PRIMARY KEY, n)",
+            "INSERT INTO k VALUES (5, 1), (6, 2)",
+            "ALTER TABLE k ADD COLUMN u AS (id * 10 + n)",
+            "CREATE UNIQUE INDEX temp.ku ON k (u)",
+            "INSERT INTO k VALUES (4, 11)",
+            "SELECT * FROM k ORDER BY id",
+            "CREATE TEMP TABLE x (rowid, _rowid_, oid)",
+            "INSERT INTO x VALUES (1, 2, 3), (4, 5, 6)",
+            "ALTER TABLE x ADD COLUMN u AS (rowid + oid)",
+            "CREATE UNIQUE INDEX temp.xu ON x (u)",
+            "INSERT INTO x VALUES (2, 0, 2)",
+            "INSERT INTO x VALUES (2, 0, 3)",
+            "SELECT * FROM x",
+            "CREATE TEMP TABLE j (t)",
+            "INSERT INTO j VALUES ('{\"a\":1}'), ('{bad')",
+            "ALTER TABLE j ADD COLUMN u AS (json_extract(t, '$.a'))",
+            "CREATE UNIQUE INDEX temp.ju ON j (u)",
+        ],
+    )]);
+}
+
 /// bd-cdvz7: a TEMP table's rows hold NULL where its INTEGER PRIMARY KEY
 /// belongs, and grouping one in a `:memory:` database read that NULL.
 #[test]

@@ -62,7 +62,7 @@ impl QualifiedColumnRelation {
             columns: Some(table.columns.iter().map(|c| c.name.clone()).collect()),
             rowid_names: ["rowid", "_rowid_", "oid"]
                 .into_iter()
-                .filter(|name| !table.without_rowid && table.column_index(name).is_none())
+                .filter(|name| table.resolves_to_hidden_rowid(name))
                 .collect(),
             exposes_true: table.column_index("true").is_some(),
             exposes_false: table.column_index("false").is_some(),

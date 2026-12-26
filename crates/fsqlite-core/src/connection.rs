@@ -16566,7 +16566,7 @@ fn select_table_rowid_alias_name(
 }
 
 fn table_exposes_hidden_rowid_alias(table: &TableSchema, name: &str) -> bool {
-    !table.without_rowid && is_rowid_alias(name) && table.column_index(name).is_none()
+    table.resolves_to_hidden_rowid(name)
 }
 fn select_table_column_index(table: &TableSchema, table_label: &str, expr: &Expr) -> Option<usize> {
     let Expr::Column(col_ref, _) = expr else {
@@ -37987,11 +37987,7 @@ impl Connection {
                         .is_none_or(|c| c.eq_ignore_ascii_case("BINARY"));
                     return Some((affinity_char_to_type(col.affinity), is_binary));
                 }
-                if !tbl.without_rowid
-                    && (col_name.eq_ignore_ascii_case("rowid")
-                        || col_name.eq_ignore_ascii_case("_rowid_")
-                        || col_name.eq_ignore_ascii_case("oid"))
-                {
+                if tbl.resolves_to_hidden_rowid(col_name) {
                     return Some((TypeAffinity::Integer, true));
                 }
                 None
@@ -47009,7 +47005,7 @@ impl Connection {
             let Some(target) = clause.target.as_ref() else {
                 continue;
             };
-            if table.without_rowid {
+            if table.declared_without_rowid() {
                 fsqlite_vdbe::codegen::validate_upsert_target_columns(
                     target,
                     table,
@@ -65282,7 +65278,7 @@ impl Connection {
             return None;
         }
         let (table, _) = self.local_join_binding_table(name)?;
-        if table.without_rowid {
+        if table.declared_without_rowid() {
             return None;
         }
         // bd-1bs3h: if the SELECT scans a narrower covering secondary index
@@ -71112,7 +71108,7 @@ impl Connection {
         if source
             .local_table_binding()
             .and_then(|binding| self.local_join_binding_table(binding))
-            .is_none_or(|(table, _)| table.without_rowid)
+            .is_none_or(|(table, _)| table.declared_without_rowid())
         {
             return Ok(false);
         }
@@ -71254,10 +71250,7 @@ impl Connection {
                 .iter()
                 .find(|table| table.name.eq_ignore_ascii_case(table_name))
         }?;
-        let shape = UpdateSetTargetShape {
-            ipk_idx: table.columns.iter().position(|col| col.is_ipk),
-            without_rowid: table.without_rowid,
-        };
+        let shape = UpdateSetTargetShape::of(table);
         let column_names: Vec<String> = table.columns.iter().map(|col| col.name.clone()).collect();
         assignments.iter().find_map(|assignment| {
             let targets: &[String] = match &assignment.target {
@@ -78920,7 +78913,7 @@ impl Connection {
         read: &dyn Fn(&str, &TableSchema) -> T,
     ) -> Option<T> {
         self.with_table_schema(name, &|_, database, table| {
-            (!table.without_rowid).then(|| read(database, table))
+            (!table.declared_without_rowid()).then(|| read(database, table))
         })
         .flatten()
     }
@@ -81966,7 +81959,7 @@ impl Connection {
         if !where_needs_select_path {
             return Ok(None);
         }
-        if self.with_dml_target_table(table_ref, |table| table.without_rowid)? {
+        if self.with_dml_target_table(table_ref, TableSchema::declared_without_rowid)? {
             if !order_by.is_empty() || limit.is_some() {
                 return Ok(None);
             }
@@ -82047,21 +82040,33 @@ impl Connection {
             .into_iter()
             .map(|row| row.values().to_vec())
             .collect();
-        if locator_rows.len() > 1 {
-            match self.without_rowid_row_key_order(table_ref)? {
-                None => locator_rows.sort_by(|left, right| cmp_sqlite_values(&left[0], &right[0])),
-                Some(key_order) => {
-                    let registry = lock_unpoisoned(self.collation_registry.as_ref()).clone();
-                    // A locator holds the primary key columns in key order.
-                    locator_rows.sort_by(|left, right| {
-                        compare_without_rowid_row_keys(&key_order, &registry, |position, _| {
-                            (left.get(position), right.get(position))
-                        })
-                    });
-                }
+        self.sort_by_row_key(table_ref, &mut locator_rows)?;
+        Ok(Some((locator_columns, locator_rows)))
+    }
+
+    /// Puts `rows`, each of which begins with the locator of a row of
+    /// `table_ref` ([`Self::dml_replay_locator_columns`]), into row-key order.
+    fn sort_by_row_key(
+        &self,
+        table_ref: &fsqlite_ast::QualifiedTableRef,
+        rows: &mut [Vec<SqliteValue>],
+    ) -> Result<()> {
+        if rows.len() < 2 {
+            return Ok(());
+        }
+        match self.without_rowid_row_key_order(table_ref)? {
+            None => rows.sort_by(|left, right| cmp_sqlite_values(&left[0], &right[0])),
+            Some(key_order) => {
+                let registry = lock_unpoisoned(self.collation_registry.as_ref()).clone();
+                // A locator holds the primary key columns in key order.
+                rows.sort_by(|left, right| {
+                    compare_without_rowid_row_keys(&key_order, &registry, |position, _| {
+                        (left.get(position), right.get(position))
+                    })
+                });
             }
         }
-        Ok(Some((locator_columns, locator_rows)))
+        Ok(())
     }
 
     /// bd-yb70u: how the target's rows are ordered by row key, the order stock
@@ -82074,7 +82079,7 @@ impl Connection {
         table_ref: &fsqlite_ast::QualifiedTableRef,
     ) -> Result<Option<Vec<WithoutRowidKeyTerm>>> {
         self.with_dml_target_table(table_ref, |table| {
-            if !table.without_rowid {
+            if !table.declared_without_rowid() {
                 return Ok(None);
             }
             let pk_indices = without_rowid_pk_indices(table).map_err(codegen_error_to_franken)?;
@@ -82101,11 +82106,11 @@ impl Connection {
         })?
     }
 
-    /// Whether the table a DML statement targets has a rowid; a name that is no
-    /// table counts as one that has.
+    /// Whether the table a DML statement targets has a rowid SQL can name; a
+    /// name that is no table counts as one that has.
     fn dml_target_has_rowid(&self, target: &QualifiedName) -> bool {
         self.local_dml_target_table(&target.name, target.schema.as_deref())
-            .is_none_or(|table| !table.without_rowid)
+            .is_none_or(|table| !table.declared_without_rowid())
     }
 
     /// Run `f` on the schema of the table a DML statement targets (the
@@ -82133,13 +82138,15 @@ impl Connection {
     }
 
     /// The columns that locate one row of `table_ref` for a row-by-row DML
-    /// replay, or `None` when no stable locator exists.
+    /// replay, or `None` when no stable locator exists. A TEMP table declared
+    /// WITHOUT ROWID is stored with rowids, but its rows too are known by their
+    /// PRIMARY KEY: a row given another key is another row.
     fn dml_replay_locator_columns(
         &self,
         table_ref: &fsqlite_ast::QualifiedTableRef,
     ) -> Result<Option<Vec<String>>> {
         self.with_dml_target_table(table_ref, |table| {
-            let locator_columns = if table.without_rowid {
+            let locator_columns = if table.declared_without_rowid() {
                 without_rowid_key_names(table)?
             } else if let Some(hidden_rowid) = unshadowed_hidden_rowid_alias(table) {
                 vec![hidden_rowid.to_owned()]
@@ -82154,25 +82161,14 @@ impl Connection {
 
     /// The key of one row of `table_ref`, taken from its rowid and its columns
     /// `row`; `None` when nothing names the row (see
-    /// [`Self::dml_replay_locator_columns`]). A TEMP table declared WITHOUT
-    /// ROWID is stored with rowids, but its rows too are known by their PRIMARY
-    /// KEY: a row given another key is another row.
+    /// [`Self::dml_replay_locator_columns`]).
     fn dml_row_key(
         &self,
         table_ref: &fsqlite_ast::QualifiedTableRef,
         rowid: Option<i64>,
         row: &[SqliteValue],
     ) -> Result<Option<DmlRowKey>> {
-        let primary_key = self.with_dml_target_table(table_ref, |table| {
-            table
-                .declared_without_rowid()
-                .then(|| without_rowid_key_names(table))
-                .transpose()
-        })??;
-        let Some(columns) = (match primary_key {
-            Some(columns) => Some(columns),
-            None => self.dml_replay_locator_columns(table_ref)?,
-        }) else {
+        let Some(columns) = self.dml_replay_locator_columns(table_ref)? else {
             return Ok(None);
         };
         let values: Option<Vec<SqliteValue>> = self.with_dml_target_table(table_ref, |table| {
@@ -82428,7 +82424,7 @@ impl Connection {
         }
         let is_pinned = |name: &str| pinned.iter().any(|(column, _)| column.eq_ignore_ascii_case(name));
         self.with_dml_target_table(table_ref, |table| {
-            if table.without_rowid {
+            if table.declared_without_rowid() {
                 without_rowid_pk_indices(table).is_ok_and(|indices| {
                     !indices.is_empty()
                         && indices.into_iter().enumerate().all(|(slot, index)| {
@@ -82525,12 +82521,12 @@ impl Connection {
     }
 
     /// Evaluate a multi-row `UPDATE ... FROM` join once, as stock does before
-    /// it changes any row: one row per target row in join order, holding its
+    /// it changes any row: one row per target row in row-key order, holding its
     /// locator values followed by the SET values computed for it. A target row
-    /// that several FROM rows match is updated once, from its LAST match, at
-    /// the position of its first: stock's join output lands in a table keyed
-    /// by the target row, so a later match overwrites an earlier one (and the
-    /// compiled `UPDATE ... FROM` lane keeps the same match).
+    /// that several FROM rows match is updated once, from its LAST match:
+    /// stock's join output lands in a table keyed by the target row, so a later
+    /// match overwrites an earlier one (and the compiled `UPDATE ... FROM` lane
+    /// keeps the same match).
     /// Returns the locator columns, the SET target columns and the rows.
     async fn materialize_update_from_replay_locators(
         &self,
@@ -82574,6 +82570,7 @@ impl Connection {
                 }
             }
         }
+        self.sort_by_row_key(&update.table, &mut rows)?;
         let set_columns = set_pairs
             .into_iter()
             .map(|(column, _)| column.to_owned())
@@ -82687,19 +82684,7 @@ impl Connection {
             .into_iter()
             .map(|row| row.values().to_vec())
             .collect();
-        if rows.len() > 1 {
-            match self.without_rowid_row_key_order(&update.table)? {
-                None => rows.sort_by(|left, right| cmp_sqlite_values(&left[0], &right[0])),
-                Some(key_order) => {
-                    let registry = lock_unpoisoned(self.collation_registry.as_ref()).clone();
-                    rows.sort_by(|left, right| {
-                        compare_without_rowid_row_keys(&key_order, &registry, |position, _| {
-                            (left.get(position), right.get(position))
-                        })
-                    });
-                }
-            }
-        }
+        self.sort_by_row_key(&update.table, &mut rows)?;
         let set_columns = set_pairs
             .into_iter()
             .map(|(column, _)| column.to_owned())
@@ -83431,7 +83416,7 @@ impl Connection {
             *columns = expanded;
             *from = None;
         }
-        let hidden_rowid = if table.without_rowid {
+        let hidden_rowid = if table.declared_without_rowid() {
             None
         } else {
             unshadowed_hidden_rowid_alias(&table)
@@ -89164,10 +89149,7 @@ impl Connection {
         // INTEGER PRIMARY KEY column for a `rowid`/`_rowid_`/`oid` spelling on
         // an alias table, or the hidden rowid of a plain rowid table, which is
         // no column of this image and becomes its `new_rowid`.
-        let set_target_shape = UpdateSetTargetShape {
-            ipk_idx: table.columns.iter().position(|col| col.is_ipk),
-            without_rowid: table.without_rowid,
-        };
+        let set_target_shape = UpdateSetTargetShape::of(table);
         let table_label = update
             .table
             .alias
@@ -89332,10 +89314,7 @@ impl Connection {
             })?;
             (
                 table.columns.iter().map(|col| col.name.clone()).collect::<Vec<_>>(),
-                UpdateSetTargetShape {
-                    ipk_idx: table.columns.iter().position(|col| col.is_ipk),
-                    without_rowid: table.without_rowid,
-                },
+                UpdateSetTargetShape::of(table),
             )
         };
 
@@ -90136,7 +90115,7 @@ impl Connection {
                 // stores an implicit rowid AND a UNIQUE index duplicating the key.
                 // WITHOUT ROWID clusters by the key, drops the duplicate, and
                 // spreads TEXT/UUID inserts across pages under concurrency.
-                if !table.without_rowid
+                if !table.declared_without_rowid()
                     && table.primary_key_constraints.len() == 1
                     && table.primary_key_constraints[0].len() == 1
                 {
@@ -101153,7 +101132,7 @@ impl Connection {
         // ALTER TABLE refuses to add, drop, or rename a column to or from a
         // rowid alias name (rowid, _rowid_, oid), naming the operation and
         // the name as written. WITHOUT ROWID tables have no such alias.
-        if !table.without_rowid {
+        if !table.declared_without_rowid() {
             let refused = |operation: &str, name: &str| {
                 FrankenError::FunctionError(format!("cannot {operation} rowid alias: {name}"))
             };
@@ -101811,7 +101790,7 @@ impl Connection {
                                         validate_check_constraint_expr_columns(
                                             expr,
                                             &existing_table.name,
-                                            existing_table.without_rowid,
+                                            existing_table.declared_without_rowid(),
                                             &declared_col_names,
                                         )
                                     {
@@ -105925,22 +105904,17 @@ impl Connection {
                 .ok_or_else(|| {
                     FrankenError::Internal(format!("TEMP table `{table_name}` has no attached storage"))
                 })?;
-            self.materialize_temp_virtual_key_cells(&cx, &table_schema, &columns, &mut table)
-                .await?;
+            self.materialize_temp_virtual_key_cells(&cx, &table_schema, &columns, &mut table)?;
+            let label =
+                qualified_unique_constraint_label(table_name, col_names.iter().map(String::as_str));
             if !table.unique_column_group_is_valid(&cx, &columns, &key_collations)? {
                 return Err(FrankenError::UniqueViolation {
-                    columns: col_names.join(", "),
+                    columns: label.unwrap_or_default(),
                 });
             }
             // Build the enforcement index privately before allocating its root
             // or publishing its catalog entry. Reading a spill file can fail.
-            table.add_unique_column_group_labeled(
-                &cx,
-                columns,
-                key_collations,
-                qualified_unique_constraint_label(table_name, col_names.iter().map(String::as_str)),
-                false,
-            )?;
+            table.add_unique_column_group_labeled(&cx, columns, key_collations, label, false)?;
             Some(table)
         } else {
             None
@@ -110095,7 +110069,7 @@ impl Connection {
             .collect();
         // A declared column wins; on a rowid table `rowid`, `_rowid_` or `oid`
         // otherwise names the rowid, which the INTEGER PRIMARY KEY is.
-        let rowid_changed = !table.without_rowid
+        let rowid_changed = !table.declared_without_rowid()
             && assigned.iter().any(|name| match table.column_index(name) {
                 Some(column) => table.columns[column].is_ipk,
                 None => is_rowid_alias(name),
@@ -112022,7 +111996,7 @@ impl Connection {
                         .map(|column| column.name.clone())
                         .collect::<Vec<_>>(),
                     table.columns.iter().position(|col| col.is_ipk),
-                    !table.without_rowid,
+                    !table.declared_without_rowid(),
                 )
             };
         let width = column_names.len();
@@ -131288,18 +131262,13 @@ impl Connection {
         });
     }
 
-    /// Return every schema root owned by connection-local TEMP tables.
-    ///
-    /// TEMP objects use the ordinary schema metadata shape, but their storage
-    /// lives exclusively in `MemDatabase`. Finalized VDBE programs use this
-    /// set to annotate those roots with SQLite database number 1 so execution
-    /// never consults or mutates the main pager for them.
     /// bd-01uq7: a TEMP UNIQUE index is enforced by `MemTable` over the stored
     /// cells of its key columns. Writes fill a VIRTUAL generated column's cell
     /// with its computed value, but rows padded by ALTER TABLE ADD COLUMN still
     /// hold the NULL placeholder, so compute those cells before the index is
-    /// validated and registered.
-    async fn materialize_temp_virtual_key_cells(
+    /// validated and registered. The rows are read where they are stored: a
+    /// table declared WITHOUT ROWID has no name for the rowid it is kept under.
+    fn materialize_temp_virtual_key_cells(
         &self,
         cx: &Cx,
         table: &TableSchema,
@@ -131314,47 +131283,39 @@ impl Connection {
         if virtual_columns.is_empty() {
             return Ok(());
         }
-        let rowid_name = ["rowid", "_rowid_", "oid"]
-            .into_iter()
-            .find(|alias| {
-                table
-                    .column_index(alias)
-                    .is_none_or(|column| table.columns[column].is_ipk)
-            })
-            .ok_or_else(|| {
-                FrankenError::NotImplemented(format!(
-                    "UNIQUE index over a VIRTUAL column of TEMP table `{}` whose columns shadow every rowid alias",
-                    table.name
-                ))
+        let rowid_alias = table.rowid_alias_column();
+        let context = self.table_row_eval_context(table);
+        let mut computed = Vec::new();
+        for row in mem_table.iter_rows_cow(cx) {
+            let (rowid, stored) = row?;
+            let mut row = stored.into_owned();
+            if let Some(alias) = rowid_alias.and_then(|column| row.get_mut(column)) {
+                *alias = SqliteValue::Integer(rowid);
+            }
+            self.with_fallback_function_registry(|| {
+                let _context = JoinEvalCollationContextGuard::push_shared(Arc::clone(&context));
+                Self::fill_generated_columns(table, rowid, rowid_alias, &mut row, false)
             })?;
-        let select_list = virtual_columns
-            .iter()
-            .map(|&column| quote_identifier(&table.columns[column].name))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sql = format!(
-            "SELECT {rowid_name}, {select_list} FROM temp.{}",
-            quote_identifier(&table.name)
-        );
-        // The nested read must not consume the verbatim CREATE text this
-        // statement persists after validation.
-        let pending_ddl_source = self.pending_ddl_source.borrow_mut().take();
-        let rows = self.query(&sql).await;
-        *self.pending_ddl_source.borrow_mut() = pending_ddl_source;
-        let rows = rows?;
-        for (position, &column) in virtual_columns.iter().enumerate() {
+            computed.push((rowid, row));
+        }
+        for column in virtual_columns {
             mem_table.materialize_column_values(
                 cx,
                 column,
-                rows.iter().filter_map(|row| {
-                    let values = row.values();
-                    Some((values.first()?.as_integer()?, values.get(position + 1)?.clone()))
-                }),
+                computed
+                    .iter()
+                    .filter_map(|(rowid, row)| Some((*rowid, row.get(column)?.clone()))),
             )?;
         }
         Ok(())
     }
 
+    /// Return every schema root owned by connection-local TEMP tables.
+    ///
+    /// TEMP objects use the ordinary schema metadata shape, but their storage
+    /// lives exclusively in `MemDatabase`. Finalized VDBE programs use this
+    /// set to annotate those roots with SQLite database number 1 so execution
+    /// never consults or mutates the main pager for them.
     fn temp_storage_roots(&self) -> HashSet<i32> {
         // WITH/view bindings exist only in MemDatabase, just like TEMP tables.
         let mut roots = self.materialized_temp_root_pages.borrow().clone();
@@ -140852,6 +140813,10 @@ impl Connection {
         }
     }
 
+    /// Whether the table `name` means has a hidden rowid. A local name asks the
+    /// table it reaches: the stored CREATE texts are kept by bare name and hold
+    /// only main's tables, so beside a TEMP table of the same name they answered
+    /// for the wrong one (bd-ru70p).
     fn join_table_supports_hidden_rowid_for_binding(&self, name: &QualifiedName) -> bool {
         if self.table_binding_resolves_to_view(name) {
             return false;
@@ -140867,11 +140832,11 @@ impl Connection {
                     ))
                 })
                 .unwrap_or(false),
-            _ => {
-                let original_ddl_sql = self.original_ddl_sql.borrow();
-                join_table_supports_hidden_rowid(&name.name, &original_ddl_sql, |sql| {
-                    self.table_sql_declares_without_rowid(sql)
-                })
+            schema_name => {
+                !self.reference_is_virtual(name)
+                    && self
+                        .local_dml_target_table(&name.name, schema_name)
+                        .is_none_or(|table| !table.declared_without_rowid())
             }
         }
     }
@@ -155894,7 +155859,7 @@ impl Connection {
         let replacement = {
             let schema = self.schema.borrow();
             single_table_select_source(select, &schema).and_then(|(table, _, _)| {
-                if table.without_rowid {
+                if table.declared_without_rowid() {
                     return None;
                 }
                 if let Some(ipk) = table.columns.iter().find(|col| col.is_ipk) {
@@ -155953,7 +155918,7 @@ impl Connection {
         else {
             return;
         };
-        if table.without_rowid {
+        if table.declared_without_rowid() {
             return;
         }
         relax_hidden_rowid_eq_bound_outer(where_expr, table, alias.as_deref());
@@ -182144,7 +182109,7 @@ fn correlated_exists_probe_is_rowid(
     else {
         return false;
     };
-    !table.without_rowid
+    !table.declared_without_rowid()
         && column_ref_matches_table_rowid(
             column,
             table,
@@ -205208,7 +205173,7 @@ fn append_table_to_eqp_outer_scope(
         scope.column_collations.push(col.collation.clone());
         scope.column_affinities.push(affinity);
     }
-    if !table.without_rowid && !has_declared_rowid {
+    if !table.declared_without_rowid() && !has_declared_rowid {
         scope
             .col_map
             .push((qualifier, "rowid".to_owned(), true));
@@ -206292,7 +206257,7 @@ fn rowid_range_eqp_detail(select: &SelectStatement, schema: &[TableSchema]) -> O
         return None;
     }
     let (table, alias, where_clause) = single_table_select_source(select, schema)?;
-    if table.without_rowid {
+    if table.declared_without_rowid() {
         return None;
     }
     let displayed = alias.unwrap_or(&table.name);
@@ -211749,7 +211714,7 @@ fn resolve_having_push_column(
             .position(|info| info.name.eq_ignore_ascii_case(&column.column))
         {
             Some(index) => index,
-            None if !source.table.without_rowid && is_rowid_alias(&column.column) => columns
+            None if source.table.resolves_to_hidden_rowid(&column.column) => columns
                 .iter()
                 .position(|info| info.is_ipk)
                 .unwrap_or(usize::MAX),
@@ -234020,7 +233985,7 @@ fn is_rowid_alias(name: &str) -> bool {
 /// columns (bd-p1h2r). Mirrors the VDBE codegen's `resolve_update_target`: a
 /// declared column always wins; on a rowid table a `rowid`/`_rowid_`/`oid`
 /// spelling is the INTEGER PRIMARY KEY column when one exists, else the hidden
-/// rowid itself; WITHOUT ROWID tables have no rowid to alias.
+/// rowid itself; tables declared WITHOUT ROWID have no rowid to alias.
 #[derive(Debug, Clone, Copy)]
 struct UpdateSetTargetShape {
     ipk_idx: Option<usize>,
@@ -234028,6 +233993,13 @@ struct UpdateSetTargetShape {
 }
 
 impl UpdateSetTargetShape {
+    fn of(table: &TableSchema) -> Self {
+        Self {
+            ipk_idx: table.columns.iter().position(|column| column.is_ipk),
+            without_rowid: table.declared_without_rowid(),
+        }
+    }
+
     /// True when `name` addresses the hidden rowid of a plain rowid table (no
     /// declared column of that name, no INTEGER PRIMARY KEY alias).
     fn is_hidden_rowid(self, column_names: &[String], name: &str) -> bool {
