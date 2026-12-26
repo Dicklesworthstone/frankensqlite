@@ -9899,6 +9899,7 @@ fn pragma_attached_scope_is_global(name: &str) -> bool {
         "collation_list",
         "module_list",
         "pragma_list",
+        "encoding",
     ]
     .iter()
     .any(|candidate| name.eq_ignore_ascii_case(candidate))
@@ -25311,6 +25312,7 @@ impl Connection {
         let source_header = self
             .reload_memdb_from_pager_with_mode(cx, true)
             .await?
+            .map(|header| self.header_with_chosen_encoding(header))
             .ok_or_else(|| FrankenError::DatabaseCorrupt {
                 detail: "rekey source has no initialized database header".to_owned(),
             })?;
@@ -95361,87 +95363,94 @@ impl Connection {
                 value: raw_val.to_string(),
             }
         })?;
-        let header = self.pragma_database_header().await?;
-        let is_empty_db = self.schema.borrow().is_empty()
+        let mut header = self.pragma_database_header().await?;
+        let looks_empty = self.schema.borrow().is_empty()
             && self.schema_cookie() == 0
             && header
                 .as_ref()
                 .is_none_or(|h| h.page_count <= 1 && h.schema_cookie == 0);
-
-        if is_empty_db {
-            self.empty_db_page_size_mutable.set(false);
-            self.pragma_state.borrow_mut().auto_vacuum = target.as_pragma_int();
-            self.pending_auto_vacuum.set(None);
-            if !self.pager.is_readonly() {
-                let new_lrp = u32::from(target.uses_pointer_map());
-                let new_inc = u32::from(target == fsqlite_types::AutoVacuumMode::Incremental);
-                self.with_pager_write_txn(async |cx, txn| {
-                    let page1 = txn.get_page(cx, PageNumber::ONE).await?;
-                    let mut page_bytes = page1.as_ref().to_vec();
-                    if page_bytes.len() >= DATABASE_HEADER_SIZE {
-                        let mut hdr_bytes = [0u8; DATABASE_HEADER_SIZE];
-                        hdr_bytes.copy_from_slice(&page_bytes[..DATABASE_HEADER_SIZE]);
-                        if let Ok(mut hdr) = DatabaseHeader::from_bytes(&hdr_bytes) {
-                            hdr.largest_root_page = new_lrp;
-                            hdr.incremental_vacuum = new_inc;
-                            if let Ok(encoded) = hdr.to_bytes() {
-                                page_bytes[..DATABASE_HEADER_SIZE].copy_from_slice(&encoded);
-                                txn.write_page(cx, PageNumber::ONE, &page_bytes).await?;
-                            }
-                        }
-                    }
-                    txn.set_auto_vacuum_state(target, new_lrp);
-                    Ok(())
-                })
-                .await?;
+        if looks_empty {
+            if self.pager.is_readonly() || self.write_auto_vacuum_mode(target, true).await? {
+                self.empty_db_page_size_mutable.set(false);
+                self.pragma_state.borrow_mut().auto_vacuum = target.as_pragma_int();
+                self.pending_auto_vacuum.set(None);
+                return Ok(Vec::new());
             }
-            return Ok(Vec::new());
+            header = self.pragma_database_header().await?;
         }
 
-        let current_mode = header
-            .as_ref()
-            .map_or(fsqlite_types::AutoVacuumMode::None, DatabaseHeader::auto_vacuum_mode);
-        let cur_lrp = header.as_ref().map_or(0, |h| h.largest_root_page);
-
-        if target == current_mode {
-            self.pending_auto_vacuum.set(None);
-            self.pragma_state.borrow_mut().auto_vacuum = current_mode.as_pragma_int();
-        } else if current_mode.uses_pointer_map() && target.uses_pointer_map() {
+        let mut current_mode = header.as_ref().map_or(
+            fsqlite_types::AutoVacuumMode::None,
+            DatabaseHeader::auto_vacuum_mode,
+        );
+        if target != current_mode && current_mode.uses_pointer_map() && target.uses_pointer_map() {
             // FULL <-> INCREMENTAL switches live without requiring VACUUM.
             if self.pager.is_readonly() {
                 return Err(FrankenError::ReadOnly);
             }
-            let new_inc = u32::from(target == fsqlite_types::AutoVacuumMode::Incremental);
-            self.with_pager_write_txn(async |cx, txn| {
-                let page1 = txn.get_page(cx, PageNumber::ONE).await?;
-                let mut page_bytes = page1.as_ref().to_vec();
-                if page_bytes.len() >= DATABASE_HEADER_SIZE {
-                    let mut hdr_bytes = [0u8; DATABASE_HEADER_SIZE];
-                    hdr_bytes.copy_from_slice(&page_bytes[..DATABASE_HEADER_SIZE]);
-                    let mut hdr = DatabaseHeader::from_bytes(&hdr_bytes).map_err(|e| {
-                        FrankenError::internal(format!("invalid database header: {e}"))
-                    })?;
-                    hdr.incremental_vacuum = new_inc;
-                    let encoded = hdr.to_bytes().map_err(|e| {
-                        FrankenError::internal(format!("failed to encode header: {e}"))
-                    })?;
-                    page_bytes[..DATABASE_HEADER_SIZE].copy_from_slice(&encoded);
-                    txn.write_page(cx, PageNumber::ONE, &page_bytes).await?;
-                }
-                txn.set_auto_vacuum_state(target, cur_lrp.max(1));
-                Ok(())
-            })
-            .await?;
-            self.pragma_state.borrow_mut().auto_vacuum = target.as_pragma_int();
-            self.pending_auto_vacuum.set(None);
-        } else {
-            // NONE <-> FULL/INCREMENTAL on a non-empty database is deferred
-            // until the next VACUUM; readback keeps reporting the on-disk mode.
-            self.pending_auto_vacuum.set(Some(target));
-            self.pragma_state.borrow_mut().auto_vacuum = current_mode.as_pragma_int();
+            current_mode = if self.write_auto_vacuum_mode(target, false).await? {
+                target
+            } else {
+                fsqlite_types::AutoVacuumMode::None
+            };
         }
-
+        // NONE <-> FULL/INCREMENTAL on a non-empty database is deferred
+        // until the next VACUUM; readback keeps reporting the on-disk mode.
+        self.pending_auto_vacuum
+            .set((target != current_mode).then_some(target));
+        self.pragma_state.borrow_mut().auto_vacuum = current_mode.as_pragma_int();
         Ok(Vec::new())
+    }
+
+    /// Write an auto_vacuum mode to page 1 and say whether it could be: into
+    /// an empty database (`into_empty`), or one that keeps pointer maps anyway.
+    ///
+    /// The write transaction decides that by the page it finds. Another process
+    /// may have created a table since this connection last looked, or while the
+    /// transaction waited for it. A mode that uses pointer maps, written then,
+    /// says of a database without them that it has them (bd-encpe).
+    async fn write_auto_vacuum_mode(
+        &self,
+        target: fsqlite_types::AutoVacuumMode,
+        into_empty: bool,
+    ) -> Result<bool> {
+        self.with_pager_write_txn(async |cx, txn| {
+            let page1 = txn.get_page(cx, PageNumber::ONE).await?;
+            let mut page_bytes = page1.as_ref().to_vec();
+            let Some(mut header) = parse_database_header(&page_bytes) else {
+                // Nothing has written page 1 yet.
+                if into_empty {
+                    txn.set_auto_vacuum_state(target, u32::from(target.uses_pointer_map()));
+                }
+                return Ok(into_empty);
+            };
+            let possible = if into_empty {
+                let schema_rows = page_bytes.get(103..105);
+                header.schema_cookie == 0
+                    && header.page_count <= 1
+                    && schema_rows.is_some_and(|count| count == [0, 0])
+            } else {
+                header.auto_vacuum_mode().uses_pointer_map()
+            };
+            if !possible {
+                return Ok(false);
+            }
+            header.largest_root_page = if target.uses_pointer_map() {
+                header.largest_root_page.max(1)
+            } else {
+                0
+            };
+            header.incremental_vacuum =
+                u32::from(target == fsqlite_types::AutoVacuumMode::Incremental);
+            let encoded = header
+                .to_bytes()
+                .map_err(|e| FrankenError::internal(format!("failed to encode header: {e}")))?;
+            page_bytes[..DATABASE_HEADER_SIZE].copy_from_slice(&encoded);
+            txn.write_page(cx, PageNumber::ONE, &page_bytes).await?;
+            txn.set_auto_vacuum_state(target, header.largest_root_page);
+            Ok(true)
+        })
+        .await
     }
 
     /// Execute `PRAGMA page_size` / `PRAGMA page_size = N` (bd-4kzzp).
@@ -104323,6 +104332,18 @@ impl Connection {
         self.execute_vacuum_main(vacuum_stmt, params).await
     }
 
+    /// The header for an image that replaces this database. It gets a schema
+    /// cookie, and with one page 1 decides which encoding the database is in:
+    /// an encoding chosen while the database is still empty must go along.
+    fn header_with_chosen_encoding(&self, mut header: DatabaseHeader) -> DatabaseHeader {
+        if header.schema_cookie == 0
+            && let Some(chosen) = self.pending_adopted_header_encoding.get()
+        {
+            header.text_encoding = chosen;
+        }
+        header
+    }
+
     async fn execute_vacuum_main(
         &self,
         vacuum_stmt: &fsqlite_ast::VacuumStatement,
@@ -104526,7 +104547,7 @@ impl Connection {
                 .await
                 .map(|()| None)
             } else if let Some(rebuild_target) = rebuild_target.as_ref() {
-                let mut rebuilt_header = source_header.clone();
+                let mut rebuilt_header = self.header_with_chosen_encoding(source_header.clone());
                 rebuilt_header.page_size = expected_rebuild_page_size;
                 if let Some(pending_av) = self.pending_auto_vacuum.get() {
                     rebuilt_header.largest_root_page = u32::from(pending_av.uses_pointer_map());
@@ -104556,7 +104577,7 @@ impl Connection {
                 // into a fresh in-memory SQLite image and atomically replaces
                 // the live MemoryVfs pager backing image so `page_count` and
                 // `freelist_count` shrink identically to stock SQLite.
-                let mut rebuilt_header = source_header.clone();
+                let mut rebuilt_header = self.header_with_chosen_encoding(source_header.clone());
                 rebuilt_header.page_size = expected_rebuild_page_size;
                 if let Some(pending_av) = self.pending_auto_vacuum.get() {
                     rebuilt_header.largest_root_page = u32::from(pending_av.uses_pointer_map());
@@ -125869,7 +125890,7 @@ impl Connection {
                             value: next_state.default_cache_size.to_string(),
                         }
                     })?;
-                    self.update_database_header_metadata(None, None, None, Some(stored), None)
+                    self.update_database_header_metadata(None, None, None, Some(stored))
                         .await?;
                 }
             }
@@ -126034,32 +126055,25 @@ impl Connection {
                     )));
                 }
             };
-            // Persist into BOTH the live db_text_encoding (consulted by the write
-            // path) and header bytes 56..60 (the header-backed `PRAGMA encoding`
-            // reader and every reopen).
-            if self.schema_cookie() == 0 {
-                if self.pager.is_readonly()
-                    || self.pragma_state.borrow().query_only
-                    || self.in_transaction.get()
-                {
-                    // On an empty read-only/query_only database or inside an
-                    // active transaction, record the pending encoding purely in
-                    // memory without mutating page 1: matches stock SQLite
-                    // (zero bytes written under mode=ro/query_only, and survives
-                    // ROLLBACK so the first committed DDL stamps the chosen
-                    // encoding).
-                    self.db_text_encoding.set(target);
-                    self.pending_adopted_header_encoding.set(Some(target));
-                } else {
-                    // Persist page 1 BEFORE updating `db_text_encoding` so a
-                    // failed header write fails closed without poisoning
-                    // in-memory state. Keep `pending_adopted_header_encoding`
-                    // armed until the first schema object commits so a rolled-
-                    // back first DDL transaction preserves the chosen encoding.
-                    self.update_database_header_metadata(None, None, None, None, Some(target))
-                        .await?;
-                    self.db_text_encoding.set(target);
-                    self.pending_adopted_header_encoding.set(Some(target));
+            // As in stock this writes nothing: it is this connection's choice
+            // until it creates the first schema object, and the transaction
+            // that does so stamps page 1 (`set_schema_cookie_exact`). Written
+            // at once, it made all text of a database unreadable that another
+            // process had filled since this connection last looked, or filled
+            // while the write waited for it (bd-encpe). A table counts even if
+            // the schema cookie is 0. One choice is made for every database of
+            // the connection, whichever the PRAGMA names, and only while all
+            // of them are empty: they must share an encoding to be attached.
+            let attached = self.attached_connections.borrow();
+            let databases = || std::iter::once(self).chain(attached.values().map(Box::as_ref));
+            if databases().all(|database| {
+                database.schema_cookie() == 0
+                    && database.schema.borrow().is_empty()
+                    && database.views.borrow().is_empty()
+            }) {
+                for database in databases() {
+                    database.db_text_encoding.set(target);
+                    database.pending_adopted_header_encoding.set(Some(target));
                 }
             }
             return Ok(Vec::new());
@@ -126192,7 +126206,6 @@ impl Connection {
                             Some(user_version as u32),
                             None,
                             None,
-                            None,
                         )
                         .await
                         .inspect_err(|_| {
@@ -126209,7 +126222,6 @@ impl Connection {
                             None,
                             None,
                             Some(application_id as u32),
-                            None,
                             None,
                         )
                         .await
@@ -157392,19 +157404,21 @@ impl Connection {
     // ── Schema cookie and change counter tracking (bd-3mmj) ─────────
 
     /// Persist selected database header metadata fields on page 1.
+    ///
+    /// `schema` is a new schema cookie and the encoding this connection writes
+    /// text in. The encoding is stamped only if page 1 says that the database
+    /// has no schema yet.
     async fn update_database_header_metadata(
         &self,
-        schema_cookie: Option<u32>,
+        schema: Option<(u32, TextEncoding)>,
         user_version: Option<u32>,
         application_id: Option<u32>,
         default_cache_size: Option<i32>,
-        text_encoding: Option<TextEncoding>,
     ) -> Result<()> {
-        if schema_cookie.is_none()
+        if schema.is_none()
             && user_version.is_none()
             && application_id.is_none()
             && default_cache_size.is_none()
-            && text_encoding.is_none()
         {
             return Ok(());
         }
@@ -157421,7 +157435,14 @@ impl Connection {
             header_bytes.copy_from_slice(&page_bytes[..DATABASE_HEADER_SIZE]);
             let mut header = DatabaseHeader::from_bytes(&header_bytes)
                 .map_err(|e| FrankenError::internal(format!("invalid database header: {e}")))?;
-            if let Some(cookie) = schema_cookie {
+            if let Some((cookie, encoding)) = schema {
+                if header.schema_cookie == 0 {
+                    header.text_encoding = encoding;
+                } else if header.text_encoding != encoding {
+                    // Another process has created the first schema object since
+                    // this connection last looked, in its own encoding.
+                    return Err(FrankenError::SchemaChanged);
+                }
                 header.schema_cookie = cookie;
                 // bd-25au0: stock leaves schema format and encoding 0 while the
                 // schema is empty, and stamps format 4 plus the database
@@ -157439,10 +157460,6 @@ impl Connection {
             }
             if let Some(dcs) = default_cache_size {
                 header.default_cache_size = dcs;
-            }
-            if let Some(enc) = text_encoding {
-                header.text_encoding = enc;
-                header.text_encoding_unset = false;
             }
             let encoded = header
                 .to_bytes()
@@ -157510,24 +157527,18 @@ impl Connection {
         // compilation caches have been invalidated. We reopen the bit at
         // the end of this function once the DDL state is fully consistent.
         self.set_fast_path_bit(fast_path_gate::SCHEMA_STABLE, false);
-        // bd-lzbku: on the first DDL, piggyback the DEFERRED adopted/pending
-        // encoding header stamp (bytes 56..60) onto this same schema-cookie
-        // header write, so the on-disk encoding always matches the
-        // `sqlite_master` rows. Only clear the pending flag once committed
-        // (autocommit here, or COMMIT for explicit transactions) so a rolled-
-        // back first DDL transaction cannot strand page 1 in UTF-8.
-        let pending_encoding = self.pending_adopted_header_encoding.get().or_else(|| {
-            (*self.schema_cookie.borrow() == 0).then(|| self.db_text_encoding.get())
-        });
+        // bd-lzbku: the encoding goes with the cookie, so that page 1 always
+        // names the one the `sqlite_master` rows are written in. The first DDL
+        // statement stamps it there. `pending_adopted_header_encoding` stays
+        // until the commit, or until a reload finds a schema: a first DDL
+        // statement that is rolled back or fails must not lose the choice.
+        let schema = (new_cookie, self.db_text_encoding.get());
         if let Err(error) = self
-            .update_database_header_metadata(Some(new_cookie), None, None, None, pending_encoding)
+            .update_database_header_metadata(Some(schema), None, None, None)
             .await
         {
             self.set_fast_path_bit(fast_path_gate::SCHEMA_STABLE, true);
             return Err(error);
-        }
-        if !self.in_transaction.get() && pending_encoding.is_some() {
-            self.pending_adopted_header_encoding.set(None);
         }
         *self.schema_cookie.borrow_mut() = new_cookie;
         self.schema_generation

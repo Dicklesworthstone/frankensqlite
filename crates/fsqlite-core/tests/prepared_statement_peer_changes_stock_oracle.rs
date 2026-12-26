@@ -17,6 +17,10 @@
 //! object of a name; that wait was missing beside a crashed writer's journal.
 //! Of the statements it has prepared, only those wait that read the database.
 //!
+//! bd-encpe: two PRAGMAs count only for an empty database, `encoding = …` and
+//! `auto_vacuum = …`. They wrote their setting into one that a peer had filled
+//! meanwhile, and SQLite then called it malformed.
+//!
 //! The peer has to be another process: one in this process shares the engine's
 //! commit clock, which told a connection of its changes all along.
 
@@ -692,13 +696,7 @@ enum Open {
 impl Open {
     /// It knows the schemas of both databases, and waits for a minute.
     async fn new(engine: &str, databases: &Databases) -> Self {
-        let open = if engine == "stock" {
-            Self::Stock(rusqlite::Connection::open(&databases.main).expect("open stock"))
-        } else {
-            let path = databases.main.to_str().expect("UTF-8 path");
-            let connection = Connection::open(path).await;
-            Self::Ours(Box::new(connection.expect("open FrankenSQLite")))
-        };
+        let open = Self::at(engine, &databases.main).await;
         for sql in [
             databases.attach().as_str(),
             "SELECT * FROM early",
@@ -708,6 +706,15 @@ impl Open {
             assert!(!answer.contains("error"), "{engine}: {sql}: {answer}");
         }
         open
+    }
+
+    async fn at(engine: &str, path: &Path) -> Self {
+        if engine == "stock" {
+            Self::Stock(rusqlite::Connection::open(path).expect("open stock"))
+        } else {
+            let connection = Connection::open(path.to_str().expect("UTF-8 path")).await;
+            Self::Ours(Box::new(connection.expect("open FrankenSQLite")))
+        }
     }
 
     fn locked(answer: String) -> String {
@@ -1327,6 +1334,420 @@ fn a_new_table_is_looked_for_beside_a_crashed_writers_journal() {
             }
         }
         peer.stop();
+    });
+}
+
+/// What SQLite finds in the database file at `path`.
+fn found_by_stock(path: &Path) -> Vec<String> {
+    let judge = rusqlite::Connection::open(path).expect("open stock");
+    [
+        "PRAGMA integrity_check",
+        "PRAGMA encoding",
+        "PRAGMA auto_vacuum",
+        "SELECT type, name, sql FROM sqlite_schema ORDER BY name",
+        "SELECT a FROM t",
+        "SELECT x FROM u",
+    ]
+    .iter()
+    .map(|sql| match judge.prepare(sql) {
+        Ok(mut statement) => show_stock(Ok(&mut statement)),
+        Err(error) => show_stock(Err(error)),
+    })
+    .collect()
+}
+
+const FILL: &str = "CREATE TABLE t(a TEXT, b); CREATE INDEX i ON t(a); \
+    INSERT INTO t VALUES('grün', zeroblob(9000));";
+const FILL_WITH_A_VIEW: &str = "CREATE VIEW t AS SELECT 'grün' AS a;";
+
+/// A connection chooses (the first) and then runs (the second) on an empty
+/// database made with a setting (the third) that a peer fills (the last).
+const FILLED_MEANWHILE: [(&str, &str, &str, &str); 9] = [
+    ("", "PRAGMA encoding = 'UTF-16le'", "", FILL),
+    ("", "PRAGMA encoding = 'UTF-16le'", "", FILL_WITH_A_VIEW),
+    (
+        "",
+        "PRAGMA encoding = 'UTF-8'",
+        "PRAGMA encoding = 'UTF-16be'",
+        FILL,
+    ),
+    (
+        "PRAGMA encoding = 'UTF-16le'",
+        "CREATE TABLE w(x TEXT)",
+        "",
+        FILL,
+    ),
+    ("", "PRAGMA auto_vacuum = 1", "", FILL),
+    ("", "PRAGMA auto_vacuum = 1", "", FILL_WITH_A_VIEW),
+    ("", "PRAGMA auto_vacuum = 1", "PRAGMA auto_vacuum = 1", FILL),
+    ("", "PRAGMA auto_vacuum = 2", "PRAGMA auto_vacuum = 1", FILL),
+    ("", "PRAGMA auto_vacuum = 0", "PRAGMA auto_vacuum = 1", FILL),
+];
+
+/// bd-encpe: `PRAGMA encoding = …` and `PRAGMA auto_vacuum = …` count only for
+/// an empty database, and went by what the connection had seen last. Another
+/// process had filled the database since, or did so while the PRAGMA waited to
+/// write. The first then made all its text unreadable, and the second said
+/// that it had pointer maps, which it had not.
+fn a_setting_for_an_empty_database_spares_a_peers_tables(mode: &str) {
+    asupersync::test_utils::run_test(|| async {
+        let mut peer = Peer::start();
+        let mut wrong = Vec::new();
+        for (choice, statement, setting, fill) in FILLED_MEANWHILE {
+            for (run, waits) in [
+                (Run::Text, false),
+                (Run::Text, true),
+                (Run::Prepared, false),
+                (Run::Prepared, true),
+                (Run::Held, false),
+                (Run::Held, true),
+            ] {
+                let folder = tempfile::tempdir().expect("tempdir");
+                let mut found = Vec::new();
+                for engine in ["stock", "ours"] {
+                    let path = folder.path().join(format!("{engine}.db"));
+                    // The last PRAGMA writes page 1, as FrankenSQLite does when
+                    // it opens a file without one. A later choice of the peer's
+                    // for auto_vacuum would then not count for either engine.
+                    let make =
+                        format!("{setting}; PRAGMA journal_mode = {mode}; PRAGMA user_version = 1");
+                    peer.change(&path, &make);
+                    let open = Open::at(engine, &path).await;
+                    for sql in [
+                        "PRAGMA busy_timeout = 60000",
+                        "SELECT count(*) FROM sqlite_schema",
+                        choice,
+                    ] {
+                        if sql.is_empty() {
+                            continue;
+                        }
+                        let answer = open.run(sql, true).await;
+                        assert!(!answer.contains("error"), "{engine}: {sql}: {answer}");
+                    }
+                    let mut held = match run {
+                        Run::Held => Some(open.hold(statement).await),
+                        _ => None,
+                    };
+                    if waits {
+                        peer.hold(&path, &format!("{setting}; BEGIN EXCLUSIVE; {fill}"));
+                        peer.ask("commit later", &path, "");
+                    } else {
+                        peer.change(&path, &format!("{setting}; {fill}"));
+                    }
+                    let mut answers = vec![match &mut held {
+                        Some(held) => held.run().await,
+                        None => open.run(statement, run == Run::Text).await,
+                    }];
+                    if waits {
+                        peer.wait();
+                    }
+                    for sql in [
+                        "SELECT a FROM t",
+                        "PRAGMA encoding",
+                        "PRAGMA auto_vacuum",
+                        "CREATE TABLE u(x TEXT)",
+                        "INSERT INTO u VALUES('später')",
+                        "SELECT x FROM u",
+                    ] {
+                        answers.push(open.run(sql, run == Run::Text).await);
+                    }
+                    drop(held);
+                    open.close().await;
+                    answers.extend(found_by_stock(&path));
+                    found.push(answers);
+                }
+                assert_eq!(found[0][7], "ok", "stock: {statement}");
+                if found[0] != found[1] {
+                    wrong.push(format!(
+                        "{choice}; {statement} ({run:?}, waits: {waits}), {setting}; {fill}\n   \
+                         ours: {:?}\n  stock: {:?}",
+                        found[1], found[0]
+                    ));
+                }
+            }
+        }
+        peer.stop();
+        assert!(
+            wrong.is_empty(),
+            "{} differ ({mode}):\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    });
+}
+
+#[test]
+fn a_setting_spares_a_peers_tables_in_wal_mode() {
+    a_setting_for_an_empty_database_spares_a_peers_tables("WAL");
+}
+
+#[test]
+fn a_setting_spares_a_peers_tables_in_rollback_mode() {
+    a_setting_for_an_empty_database_spares_a_peers_tables("DELETE");
+}
+
+const CHOOSE: &str = "PRAGMA encoding = 'UTF-16le'";
+const ATTACH: &str = "ATTACH '{aux}' AS aux";
+const CREATE_T: &str = "CREATE TABLE main.t AS SELECT 'grün' AS a";
+const CREATE_U: &str = "CREATE TABLE aux.u AS SELECT 'spät' AS x";
+const READ_BOTH: &str = "SELECT a, x FROM t, u";
+
+/// Whether the attached database has a table already, and what a connection to
+/// a new one does.
+const CHOSEN_BESIDE_ANOTHER: [(bool, &[&str]); 9] = [
+    (false, &[ATTACH, CHOOSE, CREATE_U, CREATE_T, READ_BOTH]),
+    (false, &[ATTACH, CHOOSE, CREATE_T, CREATE_U, READ_BOTH]),
+    (false, &[CHOOSE, ATTACH, CREATE_U, CREATE_T, READ_BOTH]),
+    (
+        false,
+        &[
+            ATTACH,
+            "PRAGMA aux.encoding = 'UTF-16le'",
+            "PRAGMA encoding",
+            "PRAGMA aux.encoding",
+            CREATE_T,
+            CREATE_U,
+            READ_BOTH,
+        ],
+    ),
+    (
+        false,
+        &[
+            ATTACH,
+            CHOOSE,
+            "PRAGMA encoding = 'UTF-16be'",
+            CREATE_T,
+            CREATE_U,
+            READ_BOTH,
+        ],
+    ),
+    (
+        false,
+        &[
+            ATTACH,
+            CREATE_U,
+            CHOOSE,
+            "PRAGMA encoding",
+            CREATE_T,
+            READ_BOTH,
+        ],
+    ),
+    (
+        true,
+        &[
+            ATTACH,
+            CHOOSE,
+            "PRAGMA encoding",
+            "CREATE TABLE t AS SELECT x AS a FROM u",
+            READ_BOTH,
+        ],
+    ),
+    (
+        true,
+        &[
+            ATTACH,
+            "PRAGMA aux.encoding = 'UTF-16le'",
+            "PRAGMA aux.encoding",
+            CREATE_T,
+            READ_BOTH,
+        ],
+    ),
+    // Refused: their encodings differ now.
+    (true, &[CHOOSE, ATTACH, "SELECT x FROM u"]),
+];
+
+/// bd-encpe: databases attached to one another have one encoding. Only while
+/// all of them are empty can it be chosen, and it is chosen for all of them.
+#[test]
+fn an_encoding_is_chosen_for_every_attached_database_as_in_stock() {
+    asupersync::test_utils::run_test(|| async {
+        let mut peer = Peer::start();
+        let mut wrong = Vec::new();
+        for (filled, statements) in CHOSEN_BESIDE_ANOTHER {
+            for from_text in [true, false] {
+                let folder = tempfile::tempdir().expect("tempdir");
+                let mut found = Vec::new();
+                for engine in ["stock", "ours"] {
+                    let main = folder.path().join(format!("{engine}.db"));
+                    let attached = folder.path().join(format!("{engine}_aux.db"));
+                    if filled {
+                        peer.change(&attached, "CREATE TABLE u AS SELECT 'spät' AS x");
+                    }
+                    let open = Open::at(engine, &main).await;
+                    let mut answers = Vec::new();
+                    for sql in statements {
+                        let sql = sql.replace("{aux}", &attached.display().to_string());
+                        answers.push(open.run(&sql, from_text).await);
+                    }
+                    open.close().await;
+                    answers.extend(found_by_stock(&main));
+                    answers.extend(found_by_stock(&attached));
+                    found.push(answers);
+                }
+                if found[0] != found[1] {
+                    wrong.push(format!(
+                        "filled: {filled}; {statements:?} (from its text: {from_text})\n   \
+                         ours: {:?}\n  stock: {:?}",
+                        found[1], found[0]
+                    ));
+                }
+            }
+        }
+        peer.stop();
+        assert!(
+            wrong.is_empty(),
+            "{} differ:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    });
+}
+
+/// What is in a database, and what a connection then does with it alone.
+const CHOSEN: [(&str, &[&str]); 13] = [
+    ("", &["CREATE TABLE t AS SELECT 'grün' AS a"]),
+    (
+        "",
+        &[
+            "CREATE TEMP TABLE e(x)",
+            "PRAGMA encoding = 'UTF-8'",
+            "CREATE TABLE t(a)",
+        ],
+    ),
+    (
+        "",
+        &[
+            "BEGIN",
+            "CREATE TABLE t(a)",
+            "INSERT INTO t VALUES('grün')",
+            "ROLLBACK",
+            "PRAGMA encoding",
+            "CREATE TABLE t(a)",
+        ],
+    ),
+    (
+        "",
+        &[
+            "SAVEPOINT s",
+            "CREATE TABLE t(a)",
+            "ROLLBACK TO s",
+            "CREATE TABLE t(a, b)",
+            "RELEASE s",
+        ],
+    ),
+    (
+        "",
+        &[
+            "CREATE TABLE t AS SELECT abs(-9223372036854775808) AS a",
+            "PRAGMA encoding",
+            "CREATE TABLE t(a)",
+        ],
+    ),
+    (
+        "",
+        &["VACUUM", "PRAGMA encoding", "CREATE TABLE t(a, b UNIQUE)"],
+    ),
+    (
+        "",
+        &[
+            "PRAGMA auto_vacuum = 1",
+            "CREATE TABLE t(a)",
+            "PRAGMA auto_vacuum",
+        ],
+    ),
+    (
+        "",
+        &[
+            "PRAGMA page_size = 8192",
+            "CREATE TABLE t(a)",
+            "PRAGMA page_size",
+        ],
+    ),
+    (
+        "",
+        &[
+            "PRAGMA user_version = 3",
+            "PRAGMA encoding",
+            "CREATE TABLE t(a)",
+            "PRAGMA user_version",
+        ],
+    ),
+    (
+        "",
+        &[
+            "PRAGMA encoding = 'UTF-16be'",
+            "CREATE VIEW t AS SELECT 'grün' AS a",
+        ],
+    ),
+    ("CREATE TABLE t(a); INSERT INTO t VALUES('grün')", &[]),
+    (
+        "CREATE TABLE t(a); INSERT INTO t VALUES('grün'); PRAGMA schema_version = 0",
+        &["INSERT INTO t VALUES('blau')"],
+    ),
+    (
+        "CREATE VIEW t AS SELECT 'grün' AS a; PRAGMA schema_version = 0",
+        &["SELECT a FROM t"],
+    ),
+];
+
+/// bd-encpe: an encoding is a connection's choice until it creates the first
+/// table: nothing is written for it, and no transaction or statement that
+/// fails loses it. A database with tables has its encoding, though its schema
+/// version may be 0.
+#[test]
+fn an_encoding_is_chosen_until_the_first_table_as_in_stock() {
+    asupersync::test_utils::run_test(|| async {
+        let mut peer = Peer::start();
+        let mut wrong = Vec::new();
+        for (before, statements) in CHOSEN {
+            for from_text in [true, false] {
+                let folder = tempfile::tempdir().expect("tempdir");
+                let mut found = Vec::new();
+                for engine in ["stock", "ours"] {
+                    let path = folder.path().join(format!("{engine}.db"));
+                    if !before.is_empty() {
+                        peer.change(&path, before);
+                    }
+                    let open = Open::at(engine, &path).await;
+                    let mut answers = vec![open.run("SELECT * FROM sqlite_schema", true).await];
+                    let written = || {
+                        let log = folder.path().join(format!("{engine}.db-wal"));
+                        let database = std::fs::read(&path).expect("read the database");
+                        (database, std::fs::read(log).unwrap_or_default())
+                    };
+                    let earlier = written();
+                    answers.push(open.run(CHOOSE, from_text).await);
+                    assert!(earlier == written(), "{engine}: the PRAGMA wrote something");
+                    let after = [
+                        "PRAGMA encoding",
+                        "CREATE TABLE u(x TEXT)",
+                        "INSERT INTO u VALUES('später')",
+                        "SELECT hex(CAST(x AS BLOB)) FROM u",
+                    ];
+                    for sql in statements.iter().chain(&after) {
+                        answers.push(open.run(sql, from_text).await);
+                    }
+                    open.close().await;
+                    answers.extend(found_by_stock(&path));
+                    found.push(answers);
+                }
+                assert!(found[0].contains(&"ok".to_owned()), "stock: {statements:?}");
+                if found[0] != found[1] {
+                    wrong.push(format!(
+                        "{before}; {statements:?} (from its text: {from_text})\n   \
+                         ours: {:?}\n  stock: {:?}",
+                        found[1], found[0]
+                    ));
+                }
+            }
+        }
+        peer.stop();
+        assert!(
+            wrong.is_empty(),
+            "{} differ:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
     });
 }
 
