@@ -307,10 +307,6 @@ enum Known {
     /// `PRAGMA index_info` finds the new index, where SQLite answers with its
     /// old schema, even to a statement prepared after the change.
     FindsTheIndex,
-    /// A statement prepared on an attached database takes no name in double
-    /// quotes for a string: refused with this error until the peer has made a
-    /// column of that name (bd-dqstr).
-    NoString(&'static str),
 }
 
 /// The errors are written like the statements, with `{q}`.
@@ -322,9 +318,6 @@ fn known(statement: &str, place: Place, run: Run) -> Option<Known> {
     }
     let bare = place.attached && place.qualifier.is_empty();
     match (run, statement) {
-        (Run::Held, "SELECT \"extra\" FROM {q}early") if place.attached => {
-            Some(Known::NoString(NO_EXTRA))
-        }
         (Run::Held, "DROP TABLE {q}t" | "PRAGMA {q}integrity_check(t)") => {
             Some(Known::RefusedWhenRun(NO_T))
         }
@@ -549,7 +542,6 @@ fn statements_after_a_peers_change_match_stock(mode: &str, run: Run) {
                             };
                             expected[first..first + 2].fill("0|0|a".to_owned());
                         }
-                        Some(Known::NoString(error)) => expected[1] = written(error),
                     }
                     assert!(
                         known.is_none() || expected != of_stock,

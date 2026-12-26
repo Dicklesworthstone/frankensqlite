@@ -12624,7 +12624,8 @@ pub struct PreparedStatement<'conn> {
     /// change-tracking state like `changes()` or `last_insert_rowid()`.
     may_observe_change_tracking: bool,
     /// bd-tj811: the statement this handle was re-prepared into after a
-    /// schema change. Like the VM stock `sqlite3_step` swaps into the handle,
+    /// schema change, or (bd-dqstr) to read a name in double quotes as a
+    /// string. Like the VM stock `sqlite3_step` swaps into the handle,
     /// it replaces this one for every later execution and for the result
     /// column metadata; a further schema change replaces it in turn.
     reprepared: RefCell<Option<Rc<Self>>>,
@@ -12913,9 +12914,12 @@ impl<'conn> PreparedStatement<'conn> {
     /// and retry — up to `PREPARED_SCHEMA_REPREPARE_LIMIT` times (GH #239).
     ///
     /// Which `SchemaChanged` errors re-prepare is decided by
-    /// [`Self::schema_change_is_reprepareable`]; any other error is returned
-    /// unchanged. If a re-prepare itself fails because the object no longer
-    /// exists, that real error propagates.
+    /// [`Self::schema_change_is_reprepareable`]. A statement that runs from its
+    /// text is also prepared again when it ends with an unknown name that was
+    /// written in double quotes, with that name read as a string
+    /// ([`Self::names_a_string`]). Any other error is returned unchanged. If a
+    /// re-prepare itself fails because the object no longer exists, that real
+    /// error propagates.
     async fn with_same_connection_schema_reprepare<T, Op>(&self, op: Op) -> Result<T>
     where
         Op: std::ops::AsyncFnMut(&Self) -> Result<T>,
@@ -12951,28 +12955,118 @@ impl<'conn> PreparedStatement<'conn> {
         // when they detect a use of the change counters, and several fast
         // paths copy nothing, so it is projected here, once per run.
         current.sync_statement_context();
-        match op(current).await {
-            Err(FrankenError::SchemaChanged)
-                if current.schema_change_is_reprepareable() && can_retry() => {}
-            other => return other,
+        let error = match op(current).await {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let error = if current.may_run_prepared_again(&error) && can_retry() {
+            match boxed_future(|| self.run_prepared_again(error, op, can_retry)).await {
+                Ok(value) => return Ok(value),
+                Err(error) => error,
+            }
+        } else {
+            error
+        };
+        Err(if current.resolves_names_when_run() {
+            self.conn.suggest_single_quotes(&self.original_sql, error)
+        } else {
+            error
+        })
+    }
+
+    /// Whether preparing this statement again may answer the `error` that
+    /// ended its run.
+    fn may_run_prepared_again(&self, error: &FrankenError) -> bool {
+        match error {
+            FrankenError::SchemaChanged => self.schema_change_is_reprepareable(),
+            _ => self.names_a_string(error),
         }
-        let mut reprepared = Rc::new(current.reprepared_for_current_schema().await?);
-        for _ in 0..PREPARED_SCHEMA_REPREPARE_LIMIT {
+    }
+
+    /// Whether this statement runs from its text and so resolves its names only
+    /// then. Those of a compiled program are resolved; what an application's
+    /// function says about a column is about none of them. A schema statement
+    /// is read by [`Connection::query`].
+    fn resolves_names_when_run(&self) -> bool {
+        let compiled = self.db.is_some() || self.prepared_update_delete_fast_path.is_some();
+        !compiled
+            && (self.deferred_query_statement.is_some() || self.deferred_dml_statement().is_some())
+            && self.prepared_schema_statement().is_none()
+    }
+
+    /// Whether `error` may be about a string in double quotes that the
+    /// preparation took for a name (bd-dqstr).
+    fn names_a_string(&self, error: &FrankenError) -> bool {
+        self.resolves_names_when_run()
+            && self.original_sql.contains('"')
+            && Connection::dqs_missing_column_name(error).is_some()
+            && self.conn.dqs_may_rewrite(&self.original_sql)
+    }
+
+    /// Prepare this statement again after `error` ended its run, and run it,
+    /// until preparing it again answers no more.
+    async fn run_prepared_again<T, Op, Guard>(
+        &self,
+        mut error: FrankenError,
+        mut op: Op,
+        can_retry: Guard,
+    ) -> Result<T>
+    where
+        Op: std::ops::AsyncFnMut(&Self) -> Result<T>,
+        Guard: Fn() -> bool,
+    {
+        let conn: &'conn Connection = self.conn;
+        let mut schema_changes = 0;
+        // The text with the names that proved to be strings written as such,
+        // and those names.
+        let mut with_strings: Option<String> = None;
+        let mut strings = HashSet::new();
+        loop {
+            let swapped = self.reprepared_statement();
+            let current = swapped.as_deref().unwrap_or(self);
+            let next = if matches!(error, FrankenError::SchemaChanged) {
+                if schema_changes == PREPARED_SCHEMA_REPREPARE_LIMIT
+                    || !current.schema_change_is_reprepareable()
+                {
+                    return Err(error);
+                }
+                schema_changes += 1;
+                // What named nothing may name a column of the new schema.
+                with_strings = None;
+                strings.clear();
+                let next = current.reprepared_for_current_schema().await?;
+                self.reprepare_generation
+                    .set(self.reprepare_generation.get().wrapping_add(1));
+                next
+            } else {
+                if !current.names_a_string(&error) {
+                    return Err(error);
+                }
+                let text = with_strings.as_deref().unwrap_or(&self.original_sql);
+                let Some(text) = conn.dqs_rewrite_once(text, &error, &mut strings) else {
+                    return Err(error);
+                };
+                let next = conn
+                    .prepare_reading_strings(
+                        Cow::Borrowed(&text),
+                        &self.original_sql,
+                        conn.has_authorizer(),
+                    )
+                    .await?;
+                with_strings = Some(text);
+                next
+            };
             // bd-tj811: swap the re-prepared statement into this handle before
             // running it, as stock swaps the new VM into the statement, so later
             // executions start from it instead of from the stale program.
-            *self.reprepared.borrow_mut() = Some(Rc::clone(&reprepared));
-            self.reprepare_generation
-                .set(self.reprepare_generation.get().wrapping_add(1));
-            reprepared.sync_statement_context();
-            match op(&reprepared).await {
-                Err(FrankenError::SchemaChanged)
-                    if reprepared.schema_change_is_reprepareable() && can_retry() => {}
+            let next = Rc::new(next);
+            *self.reprepared.borrow_mut() = Some(Rc::clone(&next));
+            next.sync_statement_context();
+            match op(&next).await {
+                Err(again) if can_retry() => error = again,
                 other => return other,
             }
-            reprepared = Rc::new(reprepared.reprepared_for_current_schema().await?);
         }
-        Err(FrankenError::SchemaChanged)
     }
 
     /// Copy the statement state of the connection that a run of this statement
@@ -42723,7 +42817,24 @@ impl Connection {
             FSQLITE_PREPARED_CACHE_MISSES.fetch_add(1, AtomicOrdering::Relaxed);
         }
         record_hot_path_duration(&FSQLITE_PREPARED_LOOKUP_TIME_NS, lookup_start);
-        let mut effective_sql = Cow::Borrowed(sql);
+        self.prepare_reading_strings(Cow::Borrowed(sql), sql, asks_authorizer)
+            .await
+    }
+
+    /// Prepare `sql`, which no cached statement answers, from `effective_sql`:
+    /// `sql` itself, or `sql` with names in double quotes that name nothing
+    /// written as the strings they are (bd-dqstr). Further such names that the
+    /// preparation finds are read as strings too.
+    async fn prepare_reading_strings(
+        &self,
+        mut effective_sql: Cow<'_, str>,
+        sql: &str,
+        asks_authorizer: bool,
+    ) -> Result<PreparedStatement<'_>> {
+        let profile_enabled = hot_path_profile_enabled();
+        if let Some(rewritten) = self.dqs_rewrite_returning(&effective_sql) {
+            effective_sql = Cow::Owned(rewritten);
+        }
         let mut rewritten_names = HashSet::new();
         let prepared = loop {
             match self
@@ -43132,15 +43243,178 @@ impl Connection {
         if !rewritten.insert(name.clone()) {
             return None;
         }
-        let ranges: Vec<(u32, u32)> = quoted
-            .into_iter()
+        let mut ranges: Vec<(u32, u32)> = quoted
+            .iter()
             .filter(|(_, _, n)| n == &name)
-            .map(|(start, end, _)| (start, end))
+            .map(|(start, end, _)| (*start, *end))
             .collect();
         if ranges.is_empty() {
             return None;
         }
+        if ranges.len() > 1
+            && let Ok(statement) = self.cached_parse_single(sql)
+        {
+            let mut strings = self.unresolved_names_of_dml(&statement, &quoted, &name);
+            if strings.is_empty() {
+                // The name may still stand where no string can: as a table's,
+                // or in the column list of an INSERT.
+                schema_quotes::walk_written_exprs(&statement, &mut |expr, _| {
+                    if let Expr::Column(column, span) = expr
+                        && column.table.is_none()
+                    {
+                        strings.push((span.start, span.end));
+                    }
+                    true
+                });
+            }
+            if ranges.iter().any(|range| strings.contains(range)) {
+                ranges.retain(|range| strings.contains(range));
+            }
+        }
         Some(Self::splice_dqs_ranges(sql, &ranges, &name))
+    }
+
+    /// The places among `quoted` where `name` is no column that `statement`, an
+    /// INSERT, UPDATE or DELETE, can read there. The same name may be one
+    /// elsewhere: `UPDATE t SET b = "c" WHERE a IN (SELECT "c" FROM s)` stores
+    /// a string and still reads the column `c` of `s`. None are found in a
+    /// statement whose tables the resolver does not know.
+    fn unresolved_names_of_dml(
+        &self,
+        statement: &Statement,
+        quoted: &[(u32, u32, String)],
+        name: &str,
+    ) -> Vec<(u32, u32)> {
+        let mut bound = statement.clone();
+        let mut unresolved = Vec::new();
+        for _ in quoted {
+            let resolved = self
+                .validate_trigger_statement_names_with_span_mode(&bound, false)
+                .and_then(|()| match dml_returning_select(&bound) {
+                    Some(select) => self.validate_select_column_references_with_span(&select),
+                    None => Ok(()),
+                });
+            let Err((_, Some(missing))) = resolved else {
+                break;
+            };
+            let Some((start, end, text)) = quoted
+                .iter()
+                .find(|(start, end, _)| (*start, *end) == (missing.start, missing.end))
+            else {
+                break;
+            };
+            if text == name {
+                unresolved.push((*start, *end));
+            }
+            if !replace_bare_column_with_dqs_literal_in_statement(&mut bound, missing) {
+                break;
+            }
+        }
+        unresolved
+    }
+
+    /// `sql`, an INSERT, UPDATE or DELETE, with the names in double quotes of
+    /// its RETURNING that no column of the target has written as the strings
+    /// they are, or `None` without any. A write that runs from its text finds
+    /// them only when it runs, but the prepared statement already names its
+    /// result columns: a string by its text, a column by its name.
+    fn dqs_rewrite_returning(&self, sql: &str) -> Option<String> {
+        if !sql.contains('"') || !self.dqs_enabled.get() {
+            return None;
+        }
+        let statement = self.cached_parse_single(sql).ok()?;
+        let mut select = dml_returning_select(&statement)?;
+        let owner = self.qualify_bare_attached_target(&statement);
+        let target = match owner.as_ref().unwrap_or(&statement) {
+            Statement::Insert(insert) => &insert.table,
+            Statement::Update(update) => &update.table.name,
+            Statement::Delete(delete) => &delete.table.name,
+            _ => return None,
+        };
+        let attached = self.attached_target_schema(target).ok()?;
+        if let Some(schema) = &attached {
+            strip_attached_schema_from_select(&mut select, schema);
+        }
+        let strings = self.read_unknown_names_as_strings(&mut select, sql, attached.as_deref());
+        Self::splice_dqs_strings(sql, strings)
+    }
+
+    /// `statement`, a SELECT parsed from `sql`, with the names in double quotes
+    /// that no column has read as the strings they are, or `None` without any.
+    /// It serves the names of the result columns alone, for the SELECTs that
+    /// resolve their names only when they run
+    /// ([`Self::validate_deferred_select_names`]): one of an attached database
+    /// or of a virtual table.
+    fn select_with_late_strings(&self, statement: &Statement, sql: &str) -> Option<Statement> {
+        let Statement::Select(select) = statement else {
+            return None;
+        };
+        if !sql.contains('"')
+            || !self.dqs_enabled.get()
+            || !(select_references_non_main_schema(select)
+                || self.has_primary_live_vtab_source(select))
+        {
+            return None;
+        }
+        let mut select = select.clone();
+        let strings = self.read_unknown_names_as_strings(&mut select, sql, None);
+        (!strings.is_empty()).then_some(Statement::Select(select))
+    }
+
+    /// Read the names in double quotes of `select`, parsed from `sql`, that no
+    /// column has as the strings they are, and return their tokens. The tables
+    /// are this connection's, or those of the attached database `attached`.
+    /// The first other name that is unknown ends the search.
+    fn read_unknown_names_as_strings(
+        &self,
+        select: &mut SelectStatement,
+        sql: &str,
+        attached: Option<&str>,
+    ) -> Vec<(u32, u32, String)> {
+        let quoted = Self::double_quoted_identifier_tokens(sql);
+        let mut strings = Vec::new();
+        while strings.len() < quoted.len() {
+            let find_missing = |conn: &Self| {
+                Ok(conn
+                    .validate_select_column_references_with_span(select)
+                    .err()
+                    .and_then(|(_, span)| span))
+            };
+            let missing = match attached {
+                Some(schema) => self.with_attached_connection(schema, find_missing),
+                None => find_missing(self),
+            };
+            let Ok(Some(missing)) = missing else {
+                break;
+            };
+            let Some(string) = quoted
+                .iter()
+                .find(|(start, end, _)| (*start, *end) == (missing.start, missing.end))
+            else {
+                break;
+            };
+            strings.push(string.clone());
+            if !replace_bare_column_with_dqs_literal_in_select(select, missing) {
+                break;
+            }
+        }
+        strings
+    }
+
+    /// `sql` with each of the double-quoted tokens `strings` written as a
+    /// string literal, or `None` without any.
+    fn splice_dqs_strings(sql: &str, mut strings: Vec<(u32, u32, String)>) -> Option<String> {
+        if strings.is_empty() {
+            return None;
+        }
+        // Right to left, so that earlier byte offsets stay valid.
+        strings.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
+        let mut out = sql.to_owned();
+        for (start, end, name) in strings {
+            let literal = format!("'{}'", name.replace('\'', "''"));
+            out.replace_range(start as usize..end as usize, &literal);
+        }
+        Some(out)
     }
 
     /// True if `sql` parses to exactly one statement that may have strings in
@@ -43208,18 +43482,7 @@ impl Connection {
                 }
             }
         }
-        if ranges.is_empty() {
-            return None;
-        }
-        // Splice right-to-left so earlier byte offsets stay valid; each range
-        // becomes its own column name as a single-quote-escaped string literal.
-        ranges.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
-        let mut out = sql.to_string();
-        for (start, end, name) in ranges {
-            let literal = format!("'{}'", name.replace('\'', "''"));
-            out.replace_range(start as usize..end as usize, &literal);
-        }
-        Some(out)
+        Self::splice_dqs_strings(sql, ranges)
     }
 
     /// Apply the proactive INSERT-VALUES DQS rewrite when enabled. A cheap
@@ -71564,12 +71827,19 @@ impl Connection {
         }
         let keep_column_source_text =
             !full_column_names && !short_column_names && matches!(source_statement, Statement::Select(_));
+        let late_strings;
+        let read_statement = if name_source.is_some() {
+            Some(original_statement)
+        } else {
+            late_strings = self.select_with_late_strings(original_statement, original_sql);
+            late_strings.as_ref()
+        };
         overlay_result_expression_source_names(
             &mut prepared_column_names,
             &result_column_widths,
             source_statement,
             original_sql,
-            name_source.map_or(&[], |_| statement_result_columns(original_statement)),
+            read_statement.map_or(&[], statement_result_columns),
             keep_column_source_text,
         );
         let prepared_query_fast_path = self.prepared_query_fast_path(statement);
@@ -80038,17 +80308,27 @@ impl Connection {
     /// registry-stability loop (a virtual-table metadata callback that changes
     /// the registry makes prepare retry).
     ///
+    /// A FROM-less SELECT, also that of an INSERT, gets the static checks its
+    /// executors begin with: the resolver does not see a result alias in its
+    /// WINDOW clause.
+    ///
     /// Left out: SELECTs the column-reference preflight already resolved, ones
-    /// that compile at prepare, FROM-less SELECTs (no table names to resolve;
-    /// the resolver does not see a result alias in their WINDOW clauses), and
-    /// the dispatcher-only sources (a live virtual table as the primary source,
-    /// another schema).
+    /// that compile at prepare, and the dispatcher-only sources (a live virtual
+    /// table as the primary source, another schema).
     fn validate_deferred_select_names(&self, statement: &Statement) -> Result<()> {
-        let Statement::Select(select) = statement else {
-            return Ok(());
+        let select: &SelectStatement = match statement {
+            Statement::Select(select) => select,
+            Statement::Insert(fsqlite_ast::InsertStatement {
+                source: InsertSource::Select(select),
+                ..
+            }) if is_expression_only_select(select) => select,
+            _ => return Ok(()),
         };
-        if is_expression_only_select(select)
-            || select_requires_column_reference_preflight(select, self)
+        if is_expression_only_select(select) {
+            validate_fromless_projection_shape(select)?;
+            return self.validate_fromless_aggregate_group_shape(select);
+        }
+        if select_requires_column_reference_preflight(select, self)
             || !self.prepared_select_requires_dispatch(statement)
             || self.has_primary_live_vtab_source(select)
             || select_references_non_main_schema(select)
@@ -222867,6 +223147,39 @@ fn dml_target_source(table: &fsqlite_ast::QualifiedTableRef) -> TableOrSubquery 
         index_hint: table.index_hint.clone(),
         time_travel: None,
     }
+}
+
+/// The RETURNING of an INSERT, UPDATE or DELETE as a SELECT from its target,
+/// which resolves the same names.
+fn dml_returning_select(statement: &Statement) -> Option<SelectStatement> {
+    let (source, returning) = match statement {
+        Statement::Insert(insert) => (
+            TableOrSubquery::Table {
+                name: insert.table.clone(),
+                alias: insert.alias.clone(),
+                index_hint: None,
+                time_travel: None,
+            },
+            &insert.returning,
+        ),
+        Statement::Update(update) => (dml_target_source(&update.table), &update.returning),
+        Statement::Delete(delete) => (dml_target_source(&delete.table), &delete.returning),
+        _ => return None,
+    };
+    if returning.is_empty() {
+        return None;
+    }
+    let mut select = select_of_result_exprs(
+        Vec::new(),
+        Some(FromClause {
+            source,
+            joins: Vec::new(),
+        }),
+    );
+    if let SelectCore::Select { columns, .. } = &mut select.body.select {
+        columns.clone_from(returning);
+    }
+    Some(select)
 }
 
 /// Whether `with` defines a CTE an unqualified `name` would read, so a query

@@ -87,7 +87,7 @@ fn table_exprs<'a>(
 
 /// Visits the expressions of `statement`, a schema statement or one that reads
 /// or writes rows.
-fn walk_written_exprs(statement: &Statement, visit: &mut ExprWalkVisit<'_>) {
+pub(super) fn walk_written_exprs(statement: &Statement, visit: &mut ExprWalkVisit<'_>) {
     let schema_exprs: Vec<Expr> = match statement {
         Statement::Explain { stmt, .. } => return walk_written_exprs(stmt, visit),
         Statement::CreateTable(create) => match &create.body {

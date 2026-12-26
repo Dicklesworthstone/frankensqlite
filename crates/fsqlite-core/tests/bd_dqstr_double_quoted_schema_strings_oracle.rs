@@ -18,7 +18,7 @@
 //! - RENAME COLUMN and DROP COLUMN, which put every such string in the database
 //!   in single quotes first, and fail beside an index with a constant key.
 
-use fsqlite_core::connection::Connection;
+use fsqlite_core::connection::{Connection, Row};
 use fsqlite_types::value::SqliteValue;
 use std::path::Path;
 
@@ -440,6 +440,32 @@ fn agree(sql: &str, answer: &str, expected: &str) -> bool {
         || (sql == "PRAGMA integrity_check" && has_findings(answer) && has_findings(expected))
 }
 
+fn stock_cell(value: rusqlite::types::Value) -> String {
+    use rusqlite::types::Value;
+    match value {
+        Value::Null => "NULL".to_owned(),
+        Value::Integer(value) => value.to_string(),
+        Value::Real(value) => value.to_string(),
+        Value::Text(value) => format!("'{value}'"),
+        Value::Blob(value) => format!("{value:?}"),
+    }
+}
+
+fn our_row(row: &Row) -> String {
+    let cells: Vec<String> = row
+        .values()
+        .iter()
+        .map(|value| match value {
+            SqliteValue::Null => "NULL".to_owned(),
+            SqliteValue::Integer(value) => value.to_string(),
+            SqliteValue::Float(value) => value.to_string(),
+            SqliteValue::Text(value) => format!("'{value}'"),
+            SqliteValue::Blob(value) => format!("{value:?}"),
+        })
+        .collect();
+    cells.join("|")
+}
+
 /// `ok` for a statement without rows, its rows, or its error.
 fn stock_answer(conn: &rusqlite::Connection, sql: &str) -> String {
     let run = || -> rusqlite::Result<Vec<String>> {
@@ -450,13 +476,7 @@ fn stock_answer(conn: &rusqlite::Connection, sql: &str) -> String {
         while let Some(row) = rows.next()? {
             let mut cells = Vec::new();
             for column in 0..columns {
-                cells.push(match row.get(column)? {
-                    rusqlite::types::Value::Null => "NULL".to_owned(),
-                    rusqlite::types::Value::Integer(value) => value.to_string(),
-                    rusqlite::types::Value::Real(value) => value.to_string(),
-                    rusqlite::types::Value::Text(value) => format!("'{value}'"),
-                    rusqlite::types::Value::Blob(value) => format!("{value:?}"),
-                });
+                cells.push(stock_cell(row.get(column)?));
             }
             answer.push(cells.join("|"));
         }
@@ -475,23 +495,7 @@ fn stock_answer(conn: &rusqlite::Connection, sql: &str) -> String {
 async fn our_answer(conn: &Connection, sql: &str) -> String {
     match conn.query(sql).await {
         Ok(rows) => {
-            let rows: Vec<String> = rows
-                .iter()
-                .map(|row| {
-                    let cells: Vec<String> = row
-                        .values()
-                        .iter()
-                        .map(|value| match value {
-                            SqliteValue::Null => "NULL".to_owned(),
-                            SqliteValue::Integer(value) => value.to_string(),
-                            SqliteValue::Float(value) => value.to_string(),
-                            SqliteValue::Text(value) => format!("'{value}'"),
-                            SqliteValue::Blob(value) => format!("{value:?}"),
-                        })
-                        .collect();
-                    cells.join("|")
-                })
-                .collect();
+            let rows: Vec<String> = rows.iter().map(our_row).collect();
             rendered(&rows)
         }
         Err(error) => failure(error.extended_error_code(), &error.to_string()),
@@ -757,5 +761,327 @@ fn each_setting_for_strings_is_sqlites() {
             wrong.len(),
             wrong.join("\n\n")
         );
+    });
+}
+
+/// The tables of the statements below: ordinary ones, a view with triggers, a
+/// TEMP table, a full-text table and an attached database.
+const PREPARED_SCHEMA: &[&str] = &[
+    "ATTACH ':memory:' AS side",
+    "CREATE TABLE t(a INTEGER PRIMARY KEY, b, c)",
+    "CREATE TABLE s(a, c)",
+    "CREATE TABLE named(a, \"word\")",
+    "CREATE TABLE log(m)",
+    "CREATE VIEW v AS SELECT a, b FROM t",
+    "CREATE TRIGGER vu INSTEAD OF UPDATE ON v BEGIN INSERT INTO log VALUES (new.b || old.a); END",
+    "CREATE TRIGGER vi INSTEAD OF INSERT ON v BEGIN INSERT INTO log VALUES (new.b); END",
+    "CREATE TRIGGER vd INSTEAD OF DELETE ON v BEGIN INSERT INTO log VALUES (old.b); END",
+    "CREATE TEMP TABLE tmp(a, b)",
+    "CREATE VIRTUAL TABLE f USING fts5(x)",
+    "CREATE TABLE side.u(a, b)",
+    "INSERT INTO t VALUES (1, 'x', 0), (2, 'text', 0), (3, 'y', 0)",
+    "INSERT INTO s VALUES (1, 'c1')",
+    "INSERT INTO side.u VALUES (1, 'x'), (2, 'text')",
+    "INSERT INTO f VALUES ('hello')",
+];
+
+/// Statements to prepare and to run twice, each with a string in double quotes
+/// or, as the negative case, with a name that must stay unknown.
+const PREPARED_STATEMENTS: &[&str] = &[
+    // Without a table.
+    "SELECT 1 WHERE \"text\" = 'text'",
+    "SELECT 1 AS k WHERE k = 1 AND \"text\" = 'text'",
+    "SELECT max(\"text\")",
+    "SELECT max([text])",
+    "SELECT max(text)",
+    "SELECT max(1) FILTER (WHERE \"text\" = 'text')",
+    "SELECT group_concat(\"text\", \"sep\")",
+    "INSERT INTO t SELECT 10, \"text\", 0",
+    "INSERT INTO t SELECT 11, max(\"text\"), 0",
+    "INSERT INTO t SELECT 12, max(nosuch), 0",
+    "INSERT INTO t SELECT NULL, \"text\", 0 RETURNING b, \"again\"",
+    // From tables.
+    "INSERT INTO t SELECT NULL, \"text\", 0 FROM s",
+    "INSERT INTO t SELECT NULL, nosuch, 0 FROM s",
+    "INSERT INTO named(a, \"word\") SELECT a, \"word\" FROM s",
+    "WITH q AS (SELECT 21 AS x) INSERT INTO t SELECT NULL, \"text\", x FROM q",
+    "INSERT INTO t SELECT 1, \"one\", 0 WHERE 1 ON CONFLICT(a) DO UPDATE SET b = \"up\"",
+    "INSERT INTO t SELECT a, \"one\", 0 FROM s WHERE 1 ON CONFLICT(a) DO UPDATE SET b = \"up\" || excluded.b",
+    "UPDATE t SET b = \"new\" WHERE a IN (SELECT a FROM s)",
+    "UPDATE t SET b = nosuch WHERE a IN (SELECT a FROM s)",
+    "UPDATE t SET b = 'k' WHERE a IN (SELECT a FROM s) AND c = nosuch",
+    "UPDATE t SET (b, c) = (\"row\", 6) WHERE a IN (SELECT 3)",
+    "UPDATE t SET b = \"a\" WHERE \"a\" IN (SELECT 2)",
+    "WITH q AS (SELECT 2 AS x) UPDATE t SET b = \"cte\" WHERE a IN (SELECT x FROM q)",
+    "DELETE FROM t WHERE a IN (SELECT 11) AND b = \"text\"",
+    "DELETE FROM t WHERE a IN (SELECT 10) AND nosuch = 1",
+    // A TEMP table.
+    "INSERT INTO tmp SELECT a, \"text\" FROM s",
+    "UPDATE tmp SET b = \"tmp\" WHERE a IN (SELECT a FROM s)",
+    "UPDATE tmp SET b = nosuch WHERE a IN (SELECT a FROM s)",
+    "UPDATE tmp SET a = a WHERE a IN (SELECT a FROM s) \
+     RETURNING \"b\", \"c\", \"it's\", \"A\" || \"c\", \"c\" AS k",
+    // A view.
+    "UPDATE v SET b = \"text\" WHERE b = \"new\"",
+    "UPDATE v SET b = nosuch WHERE a = 1",
+    "UPDATE v SET b = \"text\" WHERE a = 1 RETURNING \"B\", \"c\"",
+    "INSERT INTO v SELECT a, \"text\" FROM s",
+    "DELETE FROM v WHERE b = \"cte\"",
+    "DELETE FROM v WHERE nosuch = 1",
+    // An attached database.
+    "SELECT a, \"lit\" FROM side.u WHERE b = \"text\"",
+    "SELECT a, \"lit\" FROM side.u WHERE nosuch = \"text\"",
+    "SELECT max(\"lit\") FROM side.u",
+    "SELECT side.u.a, \"lit\", \"b\" FROM side.u",
+    "SELECT name, \"lit\" FROM side.sqlite_schema",
+    "SELECT t.a, \"lit\" FROM t JOIN side.u ON t.a = u.a WHERE u.b = \"text\"",
+    "INSERT INTO side.u SELECT a + 2, \"text\" FROM s",
+    "UPDATE side.u SET b = \"side\" WHERE a IN (SELECT a FROM s) AND b = \"x\"",
+    "UPDATE side.u SET b = nosuch WHERE a = 1",
+    "UPDATE side.u SET a = a WHERE a = 1 RETURNING \"b\", \"c\", \"rowid\"",
+    "UPDATE u SET a = a WHERE a = 1 RETURNING \"b\", \"c\", nosuch",
+    "INSERT INTO u SELECT 9, \"nine\" RETURNING \"c\", \"a\", \"d\" || \"b\"",
+    "DELETE FROM side.u WHERE b = \"text\" AND a = 3",
+    // A full-text table.
+    "SELECT x, \"lit\" FROM f WHERE f MATCH \"hello\"",
+    "SELECT x FROM f WHERE nosuch = 1",
+    // Its hidden column `rank` is a column.
+    "SELECT x, \"rank\", \"lit\" FROM f WHERE x = 'none'",
+    "INSERT INTO f SELECT c || \" more\" FROM s",
+    "INSERT INTO f(f) VALUES (\"integrity-check\")",
+    "UPDATE f SET x = \"changed\" WHERE rowid = 1",
+    "UPDATE f SET x = nosuch WHERE rowid = 1",
+    "DELETE FROM f WHERE f MATCH \"more\"",
+    // What all this left.
+    "SELECT * FROM t ORDER BY a",
+    "SELECT * FROM named",
+    "SELECT * FROM log",
+    "SELECT * FROM tmp",
+    "SELECT * FROM side.u ORDER BY rowid",
+    "SELECT rowid, x FROM f",
+];
+
+/// The statements above with two strings of which SQLite reports the first and
+/// this engine the other one when names in double quotes are no strings
+/// (bd-smlsq). Both refuse them.
+const REPORTS_THE_OTHER_NAME: [(&str, &str, &str); 3] = [
+    (
+        "INSERT INTO t SELECT a, \"one\", 0 FROM s WHERE 1 ON CONFLICT(a) DO UPDATE SET b = \"up\" || excluded.b",
+        "up",
+        "one",
+    ),
+    (
+        "SELECT t.a, \"lit\" FROM t JOIN side.u ON t.a = u.a WHERE u.b = \"text\"",
+        "text",
+        "lit",
+    ),
+    (
+        "SELECT x, \"lit\" FROM f WHERE f MATCH \"hello\"",
+        "hello",
+        "lit",
+    ),
+];
+
+/// What `sql` answers when it is prepared once and run twice, with the names of
+/// its columns.
+fn stock_prepared_answer(conn: &rusqlite::Connection, sql: &str) -> String {
+    let run = || -> rusqlite::Result<Vec<String>> {
+        let mut statement = conn.prepare(sql)?;
+        let names: Vec<String> = statement.column_names().map(str::to_owned).collect();
+        let mut answer = vec![names.join("|")];
+        for _ in 0..2 {
+            let mut rows = statement.query([])?;
+            answer.push("--".to_owned());
+            while let Some(row) = rows.next()? {
+                let mut cells = Vec::new();
+                for column in 0..names.len() {
+                    cells.push(stock_cell(row.get(column)?));
+                }
+                answer.push(cells.join("|"));
+            }
+        }
+        Ok(answer)
+    };
+    match run() {
+        Ok(answer) => answer.join("\n"),
+        Err(
+            rusqlite::Error::SqliteFailure(error, Some(msg))
+            | rusqlite::Error::SqlInputError { error, msg, .. },
+        ) => failure(error.extended_code, &msg),
+        Err(error) => panic!("{sql}: {error}"),
+    }
+}
+
+async fn our_prepared_answer(conn: &Connection, sql: &str) -> String {
+    let run = async || -> fsqlite_error::Result<Vec<String>> {
+        let statement = conn.prepare(sql).await?;
+        let names = statement.column_names();
+        let mut answer = vec![names.join("|")];
+        for _ in 0..2 {
+            answer.push("--".to_owned());
+            if names.is_empty() {
+                statement.execute().await?;
+            } else {
+                answer.extend(statement.query().await?.iter().map(our_row));
+            }
+        }
+        assert_eq!(statement.column_names(), names, "{sql}");
+        Ok(answer)
+    };
+    match run().await {
+        Ok(answer) => answer.join("\n"),
+        Err(error) => failure(error.extended_error_code(), &error.to_string()),
+    }
+}
+
+/// A statement that runs from its text (a change with a subquery, one of a view
+/// or of a TEMP, virtual or attached table) resolves its names only when it
+/// runs. Its strings in double quotes were unknown columns then, for every
+/// client that prepares its statements; the same SQL run as text was answered.
+#[test]
+fn strings_in_prepared_statements_read_as_in_sqlite() {
+    use fsqlite_core::connection::DoubleQuotedStrings;
+    use rusqlite::config::DbConfig;
+    asupersync::test_utils::run_test(|| async {
+        let mut wrong = Vec::new();
+        for allowed in [true, false] {
+            let stock = stock_open(":memory:");
+            let ours = our_open(":memory:").await;
+            for sql in PREPARED_SCHEMA {
+                assert_eq!(our_answer(&ours, sql).await, stock_answer(&stock, sql), "{sql}");
+            }
+            stock
+                .set_db_config(DbConfig::SQLITE_DBCONFIG_DQS_DML, allowed)
+                .expect("a setting");
+            ours.set_double_quoted_strings(DoubleQuotedStrings {
+                statements: allowed,
+                definitions: true,
+            });
+            for sql in PREPARED_STATEMENTS {
+                let mut expected = stock_prepared_answer(&stock, sql);
+                let answer = our_prepared_answer(&ours, sql).await;
+                if !allowed
+                    && let Some((_, other, first)) = REPORTS_THE_OTHER_NAME
+                        .iter()
+                        .find(|(statement, ..)| statement == sql)
+                {
+                    let first = format!("no such column: \"{first}\"");
+                    assert!(expected.contains(&first), "{sql}: {expected}");
+                    expected = expected.replace(&first, &format!("no such column: \"{other}\""));
+                }
+                if answer != expected {
+                    wrong.push(format!(
+                        "[strings {allowed}] {sql}\n--- fsqlite\n{answer}\n--- SQLite\n{expected}"
+                    ));
+                }
+            }
+            ours.close().await.expect("close");
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} answers differ:\n\n{}",
+            wrong.len(),
+            wrong.join("\n\n")
+        );
+    });
+}
+
+/// One statement may have the same name as a string and as a column of another
+/// table. Every one of them became a string, so that such a change found no
+/// rows, or other ones.
+#[test]
+fn a_name_is_a_string_only_where_it_names_no_column() {
+    let schema = [
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b, d)",
+        "CREATE TABLE s(a, c)",
+        "INSERT INTO t VALUES (1, 'x', 5), (2, 'y', 6), (3, 'z', 7)",
+        "INSERT INTO s VALUES (1, 1), (7, 2)",
+    ];
+    let statements = [
+        "UPDATE t SET b = \"c\" WHERE a IN (SELECT \"c\" FROM s WHERE \"c\" = 1)",
+        "UPDATE t SET b = \"c\" || \"e\", d = \"c\" \
+         WHERE a IN (SELECT \"c\" FROM s WHERE \"c\" = 2 AND \"e\" = 'e')",
+        "UPDATE t SET d = \"a\" WHERE a = 3 AND EXISTS (SELECT 1 FROM s WHERE \"c\" = t.a - 1) \
+         RETURNING b, \"c\", (SELECT max(\"c\") FROM s)",
+        "UPDATE t SET d = 0 WHERE a IN (SELECT \"c\" FROM s) \
+         RETURNING a, b, \"c\", (SELECT max(\"c\") FROM s)",
+        "INSERT OR REPLACE INTO t SELECT 20 + \"c\", \"c\", \"d\" FROM s",
+        "INSERT OR REPLACE INTO t SELECT 30 + \"c\", \"d\", \"c\" FROM s WHERE \"c\" = 1 \
+         RETURNING a, \"c\", b",
+        "INSERT INTO t SELECT a, \"c\", 0 FROM s WHERE \"c\" = 1 \
+         ON CONFLICT(a) DO UPDATE SET b = excluded.b || \"c\"",
+        "SELECT * FROM t",
+        "DELETE FROM t WHERE b <> \"c\" AND a IN (SELECT \"c\" + 30 FROM s) RETURNING a, \"c\"",
+        "UPDATE t SET b = \"c\" WHERE a = 2",
+        "DELETE FROM t WHERE b = \"c\" AND a IN (SELECT \"c\" FROM s)",
+        "SELECT * FROM t",
+    ];
+    asupersync::test_utils::run_test(|| async {
+        let mut wrong = Vec::new();
+        for prepared in [false, true] {
+            let stock = stock_open(":memory:");
+            let ours = our_open(":memory:").await;
+            for sql in schema {
+                assert_eq!(our_answer(&ours, sql).await, stock_answer(&stock, sql), "{sql}");
+            }
+            for sql in statements {
+                let (answer, expected) = if prepared {
+                    (
+                        our_prepared_answer(&ours, sql).await,
+                        stock_prepared_answer(&stock, sql),
+                    )
+                } else {
+                    (our_answer(&ours, sql).await, stock_answer(&stock, sql))
+                };
+                if answer != expected {
+                    wrong.push(format!(
+                        "[prepared {prepared}] {sql}\n--- fsqlite\n{answer}\n--- SQLite\n{expected}"
+                    ));
+                }
+            }
+            ours.close().await.expect("close");
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} answers differ:\n\n{}",
+            wrong.len(),
+            wrong.join("\n\n")
+        );
+    });
+}
+
+/// A held statement's string is a column once the table has one of its name.
+#[test]
+fn a_held_statement_reads_its_string_as_a_new_column() {
+    asupersync::test_utils::run_test(|| async {
+        let change = "UPDATE t SET b = \"late\" WHERE a IN (SELECT a FROM s)";
+        let grow = "ALTER TABLE t ADD COLUMN late DEFAULT 'of the column'";
+        let read = "SELECT b FROM t";
+        let schema = [
+            "CREATE TABLE t(a, b)",
+            "CREATE TABLE s(a)",
+            "INSERT INTO t VALUES (1, 'old')",
+            "INSERT INTO s VALUES (1)",
+        ];
+        let stock = stock_open(":memory:");
+        let ours = our_open(":memory:").await;
+        for sql in schema {
+            assert_eq!(our_answer(&ours, sql).await, stock_answer(&stock, sql), "{sql}");
+        }
+        let mut stock_change = stock.prepare(change).expect("SQLite prepares it");
+        let our_change = ours.prepare(change).await.expect("fsqlite prepares it");
+        for expected in ["'late'", "'of the column'"] {
+            assert_eq!(stock_change.execute([]).expect("SQLite runs it"), 1);
+            assert_eq!(our_change.execute().await.expect("fsqlite runs it"), 1);
+            assert_eq!(stock_answer(&stock, read), expected);
+            assert_eq!(our_answer(&ours, read).await, expected);
+            if expected == "'late'" {
+                // Reading a name as a string is no change of the schema.
+                assert_eq!(our_change.reprepare_count(), 0);
+                assert_eq!(our_answer(&ours, grow).await, stock_answer(&stock, grow));
+            }
+        }
+        drop(our_change);
+        ours.close().await.expect("close");
     });
 }
