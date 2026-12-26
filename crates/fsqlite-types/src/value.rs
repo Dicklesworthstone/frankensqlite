@@ -1610,16 +1610,42 @@ impl SqliteValue {
         }
     }
 
-    /// SQL `CAST(value AS BLOB)` uses the database encoding for text and
-    /// the text representation of numbers. Existing BLOBs retain their bytes.
+    /// `CAST(self AS …)` to a type of `affinity`, in a database that stores
+    /// TEXT in `encoding` (SQLite's `sqlite3VdbeMemCast`).
+    ///
+    /// Unlike a column of that affinity, a CAST always converts. A BLOB cast to
+    /// anything else is its bytes taken as TEXT in `encoding` (bd-f3s2l): a
+    /// UTF-16 database drops an odd last byte. INTEGER, REAL and NUMERIC read
+    /// the number the text begins with, 0 if there is none; an INTEGER ends
+    /// before a decimal point or an exponent, so `'1e3'` is 1. TEXT cast to
+    /// TEXT keeps its bytes, whether or not they are valid.
     #[must_use]
-    pub fn cast_to_blob_in(self, encoding: TextEncoding) -> Self {
-        let text = match self {
-            Self::Null | Self::Blob(_) => return self,
-            Self::Text(text) => text,
-            number => SmallText::from(number.to_text()),
+    pub fn cast_to(self, affinity: TypeAffinity, encoding: TextEncoding) -> Self {
+        let value = match self {
+            Self::Blob(bytes) if affinity != TypeAffinity::Blob => Self::Text(match encoding {
+                TextEncoding::Utf8 => SmallText::from_arc_bytes(bytes),
+                TextEncoding::Utf16le | TextEncoding::Utf16be => {
+                    SmallText::from_record_text_bytes(&bytes, encoding)
+                }
+            }),
+            value => value,
         };
-        Self::Blob(Arc::from(text.to_record_text_bytes(encoding)))
+        match (affinity, value) {
+            (_, Self::Null) => Self::Null,
+            (TypeAffinity::Integer, value) => Self::Integer(value.to_integer()),
+            (TypeAffinity::Real, value) => Self::Float(value.to_float()),
+            (TypeAffinity::Numeric, value) => value.cast_to_numeric(),
+            (TypeAffinity::Text, text @ Self::Text(_))
+            | (TypeAffinity::Blob, text @ Self::Blob(_)) => text,
+            (TypeAffinity::Text, number) => Self::Text(number.to_text().into()),
+            (TypeAffinity::Blob, Self::Text(text)) => {
+                Self::Blob(Arc::from(text.to_record_text_bytes(encoding)))
+            }
+            (TypeAffinity::Blob, number) => {
+                let text = SmallText::from(number.to_text());
+                Self::Blob(Arc::from(text.to_record_text_bytes(encoding)))
+            }
+        }
     }
 
     /// SQL `self || rhs`.
@@ -5071,6 +5097,80 @@ mod tests {
             SqliteValue::Float(value) => assert!(value.is_infinite() && value.is_sign_positive()),
             other => panic!("expected +inf REAL from NUMERIC cast, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cast_to_converts_as_sqlite_does() {
+        use TypeAffinity::{Blob, Integer, Numeric, Real, Text};
+
+        let text = |s: &str| SqliteValue::Text(s.into());
+        let blob = |b: &[u8]| SqliteValue::Blob(Arc::from(b));
+        let raw = |b: &[u8]| SqliteValue::Text(SmallText::from_bytes(b));
+        let utf8 = TextEncoding::Utf8;
+        for (value, affinity, encoding, expected) in [
+            // An INTEGER ends before a decimal point or an exponent and keeps
+            // every digit an i64 has; what does not fit is cut to its bounds.
+            (text("1e3"), Integer, utf8, SqliteValue::Integer(1)),
+            (text(" -12.9x"), Integer, utf8, SqliteValue::Integer(-12)),
+            (
+                text("9007199254740993"),
+                Integer,
+                utf8,
+                SqliteValue::Integer(9_007_199_254_740_993),
+            ),
+            (
+                text("-9223372036854775809"),
+                Integer,
+                utf8,
+                SqliteValue::Integer(i64::MIN),
+            ),
+            (text("1e999"), Real, utf8, SqliteValue::Float(f64::INFINITY)),
+            (text("inf"), Real, utf8, SqliteValue::Float(0.0)),
+            // Only the six ASCII spaces may precede a number.
+            (text("\t\u{b}5"), Integer, utf8, SqliteValue::Integer(5)),
+            (text("\u{a0}5"), Integer, utf8, SqliteValue::Integer(0)),
+            (text("\u{a0}5"), Real, utf8, SqliteValue::Float(0.0)),
+            // A BLOB is read as TEXT of the database, whole characters only.
+            (blob(b"12\xff"), Integer, utf8, SqliteValue::Integer(12)),
+            (
+                blob(b"1\x002\x003"),
+                Integer,
+                TextEncoding::Utf16le,
+                SqliteValue::Integer(12),
+            ),
+            (
+                blob(b"\x003\0.\x005"),
+                Real,
+                TextEncoding::Utf16be,
+                SqliteValue::Float(3.5),
+            ),
+            (blob(b"4.0"), Numeric, utf8, SqliteValue::Integer(4)),
+            (SqliteValue::Float(1.5), Text, utf8, text("1.5")),
+            (
+                SqliteValue::Integer(12),
+                Blob,
+                TextEncoding::Utf16be,
+                blob(b"\x001\x002"),
+            ),
+            (SqliteValue::Null, Blob, utf8, SqliteValue::Null),
+        ] {
+            let cast = value.clone().cast_to(affinity, encoding);
+            assert!(
+                value_identical(&cast, &expected),
+                "CAST({value:?} AS {affinity:?}) in {encoding:?}: {cast:?}, not {expected:?}"
+            );
+        }
+
+        // Neither TEXT nor BLOB is ever repaired on its way through a CAST.
+        for value in [raw(b"a\xffb"), blob(b"a\xffb")] {
+            let cast = value.cast_to(Text, utf8);
+            assert_eq!(cast.typeof_str(), "text");
+            assert_eq!(&*cast.text_bytes(), b"a\xffb");
+        }
+        assert!(value_identical(
+            &raw(b"a\xffb").cast_to(Blob, utf8),
+            &blob(b"a\xffb")
+        ));
     }
 
     #[test]

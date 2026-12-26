@@ -57,6 +57,139 @@ fn rq(conn: &rusqlite::Connection, sql: &str) -> Vec<Vec<String>> {
     }
 }
 
+/// bd-castj: a CAST is the same conversion wherever a statement evaluates it.
+/// Joins, window functions, in-memory grouping, correlated subqueries,
+/// recursive queries, table functions and the check of expression and partial
+/// indexes had one of their own, which read an INTEGER through a double:
+/// `'1e3'` was 1000, `'9007199254740993'` lost its last digit, and a join on
+/// such a key returned another row. TEXT with invalid bytes came back repaired
+/// from any CAST AS TEXT. Writes, checks and triggers were right already.
+#[test]
+fn a_cast_is_the_same_conversion_on_every_path() {
+    const SETUP: &[&str] = &[
+        "CREATE TABLE t (n INTEGER PRIMARY KEY, x)",
+        "INSERT INTO t (x) VALUES ('1e3'), ('1e999'), ('-1e999'), ('.5'), ('5.'), ('+7'), ('1e'), \
+         (' -12abc'), (''), ('0x10'), ('9223372036854775808'), ('-9223372036854775809'), \
+         ('9007199254740993'), ('-9007199254740993.9'), (char(160) || '5'), \
+         (char(9, 10, 11, 12, 13) || '6'), ('- 5'), ('inf'), (1e999), (9.3e18), (-2.9), (12), \
+         (NULL), ('4.9e-324'), ('12' || char(0) || '4'), ('1.5e2xyz')",
+        // Digits as UTF-8 and as both kinds of UTF-16, and bytes that are no text.
+        "INSERT INTO t (x) VALUES (x'31653339'), (x'39303037313939323534373430393933'), \
+         (x'313233ff'), (x'ff31'), (x'61ff62'), (x'c3'), (x'3100650033'), (x'31006500330020'), \
+         (x'003100650033'), (x'00d83100'), (x'')",
+        "CREATE TABLE one AS SELECT 1 AS z",
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)",
+        "INSERT INTO users VALUES (1, 'one'), (1000, 'thousand'), (9007199254740992, 'even'), \
+         (9007199254740993, 'odd')",
+        "CREATE TABLE events (user_id TEXT, what TEXT)",
+        "INSERT INTO events VALUES ('9007199254740993', 'in'), ('9007199254740992', 'out'), \
+         ('1e3', 'junk')",
+        // Text as stored by a CAST, and by a second one of that text.
+        "CREATE TABLE s (n INTEGER PRIMARY KEY, y TEXT)",
+        "INSERT INTO s SELECT n, CAST(x AS TEXT) FROM t",
+        "UPDATE s SET y = CAST(y AS TEXT)",
+        "CREATE TABLE c (a TEXT CHECK (CAST(a AS INTEGER) < 100), \
+         b INTEGER DEFAULT (CAST('1e3' AS INTEGER)), g GENERATED ALWAYS AS (CAST(a AS INTEGER)))",
+        "INSERT INTO c (a) VALUES ('1e3')",
+        "CREATE TABLE log (z)",
+        "CREATE TRIGGER e_log AFTER INSERT ON events BEGIN \
+         INSERT INTO log VALUES (CAST(new.user_id AS INTEGER)); END",
+        "INSERT INTO events VALUES ('9007199254740993', 'again'), ('1e3', 'again')",
+        "CREATE INDEX t_cast ON t (CAST(x AS INTEGER), CAST(x AS REAL), CAST(x AS TEXT))",
+        "CREATE INDEX t_part ON t (n) WHERE CAST(x AS INTEGER) = 1",
+    ];
+    const CASTS: &str = "quote(CAST(b.x AS INTEGER)), quote(CAST(b.x AS REAL)), \
+         quote(CAST(b.x AS NUMERIC)), hex(CAST(b.x AS TEXT)), quote(CAST(b.x AS BLOB)), \
+         hex(CAST(CAST(b.x AS TEXT) AS TEXT))";
+    let queries = [
+        format!("SELECT b.n, {CASTS} FROM t AS b ORDER BY b.n"),
+        format!("SELECT b.n, {CASTS} FROM one LEFT JOIN t AS b ON 1 ORDER BY b.n"),
+        format!("SELECT b.n, {CASTS} FROM one FULL JOIN t AS b ON one.z = b.n ORDER BY b.n"),
+        format!("SELECT b.n, {CASTS}, count(*) FROM one, t AS b GROUP BY b.n ORDER BY b.n"),
+        "SELECT n, quote(max(CAST(x AS INTEGER))), quote(max(CAST(x AS REAL))) FROM t \
+         GROUP BY n ORDER BY n"
+            .to_owned(),
+        "SELECT CAST(x AS INTEGER) AS k, count(*) FROM t GROUP BY k ORDER BY k".to_owned(),
+        "SELECT n, quote(max(CAST(x AS INTEGER)) OVER (ORDER BY n)), \
+         rank() OVER (ORDER BY CAST(x AS INTEGER)) FROM t ORDER BY n"
+            .to_owned(),
+        "SELECT n, (SELECT quote(CAST(t.x AS INTEGER)) || quote(CAST(t.x AS REAL))) FROM t \
+         ORDER BY n"
+            .to_owned(),
+        "SELECT n FROM t WHERE CAST(x AS INTEGER) IN (1, 5, 9007199254740993) ORDER BY n"
+            .to_owned(),
+        "SELECT a.n, b.n FROM t AS a JOIN t AS b ON CAST(a.x AS INTEGER) = CAST(b.x AS INTEGER) \
+         ORDER BY a.n, b.n"
+            .to_owned(),
+        "SELECT u.name, e.what FROM users AS u JOIN events AS e \
+         ON u.id = CAST(e.user_id AS INTEGER) ORDER BY 1, 2"
+            .to_owned(),
+        "SELECT u.name, e.what, CAST(e.user_id AS INTEGER) FROM users AS u LEFT JOIN events AS e \
+         ON u.id = CAST(e.user_id AS INTEGER) ORDER BY 1, 2"
+            .to_owned(),
+        "SELECT name FROM users WHERE id IN (SELECT CAST(user_id AS INTEGER) FROM events) \
+         ORDER BY 1"
+            .to_owned(),
+        "SELECT name FROM users AS u WHERE EXISTS (SELECT 1 FROM events AS e \
+         WHERE CAST(e.user_id AS INTEGER) = u.id) ORDER BY 1"
+            .to_owned(),
+        "WITH RECURSIVE r (n) AS (SELECT CAST('3x' AS INTEGER) UNION ALL \
+         SELECT n + 1 FROM r WHERE n < CAST('1e3' AS INTEGER) + 4) SELECT count(*), max(n) FROM r"
+            .to_owned(),
+        "SELECT value, CAST(value AS INTEGER) FROM json_each('[\"1e3\", \"9007199254740993\"]')"
+            .to_owned(),
+        "SELECT n, hex(y) FROM s ORDER BY n".to_owned(),
+        "SELECT a, b, g FROM c".to_owned(),
+        "SELECT z FROM log ORDER BY rowid".to_owned(),
+        "PRAGMA integrity_check".to_owned(),
+    ];
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut diffs = Vec::new();
+        for encoding in ["UTF-8", "UTF-16le", "UTF-16be"] {
+            for on_disk in [false, true] {
+                let ours = dir.path().join(format!("{encoding}.db"));
+                let ours = if on_disk {
+                    ours.to_str().unwrap()
+                } else {
+                    ":memory:"
+                };
+                let f = Connection::open(ours).await.unwrap();
+                let r = rusqlite::Connection::open_in_memory().unwrap();
+                let pragma = format!("PRAGMA encoding = '{encoding}'");
+                f.execute(&pragma).await.unwrap();
+                r.execute_batch(&pragma).unwrap();
+                for sql in SETUP {
+                    r.execute_batch(sql).unwrap();
+                    f.execute(sql).await.unwrap_or_else(|error| {
+                        panic!("{encoding}, on disk {on_disk}: `{sql}`: {error}")
+                    });
+                }
+                for sql in &queries {
+                    let stock = rq(&r, sql);
+                    assert!(!stock.is_empty() && stock[0][0] != "ERR", "SQLite: `{sql}`");
+                    let frank = fq(&f, sql).await;
+                    if frank != stock {
+                        let row = stock.iter().zip(&frank).find(|(s, f)| s != f);
+                        diffs.push(format!(
+                            "{encoding}, on disk {on_disk}: `{sql}`\n     {} rows, stock {}; \
+                             first (stock, frank): {row:?}",
+                            frank.len(),
+                            stock.len()
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            diffs.is_empty(),
+            "{} difference(s):\n{}",
+            diffs.len(),
+            diffs.join("\n")
+        );
+    });
+}
+
 #[test]
 fn cast_expression_semantics_match_rusqlite_oracle() {
     asupersync::test_utils::run_test(|| async {

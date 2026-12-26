@@ -234638,152 +234638,17 @@ fn builtin_pattern_operator(
     })
 }
 
-/// Parse leading integer from a string, matching SQLite's prefix extraction.
-fn parse_integer_prefix(s: &str) -> i64 {
-    let f = parse_float_prefix(s);
-    #[allow(clippy::manual_clamp)]
-    if f >= i64::MAX as f64 {
-        i64::MAX
-    } else if f <= i64::MIN as f64 {
-        i64::MIN
-    } else {
-        f as i64
-    }
-}
-
-/// Parse the longest numeric prefix of `s` as a float, matching SQLite's
-/// `sqlite3AtoF` behavior. Does NOT recognize "nan"/"inf"/"infinity".
-fn parse_float_prefix(s: &str) -> f64 {
-    let trimmed = s.trim();
-    if trimmed.is_empty() {
-        return 0.0;
-    }
-    let bytes = trimmed.as_bytes();
-    let mut i = 0;
-    // Optional sign
-    if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
-        i += 1;
-    }
-    let start = i;
-    // Integer digits
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    // Decimal point + fractional digits
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-    }
-    // Must have consumed at least one digit
-    if i == start {
-        return 0.0;
-    }
-    // Exponent
-    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
-        let mut j = i + 1;
-        if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
-            j += 1;
-        }
-        if j < bytes.len() && bytes[j].is_ascii_digit() {
-            j += 1;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            i = j;
-        }
-    }
-    trimmed[..i].parse::<f64>().unwrap_or(0.0)
-}
-
-/// Apply a CAST to a value based on the target type name.
-#[allow(clippy::cast_possible_truncation)]
-/// Relabel a BLOB's raw bytes as a TEXT value using the database text encoding,
-/// the interpreted-evaluator twin of the VDBE `sql_cast` blob→text arm
-/// (bd-f3s2l). UTF-8 preserves the bytes verbatim and retains the `Arc`;
-/// UTF-16LE/BE decodes 16-bit code units (odd trailing byte dropped, lone
-/// surrogates → U+FFFD) — a pure byte-relabel matching stock's per-value
-/// encoding tag, not a canonical-UTF-8 transcode.
-fn blob_cast_text(bytes: std::sync::Arc<[u8]>, encoding: TextEncoding) -> fsqlite_types::SmallText {
-    match encoding {
-        TextEncoding::Utf8 => fsqlite_types::SmallText::from_arc_bytes(bytes),
-        TextEncoding::Utf16le | TextEncoding::Utf16be => {
-            fsqlite_types::SmallText::from_record_text_bytes(&bytes, encoding)
-        }
-    }
-}
-
-/// Blob→text relabel for the numeric CAST arms: yields the decoded characters a
-/// numeric prefix parse consumes. On a UTF-8 DB this keeps the historical
-/// `from_utf8_lossy` behavior byte-for-byte; on a UTF-16 DB the raw bytes are
-/// decoded as UTF-16 first (bd-f3s2l), matching stock's relabel-then-parse.
-fn blob_cast_text_string(bytes: &[u8], encoding: TextEncoding) -> String {
-    match encoding {
-        TextEncoding::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
-        TextEncoding::Utf16le | TextEncoding::Utf16be => {
-            fsqlite_types::SmallText::from_record_text_bytes(bytes, encoding)
-                .as_str()
-                .to_owned()
-        }
-    }
-}
-
 /// `CAST(val AS <type>)` for a type of `affinity`, the CAST's own
-/// ([`fsqlite_ast::TypeName::cast_affinity`], bd-eqzqs).
+/// ([`fsqlite_ast::TypeName::cast_affinity`], bd-eqzqs), in the text encoding
+/// of the executing statement, which `sync_change_tracking_context` projects
+/// onto this thread.
 fn apply_cast(val: SqliteValue, affinity: TypeAffinity) -> SqliteValue {
-    if val.is_null() {
-        return SqliteValue::Null;
-    }
-    // bd-f3s2l: a blob-to-text cast RELABELS the raw bytes as TEXT in the
-    // DATABASE encoding (stock's per-value encoding tag), not as canonical
-    // UTF-8. On a UTF-16 DB the bytes are decoded as UTF-16 (odd trailing byte
-    // dropped); on a UTF-8 DB the bytes are preserved verbatim. The DB encoding
-    // for the executing statement is projected onto this thread by
-    // `sync_change_tracking_context` (mirrors the VDBE `sql_cast` fix, which
-    // reads the engine's own `text_encoding`).
-    let db_encoding = statement_text_encoding();
-    match affinity {
-        TypeAffinity::Integer => match val {
-            SqliteValue::Integer(_) => val,
-            SqliteValue::Float(f) => SqliteValue::Integer(f as i64),
-            SqliteValue::Text(ref s) => SqliteValue::Integer(parse_integer_prefix(s)),
-            SqliteValue::Blob(ref b) => {
-                SqliteValue::Integer(parse_integer_prefix(&blob_cast_text_string(b, db_encoding)))
-            }
-            SqliteValue::Null => SqliteValue::Null,
-        },
-        TypeAffinity::Text => match val {
-            SqliteValue::Blob(bytes) => SqliteValue::Text(blob_cast_text(bytes, db_encoding)),
-            other => SqliteValue::Text(other.to_text().into()),
-        },
+    let encoding = match affinity {
         // The byte-preserving integrity projection supplies its own encoding.
-        TypeAffinity::Blob => {
-            val.cast_to_blob_in(INDEX_EXPRESSION_ENCODING.get().unwrap_or(db_encoding))
-        }
-        TypeAffinity::Real => match val {
-            SqliteValue::Float(_) => val,
-            SqliteValue::Integer(n) => SqliteValue::Float(n as f64),
-            SqliteValue::Text(ref s) => {
-                let f = parse_float_prefix(s);
-                SqliteValue::Float(if f.is_finite() { f } else { 0.0 })
-            }
-            SqliteValue::Blob(ref b) => {
-                let f = parse_float_prefix(&blob_cast_text_string(b, db_encoding));
-                SqliteValue::Float(if f.is_finite() { f } else { 0.0 })
-            }
-            SqliteValue::Null => SqliteValue::Null,
-        },
-        // CAST requires a numeric result even when affinity would preserve
-        // text. Reuse the same prefix conversion as the VDBE/types layer.
-        TypeAffinity::Numeric => match val {
-            SqliteValue::Blob(ref bytes) => {
-                SqliteValue::Text(blob_cast_text_string(bytes, db_encoding).into())
-                    .cast_to_numeric()
-            }
-            _ => val.cast_to_numeric(),
-        },
-    }
+        TypeAffinity::Blob => INDEX_EXPRESSION_ENCODING.get(),
+        _ => None,
+    };
+    val.cast_to(affinity, encoding.unwrap_or_else(statement_text_encoding))
 }
 
 /// Convert a `SqliteValue` to its text representation.
