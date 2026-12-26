@@ -9948,6 +9948,37 @@ fn pragma_reads_the_catalog(name: &str) -> bool {
         )
 }
 
+/// Whether `pragma` may read or write a database, and is not only about the
+/// connection or the program. All that are named `fsqlite.…` count as such.
+fn pragma_uses_a_database(pragma: &fsqlite_ast::PragmaStatement) -> bool {
+    let name = pragma.name.name.to_ascii_lowercase();
+    let schema = pragma.name.schema.as_deref();
+    schema.is_some_and(|schema| schema.eq_ignore_ascii_case("fsqlite"))
+        || pragma_reads_the_catalog(&name)
+        || matches!(
+            name.as_str(),
+            "application_id"
+                | "auto_vacuum"
+                | "data_version"
+                | "default_cache_size"
+                | "encoding"
+                | "freelist_count"
+                | "hexkey"
+                | "hexrekey"
+                | "incremental_vacuum"
+                | "journal_mode"
+                | "key"
+                | "optimize"
+                | "page_count"
+                | "parity_cert"
+                | "raptorq_repair_symbols"
+                | "rekey"
+                | "repair_freelist"
+                | "user_version"
+                | "wal_checkpoint"
+        )
+}
+
 fn pragma_schema_scope(pragma: &fsqlite_ast::PragmaStatement) -> PragmaSchemaScope {
     match pragma.name.schema.as_deref() {
         Some(schema) if schema.eq_ignore_ascii_case("main") => PragmaSchemaScope::Main,
@@ -13477,8 +13508,18 @@ impl PreparedStatement<'_> {
         Ok(Some(outcome))
     }
 
+    /// Whether the statement is compared with the schema before it runs, which
+    /// waits for a peer that has locked the database. A SELECT that reads no
+    /// storage is not (bd-prepw).
     fn requires_schema_validation(&self) -> bool {
-        self.db.is_some() || self.dml_dispatch.is_some() || self.deferred_query_statement.is_some()
+        self.db.is_some()
+            || self.dml_dispatch.is_some()
+            || self
+                .deferred_query_statement
+                .as_deref()
+                .is_some_and(|statement| {
+                    !matches!(statement, Statement::Select(select) if select_reads_no_storage(select))
+                })
     }
 
     /// bd-fy65d: a schema change or a flag pragma (`PRAGMA foreign_keys`)
@@ -13703,7 +13744,11 @@ impl PreparedStatement<'_> {
                 .as_deref()
                 .or_else(|| self.deferred_dml_statement())
         {
-            boxed_future(|| self.conn.refresh_attached_catalogs_named_in(statement)).await?;
+            boxed_future(|| {
+                self.conn
+                    .refresh_attached_catalogs_named_in(statement, None)
+            })
+            .await?;
         }
         if self.requires_schema_validation()
             && (self.conn.schema_cookie() != self.schema_cookie
@@ -20913,6 +20958,8 @@ pub struct Connection {
     conformal_retry_budget: ConformalRetryBudgetCell,
     /// GH#423: the current statement's shared `busy_timeout` budget.
     busy_budget_scope: RefCell<BusyBudgetScope>,
+    /// bd-prepw: the budget of a look at a schema that waits for nobody.
+    no_wait_budget: BusyWaitBudget,
     // ── AAC-P6: Regenerative-renewal statement micro-batcher ────────────────
     /// PRAGMA fsqlite.stmt_microbatch — enable/disable the renewal-amortization
     /// ceremony coalescer for consecutive identical prepared-statement
@@ -21715,9 +21762,15 @@ impl Drop for JudgedSchemaCookieGuard<'_> {
 struct AttachedCatalogUse {
     /// Those it names, or whose object a bare name of it means.
     named: Vec<String>,
-    /// Whether it may read any other: through a TEMP view or trigger, or by a
-    /// name no catalog here holds, which a peer may have created since.
+    /// Whether it may read any other, by a name no catalog here holds, which a
+    /// peer may have created since.
     maybe_others: bool,
+    /// Whether a query or a DML statement names a table of one of them that
+    /// its catalog does not hold, as it was last read.
+    unknown_table: bool,
+    /// The TEMP views and triggers whose names have been noted, in lower case.
+    /// They alone may name other databases than their own.
+    temp_objects: HashSet<(DropObjectType, String)>,
 }
 
 /// bd-nn29x: holds `Connection::dml_conflict_clause` at one DML statement's
@@ -23132,6 +23185,7 @@ impl Connection {
             time_travel_commit_delta: RefCell::new(None),
             conformal_retry_budget: RefCell::new(ConformalRetryBudget::default()),
             busy_budget_scope: RefCell::new(BusyBudgetScope::Inactive),
+            no_wait_budget: BusyWaitBudget::new(Duration::ZERO),
             // AAC-P6: renewal-amortization micro-batcher — default SAFE on,
             // 16-row burst budget, 200 µs staleness deadline.
             stmt_microbatch_enabled: Cell::new(true),
@@ -24480,6 +24534,7 @@ impl Connection {
             time_travel_commit_delta: RefCell::new(None),
             conformal_retry_budget: RefCell::new(ConformalRetryBudget::default()),
             busy_budget_scope: RefCell::new(BusyBudgetScope::Inactive),
+            no_wait_budget: BusyWaitBudget::new(Duration::ZERO),
             // AAC-P6: renewal-amortization micro-batcher — default SAFE on,
             // 16-row burst budget, 200 µs staleness deadline.
             stmt_microbatch_enabled: Cell::new(true),
@@ -29231,6 +29286,7 @@ impl Connection {
         );
         conn.inherit_connection_flags(self);
         conn.inherit_row_events(self, schema);
+        let _busy_budget = self.lend_busy_budget(conn);
         // bd-atttx: inside a transaction, a statement that reaches an attached
         // database runs in that database's transaction, which the first such
         // statement opens, as in stock. Its reads then share one snapshot, and
@@ -29542,6 +29598,18 @@ impl Connection {
         }
     }
 
+    /// Whether `schema` is an attached database whose catalog, as it was last
+    /// read, holds no table or view called `name`.
+    fn attached_catalog_lacks_table(&self, schema: &str, name: &str) -> bool {
+        !is_builtin_schema(schema)
+            && !is_schema_relation_in_scope(name, PragmaSchemaScope::Main)
+            && self
+                .with_attached_connection(schema, |conn| {
+                    Ok(!conn.holds_object(name, DropObjectType::Table, PragmaSchemaScope::Main))
+                })
+                .unwrap_or(false)
+    }
+
     fn has_attached_databases(&self) -> bool {
         !self.attached_connections.borrow().is_empty()
     }
@@ -29555,25 +29623,7 @@ impl Connection {
             | Statement::Insert(_)
             | Statement::Update(_)
             | Statement::Delete(_) => {
-                let mut names = statement.clone();
-                let mut schemas = Vec::new();
-                visit_statement_qualified_names_mut(&mut names, &mut |name| {
-                    schemas.push(name.schema.clone());
-                });
-                // The names that are no CTE of the statement are the ones the
-                // trigger binder gives a database.
-                qualify_persistent_trigger_statement(&mut names);
-                let mut schemas = schemas.into_iter();
-                visit_statement_qualified_names_mut(&mut names, &mut |name| {
-                    if let Some(schema) = schemas.next()
-                        && name.schema.is_some()
-                    {
-                        let object = DropObjectType::Table;
-                        self.note_attached_object(schema.as_deref(), &name.name, object, &mut used);
-                    }
-                });
-                used.maybe_others |= !matches!(statement, Statement::Select(_))
-                    && self.triggers.borrow().iter().any(|trigger| trigger.temporary);
+                self.note_attached_catalogs_of(statement.clone(), &mut used);
             }
             Statement::CreateTable(create) => {
                 if let CreateTableBody::AsSelect(select) = &create.body {
@@ -29621,6 +29671,78 @@ impl Connection {
         used
     }
 
+    /// Note the attached databases that a query or a DML statement reads the
+    /// catalog of: by the names in it, and by those in the TEMP views it reads
+    /// and in the TEMP triggers it may fire.
+    fn note_attached_catalogs_of(&self, mut statement: Statement, used: &mut AttachedCatalogUse) {
+        let mut schemas = Vec::new();
+        visit_statement_qualified_names_mut(&mut statement, &mut |name| {
+            schemas.push(name.schema.clone());
+        });
+        // The names that are no CTE of the statement are the ones the trigger
+        // binder gives a database.
+        qualify_persistent_trigger_statement(&mut statement);
+        let mut schemas = schemas.into_iter();
+        let mut temp_views = Vec::new();
+        visit_statement_qualified_names_mut(&mut statement, &mut |name| {
+            if let Some(schema) = schemas.next()
+                && name.schema.is_some()
+            {
+                let object = DropObjectType::Table;
+                self.note_attached_object(schema.as_deref(), &name.name, object, used);
+                let scope = PragmaSchemaScope::Temp;
+                if schema
+                    .as_deref()
+                    .is_none_or(|schema| schema.eq_ignore_ascii_case("temp"))
+                    && let Some(view) = self.view_index_for_scope(&name.name, scope)
+                    && used
+                        .temp_objects
+                        .insert((DropObjectType::View, name.name.to_ascii_lowercase()))
+                {
+                    temp_views.push(self.views.borrow()[view].query.clone());
+                }
+                used.unknown_table |= schema
+                    .is_some_and(|schema| self.attached_catalog_lacks_table(&schema, &name.name));
+            }
+        });
+        for query in temp_views {
+            self.note_attached_catalogs_of(Statement::Select(query), used);
+        }
+        let Some(target) = statement_target_table(&statement) else {
+            return;
+        };
+        let on_target =
+            |trigger: &TriggerDef| trigger.table_name.eq_ignore_ascii_case(&target.name);
+        // One on another table may fire through a trigger of this table or a
+        // foreign key action.
+        let reaches_other_tables = self.fk_enforcement_enabled()
+            || self
+                .triggers
+                .borrow()
+                .iter()
+                .any(|trigger| !trigger.temporary && on_target(trigger));
+        let fired: Vec<Arc<TriggerDef>> = self
+            .triggers
+            .borrow()
+            .iter()
+            .filter(|trigger| trigger.temporary && (reaches_other_tables || on_target(trigger)))
+            .cloned()
+            .collect();
+        for trigger in fired {
+            let name = trigger.name.to_ascii_lowercase();
+            if !used.temp_objects.insert((DropObjectType::Trigger, name)) {
+                continue;
+            }
+            if let Some(when) = &trigger.when_clause {
+                let when = Statement::Select(select_of_expressions(&[when]));
+                self.note_attached_catalogs_of(when, used);
+            }
+            for step in &trigger.body {
+                self.note_attached_catalogs_of(step.clone(), used);
+            }
+        }
+    }
+
     /// Note the database a qualifier names, if it is an attached one.
     fn note_attached_database(&self, schema: Option<&str>, used: &mut AttachedCatalogUse) {
         if let Some(schema) = schema
@@ -29648,12 +29770,7 @@ impl Connection {
             self.note_attached_database(Some(schema), used);
             return;
         }
-        if self.view_index_for_scope(name, PragmaSchemaScope::Temp).is_some()
-            && schema.is_none_or(|schema| schema.eq_ignore_ascii_case("temp"))
-        {
-            // A TEMP view may read any database.
-            used.maybe_others = true;
-        } else if schema.is_none()
+        if schema.is_none()
             && !is_schema_relation_in_scope(name, PragmaSchemaScope::Unqualified)
             && !self.holds_object(name, object, PragmaSchemaScope::Unqualified)
         {
@@ -29669,64 +29786,292 @@ impl Connection {
     /// its names are judged or a prepared form of it runs again.
     ///
     /// The database of an attached name is needed whatever happens, so a busy
-    /// one fails the statement here as it would later. The rest are only
-    /// looked at in case one of them holds a name nobody else does: if that
-    /// cannot be done, the statement goes on with what is known, as in stock.
-    async fn refresh_attached_catalogs_named_in(&self, statement: &Statement) -> Result<()> {
+    /// one fails the statement here as it would later; `budget` bounds the wait
+    /// for it, or else its own busy timeout. The rest are only looked at in
+    /// case one of them holds a name nobody else does, and nothing is waited
+    /// for: the statement goes on with what is known, as in stock. `false` if
+    /// one of them could not be looked at.
+    async fn refresh_attached_catalogs_named_in(
+        &self,
+        statement: &Statement,
+        budget: Option<&BusyWaitBudget>,
+    ) -> Result<bool> {
         let used = self.attached_catalogs_named_in(statement);
-        for schema in &used.named {
-            self.refresh_attached_catalog(schema).await?;
+        self.refresh_attached_catalogs(&used, budget).await
+    }
+
+    /// [`Self::refresh_attached_catalogs_named_in`] for a statement run from
+    /// its text, which runs again if a name is refused and a schema turns out
+    /// to have changed (`judged_again`).
+    ///
+    /// bd-prepw: the look between the two waits for a peer that holds one of
+    /// the databases. So if the statement names a table that is not known,
+    /// nothing is waited for here, and a table that does not exist is refused
+    /// by its name, as in stock, and not because of the peer.
+    async fn refresh_attached_catalogs_of_text(
+        &self,
+        statement: &Statement,
+        judged_again: bool,
+    ) -> Result<()> {
+        let used = self.attached_catalogs_named_in(statement);
+        let looked_for_again = judged_again && used.unknown_table;
+        let budget = looked_for_again.then_some(&self.no_wait_budget);
+        match self.refresh_attached_catalogs(&used, budget).await {
+            Err(error) if looked_for_again && error_is_a_peers_lock(&error) => {
+                // A look at another database may have found the table. Then no
+                // name is refused, nothing looks again, and the columns of the
+                // locked one would be those of its old schema.
+                let used = self.attached_catalogs_named_in(statement);
+                if !used.unknown_table {
+                    return self
+                        .refresh_attached_catalogs(&used, None)
+                        .await
+                        .map(|_| ());
+                }
+                tracing::debug!(%error, "names judged by the catalogs last read");
+                // A write is handed to the database's own connection, which
+                // would wait for the peer before it looks for the table.
+                if let Some(target) = statement_target_table(statement)
+                    && let Some(schema) = &target.schema
+                    && self.attached_catalog_lacks_table(schema, &target.name)
+                {
+                    return Err(FrankenError::NoSuchTable {
+                        name: format!("{schema}.{}", target.name),
+                    });
+                }
+                Ok(())
+            }
+            looked => looked.map(|_| ()),
         }
+    }
+
+    async fn refresh_attached_catalogs(
+        &self,
+        used: &AttachedCatalogUse,
+        budget: Option<&BusyWaitBudget>,
+    ) -> Result<bool> {
+        for schema in &used.named {
+            self.refresh_attached_catalog(schema, budget).await?;
+        }
+        let mut looked_at_all = true;
         if used.maybe_others {
             for schema in self.attached_database_names() {
-                if !used.named.iter().any(|named| named.eq_ignore_ascii_case(&schema))
-                    && let Err(error) = self.refresh_attached_catalog(&schema).await
+                if !used
+                    .named
+                    .iter()
+                    .any(|named| named.eq_ignore_ascii_case(&schema))
+                    && let Err(error) = self
+                        .look_at_attached_catalog(&schema, &self.no_wait_budget)
+                        .await
                 {
                     tracing::debug!(%schema, %error, "attached catalog left as it was");
+                    looked_at_all = false;
                 }
             }
         }
-        Ok(())
+        Ok(looked_at_all)
     }
 
-    /// bd-peert: bring one attached database's catalog up to date. If it has
-    /// changed since this connection's last look, whoever changed it, the
-    /// prepared statements of this connection expire: their names and columns
-    /// may come from the old one. A database enrolled in the open transaction
-    /// keeps that transaction's view.
-    async fn refresh_attached_catalog(&self, schema: &str) -> Result<()> {
-        let changed = self
-            .with_attached_connection_async(schema, async |child| {
-                child.background_status()?;
-                child.settle_pending_transaction_cleanup().await?;
-                let cx = child.op_cx_after_background_status();
-                child.refresh_prepared_schema_state(&cx, true).await?;
-                let cookie = child.schema_cookie();
-                Ok(child
-                    .schema_cookie_seen_by_parent
-                    .replace(Some(cookie))
-                    .is_some_and(|seen| seen != cookie))
-            })
-            .await?;
+    /// bd-peert: bring one attached database's catalog up to date, and say
+    /// whether it has changed since this connection's last look. If it has,
+    /// whoever changed it, the prepared statements of this connection expire:
+    /// their names and columns may come from the old one. The database joins the
+    /// open transaction, whose view it keeps from then on. A peer that holds
+    /// the file is waited for within `budget`, or else the busy timeout.
+    async fn refresh_attached_catalog(
+        &self,
+        schema: &str,
+        budget: Option<&BusyWaitBudget>,
+    ) -> Result<bool> {
+        self.with_attached_connection_async(schema, async |child| {
+            self.refresh_catalog_of_attached(child, budget).await
+        })
+        .await
+    }
+
+    /// [`Self::refresh_attached_catalog`] for a database the statement may not
+    /// need: as in stock's `schemaIsValid` it does not join the open
+    /// transaction, which would wait for the peer that holds it and keep it
+    /// until the end.
+    async fn look_at_attached_catalog(
+        &self,
+        schema: &str,
+        budget: &BusyWaitBudget,
+    ) -> Result<bool> {
+        let attached_connections = self.attached_connections.borrow();
+        let Some(child) = attached_connections.get(&attached_schema_key(schema)) else {
+            return Ok(false);
+        };
+        child.inherit_connection_flags(self);
+        let _busy_budget = self.lend_busy_budget(child);
+        self.refresh_catalog_of_attached(child, Some(budget)).await
+    }
+
+    async fn refresh_catalog_of_attached(
+        &self,
+        child: &Self,
+        budget: Option<&BusyWaitBudget>,
+    ) -> Result<bool> {
+        child.background_status()?;
+        child.settle_pending_transaction_cleanup().await?;
+        let mut cx = child.op_cx_after_background_status();
+        if let Some(budget) = budget {
+            cx = cx.with_busy_wait_budget(budget.clone());
+        }
+        let known = child.schema_cookie();
+        child.refresh_prepared_schema_state(&cx, true).await?;
+        let cookie = child.schema_cookie();
+        let seen = child.schema_cookie_seen_by_parent.replace(Some(cookie));
+        let changed = seen.unwrap_or(known) != cookie;
         if changed {
             self.expire_prepared_statements_for_pragma_flag();
         }
-        Ok(())
+        Ok(changed)
     }
 
     /// bd-peert: bring this connection's own catalog up to date with what
     /// other processes have committed, and say whether its schema changed.
     /// Inside a transaction it stays as it is. `false` also if the look fails,
-    /// as when a peer holds the file: stock then reports the error it had.
+    /// as when a peer holds the file for longer than the busy timeout: stock
+    /// then reports the error it had.
     async fn adopt_schema_changed_by_peer(&self) -> bool {
         let cookie = self.schema_cookie();
+        let _busy_budget_scope = self.arm_busy_budget_scope();
         let cx = self.op_cx_after_background_status();
-        match boxed_future(|| self.refresh_prepared_schema_state(&cx, true)).await {
+        let look = boxed_future(|| {
+            self.within_busy_timeout(&cx, async || {
+                self.refresh_prepared_schema_state(&cx, true).await
+            })
+        });
+        match look.await {
             Ok(_) => self.schema_cookie() != cookie,
             Err(error) => {
                 tracing::debug!(%error, "schema left as it was");
                 false
             }
+        }
+    }
+
+    /// bd-prepw: a name was refused. Look at every database again, waiting for
+    /// a peer that holds one, and say whether a schema changed: stock's
+    /// `schemaIsValid`. All of it draws on one busy timeout.
+    async fn adopt_schemas_changed_by_peers(&self) -> bool {
+        let _busy_budget_scope = self.arm_busy_budget_scope();
+        let mut changed = self.adopt_schema_changed_by_peer().await;
+        if self.has_attached_databases() {
+            let cx = self.op_cx_after_background_status();
+            let budget = self.busy_retry_budget(&cx);
+            for schema in self.attached_database_names() {
+                let look = boxed_future(|| {
+                    self.within_busy_timeout(&cx, async || {
+                        self.look_at_attached_catalog(&schema, &budget).await
+                    })
+                });
+                match look.await {
+                    Ok(moved) => changed |= moved,
+                    Err(error) => {
+                        tracing::debug!(%schema, %error, "attached catalog left as it was");
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    /// bd-prepw: bring what this connection knows up to date before `sql` is
+    /// prepared. `false` if a peer holds one of the databases, so that its
+    /// schema could not be compared: the statement is then prepared from the
+    /// schema last read, as stock prepares every statement, and compares it
+    /// when it runs. That is where it waits for the peer, which may only be
+    /// recovering the WAL (bd-t16-busy-recovery-qzu9p).
+    ///
+    /// What this connection itself has left to be written comes first, and
+    /// waits for as long as the busy timeout allows. So does the whole look
+    /// while the schema last read is one that nobody has committed: DDL of its
+    /// own that failed, and that could not be read again since.
+    async fn refresh_before_prepare(&self, sql: &str) -> Result<bool> {
+        let _busy_budget_scope = self.arm_busy_budget_scope();
+        let cx = self.op_cx_after_background_status();
+        self.within_busy_timeout(&cx, async || {
+            self.refresh_memdb_from_cached_write_txn_if_stale(&cx)
+                .await?;
+            if self.committed_pager_refresh_allowed() {
+                self.flush_pending_direct_write_runs(&cx).await?;
+            }
+            Ok(())
+        })
+        .await?;
+        let must_read_schema = self.force_full_schema_reload_once.get();
+        let budget = if must_read_schema {
+            self.busy_retry_budget(&cx)
+        } else {
+            self.no_wait_budget.clone()
+        };
+        let cx = cx.with_busy_wait_budget(budget);
+        let looked = self
+            .within_busy_timeout(&cx, async || {
+                if self.committed_pager_refresh_allowed() {
+                    // File-backed autocommit prepares must refresh the committed MemDB
+                    // image before prepared-cache lookup so any cache hit is keyed
+                    // against the latest visible snapshot rather than stale local state.
+                    // After every commit of this connection's own that image is out of
+                    // date, and the schema is not.
+                    //
+                    // Keep this before the lightweight prepared-schema refresh below:
+                    // that path may advance `memdb_visible_commit_seq` without
+                    // hydrating rows, which would make a stale row image look current
+                    // to file-backed direct row lookup preparation.
+                    self.refresh_memdb_from_active_txn_if_dirty(&cx).await?;
+                    // Reloads when the published sequence moved past the
+                    // mirror, or when rows are hydrated eagerly but unloaded.
+                    // File connections keep rows unloaded by design, so an
+                    // unconditional reload here began a whole read
+                    // transaction on every prepare.
+                    self.refresh_memdb_if_stale(&cx).await?;
+                }
+                self.refresh_prepared_schema_state(&cx, true).await?;
+                if self.has_attached_databases()
+                    && let Ok(statement) = self.cached_parse_single(sql)
+                {
+                    let budget = cx.busy_wait_budget();
+                    return boxed_future(|| {
+                        self.refresh_attached_catalogs_named_in(&statement, budget)
+                    })
+                    .await;
+                }
+                Ok(true)
+            })
+            .await;
+        match looked {
+            Err(error) if !must_read_schema && error_is_a_peers_lock(&error) => {
+                tracing::debug!(%error, "prepared from the schema last read");
+                Ok(false)
+            }
+            looked => looked,
+        }
+    }
+
+    /// Run `look` again for as long as a peer's lock or commit refuses it and
+    /// the busy timeout, or the budget `cx` carries, allows. Nothing is held
+    /// while it waits.
+    async fn within_busy_timeout<T>(
+        &self,
+        cx: &Cx,
+        look: impl std::ops::AsyncFn() -> Result<T>,
+    ) -> Result<T> {
+        let mut handoff = BeginBusyRetryHandoff::default();
+        let mut budget = None;
+        loop {
+            cx.checkpoint().map_err(|_| FrankenError::Abort)?;
+            let refused = match look().await {
+                Err(error) if error.is_transient() => error,
+                done => return done,
+            };
+            let budget = budget.get_or_insert_with(|| self.busy_retry_budget(cx));
+            let Some(wait) = handoff.next_wait(budget.start(), budget.timeout()) else {
+                return Err(refused);
+            };
+            perform_begin_busy_retry_handoff(cx, wait).await?;
         }
     }
 
@@ -29981,6 +30326,7 @@ impl Connection {
             AttachedEnrolment::Write => fsqlite_ast::TransactionMode::Immediate,
             AttachedEnrolment::Begin(mode) => mode,
         };
+        let _busy_budget = self.lend_busy_budget(child);
         Box::pin(child.execute_begin(fsqlite_ast::BeginStatement { mode: Some(mode) })).await?;
         if mode == fsqlite_ast::TransactionMode::Deferred
             && let Some(txn) = child.active_txn.borrow_mut().as_mut()
@@ -40626,6 +40972,28 @@ impl Connection {
         }
     }
 
+    /// Let the connection of an attached database draw on the busy budget of
+    /// the statement it works for, until the returned guard is dropped. With a
+    /// clock of its own a statement that a peer's lock on that database refused
+    /// spent the busy timeout there, and again in this connection's retry
+    /// (bd-prepw).
+    fn lend_busy_budget<'a>(&self, child: &'a Self) -> Option<BusyBudgetScopeGuard<'a>> {
+        let own = self.busy_budget_scope.borrow();
+        let BusyBudgetScope::Armed(budget) = &*own else {
+            return None;
+        };
+        let mut scope = child.busy_budget_scope.borrow_mut();
+        if matches!(*scope, BusyBudgetScope::Armed(_)) {
+            return None;
+        }
+        *scope = BusyBudgetScope::Armed(budget.clone());
+        drop(scope);
+        Some(BusyBudgetScopeGuard {
+            scope: &child.busy_budget_scope,
+            owner: true,
+        })
+    }
+
     /// The retry uses the operation's actual clock and cannot widen either
     /// its supplied timeout or the connection's configured timeout.
     fn busy_retry_budget(&self, cx: &Cx) -> BusyWaitBudget {
@@ -42767,7 +43135,6 @@ impl Connection {
                 path: PathBuf::from(&self.path),
             });
         }
-        let op_cx = self.op_cx_after_background_status();
         // bd-dk9ra (close_flush): preparing a statement runs memdb refreshes that
         // reload from the pager and consume the one-shot live-vtab preservation
         // receipt. A prepare is not a committing boundary, so an uncommitted/parked
@@ -42778,68 +43145,41 @@ impl Connection {
         // clears it. Explicit reload_memdb_from_pager calls (not this prepare path)
         // still consume it, so the one-shot reload contract is unchanged.
         let saved_preservation_receipt = self.pending_local_live_vtab_preservation.borrow().clone();
-        // bd-t16-busy-recovery-qzu9p: the refresh prologue is a startup-class
-        // admission — under concurrent opens of a live-WAL file family, a
-        // peer's WAL-index recovery (legacy shm lock protocol, exclusive
-        // recovery locks) makes these refreshes transiently Busy/BusyRecovery
-        // and prepare failed fast, aborting T16 worker setup. Retry the
-        // transient class within the busy-timeout window (bootstrap floor for
-        // zero-timeout connections), exactly like the autocommit conflict
-        // retry and retry_busy_connection_bootstrap; non-transient errors and
-        // the compile phase below are untouched.
-        let busy_timeout_ms = (self.pragma_state.borrow().busy_timeout_ms.max(0) as u64)
-            .max(CONNECTION_BOOTSTRAP_BUSY_TIMEOUT_MS);
-        let refresh_deadline = Duration::from_millis(busy_timeout_ms);
-        let refresh_started = Instant::now();
-        let mut refresh_handoff = BeginBusyRetryHandoff::default();
-        loop {
-            op_cx.checkpoint().map_err(|_| FrankenError::Abort)?;
-            let attempt: Result<()> = async {
-                self.refresh_memdb_from_cached_write_txn_if_stale(&op_cx)
-                    .await?;
-                if self.committed_pager_refresh_allowed() {
-                    // File-backed autocommit prepares must refresh the committed MemDB
-                    // image before prepared-cache lookup so any cache hit is keyed
-                    // against the latest visible snapshot rather than stale local state.
-                    //
-                    // Keep this before the lightweight prepared-schema refresh below:
-                    // that path may advance `memdb_visible_commit_seq` without
-                    // hydrating rows, which would make a stale row image look current
-                    // to file-backed direct row lookup preparation.
-                    self.refresh_memdb_from_active_txn_if_dirty(&op_cx).await?;
-                    // Reloads when the published sequence moved past the
-                    // mirror, or when rows are hydrated eagerly but unloaded.
-                    // File connections keep rows unloaded by design, so an
-                    // unconditional reload here began a whole read
-                    // transaction on every prepare.
-                    self.refresh_memdb_if_stale(&op_cx).await?;
-                }
-                let _ = self.refresh_prepared_schema_state(&op_cx, true).await?;
-                if self.has_attached_databases()
-                    && let Ok(statement) = self.cached_parse_single(sql)
-                {
-                    boxed_future(|| self.refresh_attached_catalogs_named_in(&statement)).await?;
-                }
-                Ok(())
-            }
-            .await;
-            match attempt {
-                Ok(()) => break,
-                Err(error) if error.is_transient() => {
-                    op_cx.checkpoint().map_err(|_| FrankenError::Abort)?;
-                    match refresh_handoff.next_wait(refresh_started, refresh_deadline) {
-                        Some(wait) => perform_begin_busy_retry_handoff(&op_cx, wait).await?,
-                        None => return Err(error),
-                    }
-                }
-                Err(error) => return Err(error),
-            }
+        let looked = self.refresh_before_prepare(sql).await?;
+        self.restore_live_vtab_preservation(saved_preservation_receipt.as_ref());
+        let prepared = self.prepare_from_known_schema(sql, asks_authorizer).await;
+        if looked || !matches!(&prepared, Err(error) if error_is_prepare_time(error)) {
+            return prepared;
         }
-        if saved_preservation_receipt.is_some()
-            && self.pending_local_live_vtab_preservation.borrow().is_none()
-        {
-            *self.pending_local_live_vtab_preservation.borrow_mut() = saved_preservation_receipt;
+        // bd-prepw: a peer kept the schema from being compared, and it may be
+        // the one that has what the statement names. Only now is the peer
+        // waited for. If it stays, or has changed nothing, the refusal stands.
+        let offset = take_error_byte_offset();
+        let changed = self.adopt_schemas_changed_by_peers().await;
+        self.restore_live_vtab_preservation(saved_preservation_receipt.as_ref());
+        if changed {
+            return Box::pin(self.prepare_from_known_schema(sql, asks_authorizer)).await;
         }
+        if let Some(offset) = offset {
+            set_error_byte_offset(offset);
+        }
+        prepared
+    }
+
+    /// Put back the live-vtab preservation receipt a refresh has consumed.
+    fn restore_live_vtab_preservation(&self, saved: Option<&PendingLocalLiveVtabPreservation>) {
+        if saved.is_some() && self.pending_local_live_vtab_preservation.borrow().is_none() {
+            *self.pending_local_live_vtab_preservation.borrow_mut() = saved.cloned();
+        }
+    }
+
+    /// Prepare `sql`, or take it from the statements prepared before, with the
+    /// schema this connection has read last.
+    async fn prepare_from_known_schema(
+        &self,
+        sql: &str,
+        asks_authorizer: bool,
+    ) -> Result<PreparedStatement<'_>> {
         let profile_enabled = hot_path_profile_enabled();
         let lookup_start = profile_enabled.then(Instant::now);
         self.refresh_parse_cache_if_needed(sql);
@@ -48231,7 +48571,12 @@ impl Connection {
                 // A PRAGMA can have zero result columns and still carry a side
                 // effect. Dispatch it through the generic statement path rather
                 // than establishing the read-only snapshot used by SELECTs.
-                lean_future(|| stmt.ensure_schema_unchanged(&op_cx)).await?;
+                //
+                // bd-prepw: that path reads the database for the PRAGMAs that
+                // report on it, and takes up a peer's schema there. The others
+                // must not wait for the database, as in stock: beside a peer
+                // that locks it, not even `busy_timeout` could be set.
+                stmt.ensure_schema_identity_unchanged_after_local_refresh()?;
                 let rows_result = lean_future(|| {
                     self.execute_statement_after_background_status(statement, Some(params))
                 })
@@ -48687,6 +49032,13 @@ impl Connection {
             if stmt.prepared_schema_statement().is_some() {
                 return exactly_one_row_or_error(
                     self.run_prepared_schema_statement(stmt, params).await?,
+                );
+            }
+            if let Some(Statement::Pragma(_)) = stmt.deferred_query_statement.as_deref() {
+                // It runs outside of a read transaction there (bd-prepw).
+                return exactly_one_row_or_error(
+                    self.query_prepared_with_params_after_background_status(stmt, params)
+                        .await?,
                 );
             }
             if stmt.dml_dispatch.is_some() {
@@ -59496,7 +59848,7 @@ impl Connection {
                 self.schema_cookie() != cookie
             } else if error_is_prepare_time(error) {
                 let offset = take_error_byte_offset();
-                let moved = self.adopt_schema_changed_by_peer().await;
+                let moved = self.adopt_schemas_changed_by_peers().await;
                 if !moved && let Some(offset) = offset {
                     set_error_byte_offset(offset);
                 }
@@ -59645,7 +59997,8 @@ impl Connection {
         self.refresh_select_schema_before_relation_validation(statement)
             .await?;
         if self.statement_exec_depth.get() == 0 && self.has_attached_databases() {
-            boxed_future(|| self.refresh_attached_catalogs_named_in(statement)).await?;
+            boxed_future(|| self.refresh_attached_catalogs_of_text(statement, judges_names_again))
+                .await?;
         }
         let _judged = judges_names_again.then(|| {
             self.judged_schema_cookie.set(Some(self.schema_cookie()));
@@ -59836,7 +60189,9 @@ impl Connection {
 
     fn statement_validates_select_relations(statement: &Statement) -> bool {
         match statement {
-            Statement::Select(_) => true,
+            // bd-prepw: one without a relation does not wait for a peer that
+            // has locked the database.
+            Statement::Select(select) => !select_reads_no_storage(select),
             Statement::Insert(insert) => matches!(&insert.source, InsertSource::Select(_)),
             Statement::CreateTable(create) => {
                 matches!(&create.body, CreateTableBody::AsSelect(_))
@@ -60021,6 +60376,10 @@ impl Connection {
             }
             return Err(FrankenError::ReadOnly);
         }
+        // Needs no autocommit read transaction (a begin and commit were most of
+        // the cost of `SELECT 1`).
+        let storage_free_select =
+            matches!(statement, Statement::Select(select) if select_reads_no_storage(select));
         // `PRAGMA writable_schema` DML edits page-1 schema rows directly and
         // may be repairing malformed rows. Do not refresh the normal MemDB
         // schema image before the raw edit has had a chance to run.
@@ -60046,7 +60405,17 @@ impl Connection {
                         None => *self.concurrent_mode_default.borrow(),
                     })
                     && self.concurrent_begin_reloads_mirror_in_its_own_txn();
+                // bd-prepw: outside a transaction the reload begins one, and so
+                // waits for a peer that has locked the database. What reads
+                // neither rows nor the schema leaves it to the next statement
+                // that does.
+                let leaves_the_reload = self.committed_pager_refresh_allowed()
+                    && !self.force_full_schema_reload_once.get()
+                    && (storage_free_select
+                        || matches!(statement, Statement::Pragma(pragma)
+                            if !pragma_uses_a_database(pragma)));
                 if begin_reloads_in_own_txn
+                    || leaves_the_reload
                     || matches!(statement, Statement::Insert(ins)
                         if insert_source_is_memdb_read_free(&ins.source))
                 {
@@ -60113,14 +60482,6 @@ impl Connection {
         if !is_write && !is_txn_control && !self.skip_statement_memdb_refresh.get() {
             self.hydrate_memdb_armed_by_capture(&op_cx).await?;
         }
-        // A SELECT with no FROM, CTE, compound arm or subquery reads no
-        // storage. Like stock SQLite, whose program for it has no Transaction
-        // opcode, it needs no autocommit read transaction (a begin and commit
-        // were most of the cost of `SELECT 1`).
-        let storage_free_select = matches!(statement, Statement::Select(select)
-            if select.with.is_none()
-                && is_expression_only_select(select)
-                && !expression_only_has_subquery(select));
         // Some statements write without a transaction of MAIN to do it in, or
         // begin one themselves. For a hook they need one all the same.
         let hooked_write = self.has_transaction_hooks()
@@ -71911,6 +72272,27 @@ impl Connection {
                 &canonical,
                 registry,
                 prepared_column_names,
+                may_observe_change_tracking,
+            );
+        }
+        // bd-prepw: the fold of a subquery over the schema
+        // (`subquery_is_fixed_by_the_schema`) can leave a SELECT that reads no
+        // storage, and a change of the schema does not prepare such a one
+        // again. It is dispatched as written instead.
+        if let (Statement::Select(folded), Statement::Select(written)) =
+            (statement, original_statement)
+            && select_names_a_table(written)
+            && select_reads_no_storage(folded)
+        {
+            let canonical = number_statement_placeholders(original_statement)?;
+            return self.deferred_prepared_select(
+                &canonical.to_string(),
+                original_sql,
+                &canonical,
+                registry,
+                function_registry_generation,
+                prepared_column_names,
+                prepared_query_fast_path,
                 may_observe_change_tracking,
             );
         }
@@ -91961,6 +92343,15 @@ impl Connection {
         stmt: &PreparedStatement<'_>,
         cx: &Cx,
     ) -> Result<(bool, PreparedDmlEntryProof)> {
+        if !stmt.requires_schema_validation() {
+            // bd-prepw: a SELECT compiled without a table reads no storage. As
+            // in statement dispatch it needs no transaction, and so does not
+            // wait for a database that a peer has locked.
+            let entry_proof = stmt
+                .ensure_schema_unchanged_with_prebound_publication(cx)
+                .await?;
+            return Ok((false, entry_proof));
+        }
         self.refresh_memdb_from_active_txn_if_dirty(cx).await?;
         self.refresh_memdb_from_cached_write_txn_if_stale(cx)
             .await?;
@@ -104517,6 +104908,10 @@ impl Connection {
     /// returned in reverse schema (creation) order to match stock's debug-mode
     /// listing (`PragTyp_OPTIMIZE` in SQLite `pragma.c`, bd-yqkh0).
     async fn optimize_beneficial_tables(&self, mask: i64) -> Result<Vec<String>> {
+        let cx = self.op_cx()?;
+        // The tables there are now: a prepared PRAGMA may be older than a
+        // peer's change of the schema (bd-prepw).
+        boxed_future(|| self.refresh_prepared_schema_state(&cx, true)).await?;
         let candidates: Vec<TableSchema> = self
             .pragma_table_schemas_for_scope(PragmaSchemaScope::Main)
             .iter()
@@ -104533,7 +104928,6 @@ impl Connection {
         }
 
         let maybe_reanalyze = self.optimize_maybe_reanalyze_tables.borrow().clone();
-        let cx = self.op_cx()?;
         let has_active_txn = self.active_txn.borrow().is_some();
         if has_active_txn {
             let mut guard = self.active_txn.borrow_mut();
@@ -124575,7 +124969,7 @@ impl Connection {
             }
         }
         for name in self.attached_database_names() {
-            self.refresh_attached_catalog(&name).await?;
+            self.refresh_attached_catalog(&name, None).await?;
             let found = self.with_attached_connection(&name, |child| {
                 Ok(matches(child, PragmaSchemaScope::Main))
             })?;
@@ -124614,7 +125008,7 @@ impl Connection {
             if !is_local {
                 for schema in self.attached_database_names() {
                     // The check itself reports a database that cannot be read.
-                    if let Err(error) = self.refresh_attached_catalog(&schema).await {
+                    if let Err(error) = self.refresh_attached_catalog(&schema, None).await {
                         tracing::debug!(%schema, %error, "attached catalog left as it was");
                     }
                 }
@@ -124624,14 +125018,14 @@ impl Connection {
             match pragma.name.schema.as_deref() {
                 None => {
                     for schema in self.attached_database_names() {
-                        self.refresh_attached_catalog(&schema).await?;
+                        self.refresh_attached_catalog(&schema, None).await?;
                     }
                 }
                 Some(schema) => {
                     let mut used = AttachedCatalogUse::default();
                     self.note_attached_database(Some(schema), &mut used);
                     for schema in &used.named {
-                        self.refresh_attached_catalog(schema).await?;
+                        self.refresh_attached_catalog(schema, None).await?;
                     }
                 }
             }
@@ -159991,6 +160385,21 @@ fn expression_only_has_subquery(select: &SelectStatement) -> bool {
             expr_has_any_subquery(&limit.limit)
                 || limit.offset.as_ref().is_some_and(expr_has_any_subquery)
         })
+}
+
+/// Whether `select` reads no storage: it has no FROM, CTE, compound arm or
+/// subquery, and no `IN` over a table. Stock SQLite's program for such a SELECT
+/// has no Transaction opcode.
+fn select_reads_no_storage(select: &SelectStatement) -> bool {
+    select.with.is_none()
+        && is_expression_only_select(select)
+        && !expression_only_has_subquery(select)
+        && !select_names_a_table(select)
+}
+
+/// Whether `select` names a table, view or CTE at any depth.
+fn select_names_a_table(select: &SelectStatement) -> bool {
+    visit_select_qualified_names(select, &mut |_| Err(FrankenError::Abort)).is_err()
 }
 
 /// bd-2fong: narrow variant for the eager-rewrite skip in
@@ -230191,6 +230600,12 @@ fn error_is_conflict_resolvable(error: &FrankenError) -> bool {
             | FrankenError::RaiseRollback(_)
             | FrankenError::RaiseIgnore
     ) && error_is_constraint_violation(error)
+}
+
+/// Whether `error` says that a peer holds the database. A strict multi-process
+/// connection has an error of its own for that.
+const fn error_is_a_peers_lock(error: &FrankenError) -> bool {
+    error.is_transient() || matches!(error, FrankenError::MultiProcessContractViolation { .. })
 }
 
 /// bd-rwo47: whether stock raises `error` only while it prepares a statement:
@@ -329861,7 +330276,10 @@ mod pager_routing_tests {
     fn test_prepared_query_row_clears_stale_active_txn_memdb_flag_after_transaction_end() {
         asupersync::test_utils::run_test(|| async {
             let conn = Connection::open(":memory:").await.unwrap();
-            let stmt = conn.prepare("SELECT 99").await.unwrap();
+            conn.execute_batch("CREATE TABLE t(a); INSERT INTO t VALUES(99);")
+                .await
+                .unwrap();
+            let stmt = conn.prepare("SELECT a FROM t").await.unwrap();
             conn.memdb_requires_active_txn_reload.set(true);
             conn.in_transaction.set(false);
             *conn.active_txn.borrow_mut() = None;

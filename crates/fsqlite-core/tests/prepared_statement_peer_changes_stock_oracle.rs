@@ -10,6 +10,13 @@
 //! without the new column for good. Bundled SQLite 3.54.1 runs every statement
 //! beside FrankenSQLite, on a copy of the same database.
 //!
+//! bd-prepw: the last tests have the peer hold a database. Whatever its busy
+//! timeout, an open connection took up to 30 seconds to prepare any statement,
+//! `PRAGMA busy_timeout` included, and then failed. SQLite prepares from the
+//! schema it has read and waits when the statement runs, or when it knows no
+//! object of a name; that wait was missing beside a crashed writer's journal.
+//! Of the statements it has prepared, only those wait that read the database.
+//!
 //! The peer has to be another process: one in this process shares the engine's
 //! commit clock, which told a connection of its changes all along.
 
@@ -18,8 +25,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::{Duration, Instant};
 
-use fsqlite_core::connection::{Connection, Row};
+use fsqlite_core::connection::{Connection, PreparedStatement, Row};
 use fsqlite_types::value::SqliteValue;
 use rusqlite::functions::FunctionFlags;
 use rusqlite::types::ValueRef;
@@ -143,12 +151,27 @@ impl Peer {
 
     /// Open the database at `path`, run `sql`, and close it again.
     fn change(&mut self, path: &Path, sql: &str) {
-        writeln!(self.input, "{}\t{sql}", path.display()).expect("ask the peer");
+        self.ask("change", path, sql);
+        self.wait();
+    }
+
+    /// Open the database at `path`, run `sql`, and keep it open.
+    fn hold(&mut self, path: &Path, sql: &str) {
+        self.ask("hold", path, sql);
+        self.wait();
+    }
+
+    /// Ask for something without waiting for it; [`Self::wait`] has to follow.
+    fn ask(&mut self, verb: &str, path: &Path, sql: &str) {
+        writeln!(self.input, "{verb}\t{}\t{sql}", path.display()).expect("ask the peer");
+    }
+
+    fn wait(&mut self) {
         let mut line = String::new();
         while !line.contains(CHANGED) {
             line.clear();
             let read = self.output.read_line(&mut line).expect("read the peer");
-            assert!(read > 0, "the peer failed at {sql}");
+            assert!(read > 0, "the peer failed");
         }
     }
 
@@ -166,18 +189,67 @@ fn changes_databases_in_a_process_of_its_own() {
     if std::env::var_os(PEER_VARIABLE).is_none() {
         return;
     }
+    let mut held = None;
+    #[cfg(unix)]
+    let mut read = None;
     for line in std::io::stdin().lock().lines() {
         let line = line.expect("a line of input");
-        let (path, sql) = line.split_once('\t').expect("a path and its SQL");
-        let database = rusqlite::Connection::open(path).expect("the peer opens");
-        // Hundreds of small databases that no crash has to spare.
-        database
-            .execute_batch("PRAGMA synchronous = OFF")
-            .expect("synchronous");
-        database.execute_batch(sql).expect(sql);
-        database.close().expect("the peer closes");
+        let (verb, rest) = line.split_once('\t').expect("a verb");
+        let (path, sql) = rest.split_once('\t').expect("a path and its SQL");
+        match verb {
+            "change" | "hold" => {
+                let database = rusqlite::Connection::open(path).expect("the peer opens");
+                // Hundreds of small databases that no crash has to spare.
+                database
+                    .execute_batch("PRAGMA synchronous = OFF")
+                    .expect("synchronous");
+                database.execute_batch(sql).expect(sql);
+                if verb == "hold" {
+                    held = Some(database);
+                } else {
+                    database.close().expect("the peer closes");
+                }
+            }
+            "commit later" => {
+                std::thread::sleep(LATER);
+                let database: rusqlite::Connection = held.take().expect("a database held open");
+                database.execute_batch("COMMIT").expect("commit");
+                database.close().expect("the peer closes");
+            }
+            #[cfg(unix)]
+            "read" => read = Some(shared_lock(path)),
+            #[cfg(unix)]
+            "stop reading later" => {
+                std::thread::sleep(LATER);
+                drop(read.take());
+            }
+            _ => panic!("no such verb: {verb}"),
+        }
         println!("{CHANGED}");
     }
+}
+
+/// How long a peer that is waited for still holds the database.
+const LATER: Duration = Duration::from_millis(300);
+
+/// The lock of a reader, without a reader: one would roll the journal back.
+#[cfg(unix)]
+fn shared_lock(path: &str) -> std::fs::File {
+    use nix::fcntl::{FcntlArg, fcntl};
+    use nix::libc;
+
+    const SHARED_FIRST: i64 = 0x4000_0002;
+    const SHARED_SIZE: i64 = 510;
+    let database = std::fs::File::open(path).expect("open the database file");
+    let shared = libc::flock {
+        l_type: libc::c_short::try_from(libc::F_RDLCK).expect("a lock type"),
+        l_whence: libc::c_short::try_from(libc::SEEK_SET).expect("a whence"),
+        l_start: SHARED_FIRST,
+        l_len: SHARED_SIZE,
+        l_pid: 0,
+    };
+    fcntl(&database, FcntlArg::F_SETLK(&shared)).expect("share the database");
+    database
 }
 
 /// How the open connection runs a statement after the peer's change.
@@ -247,6 +319,7 @@ const CHANGES: &[(&str, &[&str])] = &[
             "SELECT name FROM pragma_table_info('t'{s})",
             "SELECT schema, name, ncol FROM pragma_table_list WHERE name = 't'",
             "SELECT name FROM {q}sqlite_master",
+            "SELECT 5 LIMIT EXISTS (SELECT 1 FROM {q}sqlite_master WHERE name = 't')",
             // Not everything exists now that something new does.
             "SELECT a FROM {q}nosuch",
             "SELECT nosuch FROM {q}t",
@@ -608,6 +681,653 @@ fn a_held_statement_sees_a_peers_schema_in_wal_mode() {
 #[test]
 fn a_held_statement_sees_a_peers_schema_in_rollback_mode() {
     statements_after_a_peers_change_match_stock("DELETE", Run::Held);
+}
+
+/// An open connection of one of the engines.
+enum Open {
+    Stock(rusqlite::Connection),
+    Ours(Box<Connection>),
+}
+
+impl Open {
+    /// It knows the schemas of both databases, and waits for a minute.
+    async fn new(engine: &str, databases: &Databases) -> Self {
+        let open = if engine == "stock" {
+            Self::Stock(rusqlite::Connection::open(&databases.main).expect("open stock"))
+        } else {
+            let path = databases.main.to_str().expect("UTF-8 path");
+            let connection = Connection::open(path).await;
+            Self::Ours(Box::new(connection.expect("open FrankenSQLite")))
+        };
+        for sql in [
+            databases.attach().as_str(),
+            "SELECT * FROM early",
+            "PRAGMA busy_timeout = 60000",
+        ] {
+            let answer = open.run(sql, true).await;
+            assert!(!answer.contains("error"), "{engine}: {sql}: {answer}");
+        }
+        open
+    }
+
+    fn locked(answer: String) -> String {
+        if answer.starts_with("error: database is busy") {
+            "error: database is locked".to_owned()
+        } else {
+            answer
+        }
+    }
+
+    /// Prepare `sql`, and do no more with it.
+    async fn prepare(&self, sql: &str) -> String {
+        let refused = match self {
+            Self::Stock(connection) => connection.prepare(sql).err().map(|e| e.to_string()),
+            Self::Ours(connection) => connection.prepare(sql).await.err().map(|e| e.to_string()),
+        };
+        refused.map_or_else(
+            || "prepared".to_owned(),
+            |error| Self::locked(show_error(&error)),
+        )
+    }
+
+    /// Run `sql` from its text, or prepare it and run that.
+    async fn run(&self, sql: &str, from_text: bool) -> String {
+        Self::locked(match self {
+            Self::Stock(connection) => match connection.prepare(sql) {
+                Ok(mut statement) => show_stock(Ok(&mut statement)),
+                Err(error) => show_stock(Err(error)),
+            },
+            Self::Ours(connection) if from_text => show(connection.query(sql).await),
+            Self::Ours(connection) => match connection.prepare(sql).await {
+                Ok(statement) => show(statement.query().await),
+                Err(error) => show_error(&error.to_string()),
+            },
+        })
+    }
+
+    /// Prepare `sql` to run it later.
+    async fn hold(&self, sql: &str) -> HeldStatement<'_> {
+        match self {
+            Self::Stock(connection) => HeldStatement::Stock(connection.prepare(sql).expect(sql)),
+            Self::Ours(connection) => {
+                HeldStatement::Ours(Box::new(connection.prepare(sql).await.expect(sql)))
+            }
+        }
+    }
+
+    async fn close(self) {
+        if let Self::Ours(connection) = self {
+            connection.close().await.expect("close FrankenSQLite");
+        }
+    }
+}
+
+/// A statement prepared on an [`Open`] connection.
+enum HeldStatement<'a> {
+    Stock(rusqlite::Statement<'a>),
+    Ours(Box<PreparedStatement<'a>>),
+}
+
+impl HeldStatement<'_> {
+    async fn run(&mut self) -> String {
+        Open::locked(match self {
+            Self::Stock(statement) => show_stock(Ok(statement)),
+            Self::Ours(statement) => show(statement.query().await),
+        })
+    }
+
+    /// Run it for the one row it gives, which FrankenSQLite does separately.
+    async fn only_row(&mut self) -> String {
+        match self {
+            Self::Stock(_) => self.run().await,
+            Self::Ours(statement) => {
+                Open::locked(show(statement.query_row().await.map(|row| vec![row])))
+            }
+        }
+    }
+}
+
+/// Far less than the minute a connection may wait, and than the 30 seconds a
+/// prepare used to take, but enough for a busy machine.
+const AT_ONCE: Duration = Duration::from_secs(12);
+
+/// bd-prepw: a peer holds the database exclusively, in rollback mode. What
+/// needs nothing from it runs, and the rest is prepared, without waiting. A
+/// statement then waits when it runs, for as long as the connection was told
+/// to, and a name nobody knows is looked for until the time is up or the peer
+/// is done.
+#[test]
+fn a_statement_is_prepared_beside_a_locked_database() {
+    const HOLD: &str = "BEGIN EXCLUSIVE; CREATE TABLE fresh(b); INSERT INTO fresh VALUES(7);";
+    asupersync::test_utils::run_test(|| async {
+        let mut peer = Peer::start();
+        for place in PLACES {
+            let folder = tempfile::tempdir().expect("tempdir");
+            let known = format!("SELECT a FROM {}early", place.qualifier);
+            let unknown = format!("SELECT b FROM {}fresh", place.qualifier);
+            let missing = format!("error: no such table: {}fresh", place.qualifier);
+            for engine in ["stock", "ours"] {
+                let case = format!("{engine}, {place:?}");
+                let databases = Databases::new(folder.path(), engine, "DELETE", place, &mut peer);
+                let open = Open::new(engine, &databases).await;
+                peer.hold(&databases.changed, HOLD);
+
+                let began = Instant::now();
+                assert_eq!(open.prepare(&known).await, "prepared", "{case}");
+                assert_eq!(open.run("SELECT 'plain'", false).await, "plain", "{case}");
+                let timeout = open.run("PRAGMA busy_timeout = 300", false).await;
+                assert_eq!(timeout, "300", "{case}");
+                assert!(began.elapsed() < AT_ONCE, "{case}: {:?}", began.elapsed());
+
+                // Prepared or from its text, and with a database attached: a
+                // statement waits once.
+                for (sql, answer) in [
+                    (&known, "error: database is locked"),
+                    (&unknown, missing.as_str()),
+                ] {
+                    for from_text in [false, true] {
+                        // A slow machine may add to one of the waits, but a
+                        // second busy timeout is added to every one.
+                        let mut waited = Duration::MAX;
+                        for _ in 0..3 {
+                            // After a wait that used the timeout up, SQLite's
+                            // next prepare gives up at once. Setting the
+                            // timeout ends that.
+                            open.run("PRAGMA busy_timeout = 1000", false).await;
+                            let began = Instant::now();
+                            assert_eq!(open.run(sql, from_text).await, answer, "{case}");
+                            waited = waited.min(began.elapsed());
+                            if waited < Duration::from_millis(1900) {
+                                break;
+                            }
+                        }
+                        assert!(
+                            waited > Duration::from_millis(900)
+                                && waited < Duration::from_millis(1900),
+                            "{case}: {sql}, from its text: {from_text}: waited {waited:?}"
+                        );
+                    }
+                }
+                // No lock hides that a table does not exist. (From its text, a
+                // write to MAIN is refused for the lock first, not for the name.)
+                if place.attached {
+                    open.run("PRAGMA busy_timeout = 100", false).await;
+                    for write in [
+                        "DELETE FROM {q}fresh WHERE b = 7",
+                        "INSERT INTO {q}fresh VALUES(1)",
+                    ] {
+                        let sql = write.replace("{q}", place.qualifier);
+                        assert_eq!(open.run(&sql, true).await, missing, "{case}: {sql}");
+                    }
+                }
+
+                open.run("PRAGMA busy_timeout = 60000", false).await;
+                peer.ask("commit later", &databases.changed, "");
+                assert_eq!(open.run(&unknown, false).await, "7", "{case}");
+                peer.wait();
+                open.close().await;
+            }
+        }
+        peer.stop();
+    });
+}
+
+/// Statements that SQLite answers without a look at the database.
+const READS_NOTHING: [&str; 34] = [
+    "SELECT 1",
+    "SELECT abs(-3) || 'x'",
+    "VALUES(1), (2)",
+    // These have no program of their own in FrankenSQLite.
+    "SELECT 5 WHERE 1",
+    "SELECT 2 ORDER BY 1",
+    "SELECT 2 LIMIT 1 + 0",
+    "SELECT max(3)",
+    "SELECT count(*)",
+    "SELECT 1 GROUP BY 1",
+    "SELECT row_number() OVER ()",
+    "PRAGMA busy_timeout",
+    "PRAGMA foreign_keys = ON",
+    "PRAGMA foreign_keys",
+    "PRAGMA query_only",
+    "PRAGMA synchronous = FULL",
+    "PRAGMA synchronous",
+    "PRAGMA cache_size = 500",
+    "PRAGMA cache_size",
+    "PRAGMA temp_store = MEMORY",
+    "PRAGMA temp_store",
+    "PRAGMA locking_mode",
+    "PRAGMA journal_size_limit",
+    "PRAGMA secure_delete",
+    "PRAGMA page_size",
+    "PRAGMA database_list",
+    "PRAGMA collation_list",
+    "PRAGMA recursive_triggers = ON",
+    "PRAGMA defer_foreign_keys = ON",
+    "PRAGMA ignore_check_constraints = OFF",
+    "PRAGMA read_uncommitted",
+    "PRAGMA wal_autocheckpoint",
+    "PRAGMA automatic_index",
+    "PRAGMA case_sensitive_like = OFF",
+    "PRAGMA nosuch",
+];
+
+/// Statements that have to read it.
+const READS_THE_DATABASE: [&str; 11] = [
+    "SELECT count(*) FROM early",
+    "SELECT 1 IN early",
+    "SELECT 5 LIMIT EXISTS (SELECT 1 FROM sqlite_master WHERE name = 't')",
+    "SELECT count(*) FROM pragma_table_info('early')",
+    "PRAGMA user_version",
+    "PRAGMA application_id",
+    "PRAGMA page_count",
+    "PRAGMA schema_version",
+    "PRAGMA table_info(early)",
+    "PRAGMA table_list",
+    "PRAGMA integrity_check",
+];
+
+/// bd-prepw: once prepared, every statement waited for a database that a peer
+/// had locked, and then failed: a pool's `SELECT 1`, and the very PRAGMA that
+/// sets how long to wait. Those that do read it have to wait and to fail.
+#[test]
+fn only_what_reads_a_locked_database_waits_for_it() {
+    asupersync::test_utils::run_test(|| async {
+        let mut peer = Peer::start();
+        let folder = tempfile::tempdir().expect("tempdir");
+        for engine in ["stock", "ours"] {
+            let databases = Databases::new(folder.path(), engine, "DELETE", PLACES[0], &mut peer);
+            let open = Open::new(engine, &databases).await;
+            let mut held_ones = Vec::new();
+            for sql in READS_NOTHING.into_iter().chain(READS_THE_DATABASE) {
+                held_ones.push(open.hold(sql).await);
+            }
+            let (nothing, database) = held_ones.split_at_mut(READS_NOTHING.len());
+            peer.hold(&databases.changed, "BEGIN EXCLUSIVE");
+
+            for (sql, held) in READS_NOTHING.into_iter().zip(nothing) {
+                let began = Instant::now();
+                let answer = held.run().await;
+                assert!(!answer.contains("error"), "{engine}, {sql}: {answer}");
+                assert_eq!(open.run(sql, false).await, answer, "{engine}, {sql}: new");
+                assert_eq!(open.run(sql, true).await, answer, "{engine}, {sql}: text");
+                if !answer.is_empty() && !answer.contains("; ") {
+                    assert_eq!(held.only_row().await, answer, "{engine}, {sql}: one row");
+                }
+                assert!(
+                    began.elapsed() < AT_ONCE,
+                    "{engine}, {sql}: {:?}",
+                    began.elapsed()
+                );
+            }
+
+            open.run("PRAGMA busy_timeout = 150", false).await;
+            for (sql, held) in READS_THE_DATABASE.into_iter().zip(database) {
+                for way in ["held", "new", "text"] {
+                    let began = Instant::now();
+                    let answer = match way {
+                        "held" => held.run().await,
+                        _ => open.run(sql, way == "text").await,
+                    };
+                    let waited = began.elapsed();
+                    assert_eq!(
+                        answer, "error: database is locked",
+                        "{engine}, {sql}: {way}"
+                    );
+                    assert!(
+                        waited > Duration::from_millis(120) && waited < AT_ONCE,
+                        "{engine}, {sql}: {way} waited {waited:?}"
+                    );
+                }
+            }
+            drop(held_ones);
+            open.close().await;
+        }
+        peer.stop();
+    });
+}
+
+/// Work of a connection's own. Not among it: a CREATE TABLE that is rolled back,
+/// after which SQLite too reads the schema again before it prepares.
+const OWN_WORK: [&[&str]; 9] = [
+    &["INSERT INTO {q}early VALUES(2)"],
+    &["UPDATE {q}early SET a = 3 WHERE a = 1"],
+    &["DELETE FROM {q}early WHERE a = 1"],
+    &["BEGIN", "INSERT INTO {q}early VALUES(2)", "COMMIT"],
+    &["BEGIN", "INSERT INTO {q}early VALUES(2)", "ROLLBACK"],
+    &[
+        "CREATE TABLE {q}own(a INTEGER PRIMARY KEY AUTOINCREMENT, b)",
+        "INSERT INTO {q}own(b) VALUES(5)",
+    ],
+    &["BEGIN", "CREATE TABLE {q}own(a)", "COMMIT"],
+    &["CREATE TEMP TABLE own(a)", "INSERT INTO own VALUES(2)"],
+    &["CREATE INDEX {q}own ON early(a)"],
+];
+
+/// bd-prepw: after a commit of its own a connection read the database again
+/// before it prepared anything, and so waited for a peer that had it. What it
+/// prepares then must still see its own work and the peer's.
+#[test]
+fn a_statement_is_prepared_after_own_work_beside_a_locked_database() {
+    const PREPARED: [&str; 4] = [
+        "SELECT 1",
+        "SELECT a FROM {q}early",
+        "SELECT a FROM {q}early WHERE rowid = 1",
+        "SELECT a FROM {q}early WHERE rowid = 3",
+    ];
+    asupersync::test_utils::run_test(|| async {
+        let mut peer = Peer::start();
+        for place in PLACES {
+            for work in OWN_WORK {
+                if place.attached && place.qualifier.is_empty() && work[0].contains("INDEX") {
+                    // Without a qualifier it is an index of a table in MAIN.
+                    continue;
+                }
+                let folder = tempfile::tempdir().expect("tempdir");
+                let mut answers = Vec::new();
+                for engine in ["stock", "ours"] {
+                    let case = format!("{engine}, {work:?}, {place:?}");
+                    let databases =
+                        Databases::new(folder.path(), engine, "DELETE", place, &mut peer);
+                    let open = Open::new(engine, &databases).await;
+                    for sql in std::iter::once(&"PRAGMA synchronous = OFF").chain(work) {
+                        let answer = open.run(&sql.replace("{q}", place.qualifier), true).await;
+                        assert!(!answer.contains("error"), "{case}: {sql}: {answer}");
+                    }
+                    peer.hold(
+                        &databases.changed,
+                        "BEGIN EXCLUSIVE; INSERT INTO early(rowid, a) VALUES(3, 77);",
+                    );
+
+                    let began = Instant::now();
+                    let mut held = Vec::new();
+                    for sql in PREPARED {
+                        held.push(open.hold(&sql.replace("{q}", place.qualifier)).await);
+                    }
+                    assert_eq!(held[0].run().await, "1", "{case}");
+                    open.run("PRAGMA busy_timeout = 100", false).await;
+                    let waited = began.elapsed();
+                    assert!(waited < AT_ONCE, "{case}: waited {waited:?}");
+                    for held in &mut held[1..] {
+                        let answer = held.run().await;
+                        assert_eq!(answer, "error: database is locked", "{case}");
+                    }
+
+                    open.run("PRAGMA busy_timeout = 60000", false).await;
+                    peer.ask("commit later", &databases.changed, "");
+                    let mut seen = Vec::new();
+                    for held in &mut held {
+                        seen.push(held.run().await);
+                    }
+                    peer.wait();
+                    drop(held);
+                    open.close().await;
+                    assert!(seen[1].ends_with("77"), "{case}: {seen:?}");
+                    answers.push(seen);
+                }
+                assert_eq!(answers[1], answers[0], "{work:?}, {place:?}");
+            }
+        }
+        peer.stop();
+    });
+}
+
+const SEEN: &str = "CREATE TEMP VIEW seen AS SELECT * FROM aux.early";
+const LOG: &str = "CREATE TEMP TABLE log(q)";
+
+/// What a connection has of its own, and statements that read `aux.early`.
+const READS_AN_ATTACHED_DATABASE: [(&[&str], &[&str]); 9] = [
+    (&[], &["SELECT * FROM aux.early, elsewhere"]),
+    (&[SEEN], &["SELECT * FROM seen"]),
+    (&[SEEN], &["SELECT * FROM seen, elsewhere"]),
+    (
+        &["CREATE TEMP VIEW both AS SELECT e.*, o.* FROM aux.early AS e, main.elsewhere AS o"],
+        &["SELECT * FROM both"],
+    ),
+    (
+        &[SEEN, "CREATE TEMP VIEW outside AS SELECT * FROM seen"],
+        &["SELECT * FROM outside, elsewhere"],
+    ),
+    // The connection has not heard of `fresh` yet.
+    (&[], &["SELECT * FROM third.fresh, aux.early"]),
+    (&[], &["SELECT * FROM aux.early, third.fresh"]),
+    (&[SEEN], &["SELECT * FROM third.fresh, seen"]),
+    (
+        &[
+            LOG,
+            "CREATE TEMP TRIGGER counts AFTER INSERT ON main.elsewhere \
+             BEGIN INSERT INTO log SELECT count(*) FROM aux.early; END",
+        ],
+        &["INSERT INTO elsewhere VALUES(10)", "SELECT q FROM log"],
+    ),
+];
+
+/// bd-prepw: a statement can reach a locked database through a TEMP view or
+/// trigger, or name a table nobody knows beside one of its tables. It was not
+/// waited for then: the peer's rows were read by the columns of the old schema,
+/// and a column that was gone gave its own name as its value.
+#[test]
+fn an_attached_database_is_waited_for_through_a_view_or_trigger() {
+    asupersync::test_utils::run_test(|| async {
+        let mut peer = Peer::start();
+        for (own, statements) in READS_AN_ATTACHED_DATABASE {
+            for from_text in [true, false] {
+                let folder = tempfile::tempdir().expect("tempdir");
+                let mut answers = Vec::new();
+                for engine in ["stock", "ours"] {
+                    let databases =
+                        Databases::new(folder.path(), engine, "DELETE", PLACES[1], &mut peer);
+                    let third = folder.path().join(format!("{engine}_third.db"));
+                    peer.change(&third, "CREATE TABLE old(v)");
+                    let open = Open::new(engine, &databases).await;
+                    let attach = format!("ATTACH '{}' AS third", third.display());
+                    let known = [attach.as_str(), "SELECT * FROM third.old"];
+                    for sql in known.iter().chain(own) {
+                        let answer = open.run(sql, true).await;
+                        assert!(!answer.contains("error"), "{engine}: {sql}: {answer}");
+                    }
+                    peer.change(
+                        &third,
+                        "CREATE TABLE fresh(v); INSERT INTO fresh VALUES('V');",
+                    );
+                    peer.hold(
+                        &databases.aux,
+                        "BEGIN EXCLUSIVE; ALTER TABLE early RENAME TO later; \
+                         CREATE TABLE early(n, m); INSERT INTO early VALUES('N', 'M'), ('O', 'P');",
+                    );
+                    peer.ask("commit later", &databases.aux, "");
+                    let mut seen = Vec::new();
+                    for sql in statements {
+                        seen.push(open.run(sql, from_text).await);
+                    }
+                    peer.wait();
+                    open.close().await;
+                    answers.push(seen);
+                }
+                let of_the_peer = if statements.len() > 1 { "2" } else { "M" };
+                assert!(
+                    answers[0].last().unwrap().contains(of_the_peer),
+                    "stock waits: {answers:?}"
+                );
+                assert_eq!(
+                    answers[1], answers[0],
+                    "{own:?}, {statements:?}, from its text: {from_text}"
+                );
+            }
+        }
+        peer.stop();
+    });
+}
+
+/// What a connection has of its own, and a statement that reads only MAIN.
+const READS_MAIN: [(&[&str], &str); 4] = [
+    (&[], "SELECT * FROM elsewhere"),
+    (
+        &["CREATE TEMP VIEW seen AS SELECT * FROM main.elsewhere"],
+        "SELECT * FROM seen",
+    ),
+    (
+        &["CREATE TEMP VIEW seen AS SELECT * FROM elsewhere"],
+        "SELECT * FROM seen",
+    ),
+    (
+        &[
+            LOG,
+            "CREATE TEMP TRIGGER notes AFTER INSERT ON main.elsewhere \
+             BEGIN INSERT INTO log VALUES(new.z); END",
+        ],
+        "INSERT INTO elsewhere VALUES(10)",
+    ),
+];
+
+/// bd-prepw: because a TEMP view or trigger may read any database, a statement
+/// with one looked at all of them. In a transaction each look made a database
+/// part of it, and so waited for a peer that held one the statement never read.
+#[test]
+fn an_attached_database_that_is_not_read_holds_nothing_up() {
+    asupersync::test_utils::run_test(|| async {
+        let mut peer = Peer::start();
+        for (own, sql) in READS_MAIN {
+            for in_a_transaction in [false, true] {
+                let folder = tempfile::tempdir().expect("tempdir");
+                for engine in ["stock", "ours"] {
+                    let case = format!("{engine}, {own:?}, in a transaction: {in_a_transaction}");
+                    let databases =
+                        Databases::new(folder.path(), engine, "DELETE", PLACES[1], &mut peer);
+                    let open = Open::new(engine, &databases).await;
+                    for sql in own {
+                        let answer = open.run(sql, true).await;
+                        assert!(!answer.contains("error"), "{case}: {sql}: {answer}");
+                    }
+                    peer.hold(
+                        &databases.aux,
+                        "BEGIN EXCLUSIVE; INSERT INTO early VALUES(2);",
+                    );
+
+                    let began = Instant::now();
+                    if in_a_transaction {
+                        assert_eq!(open.run("BEGIN", true).await, "", "{case}");
+                    }
+                    for from_text in [true, false] {
+                        let answer = open.run(sql, from_text).await;
+                        let expected = if sql.starts_with("SELECT") { "9" } else { "" };
+                        assert_eq!(answer, expected, "{case}: {sql}");
+                    }
+                    if in_a_transaction {
+                        assert_eq!(open.run("COMMIT", true).await, "", "{case}");
+                    }
+                    let waited = began.elapsed();
+                    assert!(waited < AT_ONCE, "{case}: {sql}: waited {waited:?}");
+
+                    peer.ask("commit later", &databases.aux, "");
+                    peer.wait();
+                    open.close().await;
+                }
+            }
+        }
+        peer.stop();
+    });
+}
+
+/// bd-prepw: a prepared `PRAGMA optimize` went by the tables of when it was
+/// prepared, and wrote statistics for one that a peer had renamed since.
+#[test]
+fn a_held_optimize_analyzes_the_tables_there_are() {
+    const MAKE: &str = "CREATE TABLE t(a, b); CREATE INDEX tb ON t(b); \
+        INSERT INTO t VALUES(1, 2), (2, 3); ANALYZE; DELETE FROM sqlite_stat1 WHERE 1;";
+    const CHANGE: &str = "ALTER TABLE t RENAME TO other; DROP INDEX tb; \
+        CREATE INDEX oy ON other(b); INSERT INTO other VALUES(3, 3);";
+    asupersync::test_utils::run_test(|| async {
+        let mut peer = Peer::start();
+        for mode in ["WAL", "DELETE"] {
+            for run in [Run::Held, Run::Prepared, Run::Text] {
+                for engine in ["stock", "ours"] {
+                    let case = format!("{engine}, {mode}, {run:?}");
+                    let folder = tempfile::tempdir().expect("tempdir");
+                    let path = folder.path().join("database.db");
+                    peer.change(&path, &format!("PRAGMA journal_mode = {mode}; {MAKE}"));
+                    let open = Open::at(engine, &path).await;
+                    // Every table, whether the connection has read it or not.
+                    let optimize = "PRAGMA optimize(0x10002)";
+                    let rows = open.run("SELECT count(*) FROM t", true).await;
+                    assert_eq!(rows, "2", "{case}");
+                    let mut held = match run {
+                        Run::Held => Some(open.hold(optimize).await),
+                        _ => None,
+                    };
+                    peer.change(&path, CHANGE);
+                    let answer = match &mut held {
+                        Some(held) => held.run().await,
+                        None => open.run(optimize, run == Run::Text).await,
+                    };
+                    assert_eq!(answer, "", "{case}");
+                    drop(held);
+                    open.close().await;
+
+                    let judge = Open::at("stock", &path).await;
+                    let statistics = judge.run("SELECT * FROM sqlite_stat1", true).await;
+                    assert_eq!(statistics, "other|oy|3 2", "{case}");
+                    let check = judge.run("PRAGMA integrity_check", true).await;
+                    assert_eq!(check, "ok", "{case}");
+                }
+            }
+        }
+        peer.stop();
+    });
+}
+
+/// bd-prepw: a writer crashed, and a reader keeps its journal from being rolled
+/// back. The look for a peer's new table failed at once, where SQLite waits
+/// for the reader, and the table that was there all along was not found.
+#[cfg(unix)]
+#[test]
+fn a_new_table_is_looked_for_beside_a_crashed_writers_journal() {
+    const CRASH: &str = "PRAGMA synchronous = FULL; PRAGMA cache_size = 5; \
+        CREATE TABLE fresh(b); INSERT INTO fresh VALUES(7); CREATE TABLE filler(c); BEGIN; \
+        INSERT INTO filler WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n \
+        WHERE i < 300) SELECT hex(zeroblob(400)) FROM n;";
+    asupersync::test_utils::run_test(|| async {
+        let mut peer = Peer::start();
+        for place in PLACES {
+            let unknown = format!("SELECT b FROM {}fresh", place.qualifier);
+            let missing = format!("error: no such table: {}fresh", place.qualifier);
+            for (engine, from_text) in [("stock", true), ("ours", true), ("ours", false)] {
+                let case = format!("{engine}, from its text: {from_text}, {place:?}");
+                let folder = tempfile::tempdir().expect("tempdir");
+                let databases = Databases::new(folder.path(), engine, "DELETE", place, &mut peer);
+                let open = Open::new(engine, &databases).await;
+                let mut writer = Peer::start();
+                writer.hold(&databases.changed, CRASH);
+                writer.process.kill().expect("the writer crashes");
+                writer.process.wait().expect("the writer is gone");
+                let journal = format!("{}-journal", databases.changed.display());
+                let journal = std::fs::metadata(&journal).expect("the journal it left");
+                assert!(journal.len() > 512, "{case}: {} bytes", journal.len());
+                peer.ask("read", &databases.changed, "");
+                peer.wait();
+
+                let began = Instant::now();
+                let timeout = open.run("PRAGMA busy_timeout = 300", from_text).await;
+                assert_eq!(timeout, "300", "{case}");
+                assert!(began.elapsed() < AT_ONCE, "{case}: {:?}", began.elapsed());
+                let began = Instant::now();
+                assert_eq!(open.run(&unknown, from_text).await, missing, "{case}");
+                let waited = began.elapsed();
+                assert!(
+                    waited > Duration::from_millis(250) && waited < AT_ONCE,
+                    "{case}: waited {waited:?}"
+                );
+
+                open.run("PRAGMA busy_timeout = 60000", from_text).await;
+                peer.ask("stop reading later", &databases.changed, "");
+                assert_eq!(open.run(&unknown, from_text).await, "7", "{case}");
+                peer.wait();
+                let filler = format!("SELECT count(*) FROM {}filler", place.qualifier);
+                assert_eq!(open.run(&filler, from_text).await, "0", "{case}");
+                open.close().await;
+            }
+        }
+        peer.stop();
+    });
 }
 
 struct Tick(Arc<AtomicI64>);
