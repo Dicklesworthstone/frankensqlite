@@ -4,7 +4,8 @@
 // Python's sqlite3 module links against, and more. This file holds connections,
 // statements and their settings; `functions` application-defined functions and
 // collations; `backup` online backup and serialized databases; `blob` reading and
-// writing parts of values; `printf` formatted strings.
+// writing parts of values; `files` the databases of a connection and their files;
+// `printf` formatted strings.
 //
 // Tracing: span 'compat_api' with fields api_func, duration_us.
 // Log level: INFO API calls via compat layer, WARN for unsupported features.
@@ -21,11 +22,12 @@
 
 mod backup;
 mod blob;
+mod files;
 mod functions;
 mod printf;
 
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_double, c_int, c_uint, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -36,6 +38,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub use backup::*;
 pub use blob::*;
+pub use files::*;
 use fsqlite::{
     Connection, ConnectionEnv, InterruptHandle, OpenAccess, OpenOptions, RowAction,
     TableColumnMetadata,
@@ -66,6 +69,7 @@ pub const SQLITE_READONLY: c_int = ErrorCode::ReadOnly as c_int;
 pub const SQLITE_INTERRUPT: c_int = ErrorCode::Interrupt as c_int;
 pub const SQLITE_IOERR: c_int = ErrorCode::IoErr as c_int;
 pub const SQLITE_CORRUPT: c_int = ErrorCode::Corrupt as c_int;
+pub const SQLITE_NOTFOUND: c_int = ErrorCode::NotFound as c_int;
 pub const SQLITE_FULL: c_int = ErrorCode::Full as c_int;
 pub const SQLITE_CANTOPEN: c_int = ErrorCode::CantOpen as c_int;
 pub const SQLITE_SCHEMA: c_int = ErrorCode::Schema as c_int;
@@ -180,12 +184,15 @@ pub struct Sqlite3 {
     /// How many statements are executing, one inside a callback of another.
     executing: Cell<u32>,
     trace: Cell<Trace>,
+    busy_handler: Cell<Option<BusyHandler>>,
     /// What `sqlite3_update_hook` returns when it is called again.
     update_hook_context: Cell<*mut c_void>,
     commit_hook_context: Cell<*mut c_void>,
     rollback_hook_context: Cell<*mut c_void>,
     /// The strings of the last `sqlite3_table_column_metadata`.
     column_metadata: RefCell<[Option<CString>; 2]>,
+    /// The names and paths of databases that calls returned.
+    kept_texts: RefCell<BTreeSet<CString>>,
     limits: Cell<[c_int; LIMIT_COUNT]>,
 }
 
@@ -215,12 +222,63 @@ impl Sqlite3 {
             checkpoint_on_close: Cell::new(true),
             executing: Cell::new(0),
             trace: Cell::new(Trace::OFF),
+            busy_handler: Cell::new(None),
             update_hook_context: Cell::new(std::ptr::null_mut()),
             commit_hook_context: Cell::new(std::ptr::null_mut()),
             rollback_hook_context: Cell::new(std::ptr::null_mut()),
             column_metadata: RefCell::default(),
+            kept_texts: RefCell::default(),
             limits: Cell::new(DEFAULT_LIMITS),
         }
+    }
+
+    /// A copy of `text` that lasts as long as this handle, always the same one.
+    fn kept_text(&self, text: &str) -> *const c_char {
+        let text = c_string_truncate_on_nul(text);
+        let mut kept = self.kept_texts.borrow_mut();
+        if !kept.contains(&text) {
+            kept.insert(text.clone());
+        }
+        kept.get(&text)
+            .map_or(std::ptr::null(), |kept| kept.as_ptr())
+    }
+
+    /// Ask the busy handler whether to try again what failed with `error`,
+    /// `count` tries after the first one.
+    ///
+    /// As in SQLite it decides where this connection holds nothing that others
+    /// wait for, so that two of them cannot wait for each other: for a statement
+    /// outside of a transaction, and for the commit of one, unless that has lost
+    /// a conflict.
+    fn try_again(
+        &self,
+        conn: &Connection,
+        error: &FrankenError,
+        statement: TransactionUse,
+        in_transaction: bool,
+        count: c_int,
+    ) -> bool {
+        let Some(handler) = self.busy_handler.get() else {
+            return false;
+        };
+        let locked = if in_transaction {
+            matches!(statement, TransactionUse::Commit | TransactionUse::Release)
+                && conn.in_transaction()
+                && matches!(
+                    error,
+                    FrankenError::Busy
+                        | FrankenError::BusyRecovery
+                        | FrankenError::DatabaseLocked { .. }
+                        | FrankenError::LockFailed { .. }
+                )
+        } else {
+            extended_code(error) & 0xFF == SQLITE_BUSY
+        };
+        // `PRAGMA busy_timeout` takes the place of a handler.
+        locked
+            && conn.busy_timeout_ms() == 0
+            // SAFETY: the caller of `sqlite3_busy_handler` vouches for them.
+            && unsafe { (handler.callback)(handler.context, count) != 0 }
     }
 
     /// The connection, unless the open failed or `sqlite3_close_v2` ended it.
@@ -376,6 +434,16 @@ impl Trace {
     };
 }
 
+/// The callback of `sqlite3_busy_handler`: whether to try again, by the number
+/// of earlier calls for the same lock.
+type BusyCallback = unsafe extern "C" fn(context: *mut c_void, count: c_int) -> c_int;
+
+#[derive(Clone, Copy)]
+struct BusyHandler {
+    callback: BusyCallback,
+    context: *mut c_void,
+}
+
 // ── Limits ──────────────────────────────────────────────────────────
 
 pub const SQLITE_LIMIT_LENGTH: c_int = 0;
@@ -404,6 +472,18 @@ const DEFAULT_LIMITS: [c_int; LIMIT_COUNT] = [
     65_000,
 ];
 
+/// Where temporary files go.
+fn temporary_directory() -> PathBuf {
+    let set = sqlite3_temp_directory.load(Ordering::Acquire);
+    // SAFETY: the application vouches for the string.
+    let set = (!set.is_null()).then(|| unsafe { CStr::from_ptr(set) });
+    set.and_then(|folder| folder.to_str().ok().map(PathBuf::from))
+        .into_iter()
+        .chain(std::env::var_os("SQLITE_TMPDIR").map(PathBuf::from))
+        .find(|folder| folder.is_dir())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
 /// A folder of its own for a temporary database, whose files only this user
 /// can read. Dropping it removes the folder with every file the engine left
 /// beside the database.
@@ -415,7 +495,7 @@ impl TemporaryFolder {
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
 
-        let temp_dir = std::env::temp_dir();
+        let temp_dir = temporary_directory();
         for _ in 0..32 {
             let counter = TEMP_DB_COUNTER.fetch_add(1, Ordering::Relaxed);
             let nanos = SystemTime::now()
@@ -1099,8 +1179,25 @@ unsafe fn execute_statement(stmt: *mut Sqlite3Stmt) -> Result<Vec<fsqlite::Row>,
                 message: reason.to_owned(),
             });
         }
+        let run = || run_c_statement(conn, s.sql(), s.prepared.as_ref(), s.step_mode, &s.bindings);
         interruptible(conn, s.sql(), || {
-            run_c_statement(conn, s.sql(), s.prepared.as_ref(), s.step_mode, &s.bindings)
+            let mut count = 0;
+            loop {
+                match run() {
+                    Err(error)
+                        if handle.try_again(
+                            conn,
+                            &error,
+                            s.transaction_use,
+                            in_transaction,
+                            count,
+                        ) =>
+                    {
+                        count = count.saturating_add(1);
+                    }
+                    result => return result,
+                }
+            }
         })
     });
     match result {
@@ -2519,7 +2616,8 @@ pub unsafe extern "C" fn sqlite3_get_autocommit(db: *mut Sqlite3) -> c_int {
     c_int::from(connection_of(db).is_none_or(|conn| !conn.in_transaction()))
 }
 
-/// Set the connection's busy timeout in milliseconds.
+/// Set the connection's busy timeout in milliseconds, in place of a handler of
+/// `sqlite3_busy_handler`.
 ///
 /// A nonpositive timeout disables waiting. Successful configuration preserves
 /// the most recent C API error, matching SQLite's configuration API.
@@ -2528,12 +2626,40 @@ pub unsafe extern "C" fn sqlite3_get_autocommit(db: *mut Sqlite3) -> c_int {
 /// `db` must be a live handle from `sqlite3_open`, or null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_busy_timeout(db: *mut Sqlite3, ms: c_int) -> c_int {
+    set_waiting(db, ms.max(0), None)
+}
+
+/// Let `callback` decide about waiting for a lock of another connection.
+///
+/// It gets `context` and the number of earlier calls for the same lock. After
+/// an answer other than zero the statement starts again; zero makes it fail
+/// with `SQLITE_BUSY`. The callback replaces the busy timeout. A null one
+/// disables waiting.
+///
+/// # Safety
+/// `db` must be null or a valid handle. `callback` must be safe to call with
+/// `context` until it is replaced or the connection is closed. It must not use
+/// the connection.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_busy_handler(
+    db: *mut Sqlite3,
+    callback: Option<BusyCallback>,
+    context: *mut c_void,
+) -> c_int {
+    let handler = callback.map(|callback| BusyHandler { callback, context });
+    set_waiting(db, 0, handler)
+}
+
+unsafe fn set_waiting(db: *mut Sqlite3, ms: c_int, handler: Option<BusyHandler>) -> c_int {
     let Some(conn) = connection_of(db) else {
         return SQLITE_MISUSE;
     };
-    let sql = format!("PRAGMA busy_timeout = {}", ms.max(0));
+    let sql = format!("PRAGMA busy_timeout = {ms}");
     match contained("sqlite3_busy_timeout", || block_on(conn.execute(&sql))) {
-        Ok(_) => SQLITE_OK,
+        Ok(_) => {
+            (*db).busy_handler.set(handler);
+            SQLITE_OK
+        }
         Err(error) => (*db).set_error(&error),
     }
 }
@@ -2716,9 +2842,10 @@ unsafe fn column_source_text(
 }
 
 /// Describe `column` of `table`: its declared type, its collation, and whether
-/// it is `NOT NULL`, belongs to the primary key, and is `AUTOINCREMENT`. Null
-/// outputs are left out. A null `column` only asks whether the table exists.
-/// The table is looked for in `database`, or in all of them for null.
+/// it is `NOT NULL`, belongs to the primary key, and is `AUTOINCREMENT`.
+///
+/// Null outputs are left out. A null `column` only asks whether the table
+/// exists. The table is looked for in `database`, or in all of them for null.
 ///
 /// # Safety
 /// `db` must be a live handle or null, the names null or NUL-terminated, and
@@ -3004,10 +3131,11 @@ pub unsafe extern "C" fn sqlite3_update_hook(
     handle.update_hook_context.replace(context)
 }
 
-/// Call `callback` each time a transaction that writes is about to commit. If
-/// it returns a value other than zero, the transaction is rolled back instead
-/// (`SQLITE_CONSTRAINT_COMMITHOOK`). A null callback removes the hook. Returns
-/// the context of the previous hook.
+/// Call `callback` each time a transaction that writes is about to commit.
+///
+/// If it returns a value other than zero, the transaction is rolled back
+/// instead (`SQLITE_CONSTRAINT_COMMITHOOK`). A null callback removes the hook.
+/// Returns the context of the previous hook.
 ///
 /// [`Connection::set_commit_hook`] says which transactions those are.
 ///
@@ -3791,7 +3919,7 @@ mod tests {
             assert!(!db.is_null());
             let path = PathBuf::from(connection_of(db).unwrap().path());
             let folder = path.parent().expect("a temporary file").to_path_buf();
-            assert!(folder.starts_with(std::env::temp_dir()));
+            assert!(folder.starts_with(temporary_directory()));
             // Writing leaves lock and journal files beside the database.
             let sql = CString::new("CREATE TABLE t(x); INSERT INTO t VALUES (1);").unwrap();
             let rc = sqlite3_exec(db, sql.as_ptr(), None, ptr::null_mut(), ptr::null_mut());

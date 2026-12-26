@@ -45,8 +45,9 @@ for it, except as listed under "Differences from SQLite".
 
 | Purpose | Functions |
 |---------|-----------|
-| Connections | `open`, `open_v2`, `close`, `close_v2`, `exec`, `busy_timeout`, `limit`, `db_config`, `extended_result_codes` |
+| Connections | `open`, `open_v2`, `close`, `close_v2`, `exec`, `busy_timeout`, `busy_handler`, `limit`, `db_config`, `extended_result_codes` |
 | Connection state | `changes`, `changes64`, `total_changes`, `total_changes64`, `last_insert_rowid`, `get_autocommit` |
+| Its databases and their files | `db_name`, `db_filename`, `db_readonly`, `file_control`, `temp_directory` (a variable) |
 | Errors | `errcode`, `extended_errcode`, `errmsg`, `errstr` |
 | Statements | `prepare_v2`, `prepare_v3`, `step`, `reset`, `finalize`, `sql`, `expanded_sql`, `db_handle`, `next_stmt`, `stmt_busy`, `stmt_readonly`, `stmt_isexplain` |
 | Parameters | `bind_blob`, `bind_double`, `bind_int`, `bind_int64`, `bind_null`, `bind_text`, `bind_zeroblob`, `bind_parameter_count`, `bind_parameter_index`, `bind_parameter_name`, `clear_bindings` |
@@ -60,21 +61,27 @@ for it, except as listed under "Differences from SQLite".
 | Watching and stopping | `interrupt`, `is_interrupted`, `progress_handler`, `trace_v2`, `update_hook`, `commit_hook`, `rollback_hook` |
 | Formatted strings | `mprintf`, `vmprintf`, `snprintf`, `vsnprintf`, `str_new`, `str_appendf`, `str_vappendf`, `str_append`, `str_appendall`, `str_appendchar`, `str_reset`, `str_truncate`, `str_errcode`, `str_length`, `str_value`, `str_finish`, `str_free`, `result_str` |
 | Library | `initialize`, `shutdown`, `libversion`, `libversion_number`, `threadsafe`, `sleep`, `complete`, `stricmp`, `strnicmp` |
-| Memory | `malloc`, `malloc64`, `realloc`, `realloc64`, `msize`, `free` |
+| Memory | `malloc`, `malloc64`, `realloc`, `realloc64`, `msize`, `free`, `release_memory`, `db_release_memory` |
 | Always refused | `set_authorizer`, `enable_load_extension`, `load_extension` |
 
 The functions in the last row exist so that programs load, and fail with
 `SQLITE_ERROR` and the text "... is not supported". Switching the authorizer or
 extension loading off succeeds.
 
-Not there yet: the UTF-16 functions, `sqlite3_column_value`, `sqlite3_bind_value`, `sqlite3_db_filename`, `sqlite3_wal_hook`,
-virtual-table modules, and the page-encryption keys.
+Not there yet: the UTF-16 functions, `sqlite3_column_value`,
+`sqlite3_bind_value`, `sqlite3_wal_hook`, virtual-table modules, and the
+page-encryption keys.
 
 ## Differences from SQLite
 
 - A new database file uses WAL mode and `synchronous = NORMAL`. SQLite's defaults
   are a rollback journal and `FULL`. With `NORMAL` a power failure can take back
   the last commits; the two pragmas change both settings.
+- A new connection waits up to five seconds for a lock. With SQLite it does not
+  wait until `sqlite3_busy_timeout`, `sqlite3_busy_handler` or
+  `PRAGMA busy_timeout` says so. `sqlite3_busy_timeout(db, 0)` gives that.
+- The callback of `sqlite3_busy_handler` is asked about statements, and not about
+  `sqlite3_backup_step` and checkpoints, which then do not wait.
 - The first `sqlite3_step` of a query computes all of its rows and keeps them in
   memory until the statement is reset or finalized. A query without an end never
   returns its first row.
@@ -92,6 +99,9 @@ virtual-table modules, and the page-encryption keys.
   read and write beside each other. With SQLite, one that writes locks the
   others out (`SQLITE_LOCKED_SHAREDCACHE`).
 - The only VFS names are `unix` (`win32` on Windows) and, in a URI, `memdb`.
+- `sqlite3_file_control` knows four operations: `SQLITE_FCNTL_VFSNAME`,
+  `SQLITE_FCNTL_TEMPFILENAME`, and the hints `SQLITE_FCNTL_SIZE_HINT` and
+  `SQLITE_FCNTL_CHUNK_SIZE`, which have no effect.
 - A callback of a running statement cannot use that statement's transaction. In
   one, it may not write, commit, roll back or use savepoints, and outside of one
   it may not begin one: `SQLITE_BUSY`. SQLite allows most of that. Nor can a

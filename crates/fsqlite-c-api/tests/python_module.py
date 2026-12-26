@@ -463,6 +463,92 @@ def printed(_):
     library.sqlite3_close(database)
 
 
+def databases(_):
+    """The databases of a connection, and who decides about waiting for a lock.
+    The module has no way to ask for either."""
+    library = ctypes.CDLL("libsqlite3.so.0")
+    for name in ("db_name", "db_filename", "errmsg"):
+        getattr(library, f"sqlite3_{name}").restype = ctypes.c_char_p
+    decide = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_int)
+    library.sqlite3_busy_handler.argtypes = [ctypes.c_void_p, decide, ctypes.c_void_p]
+    asked = []
+
+    def opened(path, flags):
+        database = ctypes.c_void_p()
+        show("open", library.sqlite3_open_v2(path.encode(), ctypes.byref(database), flags, None))
+        return database
+
+    def execute(database, sql):
+        asked.clear()
+        code = library.sqlite3_exec(database, sql.encode(), None, None, None)
+        show(f"  {hidden(sql)}", (code, code and hidden(library.sqlite3_errmsg(database).decode()), asked[:]))
+
+    def hidden(text):
+        return text and text.replace(folder, "FOLDER")
+
+    def tell(database):
+        for name in (None, b"main", b"MAIN", b"temp", b"two", b"Two", b"memory", b"nope", b""):
+            file = library.sqlite3_db_filename(database, name)
+            show(f"  {name}", (hidden(file and file.decode()), library.sqlite3_db_readonly(database, name)))
+        show("  names", [library.sqlite3_db_name(database, number) for number in range(-1, 6)])
+
+    with tempfile.TemporaryDirectory() as folder:
+        folder = os.path.realpath(folder)
+        one = opened(f"{folder}/one.db", 6)
+        tell(one)
+        for sql in ("CREATE TABLE t(a)", f"ATTACH '{folder}/two.db' AS Two", "CREATE TABLE two.t(a)",
+                    "ATTACH ':memory:' AS memory", "CREATE TEMP TABLE x(a)"):
+            execute(one, sql)
+        tell(one)
+        execute(one, "DETACH two")
+        tell(one)
+        same = [ctypes.cast(library.sqlite3_db_name(one, 0), ctypes.c_char_p).value for _ in range(2)]
+        show("same name", same)
+        answer = ctypes.c_char_p()
+        for operation, name in ((12, None), (12, b"memory"), (12, b"nope"), (9999, None)):
+            show(f"file control {operation} {name}",
+                 (library.sqlite3_file_control(one, name, operation, ctypes.byref(answer)), answer.value))
+        show("temporary name", library.sqlite3_file_control(one, None, 16, ctypes.byref(answer)))
+        show("nothing there", not os.path.exists(answer.value) and os.path.isdir(os.path.dirname(answer.value)))
+        show("hints", [library.sqlite3_file_control(one, None, operation, ctypes.byref(ctypes.c_longlong(4096)))
+                       for operation in (5, 6)])
+        show("memory", (library.sqlite3_release_memory(1 << 20), library.sqlite3_db_release_memory(one)))
+        library.sqlite3_close(one)
+        reader = opened(f"{folder}/one.db", 1)
+        execute(reader, f"ATTACH '{folder}/two.db' AS two")
+        tell(reader)
+        library.sqlite3_close(reader)
+
+        library.sqlite3_db_name.restype = ctypes.c_char_p
+        writer, waiting = (opened(f"{folder}/busy.db", 6) for _ in range(2))
+        for sql in ("PRAGMA journal_mode = WAL", "CREATE TABLE t(a)", "BEGIN IMMEDIATE", "INSERT INTO t VALUES (1)"):
+            execute(writer, sql)
+        three_times = decide(lambda context, count: asked.append((context, count)) or count < 3)
+        never = decide(lambda context, count: asked.append((context, count)) or 0)
+        commit_at_last = decide(lambda context, count: asked.append(count) or count < 2
+                                or library.sqlite3_exec(writer, b"COMMIT", None, None, None) == 0)
+        library.sqlite3_busy_handler(waiting, three_times, 7)
+        for sql in ("INSERT INTO t VALUES (2)", "BEGIN IMMEDIATE", "SELECT * FROM t", "PRAGMA busy_timeout"):
+            execute(waiting, sql)
+        library.sqlite3_busy_handler(waiting, commit_at_last, None)
+        execute(waiting, "INSERT INTO t VALUES (3)")
+        execute(waiting, "CREATE TABLE two_rows(a CHECK (a = 2)); INSERT INTO two_rows SELECT count(*) FROM t")
+        for sql in ("BEGIN IMMEDIATE", "INSERT INTO t VALUES (4)"):
+            execute(writer, sql)
+        library.sqlite3_busy_handler(waiting, never, None)
+        execute(waiting, "INSERT INTO t VALUES (5)")
+        library.sqlite3_busy_timeout(waiting, 10)
+        execute(waiting, "INSERT INTO t VALUES (5)")
+        library.sqlite3_busy_handler(waiting, never, None)
+        execute(waiting, "PRAGMA busy_timeout = 10")
+        execute(waiting, "INSERT INTO t VALUES (5)")
+        library.sqlite3_busy_handler(waiting, never, None)
+        library.sqlite3_busy_handler(waiting, decide(), None)
+        execute(waiting, "INSERT INTO t VALUES (5)")
+        library.sqlite3_close(waiting)
+        library.sqlite3_close(writer)
+
+
 def settings(connection):
     if hasattr(connection, "setlimit"):
         show("old limit", connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 20))
@@ -503,7 +589,7 @@ def file_database(path):
 
 
 def client(path):
-    for part in (statements, values, functions, callbacks, blobs, copies, column_sources, printed, settings):
+    for part in (statements, values, functions, callbacks, blobs, copies, column_sources, printed, databases, settings):
         print(f"-- {part.__name__}")
         connection = sqlite3.connect(":memory:")
         part(connection)

@@ -693,9 +693,9 @@ fn prepared_returning_has_the_columns_of_its_own_target() {
         ] {
             let ours = f.prepare(sql).await.expect(sql);
             let mut theirs = r.prepare(sql).expect(sql);
-            let names = theirs.column_names().join(", ");
-            if ours.column_names().join(", ") != names {
-                wrong.push(format!("{sql}: named {:?}, not {names}", ours.column_names()));
+            let names: Vec<String> = theirs.column_names().map(str::to_owned).collect();
+            if ours.column_names() != names {
+                wrong.push(format!("{sql}: named {:?}, not {names:?}", ours.column_names()));
             }
             let rows: Vec<Vec<String>> = ours
                 .query()

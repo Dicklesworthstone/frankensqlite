@@ -10533,6 +10533,18 @@ pub struct ResultColumnSource {
     pub origin: Option<Arc<ColumnOrigin>>,
 }
 
+/// One of the databases of a connection, see [`Connection::databases`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectedDatabase {
+    /// `main`, `temp`, or the name that `ATTACH` gave it.
+    pub name: String,
+    /// The path of its file, empty for a database in memory. `None` for `temp`
+    /// until a statement uses that.
+    pub file: Option<String>,
+    /// Whether it was opened for reading alone.
+    pub read_only: bool,
+}
+
 /// What `sqlite3_table_column_metadata` tells about a table column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableColumnMetadata {
@@ -104284,6 +104296,35 @@ impl Connection {
         .await
     }
 
+    /// The databases of this connection by their number in SQLite: `main` is 0,
+    /// `temp` is 1, and the attached ones follow in the order of `ATTACH`.
+    #[must_use]
+    pub fn databases(&self) -> Vec<ConnectedDatabase> {
+        let main = ConnectedDatabase {
+            name: "main".to_owned(),
+            file: Some(self.database_file().to_owned()),
+            read_only: self.pager.is_readonly(),
+        };
+        let temp = ConnectedDatabase {
+            name: "temp".to_owned(),
+            file: self.temp_database_is_open().then(String::new),
+            read_only: false,
+        };
+        let attached = self.attached_database_names().into_iter().map(|name| {
+            let file = self
+                .attached_schemas
+                .borrow()
+                .find(&name)
+                .map_or_else(String::new, |database| database.path.clone());
+            ConnectedDatabase {
+                file: Some(file),
+                read_only: self.attached_database_is_readonly(&name).unwrap_or(false),
+                name,
+            }
+        });
+        [main, temp].into_iter().chain(attached).collect()
+    }
+
     /// The attached databases' declared names, in ATTACH order.
     fn attached_database_names(&self) -> Vec<String> {
         self.attached_schemas
@@ -115973,6 +116014,13 @@ impl Connection {
         self.in_transaction.get() && !self.in_blob_transaction() && !self.in_statement_transaction()
     }
 
+    /// How many milliseconds a statement waits at most for the locks of other
+    /// connections, by `PRAGMA busy_timeout`.
+    #[must_use]
+    pub fn busy_timeout_ms(&self) -> u64 {
+        u64::try_from(self.pragma_state.borrow().busy_timeout_ms).unwrap_or(0)
+    }
+
     /// Take a snapshot of the current database + schema state.
     fn snapshot(&self) -> DbSnapshot {
         self.snapshot_with_schema(true)
@@ -127291,45 +127339,20 @@ impl Connection {
             // Output: seq, name, file
             "database_list" => {
                 // bd-c2387: SQLite renders an in-memory / temp database's file as
-                // "" (empty), not ":memory:".
-                let mut rows = vec![Row {
-                    values: vec![
-                        SqliteValue::Integer(0),
-                        SqliteValue::Text("main".into()),
-                        SqliteValue::Text(self.database_file().into()),
-                    ],
-                }];
-                // bd-c2387: SQLite lists the `temp` database only once a
-                // statement has used it, not unconditionally.
-                if self.temp_database_is_open() {
-                    rows.push(Row {
-                        values: vec![
-                            SqliteValue::Integer(1),
-                            SqliteValue::Text("temp".into()),
-                            SqliteValue::Text(String::new().into()),
-                        ],
-                    });
-                }
-                let registry = self.attached_schemas.borrow();
-                // main = 0, temp reserves seq 1, attached databases start at 2.
-                let mut seq = 2_i64;
-                for schema_name in registry.all_schemas() {
-                    if schema_name == "main" || schema_name == "temp" {
-                        continue;
-                    }
-                    let path = registry
-                        .find(schema_name)
-                        .map_or_else(String::new, |db| db.path.clone());
-                    rows.push(Row {
-                        values: vec![
-                            SqliteValue::Integer(seq),
-                            SqliteValue::Text(schema_name.into()),
-                            SqliteValue::Text(path.into()),
-                        ],
-                    });
-                    seq += 1;
-                }
-                Ok(rows)
+                // "" (empty), not ":memory:", and lists the `temp` database only
+                // once a statement has used it, not unconditionally.
+                Ok((0_i64..)
+                    .zip(self.databases())
+                    .filter_map(|(seq, database)| {
+                        Some(Row {
+                            values: vec![
+                                SqliteValue::Integer(seq),
+                                SqliteValue::Text(database.name.into()),
+                                SqliteValue::Text(database.file?.into()),
+                            ],
+                        })
+                    })
+                    .collect())
             }
             // PRAGMA table_list — return all tables/views.
             // Output: schema, name, type, ncol, wr, strict
