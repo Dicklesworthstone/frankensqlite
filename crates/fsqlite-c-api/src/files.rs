@@ -6,11 +6,13 @@ use std::hash::{BuildHasher, Hasher};
 use std::os::raw::{c_char, c_int, c_void};
 use std::sync::atomic::AtomicPtr;
 
-use fsqlite::ConnectedDatabase;
+use fsqlite::blocking::block_on;
+use fsqlite::{ConnectedDatabase, TransactionState};
+use fsqlite_types::value::SqliteValue;
 
 use super::{
-    SQLITE_ERROR, SQLITE_MISUSE, SQLITE_NOTFOUND, SQLITE_OK, Sqlite3, allocate_c_string,
-    connection_of, temporary_directory,
+    SQLITE_BUSY, SQLITE_ERROR, SQLITE_LOCKED, SQLITE_MISUSE, SQLITE_NOTFOUND, SQLITE_OK, Sqlite3,
+    allocate_c_string, connection_of, contained, temporary_directory,
 };
 
 /// `sqlite3_file_control`: how much a file will grow, a hint.
@@ -122,6 +124,168 @@ pub unsafe extern "C" fn sqlite3_file_control(
     }
     *argument.cast::<*mut c_char>() = allocate_c_string(answer.as_bytes());
     SQLITE_OK
+}
+
+/// `sqlite3_txn_state`: no transaction uses the database.
+pub const SQLITE_TXN_NONE: c_int = 0;
+/// `sqlite3_txn_state`: a transaction has read the database.
+pub const SQLITE_TXN_READ: c_int = 1;
+/// `sqlite3_txn_state`: a transaction has changes to the database.
+pub const SQLITE_TXN_WRITE: c_int = 2;
+
+/// How far the transaction of the database `name` has got: `SQLITE_TXN_NONE`,
+/// `SQLITE_TXN_READ` or `SQLITE_TXN_WRITE`, or -1 if there is no such database.
+///
+/// For a null name, that of the database where it has got farthest.
+///
+/// `BEGIN` already fixes what `main` shows, so that is `SQLITE_TXN_READ` from
+/// then on, and not only from the first statement that reads.
+///
+/// # Safety
+/// As for `sqlite3_db_filename`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_txn_state(db: *mut Sqlite3, name: *const c_char) -> c_int {
+    let Some(conn) = connection_of(db) else {
+        return -1;
+    };
+    let name = (!name.is_null()).then(|| CStr::from_ptr(name).to_string_lossy());
+    match conn.transaction_state(name.as_deref()) {
+        None => -1,
+        Some(TransactionState::None) => SQLITE_TXN_NONE,
+        Some(TransactionState::Read) => SQLITE_TXN_READ,
+        Some(TransactionState::Write) => SQLITE_TXN_WRITE,
+    }
+}
+
+/// Write the changes of the open transaction to the files ahead of its commit.
+/// The engine keeps them in memory until then, so there is nothing to do.
+///
+/// # Safety
+/// `db` must be null or a valid handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_db_cacheflush(db: *mut Sqlite3) -> c_int {
+    if connection_of(db).is_some() {
+        SQLITE_OK
+    } else {
+        SQLITE_MISUSE
+    }
+}
+
+/// `sqlite3_wal_checkpoint_v2`: copy what can be copied without waiting.
+pub const SQLITE_CHECKPOINT_PASSIVE: c_int = 0;
+/// `sqlite3_wal_checkpoint_v2`: wait until all of the WAL can be copied.
+pub const SQLITE_CHECKPOINT_FULL: c_int = 1;
+/// `sqlite3_wal_checkpoint_v2`: the same, and the next writer starts the WAL
+/// from its beginning.
+pub const SQLITE_CHECKPOINT_RESTART: c_int = 2;
+/// `sqlite3_wal_checkpoint_v2`: the same, and the WAL's file gets empty.
+pub const SQLITE_CHECKPOINT_TRUNCATE: c_int = 3;
+
+/// Copy the WAL of the database `name` into its file, or those of all databases
+/// if that is null or empty.
+///
+/// `frames` and `copied` receive the frames in the WAL (of the first database)
+/// and how many of them are in the file now, or -1 if there is no WAL.
+/// `SQLITE_CHECKPOINT_NOOP`, which only asks for these, is refused.
+///
+/// # Safety
+/// As for `sqlite3_db_filename`; `frames` and `copied` must be null or valid
+/// for a write.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_wal_checkpoint_v2(
+    db: *mut Sqlite3,
+    name: *const c_char,
+    mode: c_int,
+    frames: *mut c_int,
+    copied: *mut c_int,
+) -> c_int {
+    for output in [frames, copied] {
+        if let Some(output) = output.as_mut() {
+            *output = -1;
+        }
+    }
+    let Some(conn) = connection_of(db) else {
+        return SQLITE_MISUSE;
+    };
+    let handle = &*db;
+    let mode = match mode {
+        SQLITE_CHECKPOINT_PASSIVE => "PASSIVE",
+        SQLITE_CHECKPOINT_FULL => "FULL",
+        SQLITE_CHECKPOINT_RESTART => "RESTART",
+        SQLITE_CHECKPOINT_TRUNCATE => "TRUNCATE",
+        -1 => return handle.refuse("SQLITE_CHECKPOINT_NOOP"),
+        _ => return SQLITE_MISUSE,
+    };
+    let databases = if name.is_null() || *name == 0 {
+        conn.databases()
+    } else {
+        let Some(database) = database_of(db, name) else {
+            let name = CStr::from_ptr(name).to_string_lossy();
+            let message = format!("unknown database: {name}");
+            return handle.set_error_message_and_code(&message, SQLITE_ERROR);
+        };
+        vec![database]
+    };
+
+    let mut busy = false;
+    for (index, database) in databases.iter().enumerate() {
+        let state = conn.transaction_state(Some(&database.name));
+        if handle.executing.get() != 0 || state != Some(TransactionState::None) {
+            return handle.set_error_code(SQLITE_LOCKED);
+        }
+        let name = database.name.replace('"', "\"\"");
+        let sql = format!("PRAGMA \"{name}\".wal_checkpoint({mode})");
+        let counts = match contained("sqlite3_wal_checkpoint_v2", || block_on(conn.query(&sql))) {
+            Ok(rows) => rows,
+            Err(error) => return handle.set_error(&error),
+        };
+        let count = |column: usize| match counts.first().map(|row| row.values().get(column)) {
+            Some(Some(SqliteValue::Integer(count))) => {
+                c_int::try_from(*count).unwrap_or(c_int::MAX)
+            }
+            _ => -1,
+        };
+        busy |= count(0) == 1;
+        if index == 0 {
+            for (output, column) in [(frames, 1), (copied, 2)] {
+                if let Some(output) = output.as_mut() {
+                    *output = count(column);
+                }
+            }
+        }
+    }
+    if busy {
+        return handle.set_error_code(SQLITE_BUSY);
+    }
+    handle.clear_error();
+    SQLITE_OK
+}
+
+/// `sqlite3_wal_checkpoint_v2` with `SQLITE_CHECKPOINT_PASSIVE`.
+///
+/// # Safety
+/// As for `sqlite3_db_filename`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_wal_checkpoint(db: *mut Sqlite3, name: *const c_char) -> c_int {
+    let nowhere = std::ptr::null_mut();
+    sqlite3_wal_checkpoint_v2(db, name, SQLITE_CHECKPOINT_PASSIVE, nowhere, nowhere)
+}
+
+/// Let a commit that leaves `frames` or more in the WAL copy them into the
+/// database file, or, if that is not positive, none.
+///
+/// # Safety
+/// `db` must be null or a valid handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_wal_autocheckpoint(db: *mut Sqlite3, frames: c_int) -> c_int {
+    let Some(conn) = connection_of(db) else {
+        return SQLITE_MISUSE;
+    };
+    let sql = format!("PRAGMA wal_autocheckpoint = {}", frames.max(0));
+    match contained("sqlite3_wal_autocheckpoint", || block_on(conn.query(&sql))) {
+        Ok(_) => SQLITE_OK,
+        Err(error) => (*db).set_error(&error),
+    }
 }
 
 /// A name in the folder for temporary files that nothing has yet.

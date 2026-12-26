@@ -549,6 +549,392 @@ def databases(_):
         library.sqlite3_close(writer)
 
 
+UTF8, UTF16LE, UTF16BE, UTF16 = 1, 2, 3, 4
+CALLER_KEEPS, LIBRARY_COPIES = None, ctypes.c_void_p(-1)
+CALL = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
+END = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+
+
+def direct_library():
+    """The library as programs see it that call it without the module."""
+    library = ctypes.CDLL("libsqlite3.so.0")
+    for name in ("column_text", "column_name", "column_decltype", "errmsg", "errstr", "value_text"):
+        getattr(library, f"sqlite3_{name}").restype = ctypes.c_char_p
+    for name in ("column_text16", "column_name16", "column_decltype16", "column_table_name16", "column_origin_name16",
+                 "column_database_name16", "errmsg16", "column_value", "value_dup", "value_blob", "value_text16",
+                 "value_text16le", "value_text16be", "get_auxdata", "set_auxdata", "get_clientdata", "trace",
+                 "profile", "user_data"):
+        getattr(library, f"sqlite3_{name}").restype = ctypes.c_void_p
+    for name in ("value_type", "value_encoding", "value_bytes", "value_bytes16", "value_text", "value_text16",
+                 "value_text16le", "value_text16be", "value_blob", "value_dup", "value_free", "free_table",
+                 "aggregate_count", "user_data"):
+        getattr(library, f"sqlite3_{name}").argtypes = [ctypes.c_void_p]
+    library.sqlite3_result_value.argtypes = [ctypes.c_void_p] * 2
+    library.sqlite3_result_zeroblob64.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+    library.sqlite3_get_auxdata.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    library.sqlite3_set_auxdata.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, END]
+    library.sqlite3_result_error16.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int]
+    library.sqlite3_result_error_code.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    for name in ("result_text16", "result_text16le", "result_text16be", "result_text"):
+        getattr(library, f"sqlite3_{name}").argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p]
+    library.sqlite3_result_blob64.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_void_p]
+    library.sqlite3_result_text64.argtypes = library.sqlite3_result_blob64.argtypes + [ctypes.c_ubyte]
+    library.sqlite3_bind_blob64.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint64,
+                                            ctypes.c_void_p]
+    library.sqlite3_bind_text64.argtypes = library.sqlite3_bind_blob64.argtypes + [ctypes.c_ubyte]
+    library.sqlite3_bind_text16.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                                            ctypes.c_void_p]
+    library.sqlite3_bind_zeroblob64.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_uint64]
+    library.sqlite3_bind_value.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    library.sqlite3_bind_double.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_double]
+    return library
+
+
+def native(text):
+    return text.encode(f"utf-16-{sys.byteorder[0]}e") + b"\0\0"
+
+
+def from_utf16(library, address, size=None):
+    """The UTF-16 text at `address` up to its terminator, or `size` bytes of it."""
+    if not address:
+        return None
+    if size is None:
+        size = 0
+        while ctypes.string_at(address + size, 2) != b"\0\0":
+            size += 2
+    return ctypes.string_at(address, size).decode(f"utf-16-{sys.byteorder[0]}e", "replace")
+
+
+def prepared(library, database, sql):
+    statement = ctypes.c_void_p()
+    code = library.sqlite3_prepare_v2(database, sql.encode(), -1, ctypes.byref(statement), None)
+    if code:
+        show(f"  cannot prepare {sql}", (code, library.sqlite3_errmsg(database)))
+    return statement
+
+
+def answers(library, database, sql):
+    """The rows of `sql` as text, and how it ended."""
+    statement = prepared(library, database, sql)
+    found = []
+    while (code := library.sqlite3_step(statement)) == 100:
+        found.append([library.sqlite3_column_text(statement, column)
+                      for column in range(library.sqlite3_column_count(statement))])
+    message = library.sqlite3_errmsg(database) if code != 101 else None
+    library.sqlite3_finalize(statement)
+    show(sql, (found, code, message))
+
+
+def application_functions(_):
+    """What a function of the application learns about its arguments and calls,
+    and the results that the module has no use for."""
+    library = direct_library()
+    database = ctypes.c_void_p()
+    library.sqlite3_open(b":memory:", ctypes.byref(database))
+    freed = []
+    note_freed = END(freed.append)
+
+    def text(context, value):
+        value = value.encode()
+        library.sqlite3_result_text64(context, value, len(value), LIBRARY_COPIES, UTF8)
+
+    @CALL
+    def describe(context, count, values):
+        value = values[0]
+        told = [library.sqlite3_value_encoding(value)]
+        copy = library.sqlite3_value_dup(value)
+        for asked in (value, copy):
+            told.append(library.sqlite3_value_type(asked))
+            wide = library.sqlite3_value_text16(asked)
+            size = library.sqlite3_value_bytes16(asked)
+            told += [from_utf16(library, wide, size), size, library.sqlite3_value_text(asked),
+                     library.sqlite3_value_bytes(asked)]
+        for order in ("le", "be"):
+            wide = getattr(library, f"sqlite3_value_text16{order}")(value)
+            told.append(wide and ctypes.string_at(wide, library.sqlite3_value_bytes16(value)))
+        library.sqlite3_value_free(copy)
+        text(context, repr(told))
+
+    @CALL
+    def remembered(context, count, values):
+        kept = library.sqlite3_get_auxdata(context, 0)
+        if not kept:
+            library.sqlite3_set_auxdata(context, 0, 100 + library.sqlite3_value_bytes(values[0]), note_freed)
+        library.sqlite3_set_auxdata(context, 5, 7, note_freed)
+        text(context, f"{kept} {library.sqlite3_get_auxdata(context, 5)} {library.sqlite3_get_auxdata(context, 6)}")
+
+    kinds = {
+        "text16": lambda context: library.sqlite3_result_text16(context, native("wide é𝄞"), -1, LIBRARY_COPIES),
+        "text16 cut": lambda context: library.sqlite3_result_text16(context, native("wide"), 4, LIBRARY_COPIES),
+        "text16le": lambda context: library.sqlite3_result_text16le(context, "lé".encode("utf-16-le"), 4, LIBRARY_COPIES),
+        "text16be": lambda context: library.sqlite3_result_text16be(context, "bé".encode("utf-16-be"), 4, LIBRARY_COPIES),
+        "text64": lambda context: library.sqlite3_result_text64(context, native("sixty"), 10, LIBRARY_COPIES, UTF16),
+        "null text": lambda context: library.sqlite3_result_text64(context, None, 3, CALLER_KEEPS, UTF8),
+        "blob64": lambda context: library.sqlite3_result_blob64(context, b"\0\1\2", 3, LIBRARY_COPIES),
+        "zeroblob64": lambda context: library.sqlite3_result_zeroblob64(context, 3),
+        "zeroblob64 too long": lambda context: library.sqlite3_result_zeroblob64(context, 2**40),
+        "blob64 too long": lambda context: library.sqlite3_result_blob64(context, b"x", 2**40, LIBRARY_COPIES),
+        "error16": lambda context: library.sqlite3_result_error16(context, native("wide wrong"), -1),
+        "error16 cut": lambda context: library.sqlite3_result_error16(context, native("wide wrong"), 8),
+        "error code": lambda context: library.sqlite3_result_error_code(context, 19),
+    }
+
+    @CALL
+    def result(context, count, values):
+        kinds[library.sqlite3_value_text(values[0]).decode()](context)
+
+    @CALL
+    def same(context, count, values):
+        library.sqlite3_result_value(context, values[count - 1])
+
+    counted = []
+
+    @CALL
+    def step(context, count, values):
+        counted.append(library.sqlite3_aggregate_count(context))
+
+    @END
+    def finish(context):
+        counted.append(library.sqlite3_aggregate_count(context))
+        text(context, repr(counted))
+        counted.clear()
+
+    functions = [("describe", 1, describe), ("remembered", 2, remembered), ("result", 1, result), ("same", -1, same)]
+    for name, count, function in functions:
+        library.sqlite3_create_function(database, name.encode(), count, UTF8, None, function, None, None)
+    library.sqlite3_create_function(database, b"counted", 1, UTF8, None, None, step, finish)
+    wide = CALL(lambda context, count, values: text(context, from_utf16(library, library.sqlite3_value_text16(values[0]))))
+    code = library.sqlite3_create_function16(database, native("breit"), 1, UTF16, None, wide, None, None)
+    show("create_function16", code)
+    library.sqlite3_exec(database, b"CREATE TABLE t(a); INSERT INTO t VALUES ('x'), ('yy'), ('yy')", None, None, None)
+    for value in ("'é𝄞'", "''", "x'6100'", "12", "2.50", "NULL"):
+        answers(library, database, f"SELECT describe({value})")
+    for sql in ("SELECT remembered('key', a) FROM t", "SELECT remembered(a, 1) FROM t",
+                "SELECT remembered('key', a), remembered('other', a) FROM t LIMIT 2"):
+        answers(library, database, sql)
+        show("  freed", sorted(freed))
+        freed.clear()
+    for kind in kinds:
+        answers(library, database, f"SELECT quote(result('{kind}')), typeof(result('{kind}'))")
+    answers(library, database, "SELECT quote(same(1, x'00')), quote(same('a')), quote(same(2.5, NULL))")
+    answers(library, database, "SELECT counted(a) FROM t GROUP BY a ORDER BY a")
+    answers(library, database, "SELECT counted(a) FROM t WHERE 0")
+    answers(library, database, "SELECT breit('ä𝄞')")
+    show("overload", [library.sqlite3_overload_function(database, name, count)
+                      for name, count in ((b"substr", 2), (b"later", 1), (b"later", 1), (b"later", 2))])
+    for sql in ("SELECT later(1)", "SELECT later(1, 2)", "SELECT later()", "SELECT substr('abc', 2)"):
+        answers(library, database, sql)
+    show("close", library.sqlite3_close(database))
+
+
+def direct_statements(_):
+    """Statements as programs use them that bind and read values the module
+    does not know, or work in UTF-16."""
+    library = direct_library()
+    database = ctypes.c_void_p()
+    show("open16", library.sqlite3_open16(native(":memory:"), ctypes.byref(database)))
+    answers(library, database, "PRAGMA encoding")
+    library.sqlite3_exec(database, b"CREATE TABLE t(a INTEGER PRIMARY KEY, \"b\xc3\xa9\" VARCHAR(9), c);"
+                                   b"INSERT INTO t VALUES (1, 'z\xc3\xa9', 2.5), (2, NULL, x'00ff')", None, None, None)
+
+    def bound(statement):
+        code = library.sqlite3_step(statement)
+        told = [library.sqlite3_column_text(statement, column)
+                for column in range(library.sqlite3_column_count(statement))]
+        library.sqlite3_reset(statement)
+        return code, told
+
+    statement = prepared(library, database, "SELECT quote(?1), typeof(?1)")
+    for label, function, *arguments in (
+        ("text64", "text64", b"abc", 2, LIBRARY_COPIES, UTF8),
+        ("text64 UTF-16", "text64", native("wé"), 4, LIBRARY_COPIES, UTF16),
+        ("text64 UTF-16BE", "text64", "wé".encode("utf-16-be"), 4, LIBRARY_COPIES, UTF16BE),
+        ("text64 odd", "text64", native("odd"), 5, LIBRARY_COPIES, UTF16),
+        ("text64 without a text", "text64", None, 5, CALLER_KEEPS, UTF8),
+        ("text64 too long", "text64", b"abc", 2**40, LIBRARY_COPIES, UTF8),
+        ("text16", "text16", native("wide"), -1, LIBRARY_COPIES),
+        ("blob64", "blob64", b"\0\1", 2, LIBRARY_COPIES),
+        ("blob64 of nothing", "blob64", b"", 0, LIBRARY_COPIES),
+        ("blob64 too long", "blob64", b"x", 2**40, LIBRARY_COPIES),
+        ("zeroblob64", "zeroblob64", 2),
+        ("zeroblob64 too long", "zeroblob64", 2**40),
+        ("NaN", "double", math.nan),
+    ):
+        code = getattr(library, f"sqlite3_bind_{function}")(statement, 1, *arguments)
+        show(f"bind {label}", (code, bound(statement)))
+    show("bind to a missing parameter", (library.sqlite3_bind_zeroblob64(statement, 2, 1),
+                                         library.sqlite3_errmsg(database)))
+    show("clear", (library.sqlite3_clear_bindings(statement), bound(statement)))
+
+    source = prepared(library, database, "SELECT * FROM t ORDER BY a")
+    show("columns", [[from_utf16(library, getattr(library, f"sqlite3_column_{part}16")(source, column))
+                      for part in ("name", "decltype", "database_name", "table_name", "origin_name")]
+                     for column in range(3)])
+    while library.sqlite3_step(source) == 100:
+        for column in range(4):
+            value = library.sqlite3_column_value(source, column)
+            same = value == library.sqlite3_column_value(source, column)
+            show(f"bind column {column}", (library.sqlite3_bind_value(statement, 1, ctypes.c_void_p(value)), same,
+                                           library.sqlite3_value_type(value), bound(statement)))
+            wide = library.sqlite3_column_text16(source, column)
+            show("  in UTF-16", from_utf16(library, wide, library.sqlite3_column_bytes16(source, column)))
+    library.sqlite3_finalize(source)
+
+    other = prepared(library, database, "SELECT ?1 || ?2, typeof(?2)")
+    library.sqlite3_bind_text(other, 1, b"moved ", -1, LIBRARY_COPIES)
+    library.sqlite3_bind_text(other, 2, b"over", -1, LIBRARY_COPIES)
+    show("transfer to fewer parameters", (library.sqlite3_transfer_bindings(other, statement), bound(statement)))
+    third = prepared(library, database, "SELECT ?2, ?1")
+    show("transfer", (library.sqlite3_transfer_bindings(other, third), bound(third), bound(other)))
+    for used in (statement, other, third):
+        library.sqlite3_finalize(used)
+
+    text = ctypes.create_string_buffer(native("SELECT 'é'; SELECT 2"))
+    statement, tail = ctypes.c_void_p(), ctypes.c_void_p()
+    for size in (-1, 20, 8):
+        code = library.sqlite3_prepare16_v2(database, text, size, ctypes.byref(statement), ctypes.byref(tail))
+        show(f"prepare16 of {size} bytes", (code, tail.value and tail.value - ctypes.addressof(text),
+                                            code == 0 and bound(statement)))
+        library.sqlite3_finalize(statement)
+    code = library.sqlite3_prepare16_v2(database, native("SELECT fehlt_ä"), -1, ctypes.byref(statement), None)
+    show("wrong statement", (code, from_utf16(library, library.sqlite3_errmsg16(database))))
+    show("complete16", [library.sqlite3_complete16(native(sql)) for sql in ("select 1;", "select 1", "", "select ';")])
+    for sql in ("SELECT 1", "SELECT nosuch FROM t", "SELECT a, nosuch FROM t", "SELECT a FROM t WHERE t.nosuch = 1",
+                "SELECT * FROM nosuch", "SELECT nosuch(1)", "SELECT a FROM t ORDER BY nosuch", "SELEC 1",
+                "SELECT 'open", "SELECT a FROM", "INSERT INTO t(nosuch) VALUES (1)", "SELECT 1 1"):
+        code = library.sqlite3_prepare_v2(database, sql.encode(), -1, ctypes.byref(statement), None)
+        show(f"error offset of {sql}", (code, library.sqlite3_error_offset(database)))
+        library.sqlite3_finalize(statement)
+
+    if hasattr(library, "sqlite3_stmt_explain"):
+        for sql in ("SELECT a FROM t WHERE a = ?1", "EXPLAIN QUERY PLAN SELECT a FROM t WHERE a = ?1"):
+            statement = prepared(library, database, sql)
+            library.sqlite3_bind_int(statement, 1, 2)
+            told = []
+            for mode in (1, 0, 2, 0, 3, -1):
+                told.append((library.sqlite3_stmt_explain(statement, mode), library.sqlite3_stmt_isexplain(statement),
+                             library.sqlite3_column_count(statement), library.sqlite3_column_name(statement, 0)))
+                told.append(None if library.sqlite3_stmt_isexplain(statement) else bound(statement))
+            while library.sqlite3_step(statement) == 100:
+                told.append(library.sqlite3_stmt_explain(statement, 1))
+            told.append(library.sqlite3_stmt_explain(statement, 1))
+            library.sqlite3_reset(statement)
+            told.append(library.sqlite3_stmt_explain(statement, 1))
+            library.sqlite3_finalize(statement)
+            show(f"explain {sql}", told)
+    statement = prepared(library, database, "SELECT count(*) FROM t")
+    told = [bound(statement), bound(statement)]
+    show("runs", (told, [library.sqlite3_stmt_status(statement, 6, reset) for reset in (0, 1, 0)]))
+    library.sqlite3_exec(database, b"CREATE TABLE later(x)", None, None, None)
+    # SQLite counts the attempt with the old schema as a run too.
+    show("reprepares", (bound(statement), [library.sqlite3_stmt_status(statement, 5, reset) for reset in (0, 1, 0)]))
+    library.sqlite3_finalize(statement)
+    show("close", library.sqlite3_close(database))
+
+
+def direct_connections(_):
+    """What programs ask of a connection that the module does not."""
+    library = direct_library()
+    with tempfile.TemporaryDirectory() as folder:
+        database = ctypes.c_void_p()
+        library.sqlite3_open(f"{folder}/one.db".encode(), ctypes.byref(database))
+
+        def execute(sql):
+            code = library.sqlite3_exec(database, sql.encode(), None, None, None)
+            if code:
+                show(f"  {sql}", (code, library.sqlite3_errmsg(database)))
+
+        def states():
+            return [library.sqlite3_txn_state(database, name) for name in (b"main", b"side", b"nosuch", None)]
+
+        for sql in ("PRAGMA journal_mode = WAL", "CREATE TABLE t(a UNIQUE, b)",
+                    f"ATTACH '{folder}/two.db' AS side", "PRAGMA side.journal_mode = WAL", "CREATE TABLE side.u(a)",
+                    "ATTACH ':memory:' AS memory", "INSERT INTO t VALUES (1, NULL), (2, 'two')"):
+            execute(sql)
+        told = [states()]
+        for sql in ("BEGIN; SELECT * FROM t", "SELECT * FROM side.u", "INSERT INTO side.u VALUES (1)",
+                    "INSERT INTO t VALUES (3, 'x')"):
+            execute(sql)
+            told.append(states())
+        show("transaction states", told)
+
+        frames, copied = ctypes.c_int(), ctypes.c_int()
+
+        def checkpoint(name, mode):
+            code = library.sqlite3_wal_checkpoint_v2(database, name, mode, ctypes.byref(frames), ctypes.byref(copied))
+            message = library.sqlite3_errmsg(database) if code else None
+            show(f"checkpoint of {name} in mode {mode}",
+                 (code, message, frames.value == copied.value, min(frames.value, 1)))
+
+        checkpoint(b"main", 0)
+        show("flush", library.sqlite3_db_cacheflush(database))
+        execute("COMMIT")
+        for name, mode in ((b"main", 1), (b"side", 3), (b"SIDE", 0), (b"memory", 0), (b"temp", 0), (b"nosuch", 0),
+                           (None, 3), (b"", 2), (b"main", 4), (b"main", -2)):
+            checkpoint(name, mode)
+        show("old checkpoint", [library.sqlite3_wal_checkpoint(database, name) for name in (b"main", b"nosuch", None)])
+        for frames_kept in (5, 0, -3, 1000):
+            show(f"automatic checkpoint at {frames_kept}", library.sqlite3_wal_autocheckpoint(database, frames_kept))
+            answers(library, database, "PRAGMA wal_autocheckpoint")
+
+        table = ctypes.POINTER(ctypes.c_char_p)()
+        count, width, message = ctypes.c_int(), ctypes.c_int(), ctypes.c_char_p()
+        for sql in ("SELECT a, b AS bee FROM t ORDER BY a", "SELECT a FROM t WHERE 0", "CREATE TEMP TABLE x(a)",
+                    "SELECT 1 AS p; SELECT 2 AS q", "SELECT 1; SELECT 2, 3", "SELECT a FROM t; SELECT nosuch", ""):
+            code = library.sqlite3_get_table(database, sql.encode(), ctypes.byref(table), ctypes.byref(count),
+                                             ctypes.byref(width), ctypes.byref(message))
+            cells = table[:(count.value + 1) * width.value] if table else None
+            show(f"get_table {sql}", (code, count.value, width.value, cells, message.value,
+                                      library.sqlite3_errcode(database)))
+            library.sqlite3_free_table(ctypes.cast(table, ctypes.c_void_p))
+
+        freed = []
+        note_freed = END(freed.append)
+        told = [library.sqlite3_get_clientdata(database, b"one")]
+        for name, pointer in ((b"one", 1), (b"two", 2), (b"one", 3), (b"two", None), (b"two", None), (b"three", 4)):
+            told.append(library.sqlite3_set_clientdata(database, name, ctypes.c_void_p(pointer), note_freed))
+            told.append((library.sqlite3_get_clientdata(database, name), freed[:]))
+        show("client data", told)
+
+        compare = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p,
+                                   ctypes.c_int, ctypes.c_void_p)
+        by_length = compare(lambda _, left_size, left, right_size, right: left_size - right_size)
+        needed = []
+
+        @ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p)
+        def collation_needed(context, asking, encoding, name):
+            needed.append((context, asking == database.value, encoding, name))
+            if name != b"nowhere":
+                library.sqlite3_create_collation(database, name, UTF8, None, by_length)
+
+        show("collation needed", library.sqlite3_collation_needed(database, 9, collation_needed))
+        for sql in ("SELECT 'bb' < 'a' COLLATE by_length", "SELECT 'bb' < 'a' COLLATE by_length",
+                    "SELECT 1 FROM t ORDER BY b COLLATE nowhere"):
+            answers(library, database, sql)
+            show("  asked for", needed)
+            needed.clear()
+
+        traced = []
+        note_text = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_char_p)(lambda *told: traced.append(told))
+        note_time = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint64)(
+            lambda context, sql, time: traced.append((context, sql, "time")))
+        show("trace", library.sqlite3_trace(database, note_text, 5))
+        answers(library, database, "SELECT count(*) FROM t")
+        show("another trace", library.sqlite3_trace(database, None, None))
+        show("profile", library.sqlite3_profile(database, note_time, 6))
+        answers(library, database, "SELECT max(a) FROM t")
+        show("another profile", library.sqlite3_profile(database, None, None))
+        show("traced", traced)
+        lowest, highest = ctypes.c_int(-1), ctypes.c_int(-1)
+        show("status", [library.sqlite3_db_status(database, 1000, ctypes.byref(lowest), ctypes.byref(highest), 0),
+                        library.sqlite3_status(1000, ctypes.byref(lowest), ctypes.byref(highest), 0)])
+        show("close", library.sqlite3_close(database))
+        show("client data freed", sorted(freed))
+        show("patterns", [library.sqlite3_strglob(b"a*[0-9]", b"abc7"), library.sqlite3_strglob(b"a*[0-9]", b"abc") != 0,
+                          library.sqlite3_strlike(b"A%\\%", b"abc%", ord("\\")),
+                          library.sqlite3_strlike(b"A%\\%", b"abc", ord("\\")) != 0])
+
+
 def settings(connection):
     if hasattr(connection, "setlimit"):
         show("old limit", connection.setlimit(sqlite3.SQLITE_LIMIT_SQL_LENGTH, 20))
@@ -589,7 +975,8 @@ def file_database(path):
 
 
 def client(path):
-    for part in (statements, values, functions, callbacks, blobs, copies, column_sources, printed, databases, settings):
+    for part in (statements, values, functions, callbacks, blobs, copies, column_sources, printed, databases,
+                 application_functions, direct_statements, direct_connections, settings):
         print(f"-- {part.__name__}")
         connection = sqlite3.connect(":memory:")
         part(connection)

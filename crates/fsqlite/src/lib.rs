@@ -23,7 +23,7 @@ pub use fsqlite_core::connection::{
 };
 pub use fsqlite_core::connection::{
     BlobHandle, ColumnOrigin, ConnectedDatabase, InterruptHandle, InterruptibleStatement,
-    ResultColumnSource, RowAction, TableColumnMetadata,
+    ResultColumnSource, RowAction, TableColumnMetadata, TransactionState,
 };
 /// Whole-database-image capture, bounded structural proof, and publication.
 ///

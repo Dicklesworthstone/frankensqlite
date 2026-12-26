@@ -730,17 +730,15 @@ std::thread_local! {
     static FSQLITE_PRAGMA_DISPATCH_ATTEMPTS: Cell<u64> = const { Cell::new(0) };
 }
 
-// bd-ttof2 (item c): SQLite appends " in <SQL> at offset N" to prepare/analysis
-// errors (no-such-column, no-such-function, ambiguous-column,
-// misuse-of-aggregate, table-already-exists, …), where N is the 0-based byte
-// offset of the offending token in the SQL text. This mirrors sqlite3's
-// per-parse `errByteOffset`: a resolution site records the offending AST node's
-// span start here immediately before returning an offset-eligible SQLITE_ERROR,
-// and the outermost query/execute boundary (which still holds the raw SQL text)
-// reads it and appends the suffix to the final wire message — leaving the
-// internal error VARIANT intact so in-engine matching (DQS retry, etc.) is
-// unaffected. Cleared at the start of each statement batch so a stale offset can
-// never attach to an unrelated error.
+// bd-ttof2 (item c): SQLite tells where in the SQL text a prepare/analysis error
+// (no-such-column, no-such-function, ambiguous-column, misuse-of-aggregate, …)
+// is: `sqlite3_error_offset` is the 0-based byte offset of the offending token.
+// This mirrors sqlite3's per-parse `errByteOffset`: a resolution site records
+// the offending AST node's span start here immediately before returning an
+// offset-eligible SQLITE_ERROR, and the outermost prepare/query/execute boundary
+// keeps it for `Connection::error_offset`. The error itself says nothing of it.
+// Cleared at the start of each statement batch so a stale offset can never
+// attach to an unrelated error.
 std::thread_local! {
     static ERROR_BYTE_OFFSET: Cell<Option<u32>> = const { Cell::new(None) };
 }
@@ -760,26 +758,6 @@ fn set_error_byte_offset(offset: u32) {
 
 fn take_error_byte_offset() -> Option<u32> {
     ERROR_BYTE_OFFSET.replace(None)
-}
-
-/// Append SQLite's " in <SQL> at offset N" suffix to `result`'s error when a
-/// resolution site recorded a byte offset for it. Only rewrites SQLITE_ERROR-
-/// class errors (all offset-eligible analysis errors share that code), wrapping
-/// the verbatim base message in `FunctionError` (same code, `{0}` Display) so
-/// the wire message matches stock exactly. On success it just clears the
-/// channel. bd-ttof2.
-fn attach_error_byte_offset_suffix<T>(result: Result<T>, _sql: &str) -> Result<T> {
-    // bd-ttof2 FIX-FORWARD: SQLite never appends " in <SQL> at offset N" to an
-    // error MESSAGE — the byte offset is exposed only via the separate
-    // sqlite3_error_offset() C API. Verified vs rusqlite 3.53 AND sqlite3 CLI
-    // 3.46.1: all offset-tagged error types (no-such-function, wrong-arg-count,
-    // FILTER/ORDER-BY/window misuse, misuse-of-aggregate) return the BARE
-    // message in both oracles (repro: zz_ttof2_repro.rs, 9/9). Narrowed to zero
-    // matching sites: clear any recorded offset and pass the verbatim error
-    // through unchanged. The mark_error_offset machinery is retained so a future
-    // sqlite3_error_offset()-style accessor can surface the offset out-of-band.
-    let _ = take_error_byte_offset();
-    result
 }
 
 #[cfg(test)]
@@ -10544,6 +10522,18 @@ pub struct ConnectedDatabase {
     pub file: Option<String>,
     /// Whether it was opened for reading alone.
     pub read_only: bool,
+}
+
+/// How far the transaction of a database has got, see
+/// [`Connection::transaction_state`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TransactionState {
+    /// There is none.
+    None,
+    /// It reads: what others commit from now on stays hidden from it.
+    Read,
+    /// It has written, or began for that.
+    Write,
 }
 
 /// What `sqlite3_table_column_metadata` tells about a table column.
@@ -20752,6 +20742,8 @@ pub struct Connection {
     /// its first transaction begins (bd-peert); see
     /// [`Self::refuse_names_of_another_schema`].
     judged_schema_cookie: Cell<Option<u32>>,
+    /// What [`Self::error_offset`] returns.
+    error_byte_offset: Cell<Option<u32>>,
     // ── Time-travel snapshots (#23) ──────────────────────────────────────────
     /// Ring buffer of page-image snapshots captured at each DDL and COMMIT.
     /// Used for `FOR SYSTEM_TIME AS OF` queries on :memory: databases.
@@ -22989,6 +22981,7 @@ impl Connection {
             attached_connections: RefCell::new(HashMap::new()),
             schema_cookie_seen_by_parent: Cell::new(None),
             judged_schema_cookie: Cell::new(None),
+            error_byte_offset: Cell::new(None),
             time_travel_snapshots: RefCell::new(Vec::new()),
             time_travel_materialized: RefCell::new(None),
             memdb_hydrate_at_next_read: Cell::new(false),
@@ -24334,6 +24327,7 @@ impl Connection {
             attached_connections: RefCell::new(HashMap::new()),
             schema_cookie_seen_by_parent: Cell::new(None),
             judged_schema_cookie: Cell::new(None),
+            error_byte_offset: Cell::new(None),
             // Time-travel MemDatabase snapshots (#23)
             time_travel_snapshots: RefCell::new(Vec::new()),
             time_travel_materialized: RefCell::new(None),
@@ -42583,11 +42577,14 @@ impl Connection {
         // bd-q4o7z: preparing runs no statement, so it neither records nor
         // ends a transaction's replay record.
         let _replay = self.txn_replay_enter_neutral();
+        clear_error_byte_offset();
+        self.error_byte_offset.set(None);
         self.background_status()?;
         self.settle_pending_transaction_cleanup().await?;
         // The engine never prepares its own statements here, so also one that
         // a callback of the application prepares is asked about.
-        Box::pin(self.prepare_asking(sql, self.has_authorizer())).await
+        let prepared = Box::pin(self.prepare_asking(sql, self.has_authorizer())).await;
+        self.keep_error_byte_offset(prepared)
     }
 
     /// Prepare a statement of the engine's own, or one the authorizer has
@@ -42829,6 +42826,17 @@ impl Connection {
             if is_prepared_schema_statement(parsed.as_ref()) {
                 return Box::pin(self.prepare_schema_statement(original_sql, sql, parsed.as_ref()))
                     .await;
+            }
+            // Stock compiles the statement to explain, so what is wrong with
+            // it is reported here. Each run then explains it.
+            if let Statement::Explain { stmt, .. } = parsed.as_ref() {
+                let explained = Ok(Arc::new(stmt.as_ref().clone()));
+                drop(
+                    boxed_future(|| {
+                        self.prepare_parsed(sql, original_sql, None, explained, false)
+                    })
+                    .await?,
+                );
             }
             if let Statement::Pragma(pragma) = parsed.as_ref()
                 && (pragma.name.name.eq_ignore_ascii_case("table_info")
@@ -43283,10 +43291,9 @@ impl Connection {
     async fn query_unrecorded(&self, sql: &str) -> Result<Vec<Row>> {
         let rewritten = self.dqs_proactive_rewrite(sql);
         let sql = rewritten.as_ref();
-        // Run the (possibly DQS-retried) query, then, at this outermost boundary
-        // where the raw SQL text is still in scope, append SQLite's
-        // " in <SQL> at offset N" suffix if a resolution site recorded a byte
-        // offset for the final error. bd-ttof2.
+        // Run the (possibly DQS-retried) query, then, at this outermost boundary,
+        // keep the byte offset that a resolution site recorded for the final
+        // error. bd-ttof2.
         let outcome = 'dqs: {
             let first = match self.query_impl(sql).await {
                 Ok(v) => break 'dqs Ok(v),
@@ -43312,7 +43319,7 @@ impl Connection {
                 }
             }
         };
-        attach_error_byte_offset_suffix(outcome, sql)
+        self.keep_error_byte_offset(outcome)
             .map_err(|error| self.suggest_single_quotes(sql, error))
     }
 
@@ -45968,8 +45975,6 @@ impl Connection {
     ) -> Result<Vec<Row>> {
         let rewritten = self.dqs_proactive_rewrite(sql);
         let sql = rewritten.as_ref();
-        // See `query`: append SQLite's " in <SQL> at offset N" suffix at this
-        // outermost boundary where the raw SQL text is still in scope. bd-ttof2.
         let outcome = 'dqs: {
             let first = match self.query_with_params_impl(sql, params).await {
                 Ok(v) => break 'dqs Ok(v),
@@ -45995,7 +46000,7 @@ impl Connection {
                 }
             }
         };
-        attach_error_byte_offset_suffix(outcome, sql)
+        self.keep_error_byte_offset(outcome)
             .map_err(|error| self.suggest_single_quotes(sql, error))
     }
 
@@ -46272,8 +46277,6 @@ impl Connection {
     async fn execute_unrecorded(&self, sql: &str) -> Result<usize> {
         let rewritten = self.dqs_proactive_rewrite(sql);
         let sql = rewritten.as_ref();
-        // See `query`: append SQLite's " in <SQL> at offset N" suffix at this
-        // outermost boundary where the raw SQL text is still in scope. bd-ttof2.
         let outcome = 'dqs: {
             let first = match self.execute_impl(sql).await {
                 Ok(v) => break 'dqs Ok(v),
@@ -46299,7 +46302,7 @@ impl Connection {
                 }
             }
         };
-        attach_error_byte_offset_suffix(outcome, sql)
+        self.keep_error_byte_offset(outcome)
             .map_err(|error| self.suggest_single_quotes(sql, error))
     }
 
@@ -46869,7 +46872,6 @@ impl Connection {
     ) -> Result<usize> {
         let rewritten = self.dqs_proactive_rewrite(sql);
         let sql = rewritten.as_ref();
-        // See `query`: append SQLite's " in <SQL> at offset N" suffix here. bd-ttof2.
         let outcome = 'dqs: {
             let first = match self.execute_with_params_impl(sql, params).await {
                 Ok(v) => break 'dqs Ok(v),
@@ -46895,7 +46897,7 @@ impl Connection {
                 }
             }
         };
-        attach_error_byte_offset_suffix(outcome, sql)
+        self.keep_error_byte_offset(outcome)
             .map_err(|error| self.suggest_single_quotes(sql, error))
     }
 
@@ -71977,7 +71979,7 @@ impl Connection {
                     })
                 }
             }
-            Statement::Pragma(_) => Ok(PreparedStatement {
+            Statement::Pragma(_) | Statement::Explain { .. } => Ok(PreparedStatement {
                 sql: Arc::<str>::from(sql),
                 original_sql: Arc::<str>::from(original_sql),
                 program: build_placeholder_program()?,
@@ -72001,10 +72003,8 @@ impl Connection {
                 reprepare_generation: Cell::new(0),
                     conn: self,
             }),
-            // Schema and control statements never reach here (bd-nnnd8,
-            // `prepare_schema_statement`); EXPLAIN runs through `query`.
-            _ => Err(FrankenError::NotImplemented(
-                "prepare() of EXPLAIN is not supported; run it with Connection::query".to_owned(),
+            _ => Err(FrankenError::internal(
+                "a schema or control statement is prepared by prepare_schema_statement (bd-nnnd8)",
             )),
         }
     }
@@ -77483,6 +77483,14 @@ impl Connection {
                 } else {
                     self.returning_result_column_names(&delete.returning, &delete.table.name)
                 }
+            }
+            Statement::Explain { query_plan, .. } => {
+                let names: &[&str] = if *query_plan {
+                    &["id", "parent", "notused", "detail"]
+                } else {
+                    &["addr", "opcode", "p1", "p2", "p3", "p4", "p5", "comment"]
+                };
+                (names.iter().map(|&name| name.to_owned()).collect(), Vec::new())
             }
             _ => (Vec::new(), Vec::new()),
         }
@@ -116174,6 +116182,71 @@ impl Connection {
         self.in_transaction.get() && !self.in_blob_transaction() && !self.in_statement_transaction()
     }
 
+    /// How far the transaction of `database` has got, or, for `None`, that of
+    /// the database where it has got farthest. `None` if there is no database
+    /// of that name.
+    ///
+    /// SQLite's transaction starts to read with the first statement that does.
+    /// Here `BEGIN` already fixes what `main` shows, so that is
+    /// [`TransactionState::Read`] from then on. TEMP tables are kept outside of
+    /// a pager's transaction, whose state is therefore always
+    /// [`TransactionState::None`].
+    #[must_use]
+    pub fn transaction_state(&self, database: Option<&str>) -> Option<TransactionState> {
+        let Some(name) = database else {
+            return self
+                .attached_connections
+                .borrow()
+                .values()
+                .map(|attached| attached.main_transaction_state())
+                .chain([self.main_transaction_state()])
+                .max();
+        };
+        if name.eq_ignore_ascii_case("main") {
+            return Some(self.main_transaction_state());
+        }
+        if name.eq_ignore_ascii_case("temp") {
+            return Some(TransactionState::None);
+        }
+        self.attached_connections
+            .borrow()
+            .get(&attached_schema_key(name))
+            .map(|attached| attached.main_transaction_state())
+    }
+
+    fn main_transaction_state(&self) -> TransactionState {
+        if !self.in_transaction.get() {
+            return TransactionState::None;
+        }
+        // A running statement may hold the transaction, for whose callbacks it
+        // is one that reads.
+        match self.active_txn.try_borrow().as_deref() {
+            Ok(Some(txn)) if txn.is_writer() => TransactionState::Write,
+            _ => TransactionState::Read,
+        }
+    }
+
+    /// Where the SQL text is wrong for which the last call on this connection
+    /// failed: the byte offset of the token that its error is about. `None` if
+    /// the last call that takes SQL succeeded, or its error is about no token
+    /// or about one that the engine keeps no place for.
+    ///
+    /// A text that does not even parse is not covered; its error has the place.
+    #[must_use]
+    pub fn error_offset(&self) -> Option<usize> {
+        self.error_byte_offset
+            .get()
+            .and_then(|offset| usize::try_from(offset).ok())
+    }
+
+    /// End a call that ran SQL text: keep the place that a resolution site
+    /// recorded for its error.
+    fn keep_error_byte_offset<T>(&self, result: Result<T>) -> Result<T> {
+        let offset = take_error_byte_offset().filter(|_| result.is_err());
+        self.error_byte_offset.set(offset);
+        result
+    }
+
     /// How many milliseconds a statement waits at most for the locks of other
     /// connections, by `PRAGMA busy_timeout`.
     #[must_use]
@@ -124399,6 +124472,11 @@ impl Connection {
             if self.in_transaction.get() {
                 return Ok(Vec::new());
             }
+        }
+        // The DELETE triggers of a REPLACE run or not by this one, and an
+        // authorizer is asked about those that do when it is prepared.
+        if pragma_name == "recursive_triggers" && pragma.value.is_some() {
+            self.expire_prepared_statements_for_pragma_flag();
         }
 
         // GH #161: `PRAGMA defer_foreign_keys` is a per-connection,

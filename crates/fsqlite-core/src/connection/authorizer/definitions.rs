@@ -202,8 +202,14 @@ impl Walk<'_> {
                     let index = table
                         .indexes
                         .iter()
-                        .find(|index| index.name.eq_ignore_ascii_case(name))?;
-                    Some((index.name.clone(), table.name.clone()))
+                        .find(|index| index.name.eq_ignore_ascii_case(name))
+                        .map(|index| index.name.clone());
+                    // The key of a WITHOUT ROWID table is that table.
+                    let is_key = without_rowid_pk_ordinal(table).is_some_and(|ordinal| {
+                        parse_autoindex_ordinal(name, &table.name) == Some(ordinal)
+                    });
+                    let index = index.or_else(|| is_key.then(|| name.to_owned()))?;
+                    Some((index, table.name.clone()))
                 })
         })?
     }
@@ -275,7 +281,9 @@ impl Walk<'_> {
                 .as_deref()
                 .map_or(Some(Place::Main), |schema| self.place_named(schema))
         };
-        self.shared.unclear |= place.is_none();
+        if place.is_none() {
+            self.shared.miss(no_database(name.schema.as_deref()));
+        }
         place
     }
 
@@ -284,10 +292,12 @@ impl Walk<'_> {
     /// table alone: a name that is none of them reads nothing.
     fn definition(&mut self, expr: &Expr) -> Walked {
         let (changed, unclear) = (self.shared.changed, self.shared.unclear);
-        self.expr(&mut expr.clone())?;
+        let missing = self.shared.missing.take();
+        let walked = self.expr(&mut expr.clone());
         self.shared.changed = changed;
         self.shared.unclear = unclear;
-        Ok(())
+        self.shared.missing = missing;
+        walked.map(drop)
     }
 
     /// The functions a DEFAULT calls. It sees no columns.
@@ -412,15 +422,16 @@ impl Walk<'_> {
     }
 
     fn create_index(&mut self, create: &CreateIndexStatement) -> Walked {
-        let place = match create.name.schema.as_deref() {
-            Some(schema) => self.place_named(schema),
-            // An index follows its table to TEMP.
-            None if self.relation_in(Place::Temp, &create.table).is_some() => Some(Place::Temp),
-            None => Some(Place::Main),
+        // An index follows its table to TEMP.
+        let in_temp =
+            create.name.schema.is_none() && self.relation_in(Place::Temp, &create.table).is_some();
+        let Some(place) = self.place_for(&create.name, in_temp) else {
+            return Ok(());
         };
-        let table = place.and_then(|place| self.relation_in(place, &create.table));
-        let Some(table) = table else {
-            self.shared.unclear = true;
+        let database = self.database(&place);
+        let Some(table) = self.relation_in(place, &create.table) else {
+            let table = QualifiedName::qualified(database, create.table.clone());
+            self.shared.miss(no_such("table", &table));
             return Ok(());
         };
         let name = create.name.name.as_str();
@@ -480,6 +491,9 @@ impl Walk<'_> {
 
     /// The body of a trigger is asked about where the trigger can fire.
     fn create_trigger(&mut self, create: &CreateTriggerStatement) -> Walked {
+        if self.place_for(&create.name, create.temporary).is_none() {
+            return Ok(());
+        }
         let own_schema = create.name.schema.as_deref();
         let in_temp_schema = own_schema.is_some_and(|schema| schema.eq_ignore_ascii_case("temp"));
         let table = QualifiedName {
@@ -551,12 +565,12 @@ impl Walk<'_> {
     // ── DROP and ALTER ──────────────────────────────────────────────────
 
     fn drop_relation(&mut self, drop: &DropStatement) -> Walked {
+        let as_view = matches!(drop.object_type, DropObjectType::View);
         let Some(relation) = self.relation(&drop.name) else {
-            self.shared.unclear |= !drop.if_exists;
+            self.not_there(drop, if as_view { "view" } else { "table" });
             return Ok(());
         };
         let in_temp = relation.place == Place::Temp;
-        let as_view = matches!(drop.object_type, DropObjectType::View);
         let module = self.module_of(&relation).filter(|_| !as_view);
         let action = match (as_view, in_temp) {
             _ if module.is_some() => AuthAction::DropVtable,
@@ -629,11 +643,17 @@ impl Walk<'_> {
             self.index_in(place, &drop.name.name)
         });
         let Some((place, (index, table))) = found else {
-            self.shared.unclear |= !drop.if_exists;
+            self.not_there(drop, "index");
             return Ok(());
         };
-        if index.starts_with("sqlite_autoindex_") {
-            // Refused: it belongs to a constraint.
+        if self.on(&place, |conn| {
+            conn.index_is_implicit_autoindex(&index, &table)
+        }) == Some(true)
+        {
+            self.shared.miss(FrankenError::FunctionError(
+                "index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped"
+                    .to_owned(),
+            ));
             return Ok(());
         }
         let in_temp = place == Place::Temp;
@@ -660,10 +680,16 @@ impl Walk<'_> {
             self.trigger_in(place, &drop.name.name)
         });
         let Some((place, (trigger, table))) = found else {
-            self.shared.unclear |= !drop.if_exists;
+            self.not_there(drop, "trigger");
             return Ok(());
         };
         self.drops_trigger(&place, &trigger, &table, true)
+    }
+
+    fn not_there(&mut self, drop: &DropStatement, kind: &str) {
+        if !drop.if_exists {
+            self.shared.miss(no_such(kind, &drop.name));
+        }
     }
 
     /// `alone`: the statement drops nothing else.
@@ -692,8 +718,8 @@ impl Walk<'_> {
             return Ok(());
         };
         if table.view.is_some() {
-            // The engine has a text for each way to alter a view.
-            self.shared.unclear = true;
+            self.shared
+                .miss(alter_view_error(&table.name, &alter.action));
             return Ok(());
         }
         let mut dropped = None;
@@ -785,7 +811,7 @@ impl Walk<'_> {
         if let Some(schema) = &vacuum.schema
             && self.place_named(schema).is_none()
         {
-            self.shared.unclear = true;
+            self.shared.miss(no_database(Some(schema)));
             return Ok(());
         }
         let file = match &mut vacuum.into {
@@ -912,6 +938,10 @@ impl Walk<'_> {
         });
         Ok(tables.unwrap_or_default())
     }
+}
+
+fn no_database(schema: Option<&str>) -> FrankenError {
+    FrankenError::FunctionError(format!("unknown database {}", schema.unwrap_or_default()))
 }
 
 fn string_literal(expr: &Expr) -> Option<String> {

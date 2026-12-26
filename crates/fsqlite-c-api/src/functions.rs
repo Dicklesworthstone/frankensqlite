@@ -5,10 +5,10 @@
 //! callbacks, which reads its arguments through `sqlite3_value_*` and answers
 //! through `sqlite3_result_*`.
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::ffi::CStr;
-use std::os::raw::{c_char, c_double, c_int, c_void};
+use std::os::raw::{c_char, c_double, c_int, c_uchar, c_void};
 use std::sync::Arc;
 
 use fsqlite_error::{ErrorCode, FrankenError};
@@ -19,16 +19,20 @@ use fsqlite_types::value::SqliteValue;
 use fsqlite_types::{SmallText, TypeAffinity, limits};
 
 use super::{
-    AppPointer, SQLITE_BLOB, SQLITE_BUSY, SQLITE_ERROR, SQLITE_FLOAT, SQLITE_INTEGER,
-    SQLITE_LIMIT_LENGTH, SQLITE_MISUSE, SQLITE_NOMEM, SQLITE_NULL, SQLITE_OK, SQLITE_TEXT,
-    SQLITE_TOOBIG, Sqlite3, SqliteDestructor, contained, is_open, run_bind_destructor,
-    sqlite_value_to_callback_bytes, usize_to_c_int_saturating,
+    AppPointer, AuxiliaryData, OwnedPointer, SQLITE_BLOB, SQLITE_BUSY, SQLITE_ERROR, SQLITE_FLOAT,
+    SQLITE_INTEGER, SQLITE_LIMIT_LENGTH, SQLITE_MISUSE, SQLITE_NOMEM, SQLITE_NULL, SQLITE_OK,
+    SQLITE_TEXT, SQLITE_TOOBIG, Sqlite3, Sqlite3Value, SqliteDestructor, TextEncoding,
+    ValueContent, allocate_c_string, connection_of, contained, engine_value, is_open,
+    run_bind_destructor, sqlite3_free, usize_to_c_int_saturating,
 };
 
-type FunctionCallback =
+/// An application-defined function, or xStep or xInverse of an aggregate.
+pub type FunctionCallback =
     unsafe extern "C" fn(context: *mut Sqlite3Context, argc: c_int, argv: *mut *mut Sqlite3Value);
-type FinalCallback = unsafe extern "C" fn(context: *mut Sqlite3Context);
-type CompareCallback = unsafe extern "C" fn(
+/// xFinal or xValue of an aggregate.
+pub type FinalCallback = unsafe extern "C" fn(context: *mut Sqlite3Context);
+/// An application-defined collation.
+pub type CompareCallback = unsafe extern "C" fn(
     context: *mut c_void,
     left_length: c_int,
     left: *const c_void,
@@ -36,38 +40,16 @@ type CompareCallback = unsafe extern "C" fn(
     right: *const c_void,
 ) -> c_int;
 
-/// Memory of `sqlite3_aggregate_context`, aligned for any C object.
-type AggregateMemory = Option<Box<[u128]>>;
+/// What the calls for one aggregation share.
+#[derive(Default)]
+struct AggregateMemory {
+    /// The memory of `sqlite3_aggregate_context`, aligned for any C object.
+    blocks: Option<Box<[u128]>>,
+    /// How often a row was added or taken out.
+    steps: c_int,
+}
 
 // ── Arguments ───────────────────────────────────────────────────────
-
-/// An argument of an application-defined function. It exists only during the
-/// call it is passed to.
-pub struct Sqlite3Value {
-    value: *const SqliteValue,
-    /// The value as null-terminated text, once a callback asked for it.
-    text: OnceCell<Vec<u8>>,
-}
-
-impl Sqlite3Value {
-    /// The value and its text, which is `None` for NULL.
-    unsafe fn as_text(&self) -> Option<&[u8]> {
-        match &*self.value {
-            SqliteValue::Null => None,
-            value => Some(
-                self.text
-                    .get_or_init(|| sqlite_value_to_callback_bytes(value)),
-            ),
-        }
-    }
-}
-
-/// The engine's value behind an argument; NULL for a null pointer.
-unsafe fn engine_value<'a>(value: *mut Sqlite3Value) -> &'a SqliteValue {
-    value
-        .as_ref()
-        .map_or(&SqliteValue::Null, |argument| &*argument.value)
-}
 
 fn type_code(value: &SqliteValue) -> c_int {
     match value {
@@ -177,12 +159,48 @@ pub unsafe extern "C" fn sqlite3_value_bytes(value: *mut Sqlite3Value) -> c_int 
     usize_to_c_int_saturating(length)
 }
 
+/// The encoding of a value's text, which is always UTF-8 here.
+///
+/// # Safety
+/// `value` must be null or a valid value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_encoding(_value: *mut Sqlite3Value) -> c_int {
+    SQLITE_UTF8
+}
+
+/// A copy of `value` that lasts until `sqlite3_value_free`, or null for null.
+///
+/// # Safety
+/// `value` must be null or a valid value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_dup(value: *const Sqlite3Value) -> *mut Sqlite3Value {
+    if value.is_null() {
+        return std::ptr::null_mut();
+    }
+    let copy = ValueContent::Owned(engine_value(value).clone());
+    Box::into_raw(Box::new(Sqlite3Value::new(copy)))
+}
+
+/// Free a copy that `sqlite3_value_dup` made.
+///
+/// # Safety
+/// `value` must be null or such a copy, which nothing may use afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_value_free(value: *mut Sqlite3Value) {
+    if !value.is_null() {
+        drop(Box::from_raw(value));
+    }
+}
+
 // ── Results ─────────────────────────────────────────────────────────
 
 /// One call of an application-defined function: where the callback finds its
 /// surroundings and leaves its result.
 pub struct Sqlite3Context {
     db: *mut Sqlite3,
+    /// What the function was registered with, which tells it from others.
+    function: *const c_void,
+    args: *const [SqliteValue],
     user_data: AppPointer,
     /// The result, or the text of an error.
     result: SqliteValue,
@@ -209,6 +227,63 @@ impl Sqlite3Context {
         }
     }
 
+    /// Leave the text at `text` as the result of the call of `context`:
+    /// `length` bytes in `encoding`, or up to its terminator if that is
+    /// negative.
+    pub(super) unsafe fn return_text(
+        context: *mut Self,
+        text: *const c_void,
+        length: c_int,
+        encoding: TextEncoding,
+        destructor: SqliteDestructor,
+    ) {
+        if text.is_null() {
+            return sqlite3_result_null(context);
+        }
+        if let Some(context) = context.as_mut() {
+            context.set_result(SqliteValue::Text(encoding.decode(text, length)));
+        }
+        run_bind_destructor(destructor, text);
+    }
+
+    /// Fail the call of `context` with the message at `message`, which is given
+    /// like the text of [`Self::return_text`].
+    pub(super) unsafe fn return_error(
+        context: *mut Self,
+        message: *const c_void,
+        length: c_int,
+        encoding: TextEncoding,
+    ) {
+        if let Some(context) = context.as_mut() {
+            context.error = SQLITE_ERROR;
+            context.result = if message.is_null() {
+                SqliteValue::Null
+            } else {
+                SqliteValue::Text(encoding.decode(message, length))
+            };
+        }
+    }
+
+    /// Fail the call of `context` over a result longer than any value, which is
+    /// then not looked at.
+    unsafe fn refuse_length(context: *mut Self, data: *const c_void, destructor: SqliteDestructor) {
+        run_bind_destructor(destructor, data);
+        sqlite3_result_error_toobig(context);
+    }
+
+    /// The argument that auxiliary data belongs to.
+    unsafe fn argument(&self, index: c_int) -> Option<&SqliteValue> {
+        let args = &*self.args;
+        args.get(usize::try_from(index).ok()?)
+    }
+
+    /// Whether `entry` is this function's, or this statement's, for `argument`.
+    unsafe fn is_entry(&self, entry: &AuxiliaryData, argument: c_int) -> bool {
+        entry.execution == (*self.db).executing.get()
+            && entry.argument == argument
+            && (argument < 0 || entry.function == self.function)
+    }
+
     fn finish(self) -> Result<SqliteValue, FrankenError> {
         if self.error <= 0 {
             return Ok(self.result);
@@ -221,15 +296,6 @@ impl Sqlite3Context {
             code: self.error,
             message,
         })
-    }
-}
-
-/// The bytes at `data`: `length` of them, or up to the first NUL if it is
-/// negative.
-unsafe fn caller_bytes<'a>(data: *const c_char, length: c_int) -> &'a [u8] {
-    match usize::try_from(length) {
-        Ok(length) => std::slice::from_raw_parts(data.cast(), length),
-        Err(_) => CStr::from_ptr(data).to_bytes(),
     }
 }
 
@@ -293,14 +359,8 @@ pub unsafe extern "C" fn sqlite3_result_text(
     length: c_int,
     destructor: SqliteDestructor,
 ) {
-    if text.is_null() {
-        return sqlite3_result_null(context);
-    }
-    if let Some(context) = context.as_mut() {
-        let value = SmallText::from_bytes(caller_bytes(text, length));
-        context.set_result(SqliteValue::Text(value));
-    }
-    run_bind_destructor(destructor, text.cast());
+    let encoding = TextEncoding::Utf8;
+    Sqlite3Context::return_text(context, text.cast(), length, encoding, destructor);
 }
 
 /// Return a BLOB of `length` bytes from the running function. A null pointer is
@@ -320,10 +380,51 @@ pub unsafe extern "C" fn sqlite3_result_blob(
         return sqlite3_result_null(context);
     }
     if let Some(context) = context.as_mut() {
-        let bytes = caller_bytes(data.cast(), length.max(0));
+        let length = usize::try_from(length).unwrap_or(0);
+        let bytes = std::slice::from_raw_parts(data.cast::<u8>(), length);
         context.set_result(SqliteValue::Blob(bytes.into()));
     }
     run_bind_destructor(destructor, data);
+}
+
+/// `sqlite3_result_blob` with a 64-bit length.
+///
+/// # Safety
+/// As for `sqlite3_result_blob`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_blob64(
+    context: *mut Sqlite3Context,
+    data: *const c_void,
+    length: u64,
+    destructor: SqliteDestructor,
+) {
+    match c_int::try_from(length) {
+        Ok(length) => sqlite3_result_blob(context, data, length, destructor),
+        Err(_) => Sqlite3Context::refuse_length(context, data, destructor),
+    }
+}
+
+/// Return text of `length` bytes in `encoding`, one of `SQLITE_UTF8`,
+/// `SQLITE_UTF8_ZT`, `SQLITE_UTF16`, `SQLITE_UTF16LE` and `SQLITE_UTF16BE`,
+/// from the running function. Otherwise like `sqlite3_result_text`.
+///
+/// # Safety
+/// As for `sqlite3_result_text`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_text64(
+    context: *mut Sqlite3Context,
+    text: *const c_char,
+    length: u64,
+    destructor: SqliteDestructor,
+    encoding: c_uchar,
+) {
+    match c_int::try_from(length) {
+        Ok(length) => {
+            let encoding = TextEncoding::of_text64(encoding);
+            Sqlite3Context::return_text(context, text.cast(), length, encoding, destructor);
+        }
+        Err(_) => Sqlite3Context::refuse_length(context, text.cast(), destructor),
+    }
 }
 
 /// Return a BLOB of `length` zero bytes from the running function.
@@ -332,12 +433,31 @@ pub unsafe extern "C" fn sqlite3_result_blob(
 /// `context` must be null or the context of the running callback.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_zeroblob(context: *mut Sqlite3Context, length: c_int) {
-    if let Some(context) = context.as_mut() {
-        let length = usize::try_from(length).unwrap_or(0);
-        if length > (*context.db).limit(SQLITE_LIMIT_LENGTH) {
-            context.set_error(SQLITE_TOOBIG);
-        } else {
+    sqlite3_result_zeroblob64(context, u64::try_from(length).unwrap_or(0));
+}
+
+/// Return a BLOB of `length` zero bytes from the running function. The answer
+/// is `SQLITE_TOOBIG`, which is then also the function's error, if that is over
+/// the length limit.
+///
+/// # Safety
+/// `context` must be null or the context of the running callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_result_zeroblob64(
+    context: *mut Sqlite3Context,
+    length: u64,
+) -> c_int {
+    let Some(context) = context.as_mut() else {
+        return SQLITE_MISUSE;
+    };
+    match usize::try_from(length) {
+        Ok(length) if length <= (*context.db).limit(SQLITE_LIMIT_LENGTH) => {
             context.result = SqliteValue::Blob(vec![0_u8; length].into());
+            SQLITE_OK
+        }
+        _ => {
+            context.set_error(SQLITE_TOOBIG);
+            SQLITE_TOOBIG
         }
     }
 }
@@ -369,14 +489,7 @@ pub unsafe extern "C" fn sqlite3_result_error(
     message: *const c_char,
     length: c_int,
 ) {
-    if let Some(context) = context.as_mut() {
-        context.error = SQLITE_ERROR;
-        context.result = if message.is_null() {
-            SqliteValue::Null
-        } else {
-            SqliteValue::Text(SmallText::from_bytes(caller_bytes(message, length)))
-        };
-    }
+    Sqlite3Context::return_error(context, message.cast(), length, TextEncoding::Utf8);
 }
 
 /// Fail the running function with `code`. A message that
@@ -453,15 +566,108 @@ pub unsafe extern "C" fn sqlite3_aggregate_context(
     let Some(memory) = context.as_ref().and_then(|context| context.memory.as_mut()) else {
         return std::ptr::null_mut();
     };
-    if memory.is_none()
+    let blocks = &mut memory.blocks;
+    if blocks.is_none()
         && let Ok(size @ 1..) = usize::try_from(size)
     {
-        let blocks = size.div_ceil(size_of::<u128>());
-        *memory = Some(vec![0_u128; blocks].into_boxed_slice());
+        let count = size.div_ceil(size_of::<u128>());
+        *blocks = Some(vec![0_u128; count].into_boxed_slice());
     }
-    memory
+    blocks
         .as_mut()
-        .map_or(std::ptr::null_mut(), |memory| memory.as_mut_ptr().cast())
+        .map_or(std::ptr::null_mut(), |blocks| blocks.as_mut_ptr().cast())
+}
+
+/// How often xStep and xInverse have been called for the running aggregation,
+/// the current call included.
+///
+/// # Safety
+/// `context` must be null or the context of the running callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_aggregate_count(context: *mut Sqlite3Context) -> c_int {
+    context
+        .as_ref()
+        .and_then(|context| context.memory.as_ref())
+        .map_or(0, |memory| memory.steps)
+}
+
+// ── Auxiliary data ──────────────────────────────────────────────────
+
+/// What `sqlite3_set_auxdata` kept for `argument`, counted from 0, or null.
+///
+/// SQLite keeps such data while the statement runs, for arguments that are
+/// constant. Here it is kept as long as the function is called with the same
+/// value, and two calls of one function in a statement share it. Data for a
+/// negative `argument` is shared by all functions of the statement.
+///
+/// # Safety
+/// `context` must be null or the context of the running callback.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_get_auxdata(
+    context: *mut Sqlite3Context,
+    argument: c_int,
+) -> *mut c_void {
+    let Some(context) = context.as_ref() else {
+        return std::ptr::null_mut();
+    };
+    let value = context.argument(argument);
+    (*context.db)
+        .auxiliary_data
+        .borrow()
+        .iter()
+        .find(|entry| context.is_entry(entry, argument))
+        // The integer 1 and the number 1.0 are equal, but not the same.
+        .filter(|entry| entry.value.as_ref() == value)
+        .filter(|entry| entry.value.as_ref().map(type_code) == value.map(type_code))
+        .map_or(std::ptr::null_mut(), |entry| entry.data.pointer)
+}
+
+/// Keep `data` for `argument` of the running function, see
+/// `sqlite3_get_auxdata`. The destructor runs when the data is replaced or the
+/// statement ends, or at once if the data cannot be kept.
+///
+/// # Safety
+/// `context` must be null or the context of the running callback. The
+/// destructor must be safe to call with `data`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_set_auxdata(
+    context: *mut Sqlite3Context,
+    argument: c_int,
+    data: *mut c_void,
+    destructor: SqliteDestructor,
+) {
+    // Runs the destructor when it is dropped.
+    let data = OwnedPointer {
+        pointer: data,
+        destructor,
+    };
+    let Some(context) = context.as_ref() else {
+        return;
+    };
+    let (handle, value) = (&*context.db, context.argument(argument));
+    if handle.executing.get() == 0 || (argument >= 0 && value.is_none()) {
+        return;
+    }
+    let entry = AuxiliaryData {
+        execution: handle.executing.get(),
+        function: context.function,
+        argument,
+        value: value.cloned(),
+        data,
+    };
+    let mut entries = handle.auxiliary_data.borrow_mut();
+    let earlier = entries
+        .iter()
+        .position(|entry| context.is_entry(entry, argument));
+    let replaced = if let Some(earlier) = earlier {
+        Some(std::mem::replace(&mut entries[earlier], entry))
+    } else {
+        entries.push(entry);
+        None
+    };
+    // A destructor may use this list again.
+    drop(entries);
+    drop(replaced);
 }
 
 // ── Callbacks as engine functions ───────────────────────────────────
@@ -500,15 +706,14 @@ impl Application {
     ) -> Result<SqliteValue, FrankenError> {
         let mut values: Vec<Sqlite3Value> = args
             .iter()
-            .map(|value| Sqlite3Value {
-                value,
-                text: OnceCell::new(),
-            })
+            .map(|value| Sqlite3Value::new(ValueContent::Borrowed(value)))
             .collect();
         let mut pointers: Vec<*mut Sqlite3Value> =
             values.iter_mut().map(std::ptr::from_mut).collect();
         let mut context = Sqlite3Context {
             db: self.db,
+            function: std::ptr::from_ref(self).cast(),
+            args,
             user_data: self.user_data,
             result: SqliteValue::Null,
             error: 0,
@@ -594,6 +799,20 @@ impl Aggregation {
         }
     }
 
+    /// Call xStep or xInverse with a row.
+    fn take_row(
+        &mut self,
+        args: &[SqliteValue],
+        callback: FunctionCallback,
+    ) -> Result<(), FrankenError> {
+        self.memory.steps = self.memory.steps.saturating_add(1);
+        // SAFETY: as in `call`.
+        self.call(args, |context, argc, argv| unsafe {
+            callback(context, argc, argv);
+        })
+        .map(|_| ())
+    }
+
     fn finish(&mut self) -> Result<SqliteValue, FrankenError> {
         let finalize = self.callbacks.finalize;
         // SAFETY: as in `call`.
@@ -618,18 +837,13 @@ impl AggregateFunction for Aggregate {
     fn initial_state(&self) -> Aggregation {
         Aggregation {
             callbacks: Arc::clone(&self.0),
-            memory: None,
+            memory: AggregateMemory::default(),
             unfinished: false,
         }
     }
 
     fn step(&self, state: &mut Aggregation, args: &[SqliteValue]) -> Result<(), FrankenError> {
-        // SAFETY: as in `Aggregation::call`.
-        state
-            .call(args, |context, argc, argv| unsafe {
-                (self.0.step)(context, argc, argv);
-            })
-            .map(|_| ())
+        state.take_row(args, self.0.step)
     }
 
     fn finalize(&self, mut state: Aggregation) -> Result<SqliteValue, FrankenError> {
@@ -661,13 +875,7 @@ impl WindowFunction for Aggregate {
         let Some((_, inverse)) = self.0.window else {
             return Err(FrankenError::internal("a window function without xInverse"));
         };
-        // SAFETY: as in `Aggregation::call`.
-        state
-            .get_mut()
-            .call(args, |context, argc, argv| unsafe {
-                inverse(context, argc, argv);
-            })
-            .map(|_| ())
+        state.get_mut().take_row(args, inverse)
     }
 
     fn value(&self, state: &Self::State) -> Result<SqliteValue, FrankenError> {
@@ -909,58 +1117,76 @@ pub unsafe extern "C" fn sqlite3_create_window_function(
     )
 }
 
-// ── Collations ──────────────────────────────────────────────────────
-
-/// The form in which a collation wants its strings.
-#[derive(Clone, Copy)]
-enum TextEncoding {
-    Utf8,
-    Utf16Le,
-    Utf16Be,
-}
-
-impl TextEncoding {
-    const UTF16_NATIVE: Self = if cfg!(target_endian = "little") {
-        Self::Utf16Le
-    } else {
-        Self::Utf16Be
+/// Make sure that there is a function `name` for `n_arg` arguments.
+///
+/// A new one only fails when it is called: SQLite's virtual tables put
+/// functions in its place, which this library cannot do for an application's.
+///
+/// # Safety
+/// `db` must be null or a valid handle, `name` null or terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sqlite3_overload_function(
+    db: *mut Sqlite3,
+    name: *const c_char,
+    n_arg: c_int,
+) -> c_int {
+    let (Some(conn), false) = (connection_of(db), name.is_null()) else {
+        return SQLITE_MISUSE;
     };
-
-    const fn from_code(code: c_int) -> Option<Self> {
-        match code {
-            SQLITE_UTF8 => Some(Self::Utf8),
-            SQLITE_UTF16LE => Some(Self::Utf16Le),
-            SQLITE_UTF16BE => Some(Self::Utf16Be),
-            SQLITE_UTF16 | SQLITE_UTF16_ALIGNED => Some(Self::UTF16_NATIVE),
-            _ => None,
-        }
+    let text = CStr::from_ptr(name);
+    let exists = text
+        .to_str()
+        .is_ok_and(|text| conn.has_function(text, n_arg) || conn.has_function(text, -1));
+    if exists {
+        return SQLITE_OK;
     }
-
-    fn encode_utf16(text: &[u8], unit_bytes: impl Fn(u16) -> [u8; 2]) -> Vec<u8> {
-        String::from_utf8_lossy(text)
-            .encode_utf16()
-            .flat_map(unit_bytes)
-            .collect()
-    }
+    sqlite3_create_function_v2(
+        db,
+        name,
+        n_arg,
+        SQLITE_UTF8,
+        allocate_c_string(text.to_bytes()).cast(),
+        Some(refuse_call),
+        None,
+        None,
+        Some(sqlite3_free),
+    )
 }
+
+/// The function that `sqlite3_overload_function` registers, with its name.
+unsafe extern "C" fn refuse_call(
+    context: *mut Sqlite3Context,
+    _argc: c_int,
+    _argv: *mut *mut Sqlite3Value,
+) {
+    let name = sqlite3_user_data(context).cast_const().cast();
+    let name = CStr::from_ptr(name).to_string_lossy();
+    let message = format!("unable to use function {name} in the requested context");
+    let length = usize_to_c_int_saturating(message.len());
+    Sqlite3Context::return_error(context, message.as_ptr().cast(), length, TextEncoding::Utf8);
+}
+
+// ── Collations ──────────────────────────────────────────────────────
 
 struct CollationCallback {
     name: String,
+    /// The form in which the callback wants its strings.
     encoding: TextEncoding,
     compare: CompareCallback,
     application: Application,
 }
 
 impl CollationCallback {
-    fn call(&self, left: &[u8], right: &[u8]) -> Ordering {
+    /// Compare two strings of `T`, the units of the callback's encoding.
+    fn call<T>(&self, left: &[T], right: &[T]) -> Ordering {
         // SAFETY: the caller of the C API registered this callback for strings
         // of this encoding.
         let order = unsafe {
             (self.compare)(
                 self.application.user_data.get(),
-                usize_to_c_int_saturating(left.len()),
+                usize_to_c_int_saturating(size_of_val(left)),
                 left.as_ptr().cast(),
-                usize_to_c_int_saturating(right.len()),
+                usize_to_c_int_saturating(size_of_val(right)),
                 right.as_ptr().cast(),
             )
         };
@@ -974,15 +1200,11 @@ impl CollationFunction for CollationCallback {
     }
 
     fn compare(&self, left: &[u8], right: &[u8]) -> Ordering {
-        let encode = |text| match self.encoding {
-            TextEncoding::Utf8 => None,
-            TextEncoding::Utf16Le => Some(TextEncoding::encode_utf16(text, u16::to_le_bytes)),
-            TextEncoding::Utf16Be => Some(TextEncoding::encode_utf16(text, u16::to_be_bytes)),
-        };
-        match (encode(left), encode(right)) {
-            (Some(left), Some(right)) => self.call(&left, &right),
-            _ => self.call(left, right),
+        if self.encoding == TextEncoding::Utf8 {
+            return self.call(left, right);
         }
+        let (left, right) = (self.encoding.encode(left), self.encoding.encode(right));
+        self.call(&left, &right)
     }
 }
 

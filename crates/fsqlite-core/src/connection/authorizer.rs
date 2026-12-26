@@ -38,8 +38,8 @@ pub(super) enum Authorized {
     /// can be prepared.
     Instead(Box<Statement>),
     /// A name in it was not found, so that not everything was asked. If the
-    /// engine can prepare the statement, it is refused.
-    Unclear,
+    /// engine can prepare the statement, it is refused, with this error.
+    Unclear(FrankenError),
     /// It does nothing.
     Nothing,
 }
@@ -75,7 +75,8 @@ impl Connection {
     /// authorizer is only taken away.
     ///
     /// It is asked about what SQLite asks about, under the same names, though
-    /// not always in the same order. What the engine runs for itself is not
+    /// not always in the same order, but not about `iif()` and `if()`, which
+    /// are a CASE once parsed. What the engine runs for itself is not
     /// asked about, nor is the text that code called by a running statement
     /// passes to [`Self::execute`] or [`Self::query`]; such code can use
     /// [`Self::prepare`].
@@ -112,6 +113,7 @@ impl Connection {
             names_database: self.attached_schemas.borrow().count() > 0,
             changed: false,
             unclear: false,
+            missing: None,
             triggers: HashSet::new(),
             foreign_keys: HashSet::new(),
             views: HashMap::new(),
@@ -122,7 +124,7 @@ impl Connection {
         // Before a hidden `f(?)` can shift the placeholders after it. If they
         // cannot be numbered, the engine refuses the statement itself.
         let Ok(mut statement) = numbered(statement) else {
-            return Ok(Authorized::Unclear);
+            return Ok(Authorized::Unclear(shared.not_everything_asked()));
         };
         let outcome = self.with_fallback_function_registry(|| {
             Walk::new(self, &mut shared, Context::default(), false).statement(&mut statement)
@@ -131,9 +133,10 @@ impl Connection {
             Err(Stop::Nothing) => Ok(Authorized::Nothing),
             // SQLite reports the first thing wrong. A name that is not there
             // comes before an answer the walk got after it.
-            Err(Stop::Refused(_)) if shared.unclear => Ok(Authorized::Unclear),
+            Ok(()) | Err(Stop::Refused(_)) if shared.unclear => {
+                Ok(Authorized::Unclear(shared.not_everything_asked()))
+            }
             Err(Stop::Refused(error)) => Err(error),
-            Ok(()) if shared.unclear => Ok(Authorized::Unclear),
             Ok(()) if shared.changed => Ok(Authorized::Instead(Box::new(statement))),
             Ok(()) => Ok(Authorized::AsWritten),
         }
@@ -163,18 +166,12 @@ impl Connection {
                 });
                 return prepare(None, Arc::new(nothing), false).await;
             }
-            Authorized::Unclear => None,
-            Authorized::Instead(instead) => Some(*instead),
+            Authorized::Unclear(error) => Err(error),
+            Authorized::Instead(instead) => Ok(*instead),
         };
         // The engine's own errors come first, about what is written.
         drop(prepare(name_source.clone(), Arc::clone(&written), true).await?);
-        let Some(instead) = instead else {
-            return Err(FrankenError::FunctionResultCode {
-                code: SQLITE_AUTH,
-                message: "not authorized: the authorizer could not be asked about every name"
-                    .to_owned(),
-            });
-        };
+        let instead = instead?;
         if is_prepared_schema_statement(&instead) {
             // CREATE TABLE AS SELECT. It runs from a text, so from this one.
             let text = instead.to_string();
@@ -293,6 +290,9 @@ struct Shared {
     names_database: bool,
     changed: bool,
     unclear: bool,
+    /// What SQLite says as it prepares a statement about a table, index or
+    /// trigger that is not there, where the engine may say so only as it runs.
+    missing: Option<FrankenError>,
     /// Triggers and foreign-key actions already walked: SQLite codes each
     /// once per statement.
     triggers: HashSet<usize>,
@@ -302,6 +302,31 @@ struct Shared {
     next_source: usize,
     /// The tokens [`Connection::validated_expression_source_name`] keeps.
     tokens: Option<(Arc<str>, Vec<fsqlite_parser::Token>)>,
+}
+
+impl Shared {
+    fn miss(&mut self, error: FrankenError) {
+        self.unclear = true;
+        self.missing.get_or_insert(error);
+    }
+
+    /// Nothing runs that was not asked about.
+    fn not_everything_asked(&mut self) -> FrankenError {
+        self.missing
+            .take()
+            .unwrap_or_else(|| FrankenError::FunctionResultCode {
+                code: SQLITE_AUTH,
+                message: "not authorized: the authorizer could not be asked about every name"
+                    .to_owned(),
+            })
+    }
+}
+
+/// `no such table: main.t`, for a table, index, view or trigger.
+fn no_such(kind: &str, name: &QualifiedName) -> FrankenError {
+    let schema = name.schema.as_deref().map(|schema| format!("{schema}."));
+    let schema = schema.unwrap_or_default();
+    FrankenError::FunctionError(format!("no such {kind}: {schema}{}", name.name))
 }
 
 /// A view by its connection, whether it is a TEMP one, its name, and the name
@@ -380,13 +405,24 @@ struct Relation {
 }
 
 impl Relation {
-    /// What the authorizer is told a column is called.
-    fn reported_column(&self, column: &str) -> Option<&str> {
+    fn column_name(&self, column: &str) -> Option<&str> {
         self.columns
             .iter()
             .find(|known| known.name.eq_ignore_ascii_case(column))
             .map(|known| known.name.as_str())
+    }
+
+    /// What the authorizer is told a column that is read is called.
+    fn reported_column(&self, column: &str) -> Option<&str> {
+        self.column_name(column)
             .or_else(|| self.rowid.as_deref().filter(|_| is_rowid_alias(column)))
+    }
+
+    /// And one that is written: there the rowid has its own name even where
+    /// an INTEGER PRIMARY KEY holds it.
+    fn written_column(&self, column: &str) -> Option<&str> {
+        self.column_name(column)
+            .or_else(|| (self.rowid.is_some() && is_rowid_alias(column)).then_some("ROWID"))
     }
 }
 
@@ -1120,9 +1156,20 @@ impl<'a> Walk<'a> {
             Ok((scope, picks)) => self.read(scope, &picks),
             Err(true) => Ok(true),
             Err(false) => {
-                self.shared.unclear |= column.table.is_some()
+                let is_name = column.table.is_some()
                     || !self.conn.dqs_enabled.get()
                     || !self.quoted.contains(&(span.start, span.end));
+                if is_name {
+                    let parts = [&column.schema, &column.table].into_iter().flatten();
+                    let parts: Vec<&str> = parts
+                        .chain(std::iter::once(&column.column))
+                        .map(AsRef::as_ref)
+                        .collect();
+                    self.shared.miss(FrankenError::FunctionError(format!(
+                        "no such column: {}",
+                        parts.join(".")
+                    )));
+                }
                 Ok(true)
             }
         }
@@ -1748,8 +1795,16 @@ impl<'a> Walk<'a> {
                 return Ok(Vec::new());
             }
         };
+        // `ft('one')`, for `ft MATCH 'one'`, reads that virtual table.
+        let written = QualifiedName { schema, name };
+        if let Some(table) = self.relation(&written).filter(|table| table.is_virtual) {
+            let called = alias.unwrap_or_else(|| written.name.clone());
+            return Ok(vec![self.table(&table, called, &written)]);
+        }
+        let missing = no_such("table", &written);
+        let QualifiedName { schema, name } = written;
         let Some((columns, hidden)) = self.conn.table_function_column_metadata(&name) else {
-            self.shared.unclear = true;
+            self.shared.miss(missing);
             let source = self.derived(Some(alias.unwrap_or(name)), Vec::new());
             return Ok(vec![source]);
         };
@@ -1852,7 +1907,9 @@ impl<'a> Walk<'a> {
     /// The table or view a statement writes to.
     fn target(&mut self, name: &QualifiedName) -> Option<Relation> {
         let target = self.relation(name);
-        self.shared.unclear |= target.is_none();
+        if target.is_none() {
+            self.shared.miss(no_such("table", name));
+        }
         target
     }
 
@@ -2085,8 +2142,10 @@ impl<'a> Walk<'a> {
                 AssignmentTarget::ColumnList(columns) => columns.as_slice(),
             };
             for (index, column) in columns.iter().enumerate() {
-                let Some(reported) = target.reported_column(column) else {
-                    self.shared.unclear = true;
+                let Some(reported) = target.written_column(column) else {
+                    self.shared.miss(FrankenError::FunctionError(format!(
+                        "no such column: {column}"
+                    )));
                     continue;
                 };
                 if self.permits(

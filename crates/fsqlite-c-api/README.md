@@ -45,33 +45,37 @@ for it, except as listed under "Differences from SQLite".
 
 | Purpose | Functions |
 |---------|-----------|
-| Connections | `open`, `open_v2`, `close`, `close_v2`, `exec`, `busy_timeout`, `busy_handler`, `limit`, `db_config`, `extended_result_codes` |
-| Connection state | `changes`, `changes64`, `total_changes`, `total_changes64`, `last_insert_rowid`, `get_autocommit` |
-| Its databases and their files | `db_name`, `db_filename`, `db_readonly`, `file_control`, `temp_directory` (a variable) |
-| Errors | `errcode`, `extended_errcode`, `errmsg`, `errstr` |
-| Statements | `prepare_v2`, `prepare_v3`, `step`, `reset`, `finalize`, `sql`, `expanded_sql`, `db_handle`, `next_stmt`, `stmt_busy`, `stmt_readonly`, `stmt_isexplain` |
-| Parameters | `bind_blob`, `bind_double`, `bind_int`, `bind_int64`, `bind_null`, `bind_text`, `bind_zeroblob`, `bind_parameter_count`, `bind_parameter_index`, `bind_parameter_name`, `clear_bindings` |
+| Connections | `open`, `open_v2`, `close`, `close_v2`, `exec`, `get_table`, `free_table`, `busy_timeout`, `busy_handler`, `limit`, `db_config`, `extended_result_codes` |
+| Connection state | `changes`, `changes64`, `total_changes`, `total_changes64`, `last_insert_rowid`, `get_autocommit`, `txn_state`, `get_clientdata`, `set_clientdata` |
+| Its databases and their files | `db_name`, `db_filename`, `db_readonly`, `file_control`, `wal_checkpoint`, `wal_checkpoint_v2`, `wal_autocheckpoint`, `db_cacheflush`, `temp_directory` (a variable) |
+| Errors | `errcode`, `extended_errcode`, `errmsg`, `errstr`, `error_offset`, `set_errmsg` |
+| Statements | `prepare`, `prepare_v2`, `prepare_v3`, `step`, `reset`, `finalize`, `sql`, `expanded_sql`, `db_handle`, `next_stmt`, `stmt_busy`, `stmt_readonly`, `stmt_isexplain`, `stmt_explain`, `stmt_status` |
+| Parameters | `bind_blob`, `bind_blob64`, `bind_double`, `bind_int`, `bind_int64`, `bind_null`, `bind_text`, `bind_text64`, `bind_value`, `bind_zeroblob`, `bind_zeroblob64`, `bind_parameter_count`, `bind_parameter_index`, `bind_parameter_name`, `clear_bindings`, `transfer_bindings` |
 | Where columns come from | `column_decltype`, `column_database_name`, `column_table_name`, `column_origin_name`, `table_column_metadata` |
-| Result columns | `column_count`, `data_count`, `column_name`, `column_type`, `column_int`, `column_int64`, `column_double`, `column_text`, `column_blob`, `column_bytes` |
-| Application functions | `create_function`, `create_function_v2`, `create_window_function`, `create_collation`, `create_collation_v2`, `user_data`, `context_db_handle`, `aggregate_context` |
-| Their arguments | `value_type`, `value_numeric_type`, `value_int`, `value_int64`, `value_double`, `value_text`, `value_blob`, `value_bytes` |
-| Their results | `result_null`, `result_int`, `result_int64`, `result_double`, `result_text`, `result_blob`, `result_zeroblob`, `result_value`, `result_error`, `result_error_code`, `result_error_nomem`, `result_error_toobig` |
+| Result columns | `column_count`, `data_count`, `column_name`, `column_type`, `column_int`, `column_int64`, `column_double`, `column_text`, `column_blob`, `column_bytes`, `column_value` |
+| Application functions | `create_function`, `create_function_v2`, `create_window_function`, `overload_function`, `create_collation`, `create_collation_v2`, `collation_needed`, `user_data`, `context_db_handle`, `aggregate_context`, `aggregate_count`, `get_auxdata`, `set_auxdata` |
+| Their arguments | `value_type`, `value_numeric_type`, `value_int`, `value_int64`, `value_double`, `value_text`, `value_blob`, `value_bytes`, `value_encoding`, `value_dup`, `value_free` |
+| Their results | `result_null`, `result_int`, `result_int64`, `result_double`, `result_text`, `result_text64`, `result_blob`, `result_blob64`, `result_zeroblob`, `result_zeroblob64`, `result_value`, `result_error`, `result_error_code`, `result_error_nomem`, `result_error_toobig` |
+| UTF-16 | `open16`, `prepare16`, `prepare16_v2`, `prepare16_v3`, `errmsg16`, `complete16`, `bind_text16`, `column_text16`, `column_bytes16`, `column_name16`, `column_decltype16`, `column_database_name16`, `column_table_name16`, `column_origin_name16`, `create_function16`, `create_collation16`, `collation_needed16`, `value_text16`, `value_text16le`, `value_text16be`, `value_bytes16`, `result_text16`, `result_text16le`, `result_text16be`, `result_error16` |
 | Copies of a database | `backup_init`, `backup_step`, `backup_remaining`, `backup_pagecount`, `backup_finish`, `serialize`, `deserialize` |
 | Parts of large values | `blob_open`, `blob_reopen`, `blob_bytes`, `blob_read`, `blob_write`, `blob_close` |
-| Watching and stopping | `interrupt`, `is_interrupted`, `progress_handler`, `trace_v2`, `update_hook`, `commit_hook`, `rollback_hook` |
+| Watching and stopping | `interrupt`, `is_interrupted`, `progress_handler`, `trace`, `trace_v2`, `profile`, `update_hook`, `commit_hook`, `rollback_hook` |
 | Formatted strings | `mprintf`, `vmprintf`, `snprintf`, `vsnprintf`, `str_new`, `str_appendf`, `str_vappendf`, `str_append`, `str_appendall`, `str_appendchar`, `str_reset`, `str_truncate`, `str_errcode`, `str_length`, `str_value`, `str_finish`, `str_free`, `result_str` |
-| Library | `initialize`, `shutdown`, `libversion`, `libversion_number`, `threadsafe`, `sleep`, `complete`, `stricmp`, `strnicmp` |
+| Library | `initialize`, `shutdown`, `config`, `log`, `libversion`, `libversion_number`, `sourceid`, `compileoption_used`, `compileoption_get`, `threadsafe`, `enable_shared_cache`, `sleep`, `complete`, `keyword_count`, `keyword_name`, `keyword_check`, `stricmp`, `strnicmp`, `strglob`, `strlike`, `randomness` |
 | Memory | `malloc`, `malloc64`, `realloc`, `realloc64`, `msize`, `free`, `release_memory`, `db_release_memory` |
+| Mutexes | `mutex_alloc`, `mutex_enter`, `mutex_try`, `mutex_leave`, `mutex_free`, `db_mutex` |
+| Statistics, which are not kept | `memory_used`, `memory_highwater`, `status`, `status64`, `db_status` |
+| Without effect, as in SQLite | `thread_cleanup`, `global_recover` |
 | What statements may do | `set_authorizer` |
 | Always refused | `enable_load_extension`, `load_extension` |
 
 The functions in the last row exist so that programs load, and fail with
 `SQLITE_ERROR` and the text "... is not supported". Switching extension loading
-off succeeds.
+off succeeds. The functions for statistics answer 0 for each counter.
 
-Not there yet: the UTF-16 functions, `sqlite3_column_value`,
-`sqlite3_bind_value`, `sqlite3_wal_hook`, virtual-table modules, and the
-page-encryption keys.
+Not there: `sqlite3_wal_hook`, `sqlite3_preupdate_hook`, virtual-table modules,
+VFS registration, sessions, snapshots, value subtypes and pointers, heap limits,
+and the page-encryption keys.
 
 ## Differences from SQLite
 
@@ -130,10 +134,21 @@ page-encryption keys.
   trigger, in a view of an attached database or one that is written to, in an
   index, and for a column that a foreign key compares. The authorizer is not
   asked about the statements that SQLite runs for itself in `ALTER TABLE` and
-  `VACUUM` and for the tables behind a virtual table.
+  `VACUUM` and for the tables behind a virtual table, nor about `iif()` and
+  `if()`, which are a `CASE` here.
 - `sqlite3_db_config` cannot switch off what the engine always does (triggers,
   views, double-quoted strings, comments), nor on what it does not have. Asking
   for that fails; asking for the current state succeeds.
+- `sqlite3_txn_state` is `SQLITE_TXN_READ` for the main database from `BEGIN` on,
+  which already fixes what the transaction sees, and always `SQLITE_TXN_NONE` for
+  `temp`.
+- `sqlite3_wal_checkpoint_v2` refuses `SQLITE_CHECKPOINT_NOOP`.
+- `sqlite3_stmt_status` counts runs (`SQLITE_STMTSTATUS_RUN`) and repeated
+  compilations (`SQLITE_STMTSTATUS_REPREPARE`), and answers 0 for the rest.
+- The destructors of `sqlite3_set_clientdata` run after the connection is closed.
+  SQLite runs them before.
+- `sqlite3_db_mutex` is null, as with a SQLite that is built or opened without
+  serialized threading.
 - `sqlite3_limit` lowers three limits: the length of a value, the length of an SQL
   text and the number of variables. The others are fixed, and a new value for one
   of them is ignored.

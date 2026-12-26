@@ -63,8 +63,8 @@ use fsqlite_parser::{
 use fsqlite_types::SmallText;
 use fsqlite_types::value::SqliteValue;
 
-pub use crate::InterruptHandle;
 pub use crate::compat::OpenFlags;
+pub use crate::{InterruptHandle, TransactionState};
 pub use fallible_iterator;
 pub use ffi::ErrorCode;
 pub use types::{FromSql, ToSql};
@@ -3108,6 +3108,24 @@ impl Connection {
     #[must_use]
     pub fn is_autocommit(&self) -> bool {
         !self.as_async().in_transaction()
+    }
+
+    /// How far the transaction of the database `db_name` has got, or, for
+    /// `None`, that of the database where it has got farthest.
+    ///
+    /// Unlike in SQLite, where a transaction starts to read with the first
+    /// statement that does, `BEGIN` already fixes what the main database shows:
+    /// that is [`TransactionState::Read`] from then on.
+    pub fn transaction_state<N: Name>(&self, db_name: Option<N>) -> Result<TransactionState> {
+        let schema = db_name.as_ref().map(N::as_schema).transpose()?;
+        self.as_async()
+            .transaction_state(schema.as_deref())
+            .ok_or_else(|| {
+                Error::SqliteFailure(
+                    ffi::Error::new(ffi::SQLITE_MISUSE),
+                    Some(format!("{db_name:?} is not the name of a valid schema")),
+                )
+            })
     }
 
     /// The database file path (`":memory:"` for an in-memory database).
@@ -7305,7 +7323,9 @@ mod tests {
         "SELECT a AS x FROM t WHERE (SELECT y FROM plain WHERE y = x) IS NULL",
         "SELECT a FROM t WHERE a = \"b\"",
         "SELECT a FROM t WHERE a = \"nocolumn\"",
-        "SELECT b LIKE 'x', b NOT GLOB 'x*', Total(a), If(1, 2, 3) FROM t",
+        // Not iif() and if(), which only SQLite asks about: here they are a
+        // CASE once they are parsed.
+        "SELECT b LIKE 'x', b NOT GLOB 'x*', Total(a), Coalesce(a, 2, 3) FROM t",
         "SELECT sum(a) OVER (PARTITION BY b ORDER BY id) FROM t",
         "SELECT key, value FROM json_each('[1]')",
         "SELECT x.value FROM json_each('[1]') AS x WHERE x.root = '$'",
@@ -7665,7 +7685,7 @@ mod tests {
                 let run = || -> $m::Result<String> {
                     let mut stmt = conn.prepare(sql)?;
                     let width = stmt.column_count();
-                    let mut lines = vec![stmt.column_names().join(",")];
+                    let mut lines = vec![stmt.column_names().collect::<Vec<_>>().join(",")];
                     let mut rows = stmt.query([])?;
                     while let Some(row) = rows.next()? {
                         let values: Vec<String> = (0..width)
@@ -7902,6 +7922,198 @@ mod tests {
         assert!(differences.is_empty(), "{}", differences.join("\n"));
         assert_eq!(panicked, stock_panicked);
         assert!(panicked.contains("not authorized"), "{panicked}");
+    }
+
+    /// Statements that [`AUTHORIZED_STATEMENTS`] has no place for: a plan is not
+    /// that of SQLite, and SQLite asks about the queries its FTS5 runs.
+    const ALLOWED_STATEMENTS: &[&str] = &[
+        "EXPLAIN SELECT a FROM t WHERE id = 1",
+        "EXPLAIN QUERY PLAN SELECT a FROM t WHERE id = 1",
+        "EXPLAIN QUERY PLAN UPDATE t SET a = 3",
+        "EXPLAIN SELECT nosuch FROM t",
+        "EXPLAIN QUERY PLAN SELECT a FROM nosuch",
+        "SELECT x, rowid FROM ft('one')",
+        "SELECT q.x, rank FROM main.ft('one') AS q",
+        "SELECT ft FROM ft WHERE ft MATCH 'one'",
+        "SELECT highlight(ft, 0, '[', ']') FROM ft('one')",
+        "SELECT highlight(q, 0, '[', ']') FROM ft('one') AS q",
+        "SELECT * FROM nosuch('one')",
+        "UPDATE t SET rowid = rowid + 100",
+        "UPDATE log SET oid = 5",
+        "DROP TRIGGER main.nosuch",
+        "DROP TRIGGER nodb.nosuch",
+        "DROP TRIGGER IF EXISTS main.nosuch",
+        "DROP INDEX main.nosuch",
+        "DROP INDEX main.sqlite_autoindex_p_1",
+        "DROP INDEX temp.nosuch",
+        "DROP VIEW main.nosuch",
+        "DROP VIEW IF EXISTS main.nosuch",
+        "DROP TABLE nodb.nosuch",
+        "ALTER TABLE main.nosuch RENAME TO x",
+        "CREATE INDEX main.i ON nosuch(a)",
+        "CREATE INDEX nodb.i ON t(a)",
+        "CREATE TABLE nodb.x(a)",
+        "CREATE TRIGGER nodb.x AFTER INSERT ON t BEGIN SELECT 1; END",
+        "VACUUM nodb",
+    ];
+
+    /// What an authorizer that allows everything is asked as each of
+    /// [`ALLOWED_STATEMENTS`] is prepared, and the columns or the error. Then
+    /// what it is asked about a REPLACE that was prepared before
+    /// `PRAGMA recursive_triggers` let it fire DELETE triggers.
+    macro_rules! allowing_authorizer_scenario {
+        ($m:ident) => {{
+            use $m::hooks::{AuthContext, Authorization};
+
+            let mut conn = $m::Connection::open_in_memory().unwrap();
+            conn.execute_batch(
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, a);
+                 CREATE TABLE p(k PRIMARY KEY);
+                 CREATE TABLE log(msg);
+                 CREATE TRIGGER gone AFTER DELETE ON t
+                 BEGIN INSERT INTO log VALUES (old.a); END;
+                 CREATE TEMP TABLE tt(z);
+                 CREATE VIRTUAL TABLE ft USING fts5(x, y);
+                 INSERT INTO ft VALUES ('one two', 'three');
+                 INSERT INTO t VALUES (1, 10);",
+            )
+            .unwrap();
+            let asked: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>> = Arc::default();
+            let listener = Arc::clone(&asked);
+            conn.authorizer(Some(move |context: AuthContext<'_>| {
+                listener.lock().unwrap().insert(format!(
+                    "{:?} in {:?} from {:?}",
+                    context.action, context.database_name, context.accessor
+                ));
+                Authorization::Allow
+            }))
+            .unwrap();
+            let questions = || std::mem::take(&mut *asked.lock().unwrap());
+            let mut trace = Vec::new();
+            for sql in ALLOWED_STATEMENTS {
+                let outcome = match conn.prepare(sql) {
+                    Ok(stmt) => stmt.column_names().collect::<Vec<_>>().join(","),
+                    Err($m::Error::SqlInputError { error, msg, .. }) => {
+                        format!("{} {msg}", error.extended_code)
+                    }
+                    Err(error) => {
+                        let code = error.sqlite_error().map(|error| error.extended_code);
+                        format!("{} {error}", code.unwrap_or_default())
+                    }
+                };
+                trace.push((outcome, questions()));
+            }
+            let mut replace = conn.prepare("REPLACE INTO t VALUES (1, 11)").unwrap();
+            replace.execute([]).unwrap();
+            conn.execute_batch("PRAGMA recursive_triggers = ON")
+                .unwrap();
+            questions();
+            replace.execute([]).unwrap();
+            trace.push((String::new(), questions()));
+            let logged: String = conn
+                .query_row("SELECT group_concat(msg) FROM log", [], |row| row.get(0))
+                .unwrap();
+            trace.push((logged, std::collections::BTreeSet::new()));
+            trace
+        }};
+    }
+
+    #[test]
+    fn an_authorizer_that_allows_everything_changes_no_answer() {
+        let theirs = allowing_authorizer_scenario!(stock);
+        let mine = allowing_authorizer_scenario!(ours);
+        assert_eq!(theirs.last().unwrap().0, "11");
+        assert!(theirs[theirs.len() - 2].1.len() > 3, "{theirs:#?}");
+        let names = ALLOWED_STATEMENTS.iter().copied();
+        let names = names.chain(["the held REPLACE", "the log"]);
+        let differences: Vec<String> = names
+            .zip(theirs.iter().zip(&mine))
+            .filter(|(_, (theirs, mine))| theirs != mine)
+            .map(|(sql, (theirs, mine))| format!("{sql}\n  SQLite: {theirs:#?}\n  here: {mine:#?}"))
+            .collect();
+        assert!(differences.is_empty(), "{}", differences.join("\n"));
+    }
+
+    /// `EXPLAIN` is prepared like a query: its columns are known, what is wrong
+    /// with the explained statement is reported, and a prepared one follows
+    /// the schema.
+    #[test]
+    fn an_explain_is_prepared_as_rusqlite_does_it() {
+        macro_rules! scenario {
+            ($m:ident) => {{
+                let conn = $m::Connection::open_in_memory().unwrap();
+                conn.execute_batch("CREATE TABLE t(id INTEGER PRIMARY KEY, a)")
+                    .unwrap();
+                let mut plan = conn
+                    .prepare("EXPLAIN QUERY PLAN SELECT id FROM t WHERE a = ?1")
+                    .unwrap();
+                let mut lines = vec![plan.column_names().collect::<Vec<_>>().join(",")];
+                let mut detail = || {
+                    plan.query_row([1], |row| row.get::<_, String>("detail"))
+                        .unwrap()
+                };
+                lines.push(detail());
+                conn.execute_batch("CREATE INDEX ia ON t(a)").unwrap();
+                lines.push(detail());
+                let program = conn.prepare("EXPLAIN DELETE FROM t").unwrap();
+                lines.push(program.column_names().collect::<Vec<_>>().join(","));
+                for wrong in ["SELECT nosuch FROM t", "INSERT INTO nosuch VALUES (1)"] {
+                    let error = conn.prepare(&format!("EXPLAIN {wrong}")).unwrap_err();
+                    lines.push(match error {
+                        $m::Error::SqlInputError { msg, .. } => msg,
+                        error => error.to_string(),
+                    });
+                }
+                lines
+            }};
+        }
+        assert_eq!(scenario!(ours), scenario!(stock));
+    }
+
+    /// A transaction's state is what rusqlite says it is, once it has read.
+    #[test]
+    fn transaction_states_are_rusqlites() {
+        macro_rules! scenario {
+            ($m:ident) => {{
+                let conn = $m::Connection::open_in_memory().unwrap();
+                conn.execute_batch(
+                    "ATTACH ':memory:' AS side;
+                     CREATE TABLE t(a); INSERT INTO t VALUES (1), (2);
+                     CREATE TABLE side.u(a); INSERT INTO u VALUES (3);",
+                )
+                .unwrap();
+                let states = || {
+                    let of = |name| match conn.transaction_state(name) {
+                        Ok(state) => format!("{state:?}"),
+                        Err(error) => error.to_string(),
+                    };
+                    [Some("main"), Some("SIDE"), Some("nosuch"), None].map(of)
+                };
+                let run = |sql: &str| conn.execute_batch(sql).unwrap();
+                let read = |sql: &str| {
+                    conn.query_row(sql, [], |row| row.get::<_, i64>(0)).unwrap();
+                };
+                let mut trace = vec![states()];
+                run("BEGIN");
+                read("SELECT a FROM t");
+                trace.push(states());
+                read("SELECT a FROM side.u");
+                trace.push(states());
+                run("INSERT INTO side.u VALUES (4)");
+                trace.push(states());
+                run("INSERT INTO t VALUES (3)");
+                trace.push(states());
+                run("ROLLBACK");
+                trace.push(states());
+                run("BEGIN IMMEDIATE");
+                trace.push(states());
+                run("COMMIT");
+                run("DELETE FROM t WHERE a = 1");
+                trace.push(states());
+                trace
+            }};
+        }
+        assert_eq!(scenario!(ours), scenario!(stock));
     }
 
     /// An ignored INSERT does nothing through every way to run one, and one
