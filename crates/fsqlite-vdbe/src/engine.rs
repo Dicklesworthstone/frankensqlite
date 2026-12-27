@@ -4846,13 +4846,14 @@ impl std::fmt::Debug for SharedTxnPageIo {
     }
 }
 
-/// GH#548: Defer eager statement-time FCW rejection on non-page-1 `LeafTable`
-/// (`0x0D`) pages to the commit-time safe merge ladder (`try_safe_merge_for_commit`),
-/// where `SAFE` attempts cell-disjoint structured merge under full SSI and
-/// `OFF` records `aborts_policy_off` and fails closed with `BusySnapshot`.
+/// GH#548: Defer eager statement-time FCW rejection on non-page-1 leaf pages,
+/// table (`0x0D`) and index (`0x0A`, bd-idxmg), to the commit-time safe merge
+/// ladder (`try_safe_merge_for_commit`), where `SAFE` attempts cell-disjoint
+/// structured merge under full SSI and `OFF` records `aborts_policy_off` and
+/// fails closed with `BusySnapshot`.
 #[inline]
-fn defer_leaf_table_fcw_to_commit(page_no: PageNumber, page_bytes: &[u8]) -> bool {
-    page_no != PageNumber::ONE && page_bytes.first().copied() == Some(0x0D)
+fn defer_leaf_fcw_to_commit(page_no: PageNumber, page_bytes: &[u8]) -> bool {
+    page_no != PageNumber::ONE && matches!(page_bytes.first(), Some(0x0D | 0x0A))
 }
 
 impl SharedTxnPageIo {
@@ -5299,7 +5300,7 @@ impl SharedTxnPageIo {
         };
 
         let defer_fcw_to_commit =
-            defer_leaf_table_fcw_to_commit(page_no, page_data_base.as_bytes());
+            defer_leaf_fcw_to_commit(page_no, page_data_base.as_bytes());
         let mut started: Option<Instant> = None;
         let deadline = Duration::from_millis(ctx.busy_timeout_ms);
         loop {
@@ -5559,7 +5560,7 @@ impl SharedTxnPageIo {
             track_concurrent_conflict_only_page(cx, ctx, PageNumber::ONE, "write_page")?;
         }
         let defer_fcw_to_commit =
-            defer_leaf_table_fcw_to_commit(page_no, page_data_base.as_bytes());
+            defer_leaf_fcw_to_commit(page_no, page_data_base.as_bytes());
         let mut started: Option<Instant> = None;
         let deadline = Duration::from_millis(ctx.busy_timeout_ms);
 
@@ -6517,9 +6518,23 @@ impl PageReader for SharedTxnPageIo {
         }
     }
 
-    fn record_read_page_witnesses(
+    fn record_covered_leaf_read(
         &self,
         _cx: &Cx,
+        btree_root: PageNumber,
+        leaf_page: PageNumber,
+    ) {
+        if let Some(ctx) = self.inner.state.borrow().concurrent.as_ref() {
+            ctx.handle
+                .lock()
+                .record_covered_leaf_read(btree_root, leaf_page);
+        }
+    }
+
+    fn record_append_reads(
+        &self,
+        _cx: &Cx,
+        btree_root: PageNumber,
         interior_pages: &[PageNumber],
         leaf_page: PageNumber,
     ) {
@@ -6528,7 +6543,7 @@ impl PageReader for SharedTxnPageIo {
             for &page in interior_pages {
                 handle.record_read_witness(WitnessKey::Page(page));
             }
-            handle.record_read_witness(WitnessKey::Page(leaf_page));
+            handle.record_covered_leaf_read(btree_root, leaf_page);
         }
     }
 
@@ -6981,7 +6996,7 @@ impl PageWriter for SharedTxnPageIo {
                 observe_execution_cancellation(cx)?;
                 add_vdbe_counter(&FSQLITE_VDBE_MVCC_TIER1_FIRST_TOUCH_WRITES_TOTAL, 1);
                 let defer_fcw_to_commit =
-                    defer_leaf_table_fcw_to_commit(page_no, data.as_bytes());
+                    defer_leaf_fcw_to_commit(page_no, data.as_bytes());
                 let (prior_page_state, write_result, conflicting_commit_seq) = {
                     let mut handle = ctx.handle.lock();
                     let prior_page_state = concurrent_page_state(&handle, page_no);
@@ -9580,6 +9595,29 @@ impl CursorBackend {
             Self::Txn(c) => c.index_move_to(cx, key).await,
             Self::TimeTravel(c) => c.index_move_to(cx, key).await,
             Self::SortedAutoindex(s) => s.index_move_to(cx, key),
+        }
+    }
+
+    /// [`Self::index_move_to`] for an entry that is then removed
+    /// ([`BtCursor::index_move_to_remove`]).
+    async fn index_move_to_remove(&mut self, cx: &Cx, key: &[u8]) -> Result<SeekResult> {
+        match self {
+            Self::Mem(c) => c.index_move_to_remove(cx, key).await,
+            Self::Temp(c) => c.index_move_to_remove(cx, key).await,
+            Self::Txn(c) => c.index_move_to_remove(cx, key).await,
+            Self::TimeTravel(c) => c.index_move_to_remove(cx, key).await,
+            Self::SortedAutoindex(s) => s.index_move_to(cx, key),
+        }
+    }
+
+    /// Remove the entry [`Self::index_move_to_remove`] found
+    /// ([`BtCursor::index_remove_sought`]).
+    async fn index_remove_sought(&mut self, cx: &Cx) -> Result<()> {
+        match self {
+            Self::Mem(c) => c.index_remove_sought(cx).await,
+            Self::Temp(c) => c.index_remove_sought(cx).await,
+            Self::Txn(c) => c.index_remove_sought(cx).await,
+            Self::TimeTravel(_) | Self::SortedAutoindex(_) => self.delete(cx).await,
         }
     }
 
@@ -19000,6 +19038,25 @@ impl VdbeEngine {
             .map(|seek| seek.is_found())
     }
 
+    /// [`Self::storage_cursor_find_exact_index_key`] for an entry that the
+    /// caller removes with `index_remove_sought` when it is found: the removal
+    /// is all that depends on this read, and it is checked against a peer's
+    /// write of the same page.
+    async fn storage_cursor_find_index_entry_to_remove(
+        &mut self,
+        cursor_id: i32,
+        key_bytes: &[u8],
+    ) -> Result<bool> {
+        let Some(cursor) = self.storage_cursors.get_mut(&cursor_id) else {
+            return Ok(false);
+        };
+        cursor
+            .cursor
+            .index_move_to_remove(&cursor.cx, key_bytes)
+            .await
+            .map(|seek| seek.is_found())
+    }
+
     fn table_root_page_for_cursor(&self, cursor_id: i32) -> Option<i32> {
         self.cursor_root_pages.get(&cursor_id).copied().or_else(|| {
             self.storage_cursors
@@ -19288,13 +19345,13 @@ impl VdbeEngine {
 
                 // Seek to the key in the index cursor and delete it.
                 let found = self
-                    .storage_cursor_find_exact_index_key(meta.cursor_id, &key_bytes)
+                    .storage_cursor_find_index_entry_to_remove(meta.cursor_id, &key_bytes)
                     .await?;
                 if found
                     && let Some(sc) = self.storage_cursors.get_mut(&meta.cursor_id)
                     && sc.writable
                 {
-                    sc.cursor.delete(&sc.cx).await?;
+                    sc.cursor.index_remove_sought(&sc.cx).await?;
                     invalidate_storage_cursor_row_cache_with_reason(
                         sc,
                         self.collect_vdbe_metrics,
@@ -20088,23 +20145,17 @@ impl VdbeEngine {
         }
     }
 
+    /// The table's `max(rowid)` in this transaction's view, 0 when it is empty,
+    /// for the shared allocator: to hand out a rowid above it, or to raise its
+    /// floor (a max) after an explicit-rowid row landed somewhere else.
+    ///
+    /// That is bookkeeping, not a read of the statement, so it records no SSI
+    /// read witness (bd-t17i4). As a witness it made every such INSERT read the
+    /// rightmost leaf, which turned two disjoint inserts into a pivot abort
+    /// with no conflicting page (bd-appnd). The rowid is unique without it: the
+    /// allocator never hands one out twice, and a writer that chooses the same
+    /// one itself meets this one on the leaf it goes to.
     async fn storage_cursor_visible_max_rowid(sc: &mut StorageCursor) -> Result<i64> {
-        if sc.cursor.last(&sc.cx).await? {
-            sc.cursor.rowid(&sc.cx).await
-        } else {
-            Ok(0)
-        }
-    }
-
-    /// [`Self::storage_cursor_visible_max_rowid`] for the explicit-rowid
-    /// floor bump, which reads the table's last row only to raise the shared
-    /// allocator floor (a max) after its own row landed somewhere else. That
-    /// read is bookkeeping, so it records no SSI read witness (bd-t17i4): as
-    /// a witness it made every such INSERT read the rightmost leaf, so a
-    /// concurrent writer appending there plus any write of the table's root
-    /// (a leaf split under it) turned two disjoint inserts into a pivot abort
-    /// with no conflicting page.
-    async fn storage_cursor_visible_max_rowid_for_floor(sc: &mut StorageCursor) -> Result<i64> {
         if sc.cursor.last_without_read_witness(&sc.cx).await? {
             sc.cursor.rowid(&sc.cx).await
         } else {
@@ -20350,7 +20401,7 @@ impl VdbeEngine {
         let table_max = if sc.last_successful_insert_rowid == Some(rowid) {
             rowid
         } else {
-            Self::storage_cursor_visible_max_rowid_for_floor(sc).await?
+            Self::storage_cursor_visible_max_rowid(sc).await?
         };
         let post_epoch = sc.cursor.pager_write_epoch();
         Self::raise_concurrent_storage_rowid_floor(
@@ -25057,7 +25108,7 @@ impl VdbeEngine {
                             .unwrap_or(false);
                         if writable
                             && lean_future(|| {
-                                self.storage_cursor_find_exact_index_key(cursor_id, key)
+                                self.storage_cursor_find_index_entry_to_remove(cursor_id, key)
                             })
                             .await?
                         {
@@ -25076,7 +25127,7 @@ impl VdbeEngine {
                                 } else if capture_wr_old_delete {
                                     staged_wr_entry = Some(lean_future(|| sc.cursor.payload(&sc.cx)).await?);
                                 }
-                                lean_future(|| sc.cursor.delete(&sc.cx)).await?;
+                                lean_future(|| sc.cursor.index_remove_sought(&sc.cx)).await?;
                                 deleted = true;
                                 invalidate_storage_cursor_row_cache_with_reason(
                                     sc,

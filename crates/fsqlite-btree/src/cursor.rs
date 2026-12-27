@@ -537,18 +537,28 @@ pub trait PageReader {
     /// Record a granular read witness for fine-grained SSI validation.
     fn record_read_witness(&self, _cx: &Cx, _key: WitnessKey) {}
 
-    /// Record page-level read witnesses for an interior descent path plus leaf
-    /// page in a single batch (`bd-ih8ak` Lever 5 v15).
-    fn record_read_page_witnesses(
+    /// Record that a write read `leaf_page` of the table or index rooted at
+    /// `btree_root` only to find the place of its own entry, which it then
+    /// wrote or removed there (bd-idxmg, bd-appnd). A store that does not tell
+    /// such a read from any other takes the leaf as read.
+    fn record_covered_leaf_read(&self, cx: &Cx, _btree_root: PageNumber, leaf_page: PageNumber) {
+        self.record_read_witness(cx, WitnessKey::Page(leaf_page));
+    }
+
+    /// Record what an append to `leaf_page` of the table rooted at `btree_root`
+    /// read: the interior pages on the way there as a whole, and the leaf as in
+    /// [`Self::record_covered_leaf_read`]. One batch (`bd-ih8ak` Lever 5 v15).
+    fn record_append_reads(
         &self,
         cx: &Cx,
+        btree_root: PageNumber,
         interior_pages: &[PageNumber],
         leaf_page: PageNumber,
     ) {
         for &page in interior_pages {
             self.record_read_witness(cx, WitnessKey::Page(page));
         }
-        self.record_read_witness(cx, WitnessKey::Page(leaf_page));
+        self.record_covered_leaf_read(cx, btree_root, leaf_page);
     }
 
     /// Returns `true` if the page has been modified in the current transaction.
@@ -4003,6 +4013,10 @@ pub struct BtCursor<P> {
     /// leak through to the pager, *increasing* pager-level memory pressure
     /// under the very flag intended to reduce per-cursor memory).
     last_range_witness_page: Option<PageNumber>,
+    /// The leaf last passed to `record_covered_leaf`, so that a run of rows on
+    /// one leaf reports it once. If it is out of date, the leaf at worst counts
+    /// as read.
+    last_covered_leaf: Option<PageNumber>,
     /// The leaf the last point witness named: where the last seek landed, even
     /// when the seek then stepped on to a successor on the next leaf.
     last_seek_leaf: Option<PageNumber>,
@@ -4677,6 +4691,7 @@ impl<P: PageReader> BtCursor<P> {
             read_witness_cap_warned: false,
             read_witness_retention: ReadWitnessRetention::Keep,
             last_range_witness_page: None,
+            last_covered_leaf: None,
             last_seek_leaf: None,
             active_op_stats: None,
             cell_buf: Vec::new(),
@@ -4758,6 +4773,7 @@ impl<P: PageReader> BtCursor<P> {
         // page of the new descent could be silently deduped against the last
         // page of the previous one.
         self.last_range_witness_page = None;
+        self.last_covered_leaf = None;
     }
 
     /// Set the per-cursor read-witness retention cap.
@@ -4909,6 +4925,57 @@ impl<P: PageReader> BtCursor<P> {
     pub fn record_range_landing(&mut self, cx: &Cx) {
         if let Some(leaf_page) = self.last_seek_leaf {
             self.record_range_page_witness(cx, leaf_page);
+        }
+    }
+
+    /// Record the landing of an index seek for `key` on `leaf_page`. A seek for
+    /// the place of an entry about to be written leaves that to
+    /// [`Self::cover_index_landing`].
+    fn record_index_landing(
+        &mut self,
+        cx: &Cx,
+        leaf_page: PageNumber,
+        key: &[u8],
+        purpose: IndexSeekPurpose,
+    ) {
+        match purpose {
+            IndexSeekPurpose::Read => self.record_point_witness(
+                cx,
+                WitnessKey::Cell {
+                    btree_root: self.root_page,
+                    leaf_page,
+                    tag: Self::cell_tag_from_index_key(key),
+                },
+            ),
+            IndexSeekPurpose::Write => self.last_seek_leaf = Some(leaf_page),
+        }
+    }
+
+    /// The entry whose place the last index seek found is now written, or
+    /// removed.
+    fn cover_index_landing(&mut self, cx: &Cx) {
+        if let Some(leaf_page) = self.last_seek_leaf {
+            self.record_covered_leaf(cx, leaf_page);
+        }
+    }
+
+    /// A row was appended after the last one on `leaf_page`. If it is there now,
+    /// and not on a page that a split added, the write covers the read.
+    fn cover_append_landing(&mut self, cx: &Cx, leaf_page: PageNumber) {
+        if self.stack.last().is_some_and(|top| {
+            top.page_no == leaf_page && top.header.page_type == cell::BtreePageType::LeafTable
+        }) {
+            self.record_covered_leaf(cx, leaf_page);
+        }
+    }
+
+    /// Report `leaf_page` as read only to place or remove an entry on it, which
+    /// has been done ([`PageReader::record_covered_leaf_read`]).
+    fn record_covered_leaf(&mut self, cx: &Cx, leaf_page: PageNumber) {
+        if self.last_covered_leaf != Some(leaf_page) {
+            self.last_covered_leaf = Some(leaf_page);
+            self.pager
+                .record_covered_leaf_read(cx, self.root_page, leaf_page);
         }
     }
 
@@ -6939,7 +7006,7 @@ impl<P: PageReader> BtCursor<P> {
         bias: IndexSeekBias,
     ) -> Result<SeekResult> {
         let res = self
-            .index_seek_for_insert_with_bias(cx, target_key, bias)
+            .index_seek_to_leaf(cx, target_key, bias, IndexSeekPurpose::Read)
             .await?;
         if !res.is_found() && self.at_eof {
             // We fell off the right edge of the leaf.
@@ -6979,6 +7046,23 @@ impl<P: PageReader> BtCursor<P> {
     /// with the same EOF state, the same point witness, and the depth gauge
     /// refreshed as the seek's postlude would.
     pub fn try_index_move_to_resident(
+        &mut self,
+        cx: &Cx,
+        target_key: &[u8],
+        upper_bound: bool,
+    ) -> Result<Option<SeekResult>> {
+        let seek = self.try_index_seek_resident(cx, target_key, upper_bound)?;
+        if seek.is_some()
+            && let Some(leaf_page) = self.last_seek_leaf
+        {
+            self.record_index_landing(cx, leaf_page, target_key, IndexSeekPurpose::Read);
+        }
+        Ok(seek)
+    }
+
+    /// The seek of [`Self::try_index_move_to_resident`], which leaves the page
+    /// it landed on in `last_seek_leaf` for its caller to record.
+    fn try_index_seek_resident(
         &mut self,
         cx: &Cx,
         target_key: &[u8],
@@ -7072,14 +7156,7 @@ impl<P: PageReader> BtCursor<P> {
             .map_or(self.root_page, |landing| landing.page_no);
         self.stack = path;
         self.at_eof = at_eof;
-        self.record_point_witness(
-            cx,
-            WitnessKey::Cell {
-                btree_root: self.root_page,
-                leaf_page,
-                tag: Self::cell_tag_from_index_key(target_key),
-            },
-        );
+        self.last_seek_leaf = Some(leaf_page);
         self.last_known_depth = Some(self.stack.len());
         instrumentation::set_depth_gauge(self.stack.len());
         Ok(Some(if found {
@@ -7233,15 +7310,21 @@ impl<P: PageReader> BtCursor<P> {
     /// Internal seek used by INSERT that anchors the cursor on the leaf where
     /// the target belongs, even if it falls off the right edge.
     async fn index_seek_for_insert(&mut self, cx: &Cx, target_key: &[u8]) -> Result<SeekResult> {
-        self.index_seek_for_insert_with_bias(cx, target_key, IndexSeekBias::LowerBound)
-            .await
+        self.index_seek_to_leaf(
+            cx,
+            target_key,
+            IndexSeekBias::LowerBound,
+            IndexSeekPurpose::Write,
+        )
+        .await
     }
 
-    async fn index_seek_for_insert_with_bias(
+    async fn index_seek_to_leaf(
         &mut self,
         cx: &Cx,
         target_key: &[u8],
         bias: IndexSeekBias,
+        purpose: IndexSeekPurpose,
     ) -> Result<SeekResult> {
         observe_cursor_cancellation(cx)?;
         self.stack.clear();
@@ -7294,14 +7377,7 @@ impl<P: PageReader> BtCursor<P> {
                         entry.cell_idx = idx;
                         self.stack.push(entry);
                         self.at_eof = false;
-                        self.record_point_witness(
-                            cx,
-                            WitnessKey::Cell {
-                                btree_root: self.root_page,
-                                leaf_page: current_page,
-                                tag: Self::cell_tag_from_index_key(target_key),
-                            },
-                        );
+                        self.record_index_landing(cx, current_page, target_key, purpose);
                         return Ok(SeekResult::Found);
                     }
                     BinarySearchResult::NotFound(idx) => {
@@ -7318,14 +7394,7 @@ impl<P: PageReader> BtCursor<P> {
                             self.stack.push(entry);
                             self.at_eof = false;
                         }
-                        self.record_point_witness(
-                            cx,
-                            WitnessKey::Cell {
-                                btree_root: self.root_page,
-                                leaf_page: current_page,
-                                tag: Self::cell_tag_from_index_key(target_key),
-                            },
-                        );
+                        self.record_index_landing(cx, current_page, target_key, purpose);
                         return Ok(SeekResult::NotFound);
                     }
                 }
@@ -7347,14 +7416,7 @@ impl<P: PageReader> BtCursor<P> {
                     entry.cell_idx = idx;
                     self.stack.push(entry);
                     self.at_eof = false;
-                    self.record_point_witness(
-                        cx,
-                        WitnessKey::Cell {
-                            btree_root: self.root_page,
-                            leaf_page: current_page,
-                            tag: Self::cell_tag_from_index_key(target_key),
-                        },
-                    );
+                    self.record_index_landing(cx, current_page, target_key, purpose);
                     return Ok(SeekResult::Found);
                 }
                 BinarySearchResult::NotFound(idx) => {
@@ -7367,6 +7429,49 @@ impl<P: PageReader> BtCursor<P> {
                 }
             }
         }
+    }
+
+    /// The entries on both sides of the place where
+    /// [`Self::index_seek_for_insert`] left the cursor, each with the page that
+    /// holds it. At the edge of the leaf that is a separator in one of the
+    /// ancestors, which the seek left standing on the child it went to.
+    async fn index_entries_around_place(
+        &self,
+        cx: &Cx,
+    ) -> Result<smallvec::SmallVec<[(PageNumber, Vec<u8>); 2]>> {
+        let mut entries = smallvec::SmallVec::new();
+        let Some((leaf, ancestors)) = self.stack.split_last() else {
+            return Ok(entries);
+        };
+        let place = if self.at_eof {
+            leaf.header.cell_count
+        } else {
+            leaf.cell_idx
+        };
+        let before = if place > 0 {
+            Some((leaf, place - 1))
+        } else {
+            ancestors
+                .iter()
+                .rev()
+                .find(|page| page.cell_idx > 0)
+                .map(|page| (page, page.cell_idx - 1))
+        };
+        let after = if place < leaf.header.cell_count {
+            Some((leaf, place))
+        } else {
+            ancestors
+                .iter()
+                .rev()
+                .find(|page| page.cell_idx < page.header.cell_count)
+                .map(|page| (page, page.cell_idx))
+        };
+        for (page, idx) in [before, after].into_iter().flatten() {
+            let cell = self.parse_current_cell(page, idx)?;
+            let entry = self.read_cell_payload(cx, page, &cell).await?;
+            entries.push((page.page_no, entry.into_owned()));
+        }
+        Ok(entries)
     }
 
     /// Read the full payload for a cell into the provided buffer.
@@ -9110,6 +9215,16 @@ enum BinarySearchResult {
 enum IndexSeekBias {
     LowerBound,
     UpperBound,
+}
+
+/// What an index seek is for, which decides how its landing is recorded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IndexSeekPurpose {
+    /// To learn what the index holds.
+    Read,
+    /// To find the place of an entry this transaction writes or removes. The
+    /// write covers the read of its leaf (bd-idxmg).
+    Write,
 }
 
 impl IndexSeekBias {
@@ -11152,7 +11267,7 @@ impl<P: PageWriter> BtCursor<P> {
             }
         }
 
-        if self.last(cx).await? {
+        if self.last_without_read_witness(cx).await? {
             let cache_entry = self
                 .stack
                 .last()
@@ -13446,9 +13561,9 @@ impl<P: PageWriter> BtCursor<P> {
     ///
     /// The descent is the insert seek's (`index_seek_for_insert`, lower-bound
     /// bias) made over resident pages with the binary search the resident
-    /// seek uses (bd-mue5a), and it records the same point witness. The leaf
-    /// insert is planned and written as [`Self::try_insert_on_leaf`] plans and
-    /// writes it: in place when the transaction holds the leaf staged as the
+    /// seek uses (bd-mue5a), and the leaf is recorded as after that insert.
+    /// The leaf insert is planned and written as [`Self::try_insert_on_leaf`]
+    /// plans and writes it: in place when the transaction holds the leaf staged as the
     /// image the descent read, and otherwise through
     /// [`PageWriter::try_stage_resident_page_and_mutate_checked_sync`], which
     /// takes the leaf's page lock as an awaited write does and journals the
@@ -13637,14 +13752,8 @@ impl<P: PageWriter> BtCursor<P> {
         self.at_eof = false;
         self.cached_leaf_image = CachedLeafImage::None;
         self.last_index_insert_past_rightmost = false;
-        self.record_point_witness(
-            cx,
-            WitnessKey::Cell {
-                btree_root: self.root_page,
-                leaf_page: leaf_page_no,
-                tag: Self::cell_tag_from_index_key(key),
-            },
-        );
+        self.last_seek_leaf = Some(leaf_page_no);
+        self.cover_index_landing(cx);
         self.last_known_depth = Some(self.stack.len());
         instrumentation::set_depth_gauge(self.stack.len());
         instrumentation::record_operation(BtreeOpType::Insert);
@@ -14013,12 +14122,43 @@ impl<P: PageWriter> BtCursor<P> {
         true
     }
 
+    /// [`BtreeCursorOps::index_move_to`] for an entry the caller then removes
+    /// with [`Self::index_remove_sought`]
+    /// (bd-idxmg). An entry found is not recorded as read by name: until it is
+    /// covered, its whole page counts as read.
+    pub async fn index_move_to_remove(&mut self, cx: &Cx, key: &[u8]) -> Result<SeekResult> {
+        self.with_btree_op(cx, BtreeOpType::Seek, async |cursor| {
+            let seek = cursor
+                .index_seek_to_leaf(cx, key, IndexSeekBias::LowerBound, IndexSeekPurpose::Write)
+                .await?;
+            if !seek.is_found()
+                && let Some(leaf_page) = cursor.last_seek_leaf
+            {
+                cursor.record_index_landing(cx, leaf_page, key, IndexSeekPurpose::Read);
+            }
+            Ok(seek)
+        })
+        .await
+    }
+
+    /// Remove the entry the last [`Self::index_move_to_remove`] found.
+    pub async fn index_remove_sought(&mut self, cx: &Cx) -> Result<()> {
+        // `delete` may seek again.
+        let leaf_page = self.last_seek_leaf;
+        self.delete(cx).await?;
+        if let Some(leaf_page) = leaf_page {
+            self.record_covered_leaf(cx, leaf_page);
+        }
+        Ok(())
+    }
+
     /// The VDBE's `IdxDelete` of a key without waiting (bd-gr02y): the seek
     /// [`BtreeCursorOps::index_move_to`] makes, over resident pages
-    /// ([`Self::try_index_move_to_resident`], lower bound), then the
+    /// ([`Self::try_index_seek_resident`], lower bound), then the
     /// [`BtreeCursorOps::delete`] of the entry it finds, made in place in the
     /// transaction's staged image of the leaf, or by staging the leaf's
-    /// resident image on its first write.
+    /// resident image on its first write. The seek counts as a read of the
+    /// index only when it finds no entry.
     ///
     /// `Ok(Some(true))`: the entry is gone and the cursor stands on its
     /// successor in the same leaf. `Ok(Some(false))`: every page was resident,
@@ -14030,15 +14170,28 @@ impl<P: PageWriter> BtCursor<P> {
     /// then have moved the cursor, and the awaited arm's own seek moves it
     /// again.
     pub fn try_index_delete_resident_sync(&mut self, cx: &Cx, key: &[u8]) -> Result<Option<bool>> {
-        let Some(seek) = self.try_index_move_to_resident(cx, key, false)? else {
+        let Some(seek) = self.try_index_seek_resident(cx, key, false)? else {
             return Ok(None);
         };
         if !seek.is_found() {
+            if let Some(leaf_page) = self.last_seek_leaf {
+                self.record_index_landing(cx, leaf_page, key, IndexSeekPurpose::Read);
+            }
             return Ok(Some(false));
         }
+        if !self.try_delete_found_index_entry_sync(cx) {
+            return Ok(None);
+        }
+        self.cover_index_landing(cx);
+        Ok(Some(true))
+    }
+
+    /// The delete of [`Self::try_index_delete_resident_sync`], once its seek
+    /// has found the entry. `false` declines.
+    fn try_delete_found_index_entry_sync(&mut self, cx: &Cx) -> bool {
         let depth = self.stack.len();
         if depth == 0 || self.at_eof || self.stack[0].page_no != self.root_page {
-            return Ok(None);
+            return false;
         }
         let top = &self.stack[depth - 1];
         let header = top.header;
@@ -14049,12 +14202,10 @@ impl<P: PageWriter> BtCursor<P> {
             || cell_count != usize::from(header.cell_count)
             || usize::from(top.cell_idx) + 1 >= cell_count
         {
-            return Ok(None);
+            return false;
         }
         let ptrs_descend = cell_ptrs_are_descending(&top.cell_pointers);
-        Ok(self
-            .try_remove_compact_leaf_cell_in_staged_image(depth, ptrs_descend, Some(cx))
-            .then_some(true))
+        self.try_remove_compact_leaf_cell_in_staged_image(depth, ptrs_descend, Some(cx))
     }
 
     async fn remove_table_cell_from_leaf_deferred(&mut self, cx: &Cx) -> Result<(PageNumber, u16)> {
@@ -15301,7 +15452,7 @@ impl<P: PageWriter> BtCursor<P> {
             self.cached_leaf_image = CachedLeafImage::None;
             self.clear_seek_cache();
             self.clear_cell_slot_caches();
-            self.record_range_page_witness(cx, hint.page_no);
+            self.record_covered_leaf(cx, hint.page_no);
             self.note_page_visit(hint.page_no);
             instrumentation::record_operation(BtreeOpType::Insert);
             self.bump_row_image_epoch();
@@ -15364,7 +15515,7 @@ impl<P: PageWriter> BtCursor<P> {
         self.cached_leaf_image = CachedLeafImage::None;
         self.clear_seek_cache();
         self.clear_cell_slot_caches();
-        self.record_range_page_witness(cx, leaf_page_no);
+        self.record_covered_leaf(cx, leaf_page_no);
         self.note_page_visit(leaf_page_no);
         instrumentation::record_operation(BtreeOpType::Insert);
         self.bump_row_image_epoch();
@@ -15524,7 +15675,7 @@ impl<P: PageWriter> BtCursor<P> {
             self.record_range_page_witness(cx, interior_pgno);
             self.note_page_visit(interior_pgno);
         }
-        self.record_range_page_witness(cx, leaf_page_no);
+        self.record_covered_leaf(cx, leaf_page_no);
         self.note_page_visit(leaf_page_no);
         instrumentation::record_operation(BtreeOpType::Insert);
         self.bump_row_image_epoch();
@@ -15700,7 +15851,6 @@ impl<P: PageWriter> BtCursor<P> {
         entry.cell_idx = entry.header.cell_count - 1;
         self.stack.push(entry);
         self.at_eof = false;
-        self.record_range_page_witness(cx, hinted_leaf_page);
 
         // bd-wwqen.3: use cached rowid if available for this leaf page,
         // avoiding a cell parse just to read the last rowid.
@@ -15752,6 +15902,7 @@ impl<P: PageWriter> BtCursor<P> {
             Ok(true) => {
                 self.cell_buf = cell_data;
                 self.last_insert_rowid = Some(rowid);
+                self.record_covered_leaf(cx, hinted_leaf_page);
                 let parent_page = self.current_parent_page_hint_from_stack();
                 if let Some(cache_entry) = self.stack.last().map(|entry| RightmostLeafCacheEntry {
                     page_no: entry.page_no,
@@ -15821,12 +15972,12 @@ impl<P: PageWriter> BtCursor<P> {
                 hinted_tree_depth,
                 rowid,
                 data,
-                false,
+                None,
             )?
         {
             self.last_insert_rowid = Some(rowid);
             self.last_known_depth = Some(hinted_tree_depth);
-            self.record_range_page_witness(cx, hinted_leaf_page);
+            self.record_covered_leaf(cx, hinted_leaf_page);
             self.clear_rightmost_leaf_cache();
             return Ok(Some(updated_hint));
         }
@@ -15850,7 +16001,6 @@ impl<P: PageWriter> BtCursor<P> {
             return Ok(None);
         }
 
-        self.record_range_page_witness(cx, hinted_leaf_page);
         if rowid <= hinted_last_rowid {
             self.clear_rightmost_leaf_cache();
             return Ok(None);
@@ -15905,6 +16055,7 @@ impl<P: PageWriter> BtCursor<P> {
         {
             self.last_insert_rowid = Some(rowid);
             self.last_known_depth = Some(hinted_tree_depth);
+            self.record_covered_leaf(cx, hinted_leaf_page);
             let parent_page = if refresh_cursor_cache {
                 let mut cell_pointers = cell::read_cell_pointers(
                     cell::usable_prefix(page_data.as_bytes(), self.usable_size),
@@ -15989,6 +16140,7 @@ impl<P: PageWriter> BtCursor<P> {
                 self.cell_buf = cell_data;
                 self.last_insert_rowid = Some(rowid);
                 self.last_known_depth = Some(hinted_tree_depth);
+                self.record_covered_leaf(cx, hinted_leaf_page);
                 let parent_page = if refresh_cursor_cache {
                     let mut cell_pointers = cell::read_cell_pointers(
                         cell::usable_prefix(page_data.as_bytes(), self.usable_size),
@@ -16072,7 +16224,6 @@ impl<P: PageWriter> BtCursor<P> {
             return Ok(false);
         }
 
-        self.record_range_page_witness(cx, hint.leaf_page);
         let usable_size = self.usable_size;
         // Pool-backed `StagedPageBacking::Buffered(PageBuf)` pages cannot be
         // mutated through `try_mutate_staged_page_data`; mutate them directly
@@ -16300,7 +16451,6 @@ impl<P: PageWriter> BtCursor<P> {
             return Ok(false);
         }
 
-        self.record_range_page_witness(cx, hint.leaf_page);
         let mut writer_slot = Some(writer);
         let usable_size = self.usable_size;
         let mut mutate_payload_result: Result<Option<(u16, u16)>> = Ok(None);
@@ -16679,7 +16829,9 @@ impl<P: PageWriter> BtCursor<P> {
         let result = self
             .with_btree_op(cx, BtreeOpType::Insert, async |cursor| {
                 if !cursor.is_on_rightmost_insert_edge() {
-                    let has_last = cursor.last(cx).await?;
+                    // If the row is an append, its write covers this read, and
+                    // if not, the seek below records its own.
+                    let has_last = cursor.last_without_read_witness(cx).await?;
                     if has_last {
                         let last_rowid = cursor.rowid(cx).await?;
                         if rowid <= last_rowid {
@@ -16696,13 +16848,19 @@ impl<P: PageWriter> BtCursor<P> {
                         }
                     }
                 }
+                let leaf_page = cursor
+                    .stack
+                    .last()
+                    .map_or(cursor.root_page, |top| top.page_no);
                 cursor.at_eof = true;
                 cursor
                     .table_insert_from_current_position(cx, rowid, data)
                     .await?;
                 cursor
                     .refresh_rightmost_leaf_cache_after_insert(cx, rowid)
-                    .await
+                    .await?;
+                cursor.cover_append_landing(cx, leaf_page);
+                Ok(())
             })
             .await;
         if result.is_ok() {
@@ -16732,7 +16890,7 @@ impl<P: PageWriter> BtCursor<P> {
         let result = self
             .with_btree_op(cx, BtreeOpType::Insert, async |cursor| {
                 if !cursor.is_on_rightmost_insert_edge() {
-                    let has_last = cursor.last(cx).await?;
+                    let has_last = cursor.last_without_read_witness(cx).await?;
                     if has_last {
                         let last_rowid = cursor.rowid(cx).await?;
                         if rowid <= last_rowid {
@@ -16745,6 +16903,10 @@ impl<P: PageWriter> BtCursor<P> {
                 if cursor.stack.is_empty() && !cursor.seed_empty_root_leaf_cursor(cx).await? {
                     return Ok(false);
                 }
+                let leaf_page = cursor
+                    .stack
+                    .last()
+                    .map_or(cursor.root_page, |top| top.page_no);
                 if !cursor
                     .try_append_payload_on_current_leaf_with_writer(cx, rowid, payload_len, writer)
                     .await?
@@ -16754,6 +16916,7 @@ impl<P: PageWriter> BtCursor<P> {
                 cursor
                     .refresh_rightmost_leaf_cache_after_insert(cx, rowid)
                     .await?;
+                cursor.cover_append_landing(cx, leaf_page);
                 Ok(true)
             })
             .await;
@@ -17162,9 +17325,16 @@ impl<P: PageWriter> BtCursor<P> {
     ) -> Result<bool> {
         let result = self
             .with_btree_op(cx, BtreeOpType::Insert, async |cursor| {
-                cursor
+                let leaf_page = hint.leaf_page;
+                let appended = cursor
                     .try_append_on_external_rightmost_leaf_hint(cx, hint, rowid, data)
-                    .await
+                    .await?;
+                // A split puts the row on another page, and the leaf in the
+                // write set.
+                if appended && hint.leaf_page == leaf_page {
+                    cursor.record_covered_leaf(cx, leaf_page);
+                }
+                Ok(appended)
             })
             .await;
         if matches!(result, Ok(true)) {
@@ -17195,13 +17365,17 @@ impl<P: PageWriter> BtCursor<P> {
     {
         let result = self
             .with_btree_op(cx, BtreeOpType::Insert, async |cursor| {
-                cursor.try_append_on_external_rightmost_leaf_hint_with_writer(
+                let appended = cursor.try_append_on_external_rightmost_leaf_hint_with_writer(
                     cx,
                     hint,
                     rowid,
                     payload_len,
                     writer,
-                )
+                )?;
+                if appended {
+                    cursor.record_covered_leaf(cx, hint.leaf_page);
+                }
+                Ok(appended)
             })
             .await;
         if matches!(result, Ok(true)) {
@@ -18221,26 +18395,13 @@ impl<P: PageWriter> BtCursor<P> {
         let new_prefix = &new_fields[..n_unique_cols];
         let mut inserted_after_existing_rightmost = false;
 
-        // Use index_seek to position cursor, then scan adjacent entries for
-        // prefix matches. We check the current entry and the predecessor.
         // Because the full key includes the rowid suffix, two records with the
-        // same indexed columns but different rowids sort adjacently.
+        // same indexed columns but different rowids sort adjacently: only the
+        // entries around the place of the new one can have its columns.
         self.with_btree_op(cx, BtreeOpType::Seek, async |cursor| {
-            let _seek = cursor.index_seek(cx, key).await?;
-            let restore_eof = cursor.at_eof;
-            inserted_after_existing_rightmost = restore_eof;
-
-            let mut to_check = Vec::with_capacity(2);
-
-            if !cursor.at_eof {
-                to_check.push(cursor.payload(cx).await?);
-            }
-
-            if cursor.prev(cx).await? {
-                to_check.push(cursor.payload(cx).await?);
-            }
-
-            for existing_key in to_check {
+            let _seek = cursor.index_seek_for_insert(cx, key).await?;
+            inserted_after_existing_rightmost = cursor.insert_seek_is_past_rightmost_key();
+            for (page_no, existing_key) in cursor.index_entries_around_place(cx).await? {
                 let existing_fields = {
                     let _record_profile_scope =
                         enter_record_profile_scope(RecordProfileScope::BtreeCursor);
@@ -18250,31 +18411,28 @@ impl<P: PageWriter> BtCursor<P> {
                     && existing_fields.len() >= n_unique_cols
                     && new_prefix == existing_fields
                 {
+                    // What the statement does now depends on that entry.
+                    cursor.record_range_page_witness(cx, page_no);
                     return Err(FrankenError::UniqueViolation {
                         columns: columns_label.to_owned(),
                     });
                 }
             }
-
-            if restore_eof {
-                cursor.at_eof = true;
-            } else {
-                cursor.next(cx).await?;
-            }
             Ok(())
         })
         .await?;
 
-        // The uniqueness probe already positioned the cursor at the insertion
-        // successor/EOF. Reuse that position only when it is still a leaf; a
-        // probe can restore to an interior separator in deeper index trees, and
-        // inserting from that state was the historical 10k undercount failure.
+        // The seek left the cursor at the place of the entry. Reuse that
+        // position only when it is on a leaf: a separator that equals the whole
+        // key without having the same columns stops the seek above it, and
+        // inserting from there was the historical 10k undercount failure.
         if self
             .stack
             .last()
             .is_some_and(|top| top.header.page_type.is_leaf())
         {
             self.index_insert_prechecked_absent(cx, key).await?;
+            self.cover_index_landing(cx);
         } else {
             self.index_insert(cx, key).await?;
         }
@@ -18474,6 +18632,7 @@ impl<P: PageWriter> BtreeCursorOps for BtCursor<P> {
             })
             .await;
         if result.is_ok() {
+            self.cover_index_landing(cx);
             self.bump_row_image_epoch();
         }
         result
@@ -18983,6 +19142,7 @@ impl<P: PageWriter> BtreeCursorOps for BtCursor<P> {
 pub fn try_append_cached_table_leaf_hint_sync<P: PageReader + PageWriter>(
     pager: &mut P,
     cx: &Cx,
+    root_page: PageNumber,
     usable_size: u32,
     hint: &mut TableAppendHint,
     rowid: i64,
@@ -19025,7 +19185,7 @@ pub fn try_append_cached_table_leaf_hint_sync<P: PageReader + PageWriter>(
         hint.header = plan.updated_header;
         hint.last_rowid = rowid;
         hint.clear_page_data();
-        pager.record_read_witness(cx, WitnessKey::Page(hint.leaf_page));
+        pager.record_covered_leaf_read(cx, root_page, hint.leaf_page);
         instrumentation::record_operation(BtreeOpType::Insert);
         return Ok(true);
     }
@@ -19045,7 +19205,9 @@ fn try_append_known_last_rowid_table_leaf_hint_sync_inner<P: PageReader + PageWr
     hinted_tree_depth: usize,
     rowid: i64,
     payload: &[u8],
-    record_op_and_witness: bool,
+    // The table's root, for a caller that leaves it to this function to record
+    // the operation and its read of the leaf.
+    record_for_root: Option<PageNumber>,
 ) -> Result<Option<TableAppendHint>> {
     observe_cursor_cancellation(cx)?;
     if rowid <= hinted_last_rowid {
@@ -19107,8 +19269,8 @@ fn try_append_known_last_rowid_table_leaf_hint_sync_inner<P: PageReader + PageWr
         return Ok(None);
     }
     instrumentation::record_fast_table_leaf_payload_append_mutate(mutate_start);
-    if record_op_and_witness {
-        pager.record_read_witness(cx, WitnessKey::Page(hinted_leaf_page));
+    if let Some(root_page) = record_for_root {
+        pager.record_covered_leaf_read(cx, root_page, hinted_leaf_page);
         instrumentation::record_operation(BtreeOpType::Insert);
     }
     Ok(Some(TableAppendHint {
@@ -19137,6 +19299,7 @@ fn try_append_known_last_rowid_table_leaf_hint_sync_inner<P: PageReader + PageWr
 pub fn try_append_known_last_rowid_table_leaf_hint_sync<P: PageReader + PageWriter>(
     pager: &mut P,
     cx: &Cx,
+    root_page: PageNumber,
     usable_size: u32,
     hinted_leaf_page: PageNumber,
     hinted_last_rowid: i64,
@@ -19153,7 +19316,7 @@ pub fn try_append_known_last_rowid_table_leaf_hint_sync<P: PageReader + PageWrit
         hinted_tree_depth,
         rowid,
         payload,
-        true,
+        Some(root_page),
     )
 }
 
@@ -19195,7 +19358,8 @@ pub struct RightmostLeafAppendOutcome {
 /// on the same connection). Before staging or copying any bytes, checks that
 /// the resident leaf page's parsed [`BtreePageHeader`] still matches
 /// `hint.header` exactly, then writes the new cell in place, updates `hint`,
-/// and records SSI read witnesses for `interior_pages` and `hint.leaf_page`.
+/// and records its reads of `interior_pages` and `hint.leaf_page`
+/// ([`PageReader::record_append_reads`]).
 ///
 /// # Errors
 ///
@@ -19205,6 +19369,7 @@ pub struct RightmostLeafAppendOutcome {
 pub fn try_append_prevalidated_table_leaf_sync<P: PageReader + PageWriter>(
     pager: &mut P,
     cx: &Cx,
+    root_page: PageNumber,
     usable_size: u32,
     hint: &mut TableAppendHint,
     interior_pages: &[PageNumber],
@@ -19247,7 +19412,7 @@ pub fn try_append_prevalidated_table_leaf_sync<P: PageReader + PageWriter>(
         return Ok(false);
     }
     instrumentation::record_fast_table_leaf_payload_append_mutate(mutate_start);
-    pager.record_read_page_witnesses(cx, interior_pages, hint.leaf_page);
+    pager.record_append_reads(cx, root_page, interior_pages, hint.leaf_page);
     hint.header = plan.updated_header;
     hint.last_rowid = rowid;
     hint.clear_page_data();
@@ -19371,7 +19536,7 @@ pub fn try_append_resident_rightmost_leaf_with_path_sync<P: PageReader + PageWri
         return Ok(None);
     }
     instrumentation::record_fast_table_leaf_payload_append_mutate(mutate_start);
-    pager.record_read_page_witnesses(cx, &interior_pages, leaf_page_no);
+    pager.record_append_reads(cx, root_page, &interior_pages, leaf_page_no);
     instrumentation::record_operation(BtreeOpType::Insert);
     Ok(Some(RightmostLeafAppendOutcome {
         rowid: target_rowid,
@@ -19607,6 +19772,8 @@ mod tests {
         coarse_page_data_reads: usize,
         btree_page_data_reads: usize,
         read_witnesses: Vec<WitnessKey>,
+        /// `(root, leaf)` of every leaf read only to write an entry there.
+        covered_leaf_reads: Vec<(PageNumber, PageNumber)>,
     }
 
     #[derive(Debug, Clone)]
@@ -19662,6 +19829,18 @@ mod tests {
 
         fn record_read_witness(&self, _cx: &Cx, key: WitnessKey) {
             self.state.borrow_mut().read_witnesses.push(key);
+        }
+
+        fn record_covered_leaf_read(
+            &self,
+            _cx: &Cx,
+            btree_root: PageNumber,
+            leaf_page: PageNumber,
+        ) {
+            self.state
+                .borrow_mut()
+                .covered_leaf_reads
+                .push((btree_root, leaf_page));
         }
     }
 
@@ -23439,6 +23618,215 @@ mod tests {
         });
     }
 
+    /// bd-idxmg: an index insert reads its leaf only to place the entry, and
+    /// says so; a lookup, and an insert that a UNIQUE index refuses, tell the
+    /// caller something about the index, and count as reads.
+    #[test]
+    fn test_index_insert_reports_a_covered_read_and_a_lookup_does_not() {
+        run_async(async {
+            let key = |k: i64, rowid: i64| {
+                serialize_record(&[SqliteValue::Integer(k), SqliteValue::Integer(rowid)])
+            };
+            let mut store = MemPageStore::new(USABLE);
+            store
+                .pages
+                .insert(2, build_interior_index(&[(pn(3), &key(50, 5))], pn(4)));
+            store
+                .pages
+                .insert(3, build_leaf_index(&[&key(10, 1), &key(20, 2)]));
+            store
+                .pages
+                .insert(4, build_leaf_index(&[&key(80, 8), &key(90, 9)]));
+            let cx = Cx::new();
+            let probe = WitnessProbeStore::new(store);
+            let state = probe.state();
+            let mut cursor = BtCursor::new(probe, pn(2), USABLE, false);
+            let recorded = || {
+                let mut state = state.borrow_mut();
+                (
+                    std::mem::take(&mut state.covered_leaf_reads),
+                    std::mem::take(&mut state.read_witnesses),
+                )
+            };
+
+            cursor.index_insert(&cx, &key(15, 3)).await.unwrap();
+            assert_eq!(recorded(), (vec![(pn(2), pn(3))], vec![]));
+            cursor
+                .index_insert_unique(&cx, &key(85, 4), 1, "t.k")
+                .await
+                .unwrap();
+            assert_eq!(recorded(), (vec![(pn(2), pn(4))], vec![]));
+
+            // The entry in the way: before and after the place of the new one
+            // on the leaf, and in the interior page on both sides.
+            for (k, rowid, holder) in [(20, 7, 3), (80, 7, 4), (50, 4, 2), (50, 6, 2)] {
+                // A page is reported once in a transaction.
+                cursor.clear_witness_keys();
+                let refused = cursor
+                    .index_insert_unique(&cx, &key(k, rowid), 1, "t.k")
+                    .await;
+                assert!(
+                    matches!(refused, Err(FrankenError::UniqueViolation { .. })),
+                    "({k}, {rowid}): {refused:?}"
+                );
+                assert_eq!(
+                    recorded(),
+                    (vec![], vec![WitnessKey::Page(pn(holder))]),
+                    "({k}, {rowid})"
+                );
+            }
+
+            assert!(
+                !cursor
+                    .index_move_to(&cx, &key(16, 1))
+                    .await
+                    .unwrap()
+                    .is_found()
+            );
+            let (covered, read) = recorded();
+            assert!(covered.is_empty(), "{covered:?}");
+            assert!(
+                matches!(read[..], [WitnessKey::Cell { leaf_page, .. }] if leaf_page == pn(3)),
+                "{read:?}"
+            );
+        });
+    }
+
+    /// bd-appnd: an append reads the last leaf only to place its row there, and
+    /// says so, once for a run of rows and again in the next transaction. A look
+    /// at the last row is a read.
+    #[test]
+    fn test_table_append_reports_a_covered_read_and_last_does_not() {
+        run_async(async {
+            let mut store = MemPageStore::new(USABLE);
+            store
+                .pages
+                .insert(2, build_interior_table(&[(pn(3), 20)], pn(4)));
+            store
+                .pages
+                .insert(3, build_leaf_table(&[(10, b"a"), (20, b"b")]));
+            store
+                .pages
+                .insert(4, build_leaf_table(&[(80, b"h"), (90, b"i")]));
+            let cx = Cx::new();
+            let probe = WitnessProbeStore::new(store);
+            let state = probe.state();
+            let mut cursor = BtCursor::new(probe, pn(2), USABLE, true);
+            let mut append = async |rowid: i64, new_transaction: bool| {
+                if new_transaction {
+                    cursor.clear_witness_keys();
+                }
+                cursor
+                    .table_append_after_last_position(&cx, rowid, b"row")
+                    .await
+                    .unwrap();
+                let mut state = state.borrow_mut();
+                let covered = std::mem::take(&mut state.covered_leaf_reads);
+                let read = std::mem::take(&mut state.read_witnesses);
+                (covered, read.contains(&WitnessKey::Page(pn(4))))
+            };
+            assert_eq!(append(95, false).await, (vec![(pn(2), pn(4))], false));
+            assert_eq!(append(96, false).await, (vec![], false));
+            assert_eq!(append(97, true).await, (vec![(pn(2), pn(4))], false));
+
+            assert!(cursor.last(&cx).await.unwrap());
+            assert_eq!(cursor.rowid(&cx).await.unwrap(), 97);
+            let read = std::mem::take(&mut state.borrow_mut().read_witnesses);
+            assert!(read.contains(&WitnessKey::Page(pn(4))), "{read:?}");
+        });
+    }
+
+    /// bd-idxmg: an entry sought in order to remove it is covered by its
+    /// removal, and a missing one is a read.
+    #[test]
+    fn test_index_removal_reports_a_covered_read_and_a_miss_does_not() {
+        run_async(async {
+            let key = |k: i64| serialize_record(&[SqliteValue::Integer(k)]);
+            let mut store = MemPageStore::new(USABLE);
+            store
+                .pages
+                .insert(2, build_leaf_index(&[&key(10), &key(20), &key(30)]));
+            let cx = Cx::new();
+            let probe = WitnessProbeStore::new(store);
+            let state = probe.state();
+            let mut cursor = BtCursor::new(probe, pn(2), USABLE, false);
+            for (k, there) in [(20, true), (20, false), (30, true)] {
+                cursor.clear_witness_keys();
+                let found = cursor.index_move_to_remove(&cx, &key(k)).await.unwrap();
+                assert_eq!(found.is_found(), there, "{k}");
+                if there {
+                    cursor.index_remove_sought(&cx).await.unwrap();
+                }
+                let mut state = state.borrow_mut();
+                let covered = std::mem::take(&mut state.covered_leaf_reads);
+                let read = std::mem::take(&mut state.read_witnesses);
+                let expected = if there { vec![(pn(2), pn(2))] } else { vec![] };
+                assert_eq!(covered, expected, "{k}");
+                assert_eq!(read.is_empty(), there, "{k}: {read:?}");
+            }
+            assert_eq!(cursor.count_all_rows(&cx).await.unwrap(), 1);
+        });
+    }
+
+    /// A UNIQUE insert finds the entry with its key wherever that is: on the
+    /// leaf, or as a separator above the edge of one, for a new rowid on either
+    /// side of the old. New keys go in.
+    #[test]
+    fn test_index_insert_unique_finds_its_key_on_every_page_of_a_deep_index() {
+        run_async(async {
+            const KEYS: i64 = 3_000;
+            for desc in [false, true] {
+                let cx = Cx::new();
+                let key = |k: i64, rowid: i64| {
+                    serialize_record(&[
+                        SqliteValue::Text(format!("{k:0150}").into()),
+                        SqliteValue::Integer(rowid),
+                    ])
+                };
+                let mut cursor = BtCursor::new_with_index_desc(
+                    MemPageStore::with_empty_index(pn(2), USABLE),
+                    pn(2),
+                    USABLE,
+                    false,
+                    vec![desc, false],
+                );
+                for step in 0..KEYS {
+                    let k = (step * 7 + 3) % KEYS * 2;
+                    cursor
+                        .index_insert_unique(&cx, &key(k, 10), 1, "t.k")
+                        .await
+                        .unwrap();
+                }
+                let (mut interior, mut leaves) = (0, 0);
+                for page in cursor.pager.pages.values() {
+                    match page[0] {
+                        0x02 => interior += 1,
+                        0x0A => leaves += 1,
+                        _ => {}
+                    }
+                }
+                assert!(interior > 1 && leaves > 50, "{interior} and {leaves}");
+                for k in (0..KEYS * 2).step_by(2) {
+                    for rowid in [5, 10, 20] {
+                        let result = cursor
+                            .index_insert_unique(&cx, &key(k, rowid), 1, "t.k")
+                            .await;
+                        assert!(
+                            matches!(result, Err(FrankenError::UniqueViolation { .. })),
+                            "desc {desc}, key {k}, rowid {rowid}: {result:?}"
+                        );
+                    }
+                }
+                assert_eq!(cursor.count_all_rows(&cx).await.unwrap(), KEYS);
+                cursor
+                    .index_insert_unique(&cx, &key(KEYS + 1, 10), 1, "t.k")
+                    .await
+                    .unwrap();
+                assert_eq!(cursor.count_all_rows(&cx).await.unwrap(), KEYS + 1);
+            }
+        });
+    }
+
     #[test]
     fn test_index_unique_rightmost_append_helper_preserves_count_and_conflicts() {
         run_async(async {
@@ -25348,9 +25736,9 @@ mod tests {
         // `try_index_delete_resident_sync`, and through the awaited probe and
         // delete only when it declines, leaves the same pages as a cursor
         // using the awaited ones alone, stands where it stands after every
-        // delete and records the same witnesses (a declined delete repeats
-        // its seek's witness). Most deletes answer, on first touch and in
-        // place; spilled keys, interior keys and leaves' last cells decline.
+        // delete and records the same witnesses, one for each key that is
+        // absent. Most deletes answer, on first touch and in place; spilled
+        // keys, interior keys and leaves' last cells decline.
         run_async(async {
             let cx = Cx::new();
             let spilled_tail: Arc<[u8]> = Arc::from(vec![0x5A_u8; 2_000]);
@@ -25408,12 +25796,12 @@ mod tests {
                 };
                 let context = format!("step {step}: {:?}", parse_record(&probe));
                 let found = reference
-                    .index_move_to(&cx, &probe)
+                    .index_move_to_remove(&cx, &probe)
                     .await
                     .unwrap()
                     .is_found();
                 if found {
-                    reference.delete(&cx).await.unwrap();
+                    reference.index_remove_sought(&cx).await.unwrap();
                 }
                 match fast.try_index_delete_resident_sync(&cx, &probe).unwrap() {
                     Some(true) => {
@@ -25426,10 +25814,14 @@ mod tests {
                     }
                     None => {
                         declined += 1;
-                        let again = fast.index_move_to(&cx, &probe).await.unwrap().is_found();
+                        let again = fast
+                            .index_move_to_remove(&cx, &probe)
+                            .await
+                            .unwrap()
+                            .is_found();
                         assert_eq!(again, found, "{context}");
                         if again {
-                            fast.delete(&cx).await.unwrap();
+                            fast.index_remove_sought(&cx).await.unwrap();
                         }
                     }
                 }
@@ -25471,6 +25863,7 @@ mod tests {
                 witnesses(fast.witness_keys()),
                 witnesses(reference.witness_keys())
             );
+            assert!(!reference.witness_keys().is_empty());
             assert!(absent >= 120, "{absent} absent keys answered");
             assert!(
                 deleted > 8 * declined,
@@ -36979,7 +37372,7 @@ mod tests {
             // 2. Cached staged hint appends row 2 in place without cursor creation.
             assert!(
                 try_append_cached_table_leaf_hint_sync(
-                    &mut store, &cx, USABLE, &mut hint, 2, b"r2"
+                    &mut store, &cx, root, USABLE, &mut hint, 2, b"r2"
                 )
                 .unwrap()
             );
@@ -36990,7 +37383,7 @@ mod tests {
             let bytes_before_dup = store.inner.pages.get(&root.get()).unwrap().clone();
             assert!(
                 !try_append_cached_table_leaf_hint_sync(
-                    &mut store, &cx, USABLE, &mut hint, 2, b"dup"
+                    &mut store, &cx, root, USABLE, &mut hint, 2, b"dup"
                 )
                 .unwrap()
             );
@@ -37023,6 +37416,7 @@ mod tests {
                 !try_append_cached_table_leaf_hint_sync(
                     &mut store,
                     &cx,
+                    root,
                     USABLE,
                     &mut stale_hint,
                     3,
@@ -37036,7 +37430,7 @@ mod tests {
             // 5. Known-last-rowid helper rejects stale last_rowid and accepts exact last_rowid.
             assert!(
                 try_append_known_last_rowid_table_leaf_hint_sync(
-                    &mut store, &cx, USABLE, root, 2, 1, 6, b"stale"
+                    &mut store, &cx, root, USABLE, root, 2, 1, 6, b"stale"
                 )
                 .unwrap()
                 .is_none()
@@ -37044,7 +37438,7 @@ mod tests {
             assert_eq!(store.inner.pages.get(&root.get()).unwrap(), &bytes_after_r5);
 
             let fresh_hint = try_append_known_last_rowid_table_leaf_hint_sync(
-                &mut store, &cx, USABLE, root, 5, 1, 6, b"r6",
+                &mut store, &cx, root, USABLE, root, 5, 1, 6, b"r6",
             )
             .unwrap()
             .expect("exact known-last-rowid hint must succeed");

@@ -491,6 +491,9 @@ pub struct ConcurrentHandle {
     /// read witness, allowing an implicit `WitnessKey::Page` fetch on that
     /// same leaf to refine to exact cell witnesses when no range scan occurred.
     cell_read_leaves: PageSet,
+    /// Leaves this transaction read to place or remove its own entries, each
+    /// with the root of its b-tree (see [`Self::record_covered_leaf_read`]).
+    covered_leaves: PageMap<CoveredLeaf>,
     /// Granular read witnesses bucketed by page for O(1) page-level lookup.
     /// Uses SmallVec to avoid allocations for the common case of 1-4 witnesses per page.
     read_index: PageMap<smallvec::SmallVec<[WitnessKey; 4]>>,
@@ -581,6 +584,16 @@ struct PageTxnState {
     /// unchanged preserves full SSI edge discovery against all concurrent peers
     /// while admitting only this merged page up to `merged_base_seq`.
     merged_base_seq: Option<CommitSeq>,
+}
+
+/// Which b-tree a covered read of a leaf went through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoveredLeaf {
+    /// The one with this root page.
+    Of(PageNumber),
+    /// More than one, as when the page was freed and used again: nothing can
+    /// tell how its entries are ordered.
+    OfSeveral,
 }
 
 impl PageTxnState {
@@ -725,6 +738,7 @@ impl ConcurrentHandle {
             read_set: PageSet::default(),
             explicit_page_reads: PageSet::default(),
             cell_read_leaves: PageSet::default(),
+            covered_leaves: PageMap::default(),
             read_index: PageMap::default(),
             global_read_witnesses: Vec::new(),
             write_index: PageMap::default(),
@@ -867,6 +881,9 @@ impl ConcurrentHandle {
         }
         if !self.cell_read_leaves.is_empty() {
             self.cell_read_leaves.clear();
+        }
+        if !self.covered_leaves.is_empty() {
+            self.covered_leaves.clear();
         }
         if !self.read_index.is_empty() {
             self.read_index.clear();
@@ -1220,6 +1237,67 @@ impl ConcurrentHandle {
         });
     }
 
+    /// Record that a write read `leaf_page` of the table or index rooted at
+    /// `btree_root` only to find the place of its own entry, which it then
+    /// wrote or removed there (bd-idxmg, bd-appnd).
+    ///
+    /// The write covers such a read. A peer that writes the same leaf meets
+    /// first-committer-wins on it, and the merge that resolves that conflict
+    /// checks again what the read established: that the entry was there, or
+    /// that no other has its rowid or UNIQUE key. So the leaf is not a read for
+    /// SSI, which would otherwise find each of two inserts to have read the
+    /// leaf the other wrote. Any other read of the leaf is recorded as usual
+    /// and counts.
+    pub fn record_covered_leaf_read(&mut self, btree_root: PageNumber, leaf_page: PageNumber) {
+        if self.reads_private_eof_page(leaf_page) {
+            return;
+        }
+        match self.covered_leaves.entry(leaf_page) {
+            hash_map::Entry::Occupied(mut covered) => {
+                if *covered.get() != CoveredLeaf::Of(btree_root) {
+                    covered.insert(CoveredLeaf::OfSeveral);
+                }
+            }
+            hash_map::Entry::Vacant(slot) => {
+                slot.insert(CoveredLeaf::Of(btree_root));
+                // A plain fetch of the page may be on record already.
+                self.invalidate_witness_summaries();
+            }
+        }
+    }
+
+    /// The root of the b-tree that every covered read of `leaf_page` went
+    /// through, if there was one and only one.
+    #[must_use]
+    pub fn covered_leaf_root(&self, leaf_page: PageNumber) -> Option<PageNumber> {
+        match self.covered_leaves.get(&leaf_page)? {
+            CoveredLeaf::Of(root) => Some(*root),
+            CoveredLeaf::OfSeveral => None,
+        }
+    }
+
+    /// Record the covered leaves for which `uncovered` holds as read as a whole,
+    /// because no write of this transaction covers what it learned there.
+    fn uncover_leaf_reads(&mut self, uncovered: impl Fn(&Self, PageNumber) -> bool) {
+        let leaves: smallvec::SmallVec<[PageNumber; 8]> = self
+            .covered_leaves
+            .keys()
+            .copied()
+            .filter(|&leaf| !self.explicit_page_reads.contains(&leaf) && uncovered(self, leaf))
+            .collect();
+        for leaf in leaves {
+            self.record_read_witness(WitnessKey::Page(leaf));
+        }
+    }
+
+    /// Whether first-committer-wins would not look at some covered leaf, because
+    /// this transaction's write set does not hold it (any more).
+    fn has_unwritten_covered_leaf(&self) -> bool {
+        self.covered_leaves.keys().any(|leaf| {
+            !self.explicit_page_reads.contains(leaf) && !self.tracks_write_conflict_page(*leaf)
+        })
+    }
+
     /// Record a granular write witness for fine-grained SSI.
     ///
     /// Looks for a duplicate among all witnesses filed under the same page, and
@@ -1321,7 +1399,8 @@ impl ConcurrentHandle {
             key,
             WitnessKey::Page(page)
                 if !self.explicit_page_reads.contains(page)
-                    && self.cell_read_leaves.contains(page)
+                    && (self.cell_read_leaves.contains(page)
+                        || self.covered_leaves.contains_key(page))
         )
     }
 
@@ -4968,6 +5047,12 @@ pub fn prepare_concurrent_commit_with_ssi(
     session_id: u64,
     planned_commit_seq: CommitSeq,
 ) -> Result<PreparedConcurrentCommit, (MvccError, FcwResult)> {
+    let uncover = registry
+        .get(session_id)
+        .is_some_and(|handle| handle.has_unwritten_covered_leaf());
+    if uncover && let Some(mut handle) = registry.get_mut(session_id) {
+        handle.uncover_leaf_reads(|handle, leaf| !handle.tracks_write_conflict_page(leaf));
+    }
     let (txn_id, commit_view, quiet) = {
         let handle = registry
             .get(session_id)
@@ -6006,6 +6091,9 @@ pub fn concurrent_rollback_to_savepoint(
     handle.invalidate_savepoint_snapshot_cache();
     // ...and the tracked write-conflict pages of the SSI view parts.
     handle.invalidate_view_parts();
+    // An entry written since the savepoint is gone, but not what the caller
+    // learned from its insert: that no other entry had its key.
+    handle.uncover_leaf_reads(|_, _| true);
     Ok(())
 }
 
@@ -11804,6 +11892,160 @@ mod tests {
             CommitSeq::new(12),
         )
         .expect("T2 commits once the pivot T1 has aborted");
+    }
+
+    /// Two overlapping transactions place an entry on leaf 41 of the b-tree
+    /// rooted at 3, and the second merges with the first (bd-idxmg). The first
+    /// has scanned the leaf, so a read of it by the second closes a cycle.
+    /// `also` does something more in the second. Returns whether it commits.
+    fn second_writer_of_a_leaf_commits(
+        also: impl Fn(&mut ConcurrentHandle, &InProcessPageLockTable),
+    ) -> bool {
+        use super::concurrent_commit_with_ssi;
+
+        let lock_table = InProcessPageLockTable::new();
+        let commit_index = CommitIndex::new();
+        let mut registry = ConcurrentRegistry::new();
+        let first = registry.begin_concurrent(test_snapshot(10)).unwrap();
+        let second = registry.begin_concurrent(test_snapshot(10)).unwrap();
+        let (root, leaf) = (test_page(3), test_page(41));
+        {
+            let mut handle = registry.get_mut(first).unwrap();
+            handle.record_read_witness(WitnessKey::Page(leaf));
+            handle.record_covered_leaf_read(root, leaf);
+            concurrent_write_page(&mut handle, &lock_table, leaf, test_data()).unwrap();
+        }
+        {
+            // Read before the first commits, as its snapshot has the leaf.
+            let mut handle = registry.get_mut(second).unwrap();
+            handle.record_read(leaf);
+            handle.record_covered_leaf_read(root, leaf);
+        }
+        concurrent_commit_with_ssi(
+            &mut registry,
+            &commit_index,
+            &lock_table,
+            first,
+            CommitSeq::new(11),
+        )
+        .expect("the first writer commits");
+        {
+            let mut handle = registry.get_mut(second).unwrap();
+            concurrent_write_page(&mut handle, &lock_table, leaf, test_data()).unwrap();
+            also(&mut handle, &lock_table);
+            handle.set_merged_base_seq(leaf, CommitSeq::new(11));
+        }
+        concurrent_commit_with_ssi(
+            &mut registry,
+            &commit_index,
+            &lock_table,
+            second,
+            CommitSeq::new(12),
+        )
+        .is_ok()
+    }
+
+    /// bd-idxmg: finding the place of an entry on a leaf is no read of the leaf
+    /// for SSI once the entry is written there, and any other read of it is. If
+    /// the covered reads counted, the plain case would be refused.
+    #[test]
+    fn test_a_covered_leaf_read_is_no_ssi_read_bd_idxmg() {
+        let leaf = test_page(41);
+        assert!(second_writer_of_a_leaf_commits(|_, _| {}));
+        assert!(
+            !second_writer_of_a_leaf_commits(|handle, _| {
+                handle.record_read_witness(WitnessKey::Page(leaf));
+            }),
+            "a scan of the leaf the first transaction wrote is a read"
+        );
+        assert!(
+            !second_writer_of_a_leaf_commits(|handle, _| {
+                handle.record_read_witness(WitnessKey::Cell {
+                    btree_root: test_page(3),
+                    leaf_page: leaf,
+                    tag: 7,
+                });
+            }),
+            "a lookup on the leaf the first transaction wrote is a read"
+        );
+    }
+
+    /// bd-idxmg: a rollback to a savepoint takes the entry back but not what the
+    /// transaction learned by placing it, so the leaf then counts as read, even
+    /// when the transaction writes it again.
+    #[test]
+    fn test_a_savepoint_rollback_uncovers_leaf_reads_bd_idxmg() {
+        let leaf = test_page(41);
+        assert!(!second_writer_of_a_leaf_commits(|handle, lock_table| {
+            let savepoint = concurrent_savepoint(handle, "sp").unwrap();
+            concurrent_rollback_to_savepoint(handle, lock_table, &savepoint).unwrap();
+            concurrent_write_page(handle, lock_table, leaf, test_data()).unwrap();
+        }));
+    }
+
+    /// bd-idxmg: a covered read of a leaf that is not in the write set at COMMIT
+    /// has no first-committer-wins check to stand for it, so it counts as read.
+    #[test]
+    fn test_a_covered_leaf_read_without_its_write_counts_bd_idxmg() {
+        use super::concurrent_commit_with_ssi;
+
+        for covered in [true, false] {
+            let lock_table = InProcessPageLockTable::new();
+            let commit_index = CommitIndex::new();
+            let mut registry = ConcurrentRegistry::new();
+            let first = registry.begin_concurrent(test_snapshot(10)).unwrap();
+            let second = registry.begin_concurrent(test_snapshot(10)).unwrap();
+            {
+                let mut handle = registry.get_mut(second).unwrap();
+                if covered {
+                    handle.record_covered_leaf_read(test_page(3), test_page(41));
+                }
+                concurrent_write_page(&mut handle, &lock_table, test_page(10), test_data())
+                    .unwrap();
+            }
+            {
+                let mut handle = registry.get_mut(first).unwrap();
+                handle.record_read_witness(WitnessKey::Page(test_page(10)));
+                concurrent_write_page(&mut handle, &lock_table, test_page(41), test_data())
+                    .unwrap();
+            }
+            let commits = [(second, 11), (first, 12)].map(|(session, seq)| {
+                concurrent_commit_with_ssi(
+                    &mut registry,
+                    &commit_index,
+                    &lock_table,
+                    session,
+                    CommitSeq::new(seq),
+                )
+                .is_ok()
+            });
+            assert_eq!(
+                commits.iter().all(|&committed| committed),
+                !covered,
+                "covered={covered}: {commits:?}"
+            );
+        }
+    }
+
+    /// bd-idxmg: the order of a leaf's entries is known only while one b-tree
+    /// has been written through it, and not in the next transaction.
+    #[test]
+    fn test_covered_leaf_root_is_the_only_one_bd_idxmg() {
+        let (root, leaf) = (test_page(3), test_page(41));
+        let mut handle = ConcurrentHandle::new(test_snapshot(10), test_token(9213));
+        assert_eq!(handle.covered_leaf_root(leaf), None);
+        handle.record_covered_leaf_read(root, leaf);
+        handle.record_covered_leaf_read(root, leaf);
+        assert_eq!(handle.covered_leaf_root(leaf), Some(root));
+        assert_eq!(handle.covered_leaf_root(test_page(42)), None);
+        handle.record_covered_leaf_read(test_page(4), leaf);
+        assert_eq!(handle.covered_leaf_root(leaf), None);
+        handle.record_covered_leaf_read(root, leaf);
+        assert_eq!(handle.covered_leaf_root(leaf), None);
+        handle.reset_for_new_transaction(test_snapshot(20), test_token(9214));
+        assert_eq!(handle.covered_leaf_root(leaf), None);
+        handle.record_covered_leaf_read(root, leaf);
+        assert_eq!(handle.covered_leaf_root(leaf), Some(root));
     }
 
     // Test 16: SSI - transaction marked for abort fails.

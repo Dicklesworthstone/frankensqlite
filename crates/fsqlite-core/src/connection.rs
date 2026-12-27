@@ -3855,7 +3855,55 @@ struct PreparedSafeMerge {
     committed_page: Vec<u8>,
     /// Exact changed rowids between `base_page` and `txn_page` computed during
     /// the fast leaf merge so SSI witness refinement avoids re-diffing the page.
+    /// Empty for an index leaf, whose write witness stays the whole page.
     txn_changed_rowids: Vec<i64>,
+}
+
+/// One index leaf as this transaction's snapshot, its committed peers and the
+/// transaction itself have it (bd-idxmg).
+struct IndexLeafVersions<'a> {
+    page: PageNumber,
+    /// The root of the index this transaction wrote the leaf through, if known.
+    index_root: Option<PageNumber>,
+    base: &'a [u8],
+    committed: &'a [u8],
+    txn: &'a [u8],
+}
+
+/// The order an index keeps its entries in, for the merge of one of its leaves
+/// at COMMIT (bd-idxmg).
+struct StoredIndexOrder {
+    /// Compares entries as every seek in the index does. It reads no page.
+    cursor: fsqlite_btree::BtCursor<fsqlite_btree::MemPageStore>,
+    text_encoding: TextEncoding,
+    /// How many leading columns a UNIQUE index forbids to repeat; 0 if none.
+    unique_columns: usize,
+}
+
+impl fsqlite_mvcc::IndexLeafOrder for StoredIndexOrder {
+    fn compare(&self, lhs: &[u8], rhs: &[u8]) -> std::cmp::Ordering {
+        self.cursor.compare_index_records_full(lhs, rhs)
+    }
+
+    fn same_unique_key(&self, lhs: &[u8], rhs: &[u8]) -> bool {
+        if self.unique_columns == 0 {
+            return false;
+        }
+        let key = |entry| {
+            let mut values = parse_record_with_encoding(entry, self.text_encoding)?;
+            values.truncate(self.unique_columns);
+            (values.len() == self.unique_columns).then_some(values)
+        };
+        let (Some(lhs), Some(rhs)) = (key(lhs), key(rhs)) else {
+            return true;
+        };
+        // NULL is not equal to NULL in a UNIQUE index.
+        !lhs.iter().any(SqliteValue::is_null)
+            && self
+                .cursor
+                .compare_index_key_prefixes(&lhs, &rhs)
+                .is_none_or(std::cmp::Ordering::is_eq)
+    }
 }
 
 /// Cancel-safe checkout of `Connection::active_txn` across an `.await` point.
@@ -51869,6 +51917,7 @@ impl Connection {
                     && fsqlite_btree::try_append_cached_table_leaf_hint_sync(
                         pager,
                         execution_cx,
+                        root,
                         usable_size,
                         cached_leaf,
                         target_rowid,
@@ -51890,6 +51939,7 @@ impl Connection {
                     fsqlite_btree::try_append_known_last_rowid_table_leaf_hint_sync(
                         pager,
                         execution_cx,
+                        root,
                         usable_size,
                         append_hint.leaf_page,
                         append_hint.last_rowid,
@@ -51920,6 +51970,7 @@ impl Connection {
                         && fsqlite_btree::try_append_prevalidated_table_leaf_sync(
                             pager,
                             execution_cx,
+                            root,
                             usable_size,
                             &mut ac_hint.leaf_hint,
                             &ac_hint.interior_pages,
@@ -114675,12 +114726,13 @@ impl Connection {
     ///    interior/read pages, no page 1).
     /// 3. Releases the registry mutex before performing async pager/WAL reads
     ///    of `(base_page, committed_page, txn_page)`.
-    /// 4. Refuses non-`LeafTable` (`0x0D`) pages (including all index pages
-    ///    `0x0A`/`0x02` and interior pages `0x05`) and any mutated cell with
+    /// 4. Refuses interior pages (`0x02`, `0x05`), leaves that are not those of
+    ///    a rowid table or of an index on one, and any mutated cell with an
     ///    overflow payload.
-    /// 5. Invokes [`fsqlite_mvcc::evaluate_merge_ladder`] under
-    ///    [`fsqlite_mvcc::WriteMergePolicy::Safe`] to produce canonical
-    ///    cell-disjoint merged leaf pages.
+    /// 5. Merges table leaves (`0x0D`) with
+    ///    [`fsqlite_mvcc::merge_leaf_table_pages_safe`] and index leaves
+    ///    (`0x0A`) with [`Self::merge_index_leaf_for_commit`] into canonical
+    ///    pages that hold the cells of both writers.
     /// 6. Re-acquires the commit registry guard (waiting out any pending peer
     ///    publications), re-verifies no TOCTOU drift occurred while unlocked,
     ///    and sets per-page `merged_base_seq` WITHOUT advancing `snapshot.high`
@@ -114697,7 +114749,14 @@ impl Connection {
         let Some(session_id) = session_id else {
             return Ok(Vec::new());
         };
-        let (conflicts, snapshot_seq, snapshot_schema_epoch, current_schema_epoch, intent_budget) = {
+        let (
+            conflicts,
+            index_roots,
+            snapshot_seq,
+            snapshot_schema_epoch,
+            current_schema_epoch,
+            intent_budget,
+        ) = {
             let Some(registry) = commit_registry_guard.as_ref() else {
                 return Ok(Vec::new());
             };
@@ -114727,6 +114786,10 @@ impl Connection {
                 self.write_merge_stats.borrow_mut().aborts_non_leaf_or_index += 1;
                 return Ok(Vec::new());
             }
+            let index_roots: Vec<Option<PageNumber>> = conflicts
+                .iter()
+                .map(|(page, _)| handle.covered_leaf_root(*page))
+                .collect();
             let snapshot_seq = handle.snapshot().high;
             let snapshot_schema_epoch = handle.snapshot().schema_epoch.get();
             // Any non-merged read page (excluding page 1 metadata, which is
@@ -114752,6 +114815,7 @@ impl Connection {
             let current_schema_epoch = u64::from(self.committed_schema_cookie());
             (
                 conflicts,
+                index_roots,
                 snapshot_seq,
                 snapshot_schema_epoch,
                 current_schema_epoch,
@@ -114777,7 +114841,7 @@ impl Connection {
         let mut total_txn_cell_ops: usize = 0;
         let mut abort_bucket: Option<&'static str> = None;
 
-        for &(page, latest_seq) in &conflicts {
+        for (&(page, latest_seq), &index_root) in conflicts.iter().zip(&index_roots) {
             let Some(txn_page) = txn.staged_write_page_bytes(page) else {
                 abort_bucket = Some("other");
                 break;
@@ -114794,12 +114858,18 @@ impl Connection {
             let base_type = base_page.first().copied();
             let committed_type = committed_page.first().copied();
             let txn_type = txn_page.first().copied();
-            if base_type == Some(0x0D) && committed_type == Some(0x05) {
-                // Root leaf split into an interior table page under a peer.
+            if matches!(
+                (base_type, committed_type),
+                (Some(0x0D), Some(0x05)) | (Some(0x0A), Some(0x02))
+            ) {
+                // Root leaf split into an interior page under a peer.
                 abort_bucket = Some("structural");
                 break;
             }
-            if base_type != Some(0x0D) || committed_type != Some(0x0D) || txn_type != Some(0x0D) {
+            if !matches!(base_type, Some(0x0D | 0x0A))
+                || committed_type != base_type
+                || txn_type != base_type
+            {
                 abort_bucket = Some("non_leaf");
                 break;
             }
@@ -114807,9 +114877,40 @@ impl Connection {
                 abort_bucket = Some("other");
                 break;
             }
+            let remaining_budget = intent_budget.saturating_sub(total_txn_cell_ops);
+            if base_type == Some(0x0A) {
+                let leaf = IndexLeafVersions {
+                    page,
+                    index_root,
+                    base: &base_page,
+                    committed: &committed_page,
+                    txn: &txn_page,
+                };
+                let layout = (page_size, reserved_per_page);
+                match self
+                    .merge_index_leaf_for_commit(cx, txn, &leaf, layout, remaining_budget)
+                    .await?
+                {
+                    Ok(merged) => {
+                        total_txn_cell_ops =
+                            total_txn_cell_ops.saturating_add(merged.changed_entries);
+                        prepared.push(PreparedSafeMerge {
+                            page,
+                            latest_seq,
+                            merged_page: merged.page,
+                            committed_page,
+                            txn_changed_rowids: Vec::new(),
+                        });
+                        continue;
+                    }
+                    Err(bucket) => {
+                        abort_bucket = Some(bucket);
+                        break;
+                    }
+                }
+            }
 
             let btree_ref = fsqlite_types::BtreeRef::Table(fsqlite_types::TableId::new(page.get()));
-            let remaining_budget = intent_budget.saturating_sub(total_txn_cell_ops);
             match fsqlite_mvcc::merge_leaf_table_pages_safe(
                 &base_page,
                 &committed_page,
@@ -114930,6 +115031,143 @@ impl Connection {
         Ok(prepared)
     }
 
+    /// The order of the index rooted at `root`, if that is an index on one rowid
+    /// table of this database. A WITHOUT ROWID table is an index b-tree itself,
+    /// but its entries are rows, which other indexes refer to.
+    fn stored_index_order(
+        &self,
+        root: PageNumber,
+        page_size: PageSize,
+        reserved_per_page: u8,
+    ) -> Option<StoredIndexOrder> {
+        let root_page = i32::try_from(root.get()).ok()?;
+        let (unique_columns, descending, collations) = {
+            let schema = self.schema.borrow();
+            let temp_names = self.temp_table_names.borrow();
+            let shadowed_main = self.shadowed_main_tables.borrow();
+            // A TEMP table numbers its roots on its own.
+            let mut on_root = schema
+                .iter()
+                .map(|table| (table, temp_names.contains(&table.name.to_ascii_lowercase())))
+                .chain(shadowed_main.values().map(|table| (table, false)))
+                .filter(|(_, is_temp)| !is_temp)
+                .flat_map(|(table, _)| table.indexes.iter().map(move |index| (table, index)))
+                .filter(|(_, index)| index.root_page == root_page);
+            let (table, index) = on_root.next()?;
+            if on_root.next().is_some() || table.without_rowid {
+                return None;
+            }
+            let columns = index.key_term_count();
+            let descending: Vec<bool> = index
+                .key_sort_directions
+                .iter()
+                .map(|direction| *direction == SortDirection::Desc)
+                .collect();
+            let collations: Vec<Option<String>> = (0..columns)
+                .map(|key_pos| index.key_term_collation(key_pos).map(str::to_owned))
+                .collect();
+            (if index.is_unique { columns } else { 0 }, descending, collations)
+        };
+        let mut cursor = fsqlite_btree::BtCursor::new_with_index_desc(
+            fsqlite_btree::MemPageStore::new(page_size.get()),
+            root,
+            page_size.usable(reserved_per_page),
+            false,
+            descending,
+        );
+        let text_encoding = self.db_text_encoding.get();
+        cursor.set_index_collation_context(
+            collations,
+            Arc::clone(&self.collation_registry),
+            text_encoding,
+        );
+        Some(StoredIndexOrder {
+            cursor,
+            text_encoding,
+            unique_columns,
+        })
+    }
+
+    /// Merge an index leaf that a peer committed after this transaction's
+    /// snapshot (bd-idxmg), or name the merge counter a refusal belongs to.
+    ///
+    /// Either of the two may have moved entries between leaves, so the merged
+    /// entries must belong on this leaf in the tree this commit leaves behind:
+    /// the first and the last are looked up from the root, in the latest
+    /// committed pages. If this transaction wrote a page on the way, those are
+    /// not the pages it leaves behind, and the merge is refused. A later change
+    /// of the way by a peer cannot take the place of an entry away from the leaf
+    /// without rewriting the leaf, which the caller checks for.
+    async fn merge_index_leaf_for_commit(
+        &self,
+        cx: &Cx,
+        txn: &TransactionKind,
+        leaf: &IndexLeafVersions<'_>,
+        (page_size, reserved_per_page): (PageSize, u8),
+        max_changed_entries: usize,
+    ) -> Result<std::result::Result<fsqlite_mvcc::MergedIndexLeaf, &'static str>> {
+        use fsqlite_mvcc::{IndexLeafMergeRefusal as Refusal, IndexLeafOrder as _};
+
+        let Some((root, order)) = leaf.index_root.and_then(|root| {
+            let order = self.stored_index_order(root, page_size, reserved_per_page)?;
+            Some((root, order))
+        }) else {
+            return Ok(Err("non_leaf"));
+        };
+        let merged = match fsqlite_mvcc::merge_leaf_index_pages_safe(
+            leaf.base,
+            leaf.committed,
+            leaf.txn,
+            page_size,
+            reserved_per_page,
+            &order,
+            max_changed_entries,
+        ) {
+            Ok(merged) => merged,
+            Err(refusal) => {
+                return Ok(Err(match refusal {
+                    Refusal::Overlap | Refusal::DuplicateKey => "cell_overlap",
+                    Refusal::OverflowCell => "non_leaf",
+                    Refusal::IntentBudgetExceeded => "intent_budget",
+                    Refusal::TreeShape | Refusal::NoRoom => "structural",
+                    Refusal::UnsupportedLayout => "other",
+                }));
+            }
+        };
+        for entry in [&merged.first, &merged.last] {
+            let mut at = root;
+            for _ in 0..fsqlite_types::limits::BTREE_MAX_DEPTH {
+                if at == leaf.page {
+                    break;
+                }
+                if txn.staged_write_page_bytes(at).is_some() {
+                    return Ok(Err("structural"));
+                }
+                let Some(image) = txn.read_latest_committed_page_bytes(cx, at).await? else {
+                    return Ok(Err("other"));
+                };
+                let Some(route) = fsqlite_mvcc::index_interior_route(
+                    &image,
+                    entry,
+                    page_size,
+                    reserved_per_page,
+                    &order,
+                ) else {
+                    return Ok(Err("structural"));
+                };
+                let mut separators = [route.before, route.after].into_iter().flatten();
+                if separators.any(|separator| order.same_unique_key(separator, entry)) {
+                    return Ok(Err("cell_overlap"));
+                }
+                at = route.child;
+            }
+            if at != leaf.page {
+                return Ok(Err("structural"));
+            }
+        }
+        Ok(Ok(merged))
+    }
+
     /// Precompute exact modified cell tags (`u64` rowid tags) for pure
     /// non-overflow `LeafTable` (`0x0D`) mutations outside the shared
     /// `concurrent_registry` lock using a single O(N) sorted-rowid pass
@@ -115006,6 +115244,7 @@ impl Connection {
                 if tags.is_empty() {
                     continue;
                 }
+                let root = root.or_else(|| handle.covered_leaf_root(*page));
                 let Some(btree_root) = root.or_else(|| {
                     let only_this_non_header_page = handle
                         .read_set()
@@ -115066,6 +115305,7 @@ impl Connection {
                 if page == PageNumber::ONE {
                     continue;
                 }
+                let root = root.or_else(|| handle.covered_leaf_root(page));
                 let Some(btree_root) = root.or_else(|| {
                     let only_this_non_header_page = handle
                         .read_set()

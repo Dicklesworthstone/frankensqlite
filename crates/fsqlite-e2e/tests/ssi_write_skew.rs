@@ -906,6 +906,161 @@ fn a_scan_after_a_peers_look_at_the_point_reads_still_conflicts() {
     });
 }
 
+/// Reads of `t` that the peer's insert changes; `{k}` is the key the peer
+/// inserts, above all others. Each uses the table, its index, or either.
+const READS_BEFORE_AN_INSERT: &[&str] = &[
+    "SELECT count(*) FROM t",
+    "SELECT count(k) FROM t",
+    "SELECT count(*) FROM t WHERE k > 45",
+    "SELECT count(*) FROM t NOT INDEXED",
+    "SELECT sum(k) FROM t INDEXED BY i WHERE k > 0",
+    "SELECT max(k) FROM t",
+    "SELECT max(id) FROM t",
+    "SELECT k FROM t ORDER BY k DESC LIMIT 1",
+    "SELECT id FROM t WHERE k = {k}",
+    "SELECT EXISTS (SELECT 1 FROM t WHERE k = {k})",
+    "SELECT count(*) FROM t WHERE k IN (15, {k})",
+];
+
+/// Two transactions read a table and then insert into it, side by side on one
+/// table leaf and one index leaf. The insert finds its place on those leaves
+/// without that being a read of them, but what the SELECT read there still is,
+/// so the second is refused. Without its SELECT it commits.
+#[test]
+fn a_read_of_the_leaf_a_transaction_then_inserts_into_still_counts() {
+    asupersync::test_utils::run_test(|| async {
+        let mut wrong = Vec::new();
+        for index in ["INDEX i ON t (k)", "UNIQUE INDEX i ON t (k)"] {
+            for rows in [10_i64, 2_000] {
+                for read in READS_BEFORE_AN_INSERT {
+                    for (prepared, second_reads) in [(false, true), (true, true), (false, false)] {
+                        let dir = tempfile::tempdir().expect("temp dir");
+                        let path = dir.path().join("same_leaf.db");
+                        let path = path.to_str().expect("utf-8 path");
+                        let first = fsqlite::Connection::open(path).await.expect("open first");
+                        for sql in [
+                            "PRAGMA journal_mode = WAL".to_owned(),
+                            "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER)".to_owned(),
+                            format!("CREATE {index}"),
+                            format!(
+                                "WITH RECURSIVE n(i) AS \
+                                 (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows}) \
+                                 INSERT INTO t SELECT i, i * 10 FROM n"
+                            ),
+                        ] {
+                            first.execute(&sql).await.expect("seed");
+                        }
+                        let second = fsqlite::Connection::open(path).await.expect("open second");
+                        let keys = [rows * 10 + 5, rows * 10 + 6];
+                        let read_for = |peer: usize| read.replace("{k}", &keys[peer].to_string());
+                        for conn in [&first, &second] {
+                            conn.execute("BEGIN CONCURRENT").await.expect("begin");
+                        }
+                        let first_saw = skew_read(&first, &read_for(1), prepared).await;
+                        if second_reads {
+                            skew_read(&second, &read_for(0), prepared).await;
+                        }
+                        let insert = |nth: usize| {
+                            let id = rows + 1 + i64::try_from(nth).expect("0 or 1");
+                            format!("INSERT INTO t VALUES ({id}, {})", keys[nth])
+                        };
+                        skew_finish(&first, &insert(0))
+                            .await
+                            .expect("the first transaction commits");
+                        let result = skew_finish(&second, &insert(1)).await;
+                        if result.is_err() {
+                            // A refused COMMIT may already have ended it.
+                            let _ = second.execute("ROLLBACK").await;
+                        } else {
+                            assert_ne!(
+                                skew_read(&first, &read_for(1), prepared).await,
+                                first_saw,
+                                "{read}: the second insert must alter it"
+                            );
+                        }
+                        if result.is_ok() == second_reads {
+                            wrong.push(format!(
+                                "{read}, {index}, rows={rows} prepared={prepared} \
+                                 second_reads={second_reads}: {result:?}"
+                            ));
+                        }
+                        first.close().await.expect("close first");
+                        second.close().await.expect("close second");
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "the second transaction should commit only if it read nothing:\n{}",
+            wrong.join("\n")
+        );
+    });
+}
+
+/// An insert that succeeds tells its transaction that no other row has the
+/// UNIQUE key, and a rollback to a savepoint does not take that back. The peer
+/// adds such a row and reads what the first transaction then changes, so one of
+/// the two must be refused.
+#[test]
+fn an_insert_undone_by_a_savepoint_still_counts_as_a_read() {
+    asupersync::test_utils::run_test(|| async {
+        for (undone, peer_reads) in [(true, true), (true, false), (false, false)] {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let path = dir.path().join("undone.db");
+            let path = path.to_str().expect("utf-8 path");
+            let first = fsqlite::Connection::open(path).await.expect("open first");
+            for sql in [
+                "PRAGMA journal_mode = WAL",
+                "CREATE TABLE a (id INTEGER PRIMARY KEY, k INTEGER UNIQUE)",
+                "CREATE TABLE b (id INTEGER PRIMARY KEY, v INTEGER)",
+                "INSERT INTO a VALUES (1, 10), (2, 20), (3, 30)",
+                "INSERT INTO b VALUES (1, 0)",
+            ] {
+                first.execute(sql).await.expect("seed");
+            }
+            let peer = fsqlite::Connection::open(path).await.expect("open peer");
+            for conn in [&first, &peer] {
+                conn.execute("BEGIN CONCURRENT").await.expect("begin");
+            }
+            if peer_reads {
+                peer.query("SELECT v FROM b WHERE id = 1")
+                    .await
+                    .expect("the peer's read");
+            }
+            peer.execute("INSERT INTO a VALUES (4, 25)")
+                .await
+                .expect("the peer's insert");
+            peer.execute("COMMIT").await.expect("the peer's commit");
+
+            // The same key under another rowid, or a key nobody else has.
+            let key = if undone { 25 } else { 26 };
+            let mut statements = vec![format!("INSERT INTO a VALUES (5, {key})")];
+            if undone {
+                statements.insert(0, "SAVEPOINT s".to_owned());
+                statements.push("ROLLBACK TO s".to_owned());
+            }
+            statements.push("UPDATE b SET v = 1 WHERE id = 1".to_owned());
+            statements.push("COMMIT".to_owned());
+            let mut result = Ok(());
+            for sql in &statements {
+                if let Err(error) = first.execute(sql).await {
+                    result = Err(format!("{sql}: {error}"));
+                    let _ = first.execute("ROLLBACK").await;
+                    break;
+                }
+            }
+            assert_eq!(
+                result.is_ok(),
+                !peer_reads,
+                "undone={undone} peer_reads={peer_reads}: {result:?}"
+            );
+            first.close().await.expect("close first");
+            peer.close().await.expect("close peer");
+        }
+    });
+}
+
 // ─── No Cycle, No Refusal: Different Rows of One Table ──────────────────
 
 /// `(name, the first transaction, its peer)` over rows 10, 20, ... 4000 of a

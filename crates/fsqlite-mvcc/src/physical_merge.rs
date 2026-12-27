@@ -7,6 +7,7 @@
 //! "apply two byte patches to the same base page."  Instead, it operates on
 //! parsed semantic objects keyed by stable cell digests, not raw byte offsets.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 
 use tracing::{debug, info};
@@ -1392,9 +1393,10 @@ fn cells_in_changed_bytes(
     named
 }
 
-/// Canonical repacker for sorted `LeafTable` (`0x0D`) cell slices, matching
-/// [`repack_btree_page`] byte-for-byte without intermediate `ParsedCell` structs.
-fn repack_leaf_table_slices_canonical(
+/// Canonical repacker for sorted leaf cell slices, matching [`repack_btree_page`]
+/// byte-for-byte without intermediate `ParsedCell` structs.
+fn repack_leaf_slices_canonical(
+    page_type: BTreePageType,
     cells: &[&[u8]],
     page_size: PageSize,
     reserved_per_page: u8,
@@ -1414,7 +1416,7 @@ fn repack_leaf_table_slices_canonical(
     }
 
     let mut page = vec![0u8; size];
-    page[0] = BTreePageType::LeafTable as u8;
+    page[0] = page_type as u8;
     let cc = u16::try_from(cell_count).map_err(|_| MergeError::PageOverflow {
         required_bytes: cell_count,
         available_bytes: 65535,
@@ -1669,11 +1671,267 @@ pub fn merge_leaf_table_pages_safe(
         return Ok(LeafTableFastMergeOutcome::TreeShape);
     }
 
-    let merged_page =
-        repack_leaf_table_slices_canonical(&merged_cells, page_size, reserved_per_page)?;
+    let merged_page = repack_leaf_slices_canonical(
+        BTreePageType::LeafTable,
+        &merged_cells,
+        page_size,
+        reserved_per_page,
+    )?;
     Ok(LeafTableFastMergeOutcome::Merged {
         merged_page,
         txn_changed_rowids,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Index leaves (bd-idxmg)
+// ---------------------------------------------------------------------------
+
+/// What an index says about its stored entries, each the record of the key
+/// columns followed by the rowid.
+pub trait IndexLeafOrder {
+    /// The order of two entries in the index.
+    fn compare(&self, lhs: &[u8], rhs: &[u8]) -> Ordering;
+
+    /// Whether a UNIQUE index forbids it to hold both entries.
+    fn same_unique_key(&self, lhs: &[u8], rhs: &[u8]) -> bool;
+}
+
+/// Why [`merge_leaf_index_pages_safe`] did not merge two versions of a leaf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IndexLeafMergeRefusal {
+    /// Both transactions changed the same entry.
+    Overlap,
+    /// The two together would put a UNIQUE key into the index twice.
+    DuplicateKey,
+    /// An entry on the page continues on overflow pages.
+    OverflowCell,
+    /// This transaction changed more entries than it may.
+    IntentBudgetExceeded,
+    /// No entry would be left on the leaf, which stock SQLite reads as
+    /// corruption below the root.
+    TreeShape,
+    /// The entries of both do not fit on one page.
+    NoRoom,
+    /// Not three index leaves with their entries in the given order.
+    UnsupportedLayout,
+}
+
+/// The two versions of an index leaf in one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedIndexLeaf {
+    pub page: Vec<u8>,
+    /// How many entries this transaction added, removed or replaced.
+    pub changed_entries: usize,
+    /// The first and the last entry on the page.
+    pub first: Vec<u8>,
+    pub last: Vec<u8>,
+}
+
+/// A cell of an index page whose entry lies on the page as a whole.
+#[derive(Debug, Clone, Copy)]
+struct RawIndexCell<'a> {
+    entry: &'a [u8],
+    /// All of the cell; on an interior page it begins with the left child.
+    cell_bytes: &'a [u8],
+}
+
+/// The cells of an index page of type `page_type`, in cell-pointer order.
+fn parse_raw_index_cells(
+    page: &[u8],
+    page_type: BTreePageType,
+    page_size: PageSize,
+    reserved_per_page: u8,
+) -> Result<Vec<RawIndexCell<'_>>, IndexLeafMergeRefusal> {
+    const LAYOUT: IndexLeafMergeRefusal = IndexLeafMergeRefusal::UnsupportedLayout;
+    let (header_len, child_len) = match page_type {
+        BTreePageType::LeafIndex => (8, 0),
+        BTreePageType::InteriorIndex => (12, 4),
+        _ => return Err(LAYOUT),
+    };
+    let usable = page_size.usable(reserved_per_page) as usize;
+    if page.len() != page_size.as_usize()
+        || page.first() != Some(&(page_type as u8))
+        || usable > page.len()
+    {
+        return Err(LAYOUT);
+    }
+    let usable_u32 = u32::try_from(usable).map_err(|_| LAYOUT)?;
+    let cell_count = usize::from(u16::from_be_bytes([page[3], page[4]]));
+    let pointers = page
+        .get(header_len..header_len + cell_count * 2)
+        .ok_or(LAYOUT)?;
+
+    let mut cells = Vec::with_capacity(cell_count);
+    for pointer in pointers.as_chunks::<2>().0 {
+        let offset = usize::from(u16::from_be_bytes(*pointer));
+        if offset < header_len + cell_count * 2 {
+            return Err(LAYOUT);
+        }
+        let cell = page.get(offset..usable).ok_or(LAYOUT)?;
+        let (payload_size, varint_len) = cell
+            .get(child_len..)
+            .and_then(fsqlite_types::serial_type::read_varint)
+            .ok_or(LAYOUT)?;
+        let local = compute_local_payload_size(payload_size, usable_u32, false);
+        if payload_size > u64::from(local) {
+            return Err(IndexLeafMergeRefusal::OverflowCell);
+        }
+        let start = child_len + varint_len;
+        let end = start + local as usize;
+        cells.push(RawIndexCell {
+            entry: cell.get(start..end).ok_or(LAYOUT)?,
+            cell_bytes: &cell[..end],
+        });
+    }
+    Ok(cells)
+}
+
+/// Merge what this transaction (`txn_page`) and its committed peers
+/// (`committed_page`) made of the same index leaf (`base_page`), entry by entry
+/// (bd-idxmg).
+///
+/// An entry holds its rowid, so two transactions that touch the same one
+/// changed the same row. A UNIQUE index may hold no two entries with the same
+/// key; those would be neighbours here. They cannot be on different leaves,
+/// because the separator between the leaves would have that key as well.
+///
+/// The merge says nothing about the tree above the leaf: the caller must check
+/// that the tree it commits leads to this leaf for the first and the last entry,
+/// and so for all between them.
+///
+/// # Errors
+///
+/// The reason why the two cannot be merged.
+pub fn merge_leaf_index_pages_safe(
+    base_page: &[u8],
+    committed_page: &[u8],
+    txn_page: &[u8],
+    page_size: PageSize,
+    reserved_per_page: u8,
+    order: &impl IndexLeafOrder,
+    max_changed_entries: usize,
+) -> Result<MergedIndexLeaf, IndexLeafMergeRefusal> {
+    let parse =
+        |page| parse_raw_index_cells(page, BTreePageType::LeafIndex, page_size, reserved_per_page);
+    let (base, committed, txn) = (parse(base_page)?, parse(committed_page)?, parse(txn_page)?);
+    // Most entries are the same bytes on all three pages.
+    let compare = |lhs: &RawIndexCell<'_>, rhs: &RawIndexCell<'_>| {
+        if lhs.entry == rhs.entry {
+            Ordering::Equal
+        } else {
+            order.compare(lhs.entry, rhs.entry)
+        }
+    };
+
+    let mut merged = Vec::with_capacity(committed.len().max(txn.len()) + 4);
+    let mut changed_entries = 0usize;
+    let (mut base, mut committed, mut txn) = (
+        base.iter().peekable(),
+        committed.iter().peekable(),
+        txn.iter().peekable(),
+    );
+    loop {
+        let heads = [base.peek(), committed.peek(), txn.peek()];
+        let Some(least) = heads
+            .into_iter()
+            .flatten()
+            .map(|cell| **cell)
+            .min_by(&compare)
+        else {
+            break;
+        };
+        let is_least = |cell: &&RawIndexCell<'_>| compare(cell, &least).is_eq();
+        let was = base.next_if(is_least);
+        let theirs = committed.next_if(is_least);
+        let ours = txn.next_if(is_least);
+
+        let entry_was = was.map(|cell| cell.entry);
+        let they_changed = entry_was != theirs.map(|cell| cell.entry);
+        let we_changed = entry_was != ours.map(|cell| cell.entry);
+        if they_changed && we_changed {
+            return Err(IndexLeafMergeRefusal::Overlap);
+        }
+        if we_changed {
+            changed_entries += 1;
+            if changed_entries > max_changed_entries {
+                return Err(IndexLeafMergeRefusal::IntentBudgetExceeded);
+            }
+        }
+        if let Some(cell) = if we_changed { ours } else { theirs } {
+            merged.push((cell, they_changed || we_changed));
+        }
+    }
+
+    for pair in merged.windows(2) {
+        let ((before, before_is_new), (after, after_is_new)) = (pair[0], pair[1]);
+        if !before_is_new && !after_is_new {
+            continue;
+        }
+        if !order.compare(before.entry, after.entry).is_lt() {
+            return Err(IndexLeafMergeRefusal::UnsupportedLayout);
+        }
+        if order.same_unique_key(before.entry, after.entry) {
+            return Err(IndexLeafMergeRefusal::DuplicateKey);
+        }
+    }
+    let (Some((first, _)), Some((last, _))) = (merged.first(), merged.last()) else {
+        return Err(IndexLeafMergeRefusal::TreeShape);
+    };
+    let cells: Vec<&[u8]> = merged.iter().map(|(cell, _)| cell.cell_bytes).collect();
+    let page = repack_leaf_slices_canonical(
+        BTreePageType::LeafIndex,
+        &cells,
+        page_size,
+        reserved_per_page,
+    )
+    .map_err(|_| IndexLeafMergeRefusal::NoRoom)?;
+    Ok(MergedIndexLeaf {
+        page,
+        changed_entries,
+        first: first.entry.to_vec(),
+        last: last.entry.to_vec(),
+    })
+}
+
+/// Where an index interior page sends an entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IndexRoute<'a> {
+    pub child: PageNumber,
+    /// The separators around that child, themselves entries of the index.
+    pub before: Option<&'a [u8]>,
+    pub after: Option<&'a [u8]>,
+}
+
+/// The way from the index interior page `page` to the leaf where `entry`
+/// belongs. `None` when the page is no such page, one of its entries continues
+/// on overflow pages, or it holds `entry` itself.
+#[must_use]
+pub fn index_interior_route<'a>(
+    page: &'a [u8],
+    entry: &[u8],
+    page_size: PageSize,
+    reserved_per_page: u8,
+    order: &impl IndexLeafOrder,
+) -> Option<IndexRoute<'a>> {
+    let cells = parse_raw_index_cells(
+        page,
+        BTreePageType::InteriorIndex,
+        page_size,
+        reserved_per_page,
+    )
+    .ok()?;
+    let slot = cells
+        .binary_search_by(|cell| order.compare(cell.entry, entry))
+        .err()?;
+    let child = match cells.get(slot) {
+        Some(cell) => cell.cell_bytes.first_chunk::<4>()?,
+        None => page[8..12].first_chunk::<4>()?,
+    };
+    Some(IndexRoute {
+        child: PageNumber::new(u32::from_be_bytes(*child))?,
+        before: slot.checked_sub(1).map(|before| cells[before].entry),
+        after: cells.get(slot).map(|cell| cell.entry),
     })
 }
 
@@ -3123,5 +3381,244 @@ mod tests {
                 "changing {changed}: {outcome:?}"
             );
         }
+    }
+
+    /// An index over one byte, where 0 stands for NULL. An entry is the key, the
+    /// rowid and two bytes of padding.
+    struct ByteIndex {
+        descending: bool,
+        unique: bool,
+    }
+
+    impl IndexLeafOrder for ByteIndex {
+        fn compare(&self, lhs: &[u8], rhs: &[u8]) -> Ordering {
+            let by_key = lhs[0].cmp(&rhs[0]);
+            let by_key = if self.descending {
+                by_key.reverse()
+            } else {
+                by_key
+            };
+            by_key.then(lhs[1].cmp(&rhs[1]))
+        }
+
+        fn same_unique_key(&self, lhs: &[u8], rhs: &[u8]) -> bool {
+            self.unique && lhs[0] != 0 && lhs[0] == rhs[0]
+        }
+    }
+
+    const PLAIN: ByteIndex = ByteIndex {
+        descending: false,
+        unique: false,
+    };
+    const UNIQUE: ByteIndex = ByteIndex {
+        descending: false,
+        unique: true,
+    };
+
+    impl ByteIndex {
+        /// The leaf that holds `entries` (key, rowid).
+        fn leaf(&self, entries: &[(u8, u8)]) -> Vec<u8> {
+            let mut stored: Vec<[u8; 5]> = entries
+                .iter()
+                .map(|&(key, rowid)| [4, key, rowid, 0, 0])
+                .collect();
+            stored.sort_by(|lhs, rhs| self.compare(&lhs[1..], &rhs[1..]));
+            let cells: Vec<&[u8]> = stored.iter().map(<[u8; 5]>::as_slice).collect();
+            repack_leaf_slices_canonical(BTreePageType::LeafIndex, &cells, default_page_size(), 0)
+                .expect("the entries fit")
+        }
+
+        fn merge(
+            &self,
+            base: &[(u8, u8)],
+            committed: &[(u8, u8)],
+            txn: &[(u8, u8)],
+        ) -> Result<MergedIndexLeaf, IndexLeafMergeRefusal> {
+            merge_leaf_index_pages_safe(
+                &self.leaf(base),
+                &self.leaf(committed),
+                &self.leaf(txn),
+                default_page_size(),
+                0,
+                self,
+                16,
+            )
+        }
+    }
+
+    fn plus(entries: &[(u8, u8)], added: &[(u8, u8)]) -> Vec<(u8, u8)> {
+        entries.iter().chain(added).copied().collect()
+    }
+
+    #[test]
+    fn an_index_leaf_merge_holds_what_both_added_and_nothing_either_removed() {
+        let base = [(10, 1), (20, 2), (30, 3)];
+        for descending in [false, true] {
+            let index = ByteIndex {
+                descending,
+                unique: true,
+            };
+            // Every place for the peer's entry against every place for ours.
+            for theirs in [5, 9, 15, 19, 25, 29, 35, 39] {
+                for ours in [6, 8, 16, 18, 26, 28, 36, 38] {
+                    let (theirs, ours) = ((theirs, 7), (ours, 8));
+                    let merged = index
+                        .merge(&base, &plus(&base, &[theirs]), &plus(&base[1..], &[ours]))
+                        .expect("disjoint entries");
+                    let mut held = plus(&base[1..], &[theirs, ours]);
+                    assert_eq!(
+                        merged.page,
+                        index.leaf(&held),
+                        "descending={descending} theirs={theirs:?} ours={ours:?}"
+                    );
+                    assert_eq!(merged.changed_entries, 2);
+                    held.sort_unstable();
+                    if descending {
+                        held.reverse();
+                    }
+                    let (first, last) = (held[0], held[held.len() - 1]);
+                    assert_eq!(merged.first, [first.0, first.1, 0, 0]);
+                    assert_eq!(merged.last, [last.0, last.1, 0, 0]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_index_leaf_merge_refuses_a_unique_key_from_both_writers() {
+        let (base, theirs, ours) = ([(10, 1)], [(10, 1), (20, 2)], [(10, 1), (20, 3)]);
+        assert_eq!(
+            UNIQUE.merge(&base, &theirs, &ours),
+            Err(IndexLeafMergeRefusal::DuplicateKey)
+        );
+        // Not a duplicate in a plain index, nor when the key is NULL.
+        assert!(PLAIN.merge(&base, &theirs, &ours).is_ok());
+        let null = |rowid| [(0, rowid), (10, 1)];
+        assert!(UNIQUE.merge(&base, &null(2), &null(3)).is_ok());
+    }
+
+    #[test]
+    fn an_index_leaf_merge_refuses_what_it_cannot_decide() {
+        let base = [(10, 1), (20, 2)];
+        // Both removed the same entry; one removed each of the two.
+        assert_eq!(
+            PLAIN.merge(&base, &base[1..], &base[1..]),
+            Err(IndexLeafMergeRefusal::Overlap)
+        );
+        assert_eq!(
+            PLAIN.merge(&base, &base[1..], &base[..1]),
+            Err(IndexLeafMergeRefusal::TreeShape)
+        );
+        let many: Vec<(u8, u8)> = (100..120).map(|key| (key, 9)).collect();
+        assert_eq!(
+            PLAIN.merge(&base, &base[1..], &plus(&base, &many)),
+            Err(IndexLeafMergeRefusal::IntentBudgetExceeded)
+        );
+        // Entries that are not in the order the index claims.
+        let leaves = ByteIndex {
+            descending: true,
+            unique: false,
+        };
+        assert_eq!(
+            merge_leaf_index_pages_safe(
+                &leaves.leaf(&base),
+                &leaves.leaf(&base),
+                &leaves.leaf(&plus(&base, &[(15, 4)])),
+                default_page_size(),
+                0,
+                &PLAIN,
+                16,
+            ),
+            Err(IndexLeafMergeRefusal::UnsupportedLayout)
+        );
+
+        // Entries too large to share a page, and one too large for any page.
+        let ps = PageSize::new(512).unwrap();
+        let leaf = |entries: &[(u8, usize)]| {
+            let mut page = vec![0u8; 512];
+            page[0] = 0x0A;
+            page[4] = u8::try_from(entries.len()).unwrap();
+            let mut offset = 512;
+            for (slot, &(key, len)) in entries.iter().enumerate() {
+                // Of a 200-byte entry, 39 bytes stay on a page of this size,
+                // before the number of its overflow page.
+                let stored = if len > 102 { 39 + 4 } else { len };
+                offset -= stored + 2;
+                page[offset..offset + 3].copy_from_slice(&[
+                    0x80 | u8::try_from(len >> 7).unwrap(),
+                    u8::try_from(len & 0x7f).unwrap(),
+                    key,
+                ]);
+                page[8 + slot * 2..10 + slot * 2]
+                    .copy_from_slice(&u16::try_from(offset).unwrap().to_be_bytes());
+            }
+            page
+        };
+        let merge = |committed: &[(u8, usize)], txn: &[(u8, usize)]| {
+            let base = leaf(&[(10, 100), (20, 100)]);
+            merge_leaf_index_pages_safe(&base, &leaf(committed), &leaf(txn), ps, 0, &PLAIN, 16)
+                .map(|_| ())
+        };
+        let (first, second) = ((10, 100), (20, 100));
+        assert_eq!(
+            merge(&[first, second, (30, 100)], &[first, second, (40, 100)]),
+            Ok(())
+        );
+        assert_eq!(
+            merge(
+                &[first, second, (30, 100), (31, 100)],
+                &[first, second, (40, 100)]
+            ),
+            Err(IndexLeafMergeRefusal::NoRoom)
+        );
+        assert_eq!(
+            merge(&[first, second, (30, 100)], &[first, second, (40, 200)]),
+            Err(IndexLeafMergeRefusal::OverflowCell)
+        );
+    }
+
+    #[test]
+    fn an_index_interior_page_routes_an_entry_between_its_separators() {
+        let mut page = vec![0u8; default_page_size().as_usize()];
+        page[0] = 0x02;
+        page[4] = 2;
+        page[8..12].copy_from_slice(&7u32.to_be_bytes());
+        for (slot, (child, key)) in [(5u32, 10u8), (6, 20)].into_iter().enumerate() {
+            let offset = 100 + slot * 20;
+            page[12 + slot * 2..14 + slot * 2]
+                .copy_from_slice(&u16::try_from(offset).unwrap().to_be_bytes());
+            page[offset..offset + 4].copy_from_slice(&child.to_be_bytes());
+            page[offset + 4..offset + 9].copy_from_slice(&[4, key, 1, 0, 0]);
+        }
+        let route = |key: u8| {
+            index_interior_route(&page, &[key, 2, 0, 0], default_page_size(), 0, &PLAIN).map(
+                |route| {
+                    (
+                        route.child.get(),
+                        route.before.map(|entry| entry[0]),
+                        route.after.map(|entry| entry[0]),
+                    )
+                },
+            )
+        };
+        assert_eq!(route(5), Some((5, None, Some(10))));
+        assert_eq!(route(15), Some((6, Some(10), Some(20))));
+        assert_eq!(route(25), Some((7, Some(20), None)));
+        // An entry the page holds itself leads to no leaf.
+        let held = [10, 1, 0, 0];
+        assert_eq!(
+            index_interior_route(&page, &held, default_page_size(), 0, &PLAIN),
+            None
+        );
+        assert_eq!(
+            index_interior_route(
+                &PLAIN.leaf(&[(10, 1)]),
+                &held,
+                default_page_size(),
+                0,
+                &PLAIN
+            ),
+            None
+        );
     }
 }

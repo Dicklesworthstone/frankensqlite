@@ -1185,6 +1185,224 @@ fn a_merge_that_would_empty_a_leaf_is_refused() {
     });
 }
 
+/// Overlapping transactions at the end of `t (id INTEGER PRIMARY KEY, v)`:
+/// `(what the two do, first, second, both commit)`.
+const APPENDS: &[(&str, &[&str], &[&str], bool)] = &[
+    (
+        "chosen rowids",
+        &["INSERT INTO t (v) VALUES ('a')"],
+        &["INSERT INTO t (v) VALUES ('b')"],
+        true,
+    ),
+    (
+        "given rowids",
+        &["INSERT INTO t VALUES (9001, 'a')"],
+        &["INSERT INTO t VALUES (9002, 'b')"],
+        true,
+    ),
+    (
+        "given rowids, the lower one second",
+        &["INSERT INTO t VALUES (9002, 'a')"],
+        &["INSERT INTO t VALUES (9001, 'b')"],
+        true,
+    ),
+    (
+        "several statements",
+        &[
+            "INSERT INTO t (v) VALUES ('a')",
+            "INSERT INTO t (v) VALUES ('aa')",
+            "INSERT INTO t (v) VALUES ('aaa')",
+        ],
+        &[
+            "INSERT INTO t (v) VALUES ('b')",
+            "INSERT INTO t (v) VALUES ('bb')",
+        ],
+        true,
+    ),
+    (
+        "several rows",
+        &["INSERT INTO t (v) VALUES ('a'), ('aa'), ('aaa')"],
+        &["INSERT INTO t (v) VALUES ('b'), ('bb')"],
+        true,
+    ),
+    (
+        "the same rowid",
+        &["INSERT INTO t VALUES (9001, 'a')"],
+        &["INSERT INTO t VALUES (9001, 'b')"],
+        false,
+    ),
+    (
+        "both read the last row first",
+        &["SELECT max(id) FROM t", "INSERT INTO t VALUES (9001, 'a')"],
+        &["SELECT max(id) FROM t", "INSERT INTO t VALUES (9002, 'b')"],
+        false,
+    ),
+    (
+        "both read the last row afterwards",
+        &[
+            "INSERT INTO t (v) VALUES ('a')",
+            "SELECT id FROM t ORDER BY id DESC LIMIT 2",
+        ],
+        &[
+            "INSERT INTO t (v) VALUES ('b')",
+            "SELECT id FROM t ORDER BY id DESC LIMIT 2",
+        ],
+        false,
+    ),
+];
+
+/// Run `statements` in `conn`'s open transaction and commit it, or roll it back
+/// at the first refusal.
+async fn run_and_commit(conn: &Connection, statements: &[&str]) -> Result<(), FrankenError> {
+    for &sql in statements.iter().chain(&["COMMIT;"]) {
+        if let Err(error) = conn.query(sql).await {
+            if conn.in_transaction() {
+                conn.execute("ROLLBACK;").await.expect("roll back");
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// Two overlapping transactions append to one leaf of a table without an index
+/// (bd-appnd). Both commit, the second by merging, unless they append the same
+/// rowid or each has read the end of the table the other appends to.
+#[test]
+fn two_appends_to_one_leaf_both_commit() {
+    const ADDED: &str = "SELECT v FROM t WHERE v >= 'a' ORDER BY v";
+    block_on(async {
+        let mut wrong = Vec::new();
+        // One leaf that is the table's root, and one below it.
+        for rows in [5, 1200] {
+            for &(what, first, second, both) in APPENDS {
+                let case = format!("{what}, {rows} rows");
+                let dir = tempfile::tempdir().expect("tempdir");
+                let path = dir.path().join("append.db");
+                let a = open_wal_concurrent(&path, "SAFE").await;
+                a.execute_batch(&format!(
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+                     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows})
+                     INSERT INTO t SELECT i, printf('%05d', i) FROM n;"
+                ))
+                .await
+                .expect("seed the table");
+                let b = open_wal_concurrent(&path, "SAFE").await;
+                a.execute("BEGIN CONCURRENT;").await.unwrap();
+                b.execute("BEGIN CONCURRENT;").await.unwrap();
+                run_and_commit(&a, first).await.expect("the first");
+                let result = run_and_commit(&b, second).await;
+                let stats = b.write_merge_stats();
+                let committed = match &result {
+                    Ok(()) if both => {
+                        assert!(stats.structured_merges > 0, "{case}: {stats:?}");
+                        true
+                    }
+                    Err(FrankenError::BusySnapshot { .. }) if !both => false,
+                    other => {
+                        wrong.push(format!("{case}: {other:?}, {stats:?}"));
+                        other.is_ok()
+                    }
+                };
+
+                let mut expected: Vec<String> = first
+                    .iter()
+                    .chain(if committed { second } else { &[] })
+                    .flat_map(|sql| sql.split('\'').skip(1).step_by(2))
+                    .map(str::to_owned)
+                    .collect();
+                expected.sort();
+                for conn in [&a, &b] {
+                    let added = conn.query(ADDED).await.expect("the added rows");
+                    let added: Vec<String> =
+                        added.iter().map(|row| row.values()[0].to_text()).collect();
+                    assert_eq!(added, expected, "{case}");
+                }
+                a.close().await.unwrap();
+                b.close().await.unwrap();
+                let stock = rusqlite::Connection::open(&path).expect("stock open");
+                let integrity: String = stock
+                    .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                    .expect("stock integrity_check");
+                assert_eq!(integrity, "ok", "{case}, {stats:?}");
+                let mut statement = stock.prepare(ADDED).expect("stock prepare");
+                let added: Vec<String> = statement
+                    .query_map([], |r| r.get(0))
+                    .expect("stock query")
+                    .map(|v| v.expect("a text"))
+                    .collect();
+                assert_eq!(added, expected, "stock, {case}");
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "the second transaction:\n{}",
+            wrong.join("\n")
+        );
+    });
+}
+
+/// The same with a last leaf that is about full: at some of these table sizes
+/// one of the appends splits it. A split leaves the old leaf's bytes alone, so
+/// the other append would land past the end of its key range. The second
+/// transaction may be refused, but no committed row may be lost.
+#[test]
+fn an_append_beside_a_split_loses_no_row() {
+    const LONG: &str = "INSERT INTO t (v) VALUES (printf('%0400d', 7))";
+    const SHORT: &str = "INSERT INTO t (v) VALUES ('short')";
+    block_on(async {
+        let (mut merged, mut refused) = (0, 0);
+        for rows in 1160..1200_i64 {
+            for (first, second) in [(LONG, SHORT), (SHORT, LONG), (SHORT, SHORT)] {
+                let case = format!("{rows} rows, {first}, {second}");
+                let dir = tempfile::tempdir().expect("tempdir");
+                let path = dir.path().join("append_split.db");
+                let a = open_wal_concurrent(&path, "SAFE").await;
+                a.execute_batch(&format!(
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+                     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows})
+                     INSERT INTO t SELECT i, printf('%0100d', i) FROM n;"
+                ))
+                .await
+                .expect("seed the table");
+                let b = open_wal_concurrent(&path, "SAFE").await;
+                a.execute("BEGIN CONCURRENT;").await.unwrap();
+                b.execute("BEGIN CONCURRENT;").await.unwrap();
+                run_and_commit(&a, &[first]).await.expect("the first");
+                let mut total = rows + 1;
+                match run_and_commit(&b, &[second]).await {
+                    Ok(()) => {
+                        total += 1;
+                        merged += usize::from(b.write_merge_stats().structured_merges > 0);
+                    }
+                    Err(FrankenError::BusySnapshot { .. }) => refused += 1,
+                    Err(error) => panic!("{case}: refused for another reason: {error:?}"),
+                }
+                a.close().await.unwrap();
+                b.close().await.unwrap();
+                let stock = rusqlite::Connection::open(&path).expect("stock open");
+                let integrity: String = stock
+                    .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                    .expect("stock integrity_check");
+                assert_eq!(integrity, "ok", "{case}");
+                // Each row by a seek from the root, not by a scan.
+                let found: i64 = stock
+                    .query_row(
+                        "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000)
+                         SELECT count(t.id) FROM n CROSS JOIN t ON t.id = n.i",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .expect("stock seeks");
+                assert_eq!(found, total, "{case}");
+            }
+        }
+        eprintln!("appends beside a split: by merging {merged}, refused {refused}");
+        assert!(merged >= 20, "too few merges to prove anything: {merged}");
+        assert!(refused >= 2, "no split came between: {refused}");
+    });
+}
+
 /// Two overlapping transactions change neighbouring rows of a leaf that is not
 /// the table's root: both commit, the second by merging. If they change the
 /// same row, the second is refused.
@@ -1305,6 +1523,163 @@ fn a_commit_of_many_rows_costs_less_than_their_update() {
     });
 }
 
+/// Overlapping transactions on one leaf of an index of
+/// `t (id INTEGER PRIMARY KEY, k, v)`, which has 1200 rows with ten times their
+/// `id` as `k`: `(what the two do, first, second, indexes, both commit)`.
+const INDEX_LEAF_CASES: &[(&str, &str, &str, &[&str], bool)] = &[
+    (
+        "insert neighbouring keys",
+        "INSERT INTO t VALUES (2001, 6005, 'a')",
+        "INSERT INTO t VALUES (2002, 6006, 'b')",
+        &[
+            "INDEX i ON t (k)",
+            "INDEX i ON t (k DESC)",
+            "INDEX i ON t (v COLLATE NOCASE DESC, k)",
+            "INDEX i ON t (k + 1)",
+            "INDEX i ON t (k) WHERE k > 100",
+            "UNIQUE INDEX i ON t (k)",
+            "UNIQUE INDEX i ON t (k DESC, v)",
+        ],
+        true,
+    ),
+    (
+        "insert the same key",
+        "INSERT INTO t VALUES (2001, 6005, 'a')",
+        "INSERT INTO t VALUES (2002, 6005, 'b')",
+        &["INDEX i ON t (k)", "UNIQUE INDEX i ON t (k, v)"],
+        true,
+    ),
+    (
+        "insert the same UNIQUE key",
+        "INSERT INTO t VALUES (2001, 6005, 'a')",
+        "INSERT INTO t VALUES (2002, 6005, 'A')",
+        &[
+            "UNIQUE INDEX i ON t (k)",
+            "UNIQUE INDEX i ON t (k DESC)",
+            "UNIQUE INDEX i ON t (v COLLATE NOCASE)",
+            "UNIQUE INDEX i ON t (k) WHERE v < 'z'",
+        ],
+        false,
+    ),
+    (
+        "insert NULL twice",
+        "INSERT INTO t VALUES (2001, NULL, 'a')",
+        "INSERT INTO t VALUES (2002, NULL, 'b')",
+        &["INDEX i ON t (k)", "UNIQUE INDEX i ON t (k)"],
+        true,
+    ),
+    (
+        "delete neighbouring keys",
+        "DELETE FROM t WHERE id = 600",
+        "DELETE FROM t WHERE id = 601",
+        &["INDEX i ON t (k)", "UNIQUE INDEX i ON t (k)"],
+        true,
+    ),
+    (
+        "insert a key, delete its neighbour",
+        "INSERT INTO t VALUES (2001, 6005, 'a')",
+        "DELETE FROM t WHERE id = 601",
+        &["INDEX i ON t (k)", "UNIQUE INDEX i ON t (k)"],
+        true,
+    ),
+];
+
+/// Two overlapping transactions write one index leaf (bd-idxmg). Both commit,
+/// the second by merging, unless together they would break a UNIQUE index.
+#[test]
+fn two_writers_of_one_index_leaf_both_commit() {
+    // What a reader of the index sees around the keys above.
+    const LOOKUPS: [&str; 4] = [
+        "SELECT id FROM t WHERE k BETWEEN 5990 AND 6020 ORDER BY k, id",
+        "SELECT id FROM t WHERE k IS NULL ORDER BY id",
+        "SELECT id FROM t WHERE v = 'A' COLLATE NOCASE ORDER BY id",
+        "SELECT id FROM t WHERE k = 6005 ORDER BY id",
+    ];
+    block_on(async {
+        let mut wrong = Vec::new();
+        for &(what, first, second, indexes, both) in INDEX_LEAF_CASES {
+            for index in indexes {
+                let case = format!("{what}, {index}");
+                let dir = tempfile::tempdir().expect("tempdir");
+                let path = dir.path().join("index_leaf.db");
+                let a = open_wal_concurrent(&path, "SAFE").await;
+                a.execute_batch(&format!(
+                    "CREATE TABLE t (id INTEGER PRIMARY KEY, k INTEGER, v TEXT);
+                     WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1200)
+                     INSERT INTO t SELECT i, i * 10, printf('%05d', i) FROM n;
+                     CREATE {index};
+                     DELETE FROM t WHERE id % 7 = 0;"
+                ))
+                .await
+                .expect("seed the table");
+                let b = open_wal_concurrent(&path, "SAFE").await;
+                a.execute("BEGIN CONCURRENT;").await.unwrap();
+                b.execute("BEGIN CONCURRENT;").await.unwrap();
+                a.execute(first).await.expect("the first write");
+                a.execute("COMMIT;").await.expect("the first commit");
+                let second_result = match b.execute(second).await {
+                    Ok(_) => b.execute("COMMIT;").await.map(drop),
+                    Err(err) => Err(err),
+                };
+                let stats = b.write_merge_stats();
+                match &second_result {
+                    Ok(()) if both => assert!(stats.structured_merges > 0, "{case}: {stats:?}"),
+                    Err(FrankenError::BusySnapshot { .. }) if !both => {
+                        if b.in_transaction() {
+                            b.execute("ROLLBACK;").await.unwrap();
+                        }
+                        let again = b.execute(second).await;
+                        assert!(
+                            matches!(again, Err(FrankenError::UniqueViolation { .. })),
+                            "{case}: on a new snapshot: {again:?}"
+                        );
+                    }
+                    other => {
+                        wrong.push(format!("{case}: {other:?}, {stats:?}"));
+                        if b.in_transaction() {
+                            b.execute("ROLLBACK;").await.unwrap();
+                        }
+                    }
+                }
+
+                let mut seen = Vec::new();
+                for conn in [&a, &b] {
+                    let mut answers = Vec::new();
+                    for sql in LOOKUPS {
+                        let rows = conn.query(sql).await.expect("lookup");
+                        let ids = rows.iter().map(|row| row.values()[0].to_integer());
+                        answers.push(ids.collect::<Vec<i64>>());
+                    }
+                    seen.push(answers);
+                }
+                a.close().await.unwrap();
+                b.close().await.unwrap();
+                let stock = rusqlite::Connection::open(&path).expect("stock open");
+                let integrity: String = stock
+                    .query_row("PRAGMA integrity_check;", [], |r| r.get(0))
+                    .expect("stock integrity_check");
+                assert_eq!(integrity, "ok", "{case}, {stats:?}");
+                for (nth, sql) in LOOKUPS.into_iter().enumerate() {
+                    let mut statement = stock.prepare(sql).expect("stock prepare");
+                    let ids: Vec<i64> = statement
+                        .query_map([], |r| r.get(0))
+                        .expect("stock lookup")
+                        .map(|id| id.expect("an id"))
+                        .collect();
+                    for answers in &seen {
+                        assert_eq!(answers[nth], ids, "{case}: {sql}");
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "the second transaction:\n{}",
+            wrong.join("\n")
+        );
+    });
+}
+
 /// SplitMix64: the schedules below replay from their seed alone.
 struct Seeded(u64);
 
@@ -1378,12 +1753,44 @@ fn random_writes(
     writes
 }
 
+/// The indexes of `kv` in the random schedules. In the last, the entries of a
+/// burst are neighbours, so that it splits or empties index leaves too.
+const RANDOM_INDEXES: [&str; 4] = [
+    "",
+    "CREATE INDEX kv_v ON kv (v);",
+    "CREATE UNIQUE INDEX kv_v ON kv (v DESC, id);",
+    "CREATE INDEX kv_v ON kv (v COLLATE NOCASE); \
+     CREATE UNIQUE INDEX kv_i ON kv (id / 10, v DESC, id);",
+];
+
 /// Random overlapping transactions over a table of several leaves, so that
 /// merges meet peers that split, emptied or rebalanced the leaf. Whatever
 /// commits must read back, in stock SQLite, as a serial run left it, and pass
 /// its integrity check.
 #[test]
 fn random_overlapping_commits_match_a_serial_run() {
+    random_schedules(RANDOM_INDEXES[0]);
+}
+
+/// The same with one index.
+#[test]
+fn random_overlapping_commits_match_a_serial_run_with_an_index() {
+    random_schedules(RANDOM_INDEXES[1]);
+}
+
+/// The same with a UNIQUE, descending index.
+#[test]
+fn random_overlapping_commits_match_a_serial_run_with_a_unique_index() {
+    random_schedules(RANDOM_INDEXES[2]);
+}
+
+/// The same with two indexes, one of them collated.
+#[test]
+fn random_overlapping_commits_match_a_serial_run_with_two_indexes() {
+    random_schedules(RANDOM_INDEXES[3]);
+}
+
+fn random_schedules(indexes: &str) {
     block_on(async {
         let (mut both, mut merged, mut refused) = (0, 0, 0);
         let mut refusals = BTreeMap::<String, usize>::new();
@@ -1393,8 +1800,9 @@ fn random_overlapping_commits_match_a_serial_run() {
             let path = dir.path().join("random.db");
             let mut ids: Vec<i64> = (1..=180).map(|n| n * 10).collect();
             let mut model = BTreeMap::new();
-            let mut setup_sql =
-                "CREATE TABLE kv (id INTEGER PRIMARY KEY, v TEXT NOT NULL); BEGIN;".to_owned();
+            let mut setup_sql = format!(
+                "CREATE TABLE kv (id INTEGER PRIMARY KEY, v TEXT NOT NULL); {indexes} BEGIN;"
+            );
             for &id in &ids {
                 let v = rng.text();
                 write!(setup_sql, "INSERT INTO kv (id, v) VALUES ({id}, '{v}');").unwrap();
@@ -1461,7 +1869,7 @@ fn random_overlapping_commits_match_a_serial_run() {
                     .collect()
             };
             let case = format!(
-                "seed {seed}: {stats:?}\nfirst {:?}\nsecond {:?}",
+                "{indexes:?} seed {seed}: {stats:?}\nfirst {:?}\nsecond {:?}",
                 brief(&writes_a),
                 brief(&writes_b)
             );
@@ -1480,10 +1888,11 @@ fn random_overlapping_commits_match_a_serial_run() {
             );
         }
         eprintln!(
-            "random schedules: both committed {both}, by merging {merged}, refused {refused}"
+            "random schedules {indexes:?}: both committed {both}, by merging {merged}, \
+             refused {refused}"
         );
         for (reason, times) in &refusals {
-            eprintln!("random schedules: refused {times} times at {reason}");
+            eprintln!("random schedules {indexes:?}: refused {times} times at {reason}");
         }
         assert!(merged >= 10, "too few merges to prove anything: {merged}");
         assert!(refused >= 10, "too few refusals: {refused}");
