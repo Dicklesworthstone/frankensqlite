@@ -4368,6 +4368,18 @@ fn posting_digest(term: &[u8], entry: &Fts5DoclistEntry, detail: DetailMode) -> 
     }
 }
 
+/// [`posting_digest`]'s number for one occurrence: `term` (its index marker
+/// first) in row `rowid` at `column` and `offset`, as the detail mode keeps
+/// them (detail=column keeps offset 0, detail=none column 0 as well).
+fn occurrence_digest(term: &[u8], rowid: u64, column: u32, offset: u32) -> u64 {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let mut hasher = DefaultHasher::new();
+    (term, rowid).hash(&mut hasher);
+    (column, offset).hash(&mut hasher);
+    hasher.finish()
+}
+
 /// The terms of one segment in order, read one leaf page at a time.
 struct Fts5SegmentCursor<'a> {
     segment: &'a Fts5StructureSegment,
@@ -12204,24 +12216,98 @@ impl Fts5Table {
 
     /// Add to `digest` the postings that `rows` need in the index (see
     /// [`digest_live_postings`]) and return the `%_docsize` rows they need.
+    ///
+    /// One tokenizing pass, with no index built (bd-ftsck): each token adds
+    /// the number [`posting_digest`] gives its occurrence, under the term and
+    /// under each prefix entry [`InvertedIndex::build_pending_hash`] would
+    /// file it under. detail=column counts a term once per row and column and
+    /// detail=none once per row, as their postings hold it.
     pub fn digest_rows(
         &self,
         rows: &[(i64, Vec<SqliteValue>)],
         digest: &mut u64,
     ) -> Result<Vec<Fts5DocsizeRow>> {
-        let docs: Vec<(i64, &[SqliteValue])> = rows
-            .iter()
-            .map(|(rowid, values)| (*rowid, values.as_slice()))
-            .collect();
-        let index = self.index_statement_docs(&docs)?;
+        let tokenizer = self.create_tokenizer_instance();
         let detail = self.config.detail_mode();
-        for (term, docs) in &index.build_pending_hash(&self.prefix_lengths)?.terms {
-            for (rowid, doc) in docs {
-                let entry = Fts5DoclistEntry::new(rowid.cast_unsigned(), doc.to_poslist());
-                *digest = digest.wrapping_add(posting_digest(term.as_bytes(), &entry, detail));
+        let tokendata = self.config.tokendata_enabled();
+        let mut prefix_lengths = self.prefix_lengths.clone();
+        prefix_lengths.sort_unstable();
+        prefix_lengths.dedup();
+        let prefixes: Vec<(u8, usize)> = prefix_lengths
+            .into_iter()
+            .enumerate()
+            .filter_map(|(ordinal, length)| Some((u8::try_from(ordinal).ok()?, length)))
+            .collect();
+        let main = Fts5PendingIndex::Main.marker();
+        // detail=column and detail=none: each (rowid, column, entry) counted.
+        let mut counted: HashSet<Vec<u8>> = HashSet::new();
+        let mut key = Vec::new();
+        let mut sizes: BTreeMap<i64, Vec<u32>> = BTreeMap::new();
+        for (rowid, values) in rows {
+            let rowid = *rowid;
+            let DecodedColumnValues { values, .. } = self.decode_column_values(values)?;
+            let counts = sizes
+                .entry(rowid)
+                .or_insert_with(|| vec![0_u32; self.columns.len()]);
+            for (col_idx, text) in values.iter().enumerate() {
+                if matches!(self.indexed_columns.get(col_idx), Some(false)) {
+                    continue;
+                }
+                let column = col_idx as u32;
+                let mut position = 0_u32;
+                tokenizer.visit_tokens(text, &mut |token, _start, _end, _colocated| {
+                    let term = if tokendata {
+                        tokendata_query_key(token)
+                    } else {
+                        token
+                    };
+                    let (stored_column, offset) = match detail {
+                        DetailMode::Full => (column, position),
+                        DetailMode::Column => (column, 0),
+                        DetailMode::None => (0, 0),
+                    };
+                    let prefix_entries = prefixes.iter().filter_map(|&(ordinal, length)| {
+                        prefix_slice(term, length).map(|prefix| {
+                            (
+                                Fts5PendingIndex::Prefix { ordinal, length }.marker(),
+                                prefix,
+                            )
+                        })
+                    });
+                    for (marker, entry) in std::iter::once((main, term)).chain(prefix_entries) {
+                        key.clear();
+                        if detail != DetailMode::Full {
+                            key.extend_from_slice(&rowid.to_le_bytes());
+                            key.extend_from_slice(&stored_column.to_le_bytes());
+                        }
+                        let start = key.len();
+                        key.push(marker);
+                        key.extend_from_slice(entry.as_bytes());
+                        if detail != DetailMode::Full {
+                            if counted.contains(key.as_slice()) {
+                                continue;
+                            }
+                            counted.insert(key.clone());
+                        }
+                        let number = occurrence_digest(
+                            &key[start..],
+                            rowid.cast_unsigned(),
+                            stored_column,
+                            offset,
+                        );
+                        *digest = digest.wrapping_add(number);
+                    }
+                    position = position.saturating_add(1);
+                });
+                if let Some(count) = counts.get_mut(col_idx) {
+                    *count = count.saturating_add(position);
+                }
             }
         }
-        Ok(index.accumulate_docsize_rows(self.columns.len(), rows.iter().map(|row| row.0)))
+        Ok(sizes
+            .into_iter()
+            .map(|(rowid, counts)| Fts5DocsizeRow::new(rowid, counts))
+            .collect())
     }
 
     pub fn encode_shadow_rows(&self) -> Result<Fts5ShadowRows> {
@@ -14653,6 +14739,218 @@ pub fn register_fts5_scalars(registry: &mut fsqlite_func::FunctionRegistry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// bd-ftsck: `digest_rows` as it was, through a whole index of the rows.
+    fn digest_rows_through_an_index(
+        table: &Fts5Table,
+        rows: &[(i64, Vec<SqliteValue>)],
+    ) -> (u64, Vec<Fts5DocsizeRow>) {
+        let docs: Vec<(i64, &[SqliteValue])> = rows
+            .iter()
+            .map(|(rowid, values)| (*rowid, values.as_slice()))
+            .collect();
+        let index = table.index_statement_docs(&docs).unwrap();
+        let detail = table.config.detail_mode();
+        let mut digest = 0_u64;
+        for (term, docs) in &index
+            .build_pending_hash(&table.prefix_lengths)
+            .unwrap()
+            .terms
+        {
+            for (rowid, doc) in docs {
+                let entry = Fts5DoclistEntry::new(rowid.cast_unsigned(), doc.to_poslist());
+                digest = digest.wrapping_add(posting_digest(term.as_bytes(), &entry, detail));
+            }
+        }
+        let sizes =
+            index.accumulate_docsize_rows(table.columns.len(), rows.iter().map(|row| row.0));
+        (digest, sizes)
+    }
+
+    fn one_pass_digest(
+        table: &Fts5Table,
+        rows: &[(i64, Vec<SqliteValue>)],
+    ) -> (u64, Vec<Fts5DocsizeRow>) {
+        let mut digest = 0_u64;
+        let sizes = table.digest_rows(rows, &mut digest).unwrap();
+        (digest, sizes)
+    }
+
+    fn text_row(rowid: i64, columns: &[&str]) -> (i64, Vec<SqliteValue>) {
+        (
+            rowid,
+            columns.iter().copied().map(SqliteValue::from).collect(),
+        )
+    }
+
+    #[test]
+    fn digest_rows_in_one_pass_is_the_digest_of_an_index_of_the_rows() {
+        let cx = Cx::new();
+        // Rowid 2 twice, in one batch: an external table's content_rowid
+        // need not be unique.
+        let rows = vec![
+            text_row(
+                1,
+                &["the quick brown fox", "jumps over the lazy dog", "the end"],
+            ),
+            text_row(2, &["fox fox fox", "", "Über café naïve résumé"]),
+            text_row(2, &["fox again", "a second row with rowid two", "Über"]),
+            text_row(-7, &["日本語 テキスト tokens", "the the the", "quick"]),
+            (
+                3,
+                vec![
+                    SqliteValue::Null,
+                    SqliteValue::Integer(42),
+                    SqliteValue::from("forty two 42"),
+                ],
+            ),
+            text_row(9, &["helping help helper hello", "helm h", "he hel help"]),
+        ];
+        let options: [&[&str]; 13] = [
+            &[],
+            &["detail=column"],
+            &["detail=none"],
+            &["prefix='2 3'"],
+            &["prefix='3 1'", "detail=column"],
+            &["prefix='2'", "detail=none"],
+            &["tokenize='porter'"],
+            &[
+                "tokenize='porter unicode61 remove_diacritics 2'",
+                "prefix='2'",
+            ],
+            &["tokenize='trigram'"],
+            &["tokenize='trigram'", "detail=column"],
+            &["tokenize='ascii'", "prefix='2 3'"],
+            &["tokendata=1"],
+            &["columnsize=0", "prefix='2'"],
+        ];
+        for columns in [["a", "b", "c"], ["a", "b UNINDEXED", "c"]] {
+            for options in options {
+                let args: Vec<&str> = ["fts5", "main", "t"]
+                    .into_iter()
+                    .chain(columns)
+                    .chain(options.iter().copied())
+                    .collect();
+                let table = Fts5Table::connect(&cx, &args).unwrap();
+                let whole = one_pass_digest(&table, &rows);
+                assert_eq!(
+                    whole,
+                    digest_rows_through_an_index(&table, &rows),
+                    "{args:?}"
+                );
+                assert_ne!(whole.0, 0, "{args:?}");
+                assert_eq!(whole.1.len(), 5, "{args:?}");
+                // Batches add up, each row's postings being its own.
+                let (head, tail) = rows.split_at(3);
+                let (first, _) = one_pass_digest(&table, head);
+                let (second, _) = one_pass_digest(&table, tail);
+                assert_eq!(first.wrapping_add(second), whole.0, "{args:?}");
+            }
+        }
+        let table = Fts5Table::connect(&cx, &["fts5", "main", "t", "a"]).unwrap();
+        assert_eq!(one_pass_digest(&table, &[]), (0, Vec::new()));
+    }
+
+    #[test]
+    fn digest_rows_tells_apart_what_each_detail_mode_keeps() {
+        let cx = Cx::new();
+        let digest = |options: &[&str], rows: &[(i64, Vec<SqliteValue>)]| {
+            let args: Vec<&str> = ["fts5", "main", "t", "a", "b"]
+                .into_iter()
+                .chain(options.iter().copied())
+                .collect();
+            let table = Fts5Table::connect(&cx, &args).unwrap();
+            let one_pass = one_pass_digest(&table, rows);
+            assert_eq!(
+                one_pass,
+                digest_rows_through_an_index(&table, rows),
+                "{options:?}"
+            );
+            one_pass.0
+        };
+        let base = [text_row(1, &["alpha beta", "gamma"])];
+        // What changed, and whether detail=full, detail=column and
+        // detail=none keep it.
+        let changes = [
+            (
+                "a word",
+                text_row(1, &["alpha delta", "gamma"]),
+                [true, true, true],
+            ),
+            (
+                "the rowid",
+                text_row(2, &["alpha beta", "gamma"]),
+                [true, true, true],
+            ),
+            (
+                "a word's column",
+                text_row(1, &["alpha", "beta gamma"]),
+                [true, true, false],
+            ),
+            (
+                "the word order",
+                text_row(1, &["beta alpha", "gamma"]),
+                [true, false, false],
+            ),
+            (
+                "a repeated word",
+                text_row(1, &["alpha beta alpha", "gamma"]),
+                [true, false, false],
+            ),
+        ];
+        let modes: [&[&str]; 3] = [&[], &["detail=column"], &["detail=none"]];
+        for (what, row, kept) in changes {
+            for (options, keeps) in modes.into_iter().zip(kept) {
+                let changed = digest(options, &base) != digest(options, std::slice::from_ref(&row));
+                assert_eq!(changed, keeps, "{what}, {options:?}");
+            }
+        }
+    }
+
+    /// bd-ftsck's paired timing, for a release build: `cargo test --release
+    /// -p fsqlite-ext-fts5 --lib digest_rows_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "timing, for a release build"]
+    fn digest_rows_timing() {
+        let cx = Cx::new();
+        let table = Fts5Table::connect(&cx, &["fts5", "main", "f", "a", "b"]).unwrap();
+        // 40,000 rows of 10 + 48 words drawn from 5,000: about the 14 MB of
+        // text of the table bd-ftsck measured.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut words = |count: usize| {
+            let words: Vec<String> = (0..count)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    format!("w{}", state % 5000)
+                })
+                .collect();
+            SqliteValue::from(words.join(" "))
+        };
+        let rows: Vec<(i64, Vec<SqliteValue>)> = (1..=40_000)
+            .map(|rowid| (rowid, vec![words(10), words(48)]))
+            .collect();
+        for round in 1..=3 {
+            let start = std::time::Instant::now();
+            let mut one_pass = 0_u64;
+            for batch in rows.chunks(256) {
+                table.digest_rows(batch, &mut one_pass).unwrap();
+            }
+            let one_pass_time = start.elapsed();
+            let start = std::time::Instant::now();
+            let mut through_an_index = 0_u64;
+            for batch in rows.chunks(256) {
+                let (digest, _) = digest_rows_through_an_index(&table, batch);
+                through_an_index = through_an_index.wrapping_add(digest);
+            }
+            let index_time = start.elapsed();
+            assert_eq!(one_pass, through_an_index);
+            println!(
+                "FTSCK round {round}: one pass {one_pass_time:?}, through an index {index_time:?}"
+            );
+        }
+    }
 
     #[test]
     fn unranked_live_and_bound_selection_keeps_query_semantics() {
