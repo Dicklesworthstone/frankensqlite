@@ -28376,7 +28376,8 @@ where
             // cleanup. Recovery below releases the whole attempt, so a retry
             // must reacquire RESERVED before binding its next snapshot.
             if reserve_writer {
-                shared_db_lock(&inner.db_file, cx, LockLevel::Reserved).await?;
+                let reserve_cx = rollback_reserved_lock_cx(cx, inner.journal_mode);
+                shared_db_lock(&inner.db_file, &reserve_cx, LockLevel::Reserved).await?;
             }
             let reason = match self
                 .try_bind_runtime_native_reader(cx, inner, external_lock, observed.take())
@@ -35583,6 +35584,29 @@ fn cleanup_child_cx(cx: &Cx) -> Cx {
     cx.create_child().without_busy_wait_budget()
 }
 
+/// bd-rjwlk: the context for a RESERVED attempt made while this handle holds
+/// SHARED: at a write transaction's begin, at a DEFERRED transaction's first
+/// write, and at the COMMIT of one that holds only SHARED. In rollback-journal
+/// mode the RESERVED holder's COMMIT waits for every reader to leave (it takes
+/// EXCLUSIVE), so a writer that waited for RESERVED while keeping its SHARED
+/// lock kept that COMMIT out until one of them timed out, and the holder's
+/// transaction was lost. Stock never waits there: `unixLock` refuses RESERVED
+/// at once, `sqlite3BtreeBeginTrans` gives SHARED back before its busy handler
+/// runs, and a transaction that has already read gets SQLITE_BUSY without one.
+/// A zero timeout on the operation's own clock makes the VFS refuse at once;
+/// an autocommit statement's retry then waits holding nothing. A WAL writer
+/// keeps its wait: a WAL COMMIT never waits for readers.
+fn rollback_reserved_lock_cx(cx: &Cx, journal_mode: JournalMode) -> Cx {
+    if journal_mode == JournalMode::Wal {
+        return cx.clone();
+    }
+    let refuse_at_once = cx.busy_wait_budget().map_or_else(
+        || BusyWaitBudget::new(Duration::ZERO),
+        |budget| budget.with_timeout(Duration::ZERO),
+    );
+    cx.clone().with_busy_wait_budget(refuse_at_once)
+}
+
 struct RollbackJournalCommitInput<'a, S> {
     journal_path: &'a Path,
     write_set: &'a HashMap<PageNumber, StagedPage, S>,
@@ -35650,6 +35674,19 @@ where
             // written pages during the commit.
             let shared_db_file = Arc::clone(&inner.db_file);
             let mut db_file = shared_db_file_write(&shared_db_file, cx).await?;
+            // bd-rjwlk: a transaction that reaches its COMMIT holding only
+            // SHARED (an autocommit write, or a CONCURRENT transaction, which
+            // takes RESERVED here) must not wait for RESERVED: the RESERVED
+            // holder's own COMMIT waits for this handle's SHARED lock to go, so
+            // the two waited for each other until one timed out. Stock never
+            // waits for RESERVED either. Refused, this COMMIT fails busy before
+            // it writes anything, and an autocommit statement's retry waits
+            // holding no lock. Holding RESERVED, the wait for readers to leave
+            // keeps the busy timeout.
+            db_file.lock(
+                &rollback_reserved_lock_cx(cx, inner.journal_mode),
+                LockLevel::Reserved,
+            )?;
             db_file.lock(cx, LockLevel::Exclusive)?;
             if inner
                 .rollback_recovery_pending
@@ -39959,8 +39996,9 @@ where
                         cx,
                     );
                     upgrade_lock.arm_lock_level(LockLevel::Shared);
+                    let reserve_cx = rollback_reserved_lock_cx(cx, inner.journal_mode);
                     if let Err(lock_error) =
-                        shared_db_lock(&inner.db_file, cx, LockLevel::Reserved).await
+                        shared_db_lock(&inner.db_file, &reserve_cx, LockLevel::Reserved).await
                     {
                         drop(upgrade_lock);
                         drop(physical_lock_window);

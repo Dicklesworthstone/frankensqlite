@@ -2,8 +2,7 @@
 //! to MS milliseconds for a database another shell holds locked, as the stock
 //! shell's `sqlite3_busy_timeout` does, and `.timeout 0` (or no number) does
 //! not wait at all. Both journal modes; the stock library seeds the file and
-//! reads it back. In rollback-journal mode the waiter's wait keeps the holder's
-//! COMMIT out (bd-rjwlk), so that case is ignored until it is fixed.
+//! reads it back.
 #![cfg(unix)]
 
 use std::fs;
@@ -209,11 +208,10 @@ fn timeout_waits_for_the_holder_to_commit() {
     waits_for_the_holder_to_commit("wal");
 }
 
-/// The same in rollback-journal mode, where stock commits both rows. fsqlite's
-/// waiter does wait, but its wait keeps the holder's COMMIT out: the COMMIT
-/// fails as busy and the holder's row is lost (bd-rjwlk).
+/// The same in rollback-journal mode, where stock commits both rows. The
+/// waiter's wait used to keep the holder's COMMIT out, so the COMMIT failed as
+/// busy and the holder's row was lost (bd-rjwlk).
 #[test]
-#[ignore = "bd-rjwlk: in rollback-journal mode a waiting writer keeps the holder's COMMIT out"]
 fn timeout_waits_for_the_holder_to_commit_in_rollback_mode() {
     waits_for_the_holder_to_commit("delete");
 }
