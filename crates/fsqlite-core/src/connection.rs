@@ -50459,10 +50459,14 @@ impl Connection {
             &FSQLITE_PREPARED_DIRECT_INSERT_AUTOCOMMIT_RESOLVE_TIME_NS,
             autocommit_resolve_start,
         );
-        Some(match resolve_result {
-            Ok(()) => result,
-            Err(error) => Err(error),
-        })
+        match resolve_result {
+            // bd-strto: the lane handed the row to the general program (a
+            // STRICT type error) and the autocommit transaction rolled back;
+            // the general path runs the statement.
+            Ok(()) if matches!(result, Err(FrankenError::NotImplemented(_))) => None,
+            Ok(()) => Some(result),
+            Err(error) => Some(Err(error)),
+        }
     }
 
     // Automatic savepoint elision applies only to a single direct row.
@@ -51988,7 +51992,8 @@ impl Connection {
     }
 
     /// What a row the direct lane refused comes to: `Ok(None)` when it is
-    /// skipped, else the statement's error. The lane checks a row's columns in
+    /// skipped, `NotImplemented` when the general program must decide it (a
+    /// STRICT type error), else the statement's error. The lane checks a row's columns in
     /// order while building it, before writing.
     ///
     /// Stock checks an explicit rowid (`MustBeInt`) before any NOT NULL or
@@ -52011,6 +52016,14 @@ impl Connection {
             self.eval_prepared_direct_simple_insert_explicit_rowid_only(direct, params)?;
         }
         match error {
+            // bd-strto: stock checks every NOT NULL column, then the rowid
+            // conflict, then a STRICT row's types. The lane checks each
+            // column's type and NOT NULL together, in column order, before any
+            // rowid probe, so a row that fails a type check runs the general
+            // program, which checks in stock's order.
+            FrankenError::DatatypeViolation { .. } => Err(FrankenError::NotImplemented(
+                "the general program orders a STRICT row's constraint checks".to_owned(),
+            )),
             FrankenError::NotNullViolation { column }
                 if direct.not_null_violation_is_ignored(table_name, &column) =>
             {

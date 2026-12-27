@@ -1735,6 +1735,107 @@ fn emit_strict_type_check(b: &mut ProgramBuilder, table: &TableSchema, first_reg
     }
 }
 
+/// bd-strto: whether a STRICT table checks its types after the rowid
+/// conflict. Stock's `sqlite3GenerateConstraintChecks` checks NOT NULL first;
+/// a table with a CHECK constraint then checks the types, so that each CHECK
+/// sees the values the row will store, and any other table checks them after
+/// the rowid conflict, just before its UNIQUE indexes. A failed type check
+/// always fails the statement, so the order decides which error a row reports
+/// and whether an `OR IGNORE` or `OR FAIL` rowid conflict gets to apply. The
+/// callers check the types after NOT NULL and before CHECK unless this holds.
+fn strict_types_checked_after_rowid(table: &TableSchema) -> bool {
+    table.strict && table.check_constraints.is_empty()
+}
+
+/// The INTEGER PRIMARY KEY's label in a UNIQUE error ("t.id"), if the table
+/// has one.
+fn ipk_conflict_label(table: &TableSchema) -> Option<String> {
+    table
+        .columns
+        .iter()
+        .find(|column| column.is_ipk)
+        .map(|column| format!("{}.{}", table.name, column.name))
+}
+
+/// bd-strto: stock's rowid conflict check, for a STRICT row whose types are
+/// checked after it ([`strict_types_checked_after_rowid`]): a rowid already in
+/// the table skips the row under IGNORE (to `skip`) and fails the statement
+/// with the INTEGER PRIMARY KEY's UNIQUE error under ABORT, FAIL or ROLLBACK,
+/// the error the insert itself would raise. REPLACE is left to the insert:
+/// stock deletes the old row here, but a type error after that undoes the
+/// statement all the same. A hidden rowid (no INTEGER PRIMARY KEY) is checked
+/// here only under IGNORE: no halt raises its `RowidViolation`, so its other
+/// conflicts still come from the insert, after the type check. Returns
+/// whether the check was emitted; it leaves the table cursor where the probe
+/// put it.
+fn emit_strict_rowid_conflict_check(
+    b: &mut ProgramBuilder,
+    table: &TableSchema,
+    cursor: i32,
+    rowid_reg: i32,
+    rowid_oe: u16,
+    skip: Label,
+) -> bool {
+    let label = ipk_conflict_label(table);
+    if rowid_oe == OE_REPLACE || (rowid_oe != OE_IGNORE && label.is_none()) {
+        return false;
+    }
+    let free = b.emit_label();
+    b.emit_jump_to_label(Opcode::NotExists, cursor, rowid_reg, free, P4::None, 0);
+    emit_strict_rowid_conflict(b, label, rowid_oe, skip);
+    b.resolve_label(free);
+    true
+}
+
+/// The conflict arm of a bd-strto rowid check: skip the row under IGNORE,
+/// else fail the statement with the INTEGER PRIMARY KEY's UNIQUE error.
+fn emit_strict_rowid_conflict(b: &mut ProgramBuilder, label: Option<String>, rowid_oe: u16, skip: Label) {
+    match label {
+        Some(label) if rowid_oe != OE_IGNORE => {
+            b.emit_op(
+                Opcode::Halt,
+                ErrorCode::Constraint as i32,
+                halt_conflict_oe(rowid_oe),
+                0,
+                P4::Str(label),
+                OPFLAG_HALT_PRIMARY_KEY,
+            );
+        }
+        _ => {
+            b.emit_jump_to_label(Opcode::Goto, 0, 0, skip, P4::None, 0);
+        }
+    }
+}
+
+/// bd-strto: [`emit_strict_rowid_conflict_check`] for an UPDATE that may move
+/// its row to `new_rowid_reg`. A NULL (a fresh rowid) or an unchanged rowid
+/// cannot conflict. The probe moves the table cursor, so a row that may be
+/// rewritten is sought again at `old_rowid_reg`; `skip` re-seeks the next row
+/// or ends the statement.
+fn emit_strict_update_rowid_conflict_check(
+    b: &mut ProgramBuilder,
+    table: &TableSchema,
+    cursor: i32,
+    new_rowid_reg: i32,
+    old_rowid_reg: i32,
+    rowid_oe: u16,
+    skip: Label,
+) {
+    let label = ipk_conflict_label(table);
+    if rowid_oe == OE_REPLACE || (rowid_oe != OE_IGNORE && label.is_none()) {
+        return;
+    }
+    let unmoved = b.emit_label();
+    let free = b.emit_label();
+    b.emit_jump_to_label(Opcode::IsNull, new_rowid_reg, 0, unmoved, P4::None, 0);
+    b.emit_jump_to_label(Opcode::Eq, new_rowid_reg, old_rowid_reg, unmoved, P4::None, 0);
+    b.emit_jump_to_label(Opcode::NotExists, cursor, new_rowid_reg, free, P4::None, 0);
+    emit_strict_rowid_conflict(b, label, rowid_oe, skip);
+    b.resolve_label(free);
+    b.emit_jump_to_label(Opcode::SeekRowid, cursor, old_rowid_reg, skip, P4::None, 0);
+    b.resolve_label(unmoved);
+}
+
 /// `Opcode::TypeCheck`'s P4 over a table's column registers: the type
 /// pattern, then the table and column names for its error message
 /// ("pattern\ttable_name\tcol1\tcol2\t...").
@@ -38965,7 +39066,6 @@ pub fn codegen_insert(
             emit_stored_generated_columns(b, table, col_regs);
 
             let rec_reg = b.alloc_reg();
-            emit_strict_type_check(b, table, col_regs);
             let aff_str = table.affinity_string();
             let affinity_is_noop = table.check_constraints.is_empty()
                 && table.indexes.is_empty()
@@ -38984,6 +39084,8 @@ pub fn codegen_insert(
                 );
             }
             emit_not_null_constraints(b, table, col_regs, stmt_level, None);
+            // bd-strto: after NOT NULL; a fresh rowid has no conflict to wait for.
+            emit_strict_type_check(b, table, col_regs);
             emit_check_constraints(
                 b,
                 table,
@@ -39148,6 +39250,14 @@ fn build_insert_target_mapping(
         },
         col_mapping,
     }))
+}
+
+/// bd-strto: whether [`emit_upsert_probe`] reads only the rowid for this
+/// target: the INTEGER PRIMARY KEY, or a bare `ON CONFLICT` on a table with no
+/// UNIQUE index.
+fn upsert_probe_reads_only_rowid(table: &TableSchema, target: Option<&UpsertTarget>) -> bool {
+    find_upsert_target_index(table, target).is_none()
+        && !(target.is_none() && table.indexes.iter().any(|index| index.is_unique))
 }
 
 /// Emit the check-before-insert conflict probe for one UPSERT `ON CONFLICT`
@@ -39595,8 +39705,6 @@ fn emit_upsert_do_update_apply(
     // see it: the assigned hidden rowid, else the (now integer) INTEGER PRIMARY
     // KEY when the table has one, else the conflict row's own rowid.
     let checked_rowid_reg = hidden_rowid_target_reg.or(ipk_reg).unwrap_or(update_rowid_reg);
-    // Validate the rewritten image before removing the old row.
-    emit_strict_type_check(b, table, existing_regs);
     // GH #169: coerce to column affinity before CHECK/NOT NULL so the
     // constraints see the affinity-coerced value.
     b.emit_op(
@@ -39611,6 +39719,9 @@ fn emit_upsert_do_update_apply(
     // (`sqlite3UpsertDoUpdate` passes OE_Abort), so its constraint failures
     // undo the whole statement whatever the outer `OR` clause says.
     emit_not_null_constraints(b, table, existing_regs, Some(ConflictAction::Abort), None);
+    // Validate the rewritten image before removing the old row: its types
+    // after NOT NULL, as stock checks them (bd-strto).
+    emit_strict_type_check(b, table, existing_regs);
     emit_check_constraints(
         b,
         table,
@@ -39990,9 +40101,6 @@ fn codegen_insert_values(
         // Evaluate STORED generated columns before packing the record.
         emit_stored_generated_columns(b, table, val_regs);
 
-        // STRICT type check BEFORE affinity (SQLite validates raw storage
-        // classes, then applies affinity for the on-disk format).
-        emit_strict_type_check(b, table, val_regs);
         // GH #169: coerce to column affinity before CHECK/NOT NULL so the
         // constraints see the affinity-coerced value (SQLite applies affinity,
         // then evaluates constraints). Skip when every column has BLOB/NONE
@@ -40028,6 +40136,14 @@ fn codegen_insert_values(
             None
         };
         emit_not_null_constraints(b, table, val_regs, stmt_level, ignore_skip);
+        // bd-strto: STRICT types are checked after NOT NULL: before CHECK, or
+        // after the rowid conflict when the table has no CHECK (below). The
+        // type check also applies each column's affinity, so it stores what
+        // it would have stored before the affinity above.
+        let types_after_rowid = strict_types_checked_after_rowid(table);
+        if !types_after_rowid {
+            emit_strict_type_check(b, table, val_regs);
+        }
         emit_check_constraints(
             b,
             table,
@@ -40094,7 +40210,36 @@ fn codegen_insert_values(
         if !upserts.is_empty() {
             let done_label = b.emit_label();
             let insert_label = b.emit_label();
+            // bd-strto: a clause whose probe reads only the rowid resolves its
+            // conflict before the type check, as stock's rowid check precedes
+            // it when the first clause targets the rowid; the types are checked
+            // before the first clause that probes an index. A clause with no
+            // target probes the rowid first: stock resolves a taken rowid with
+            // it before the types (a lone DO NOTHING is OR IGNORE), so a taken
+            // rowid skips to the probe, which finds it.
+            let mut types_pending = types_after_rowid;
             for (clause_idx, clause) in upserts.iter().enumerate() {
+                if types_pending && !upsert_probe_reads_only_rowid(table, clause.target.as_ref()) {
+                    if clause.target.is_none() {
+                        let rowid_free = b.emit_label();
+                        let probe = b.emit_label();
+                        b.emit_jump_to_label(
+                            Opcode::NotExists,
+                            cursor,
+                            rowid_reg,
+                            rowid_free,
+                            P4::None,
+                            0,
+                        );
+                        b.emit_jump_to_label(Opcode::Goto, 0, 0, probe, P4::None, 0);
+                        b.resolve_label(rowid_free);
+                        emit_strict_type_check(b, table, val_regs);
+                        b.resolve_label(probe);
+                    } else {
+                        emit_strict_type_check(b, table, val_regs);
+                    }
+                    types_pending = false;
+                }
                 // NO conflict on this clause's target routes to the next clause;
                 // the last clause routes to the normal-insert path.
                 let no_conflict_label = if clause_idx + 1 == upserts.len() {
@@ -40162,6 +40307,9 @@ fn codegen_insert_values(
             // (default ABORT), so a conflict on a constraint no clause targets
             // raises the error, matching stock. ---
             b.resolve_label(insert_label);
+            if types_pending {
+                emit_strict_type_check(b, table, val_regs);
+            }
             let prechecked_records = emit_unique_checks_before_rowid_replace(
                 b, table, cursor, val_regs, rowid_reg, stmt_level, done_label,
             );
@@ -40192,6 +40340,16 @@ fn codegen_insert_values(
             b.resolve_label(done_label);
         } else {
             // No upsert — normal insert path.
+            let row_done = b.emit_label();
+            // bd-strto: a caller-supplied rowid's conflict is resolved before
+            // the type check of a STRICT table without CHECK, as stock does.
+            let rowid_checked = types_after_rowid
+                && (explicit_rowid_source_pos.is_some()
+                    || (ctx.rowid_alias_col_idx.is_some() && !ipk_omitted_from_mapping))
+                && emit_strict_rowid_conflict_check(b, table, cursor, rowid_reg, pk_oe, row_done);
+            if types_after_rowid {
+                emit_strict_type_check(b, table, val_regs);
+            }
             // GH #158: INSERT OR IGNORE on a rowid / INTEGER-PRIMARY-KEY conflict
             // must skip the WHOLE row, RETURNING included. Opcode::Insert with
             // OE_IGNORE suppresses the write on conflict, but execution falls
@@ -40199,6 +40357,7 @@ fn codegen_insert_values(
             // the PRE-EXISTING row. Pre-probe the rowid and jump to the
             // ignore-skip label on conflict, mirroring the WITHOUT ROWID path.
             if pk_oe == OE_IGNORE
+                && !rowid_checked
                 && let Some(skip) = ignore_skip
             {
                 let do_insert = b.emit_label();
@@ -40208,7 +40367,6 @@ fn codegen_insert_values(
                 b.emit_jump_to_label(Opcode::Goto, 0, 0, skip, P4::None, 0);
                 b.resolve_label(do_insert);
             }
-            let row_done = b.emit_label();
             let prechecked_records = emit_unique_checks_before_rowid_replace(
                 b, table, cursor, val_regs, rowid_reg, stmt_level, row_done,
             );
@@ -41317,8 +41475,6 @@ fn codegen_insert_select(
     emit_stored_generated_columns(b, target_table, final_regs);
 
     // Apply column type affinities before packing the record.
-    // STRICT type check before affinity.
-    emit_strict_type_check(b, target_table, final_regs);
     // GH #169: coerce to column affinity before CHECK/NOT NULL so the
     // constraints see the affinity-coerced value (SQLite applies affinity, then
     // evaluates constraints).
@@ -41344,6 +41500,12 @@ fn codegen_insert_select(
         None
     };
     emit_not_null_constraints(b, target_table, final_regs, stmt_level, ignore_target);
+    // bd-strto: STRICT types after NOT NULL, before CHECK or after the rowid
+    // conflict (below), as for INSERT ... VALUES.
+    let types_after_rowid = strict_types_checked_after_rowid(target_table);
+    if !types_after_rowid {
+        emit_strict_type_check(b, target_table, final_regs);
+    }
     emit_check_constraints(
         b,
         target_table,
@@ -41365,6 +41527,19 @@ fn codegen_insert_select(
         );
     }
 
+    if types_after_rowid {
+        if explicit_rowid_source_pos.is_some() || ctx.rowid_alias_col_idx.is_some() {
+            emit_strict_rowid_conflict_check(
+                b,
+                target_table,
+                write_cursor,
+                rowid_reg,
+                pk_oe,
+                skip_label,
+            );
+        }
+        emit_strict_type_check(b, target_table, final_regs);
+    }
     let prechecked_records = emit_unique_checks_before_rowid_replace(
         b,
         target_table,
@@ -41637,8 +41812,6 @@ fn codegen_insert_select_without_from(
     };
     let pk_oe = effective_rowid_oe(target_table, stmt_level);
 
-    // STRICT type check before affinity.
-    emit_strict_type_check(b, target_table, final_regs);
     // GH #169: coerce to column affinity before CHECK/NOT NULL so the
     // constraints see the affinity-coerced value (SQLite applies affinity, then
     // evaluates constraints).
@@ -41651,6 +41824,11 @@ fn codegen_insert_select_without_from(
         0,
     );
     emit_not_null_constraints(b, target_table, final_regs, stmt_level, ignore_target);
+    // bd-strto: STRICT types after NOT NULL, as for INSERT ... VALUES.
+    let types_after_rowid = strict_types_checked_after_rowid(target_table);
+    if !types_after_rowid {
+        emit_strict_type_check(b, target_table, final_regs);
+    }
     emit_check_constraints(
         b,
         target_table,
@@ -41673,6 +41851,19 @@ fn codegen_insert_select_without_from(
         );
     }
 
+    if types_after_rowid {
+        if explicit_rowid_source_pos.is_some() || ctx.rowid_alias_col_idx.is_some() {
+            emit_strict_rowid_conflict_check(
+                b,
+                target_table,
+                write_cursor,
+                rowid_reg,
+                pk_oe,
+                done_label,
+            );
+        }
+        emit_strict_type_check(b, target_table, final_regs);
+    }
     let prechecked_records = emit_unique_checks_before_rowid_replace(
         b,
         target_table,
@@ -42399,7 +42590,6 @@ pub fn codegen_update(
             })
             .then(|| apply_seek_miss_label.unwrap_or(apply_done_label))
     });
-    emit_strict_type_check(b, table, col_regs);
     // GH #169: coerce to column affinity before CHECK/NOT NULL so the
     // constraints see the affinity-coerced value (SQLite applies affinity, then
     // evaluates constraints).
@@ -42422,6 +42612,12 @@ pub fn codegen_update(
             .map_or(matched_rowid_reg, |ipk_idx| col_regs + ipk_idx as i32)
     });
     emit_not_null_constraints(b, table, col_regs, stmt.or_conflict, not_null_ignore_label);
+    // bd-strto: STRICT types after NOT NULL: before CHECK, or after a moved
+    // rowid's conflict when the table has no CHECK, as stock checks them.
+    let types_after_rowid = strict_types_checked_after_rowid(table);
+    if !types_after_rowid {
+        emit_strict_type_check(b, table, col_regs);
+    }
     emit_check_constraints(
         b,
         table,
@@ -42429,6 +42625,23 @@ pub fn codegen_update(
         stmt.or_conflict,
         constraint_ignore_label,
     );
+    if types_after_rowid {
+        #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+        let new_rowid_reg = hidden_rowid_reg
+            .or_else(|| rowid_alias_col_idx.map(|ipk_idx| col_regs + ipk_idx as i32));
+        if let Some(new_rowid_reg) = new_rowid_reg.filter(|_| !keeps_rowid) {
+            emit_strict_update_rowid_conflict_check(
+                b,
+                table,
+                table_cursor,
+                new_rowid_reg,
+                matched_rowid_reg,
+                effective_rowid_oe(table, stmt.or_conflict),
+                apply_seek_miss_label.unwrap_or(apply_done_label),
+            );
+        }
+        emit_strict_type_check(b, table, col_regs);
+    }
 
     // Constraints passed: now perform the destructive delete+insert rewrite.
     // Index maintenance (bd-2f9t): Delete OLD index entries. The indexed key
@@ -43526,7 +43739,6 @@ fn codegen_update_from(
     // to this row's end (`row_done`); the uniqueness / RETURNING conflict skip
     // uses the same label (IfConflictSkip).
     emit_stored_generated_columns(b, target, col_regs);
-    emit_strict_type_check(b, target, col_regs);
     // GH #169: coerce to column affinity before CHECK/NOT NULL so the
     // constraints see the affinity-coerced value (SQLite applies affinity, then
     // evaluates constraints).
@@ -43565,6 +43777,8 @@ fn codegen_update_from(
             .map_or(old_rowid_reg, |ipk_idx| col_regs + ipk_idx as i32)
     });
     emit_not_null_constraints(b, target, col_regs, stmt.or_conflict, not_null_ignore_label);
+    // bd-strto: STRICT types after NOT NULL, as stock checks them.
+    emit_strict_type_check(b, target, col_regs);
     emit_check_constraints(
         b,
         target,
@@ -45994,7 +46208,6 @@ fn emit_without_rowid_row_insert(
     // DO UPDATE, so they must precede the ON CONFLICT chain (bd-xa2qv). Under a
     // statement or NOT NULL schema IGNORE, `candidate_skip` abandons the row.
     emit_stored_generated_columns(b, table, val_regs);
-    emit_strict_type_check(b, table, val_regs);
     b.emit_op(
         Opcode::Affinity,
         val_regs,
@@ -46017,6 +46230,9 @@ fn emit_without_rowid_row_insert(
     // A non-NULL candidate still has to pass CHECK, whose only IGNORE action
     // comes from the statement clause.
     emit_not_null_constraints(b, table, val_regs, stmt_level, candidate_skip);
+    // bd-strto: STRICT types after NOT NULL and before CHECK and the PRIMARY
+    // KEY, which stock checks with the indexes.
+    emit_strict_type_check(b, table, val_regs);
     emit_check_constraints(
         b,
         table,
@@ -46516,7 +46732,6 @@ fn emit_without_rowid_upsert_do_update_apply(
         excluded_hidden_rowid_reg,
     )?;
     emit_stored_generated_columns(b, table, existing_regs);
-    emit_strict_type_check(b, table, existing_regs);
     // GH #169: coerce to column affinity before CHECK/NOT NULL so the
     // constraints see the affinity-coerced value (SQLite applies affinity, then
     // evaluates constraints).
@@ -46532,6 +46747,8 @@ fn emit_without_rowid_upsert_do_update_apply(
     // says (stock `sqlite3UpsertDoUpdate` passes OE_Abort), for its CHECK, NOT
     // NULL and UNIQUE checks alike.
     emit_not_null_constraints(b, table, existing_regs, Some(ConflictAction::Abort), None);
+    // bd-strto: STRICT types after NOT NULL.
+    emit_strict_type_check(b, table, existing_regs);
     emit_check_constraints(
         b,
         table,
@@ -47460,7 +47677,6 @@ fn codegen_update_without_rowid(
     // WITHOUT ROWID: no hidden rowid exists, so no rowid register is passed.
     emit_update_assignments(b, &stmt.assignments, table, col_regs, None, &update_ctx)?;
     emit_stored_generated_columns(b, table, col_regs);
-    emit_strict_type_check(b, table, col_regs);
     // GH #169: coerce to column affinity before CHECK/NOT NULL so the
     // constraints see the affinity-coerced value (SQLite applies affinity, then
     // evaluates constraints).
@@ -47491,6 +47707,8 @@ fn codegen_update_without_rowid(
             .then_some(row_done)
     });
     emit_not_null_constraints(b, table, col_regs, stmt.or_conflict, not_null_ignore_skip);
+    // bd-strto: STRICT types after NOT NULL.
+    emit_strict_type_check(b, table, col_regs);
     emit_check_constraints(
         b,
         table,
@@ -47903,7 +48121,6 @@ fn codegen_update_from_without_rowid(
     // FAIL lose the successful rows that should precede the failing rewrite.
     // IGNORE must skip this row before any table or index entry is deleted.
     emit_stored_generated_columns(b, table, new_img);
-    emit_strict_type_check(b, table, new_img);
     b.emit_op(
         Opcode::Affinity,
         new_img,
@@ -47918,6 +48135,8 @@ fn codegen_update_from_without_rowid(
     // Supply the row-skip destination unconditionally: the helper consults
     // each column's effective algorithm before emitting an IGNORE jump.
     emit_not_null_constraints(b, table, new_img, stmt.or_conflict, Some(row_done));
+    // bd-strto: STRICT types after NOT NULL.
+    emit_strict_type_check(b, table, new_img);
     emit_check_constraints(
         b,
         table,
