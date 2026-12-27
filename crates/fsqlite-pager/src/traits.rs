@@ -2185,15 +2185,15 @@ pub trait TransactionHandle: sealed::Sealed + Send {
         Vec::new()
     }
 
-    /// Return a copy of the transaction's currently staged dirty bytes for
-    /// `page_no`, if present in the write set (GH#548).
-    fn staged_write_page_bytes(&self, _page_no: PageNumber) -> Option<Vec<u8>> {
+    /// The transaction's currently staged dirty bytes for `page_no`, if
+    /// present in the write set (GH#548).
+    fn staged_write_page_bytes(&self, _page_no: PageNumber) -> Option<&[u8]> {
         None
     }
 
-    /// Return a copy of the immutable begin-time snapshot image for `page_no`
-    /// if retained by the transaction's read cache (GH#548).
-    fn snapshot_base_page_bytes(&self, _page_no: PageNumber) -> Option<Vec<u8>> {
+    /// The immutable begin-time snapshot image for `page_no`, shared with the
+    /// transaction's read cache, if that retained it (GH#548).
+    fn snapshot_base_page(&self, _page_no: PageNumber) -> Option<PageData> {
         None
     }
 
@@ -3592,12 +3592,12 @@ impl TransactionHandle for TransactionKind {
         dispatch_transaction_kind!(self, txn => txn.write_set_page_numbers())
     }
 
-    fn staged_write_page_bytes(&self, page_no: PageNumber) -> Option<Vec<u8>> {
+    fn staged_write_page_bytes(&self, page_no: PageNumber) -> Option<&[u8]> {
         dispatch_transaction_kind!(self, txn => txn.staged_write_page_bytes(page_no))
     }
 
-    fn snapshot_base_page_bytes(&self, page_no: PageNumber) -> Option<Vec<u8>> {
-        dispatch_transaction_kind!(self, txn => txn.snapshot_base_page_bytes(page_no))
+    fn snapshot_base_page(&self, page_no: PageNumber) -> Option<PageData> {
+        dispatch_transaction_kind!(self, txn => txn.snapshot_base_page(page_no))
     }
 
     fn read_latest_committed_page_bytes<'a>(

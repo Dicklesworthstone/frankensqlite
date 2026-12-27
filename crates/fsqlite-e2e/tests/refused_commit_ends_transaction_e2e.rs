@@ -566,6 +566,162 @@ fn retryable_busy_at_commit_keeps_the_transaction_open() {
     assert_eq!(stock_integrity(&db), "ok");
 }
 
+/// What a transaction writes between a COMMIT refused with BUSY and its next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AfterBusyCommit {
+    /// The row a peer reads, on the leaf of the row it changed before.
+    ReadRow,
+    /// The same, and a row on new pages: the COMMIT of a transaction that took
+    /// pages does not narrow the leaves it changed to their changed rows.
+    ReadRowAndNewPages,
+    /// Another row of that leaf, which nobody else reads.
+    UnreadRow,
+}
+
+/// One transaction reads `x`, changes a row of a leaf of `t`, has its COMMIT
+/// refused with BUSY and then writes what `after` says. A peer of the same
+/// process, open meanwhile, reads row 20 of that leaf and changes `x`. Returns
+/// whether both committed.
+fn both_commit_after_a_busy_commit(after: AfterBusyCommit, peer_commits_first: bool) -> bool {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("busy.db");
+    rusqlite::Connection::open(&db)
+        .expect("seed open")
+        .execute_batch(
+            "PRAGMA journal_mode=WAL;
+             CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER NOT NULL);
+             CREATE TABLE x(id INTEGER PRIMARY KEY, v INTEGER NOT NULL);
+             CREATE TABLE big(id INTEGER PRIMARY KEY, b BLOB NOT NULL);
+             CREATE TABLE h(id INTEGER PRIMARY KEY, v INTEGER NOT NULL);
+             INSERT INTO t VALUES (10, 0), (20, 0), (30, 0);
+             INSERT INTO x VALUES (1, 0);
+             INSERT INTO h VALUES (1, 0);",
+        )
+        .expect("seed");
+    let path = db.to_str().expect("utf8 path").to_owned();
+    let work = dir.path().to_path_buf();
+    let (mut holder, mut both) = (None, false);
+    let (holder_slot, both_slot, holder_db) = (&mut holder, &mut both, db.clone());
+    asupersync::test_utils::run_test(|| async move {
+        let first = Connection::open(&path).await.expect("open first");
+        let peer = Connection::open(&path).await.expect("open peer");
+        first
+            .execute("PRAGMA busy_timeout=100")
+            .await
+            .expect("busy_timeout");
+        *holder_slot = Some(spawn_holder(&holder_db, &work, false));
+        assert!(
+            wait_for(&work.join("held"), Duration::from_secs(120)),
+            "holder never took the write lock"
+        );
+        first.execute("BEGIN").await.expect("first BEGIN");
+        assert_eq!(scalar(&first, "SELECT v FROM x WHERE id = 1").await, 0);
+        first
+            .execute("UPDATE t SET v = 1 WHERE id = 10")
+            .await
+            .expect("first writes the leaf");
+        let error = first
+            .execute("COMMIT")
+            .await
+            .expect_err("COMMIT behind a held write lock is refused with Busy");
+        assert!(matches!(error, FrankenError::Busy), "{error:?}");
+        assert!(first.in_transaction(), "a plain BUSY keeps the transaction");
+        std::fs::write(work.join("release"), b"").expect("release");
+        assert!(
+            wait_for(&work.join("released"), Duration::from_secs(120)),
+            "holder never committed"
+        );
+
+        peer.execute("BEGIN").await.expect("peer BEGIN");
+        assert_eq!(scalar(&peer, "SELECT v FROM t WHERE id = 20").await, 0);
+        let row = if after == AfterBusyCommit::UnreadRow {
+            30
+        } else {
+            20
+        };
+        first
+            .execute(&format!("UPDATE t SET v = 1 WHERE id = {row}"))
+            .await
+            .expect("first writes the leaf again");
+        if after == AfterBusyCommit::ReadRowAndNewPages {
+            first
+                .execute("INSERT INTO big VALUES (1, zeroblob(9000))")
+                .await
+                .expect("first takes new pages");
+        }
+        peer.execute("UPDATE x SET v = 1 WHERE id = 1")
+            .await
+            .expect("peer changes what first read");
+        let commit_order = if peer_commits_first {
+            [&peer, &first]
+        } else {
+            [&first, &peer]
+        };
+        let mut committed = Vec::new();
+        for conn in commit_order {
+            let result = conn.execute("COMMIT").await;
+            if let Err(error) = &result {
+                assert!(
+                    matches!(error, FrankenError::BusySnapshot { .. }),
+                    "{after:?}: refused for another reason: {error:?}"
+                );
+            }
+            committed.push(result.is_ok());
+        }
+        assert!(
+            committed.contains(&true),
+            "{after:?}: at least one of the two must commit"
+        );
+        *both_slot = committed == [true, true];
+        first.close().await.expect("close first");
+        peer.close().await.expect("close peer");
+        std::fs::write(work.join("done"), b"").expect("done");
+    });
+    let output = holder.expect("holder spawned").finish();
+    assert!(
+        output.status.success(),
+        "holder failed: {}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stock_integrity(&db), "ok");
+    both
+}
+
+/// COMMIT narrows the leaves a transaction changed to the rows it changed, so
+/// that writers of other rows are no conflict. Refused with BUSY, it leaves the
+/// transaction open, and a row changed afterwards on such a leaf must be as
+/// visible to a peer's validation as any other: here each transaction reads
+/// what the other changes, so no serial order explains both commits.
+///
+/// The negative case: with another row changed instead there is no cycle, and
+/// the refused COMMIT must not have cost the next one its narrowing.
+#[test]
+fn a_row_changed_after_a_busy_commit_still_conflicts_with_its_reader() {
+    if std::env::var_os(HOLDER_ENV).is_some() || std::env::var_os(PEER_ENV).is_some() {
+        return;
+    }
+    let mut skews = Vec::new();
+    for after in [
+        AfterBusyCommit::ReadRow,
+        AfterBusyCommit::ReadRowAndNewPages,
+    ] {
+        for peer_commits_first in [false, true] {
+            if both_commit_after_a_busy_commit(after, peer_commits_first) {
+                skews.push((after, peer_commits_first));
+            }
+        }
+    }
+    assert!(
+        skews.is_empty(),
+        "write skew committed (written after the BUSY, peer commits first): {skews:?}"
+    );
+    assert!(
+        both_commit_after_a_busy_commit(AfterBusyCommit::UnreadRow, false),
+        "a peer that read another row of the leaf is no conflict"
+    );
+}
+
 /// What a CLI-style writer (`BEGIN; INSERT; COMMIT` per row, every statement
 /// run, nothing rolled back) sees around a COMMIT that fails with BUSY.
 #[derive(Debug, PartialEq, Eq)]

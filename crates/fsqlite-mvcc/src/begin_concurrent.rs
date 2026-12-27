@@ -25,8 +25,8 @@ use std::hash::{BuildHasher, Hash};
 use std::sync::Arc;
 
 use fsqlite_types::{
-    CommitSeq, PageData, PageNumber, PageNumberBuildHasher, Snapshot, TxnEpoch, TxnId, TxnToken,
-    WitnessKey,
+    CommitSeq, PageData, PageNumber, PageNumberBuildHasher, PageSize, Snapshot, TxnEpoch, TxnId,
+    TxnToken, WitnessKey,
 };
 
 /// HashMap keyed by [`PageNumber`] with identity hashing.
@@ -46,6 +46,7 @@ use crate::observability::{
     conflict_heat_telemetry_enabled, emit_fcw_base_drift, emit_ssi_abort,
     record_conflict_heat_observation,
 };
+use crate::physical_merge::diff_leaf_table_changed_rowids_no_overflow;
 use crate::rcu::{ActiveTxnSnapshotEntry, QsbrHandle, RcuActiveTxnSnapshotTable};
 use crate::ssi_validation::{
     ActiveTxnView, CommittedReaderInfo, CommittedWriterInfo, DiscoveredEdge, SsiAbortReason,
@@ -298,10 +299,25 @@ pub type SharedConcurrentHandle = Arc<Mutex<ConcurrentHandle>>;
 /// while the caller holds the registry guard (registry before handle is the
 /// lock order everywhere). The token is compared, so the lease can never
 /// clear a mark another transaction set on the same handle.
+///
+/// A drop also ends the commit attempt, so the rows it named
+/// ([`ConcurrentHandle::name_changed_leaves`]) are forgotten with the mark: the
+/// transaction may go on and change others. A commit that publishes ends its
+/// lease with [`Self::withdraw_to_publish`].
 #[must_use = "dropping the lease clears the publication-pending mark"]
 pub struct PublicationPendingLease {
     handle: SharedConcurrentHandle,
     txn_token: TxnToken,
+    publishes: bool,
+}
+
+impl PublicationPendingLease {
+    /// Clear the mark because the session publishes next, under the registry
+    /// guard the caller holds. The rows its commit named stay: the finalizer
+    /// records them.
+    pub fn withdraw_to_publish(mut self) {
+        self.publishes = true;
+    }
 }
 
 impl std::fmt::Debug for PublicationPendingLease {
@@ -320,6 +336,9 @@ impl Drop for PublicationPendingLease {
                 handle.publication_pending && same_txn_identity(handle.txn_token(), self.txn_token);
             if owned {
                 handle.publication_pending = false;
+                if !self.publishes {
+                    handle.forget_changed_leaves();
+                }
             }
             owned
         };
@@ -452,6 +471,97 @@ pub enum FcwResult {
     },
 }
 
+/// A table leaf that a commit changed, with the rows it changed there or with
+/// what shows them (GH#548, bd-w4pr1.38.66).
+///
+/// See [`ConcurrentHandle::name_changed_leaves`].
+#[derive(Debug, Clone)]
+pub struct ChangedLeaf {
+    page: PageNumber,
+    rows: ChangedRows,
+}
+
+#[derive(Debug, Clone)]
+enum ChangedRows {
+    /// The changed cells of the b-tree at `btree_root`.
+    Known {
+        btree_root: PageNumber,
+        tags: Vec<u64>,
+    },
+    /// The leaf as the transaction found it and as it leaves it, not compared
+    /// yet.
+    InImages {
+        base: PageData,
+        staged: Vec<u8>,
+        page_size: PageSize,
+        reserved_per_page: u8,
+    },
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-local count of leaves compared for the rows a commit changed.
+    static LEAF_COMPARISONS: Cell<usize> = const { Cell::new(0) };
+}
+
+impl ChangedLeaf {
+    /// The leaf `page` of the b-tree at `btree_root` with the rows that differ
+    /// between `base`, its image in the transaction's snapshot, and `staged`,
+    /// its image now. `None` where no rows can be named: the images are equal
+    /// or no table leaves, or a changed row has an overflow chain.
+    #[must_use]
+    pub fn compared(
+        page: PageNumber,
+        btree_root: PageNumber,
+        base: &[u8],
+        staged: &[u8],
+        page_size: PageSize,
+        reserved_per_page: u8,
+    ) -> Option<Self> {
+        #[cfg(test)]
+        LEAF_COMPARISONS.with(|comparisons| comparisons.set(comparisons.get() + 1));
+        let rowids =
+            diff_leaf_table_changed_rowids_no_overflow(base, staged, page_size, reserved_per_page)
+                .ok()
+                .flatten()
+                .filter(|rowids| !rowids.is_empty())?;
+        let tags = rowids
+            .into_iter()
+            .map(|rowid| u64::from_ne_bytes(rowid.to_ne_bytes()))
+            .collect();
+        Some(Self {
+            page,
+            rows: ChangedRows::Known { btree_root, tags },
+        })
+    }
+
+    /// The leaf `page` with both of its images, for a commit that may never
+    /// be asked for the rows: [`Self::compared`] runs when it is.
+    #[must_use]
+    pub const fn to_compare(
+        page: PageNumber,
+        base: PageData,
+        staged: Vec<u8>,
+        page_size: PageSize,
+        reserved_per_page: u8,
+    ) -> Self {
+        Self {
+            page,
+            rows: ChangedRows::InImages {
+                base,
+                staged,
+                page_size,
+                reserved_per_page,
+            },
+        }
+    }
+
+    /// Whether the leaf still has to be compared.
+    const fn is_in_images(&self) -> bool {
+        matches!(self.rows, ChangedRows::InImages { .. })
+    }
+}
+
 /// Lightweight handle representing one active concurrent session.
 ///
 /// A `ConcurrentHandle` tracks the write set, page locks, snapshot, and SSI
@@ -503,6 +613,16 @@ pub struct ConcurrentHandle {
     write_index: PageMap<smallvec::SmallVec<[WitnessKey; 4]>>,
     /// Global write witnesses.
     global_write_witnesses: Vec<WitnessKey>,
+    /// bd-w4pr1.38.66: the table leaves changed by the commit attempt in
+    /// progress, by page; empty when there is none. A leaf whose rows are
+    /// known stands in the write witnesses with them in place of its page.
+    ///
+    /// `write_index` keeps the page all the same. A commit refused with BUSY
+    /// leaves the transaction open, and its next statement can change other
+    /// rows of the leaf without a word to this handle, since the engine
+    /// rewrites a staged page in place. The rows of one attempt therefore end
+    /// with it.
+    changed_leaves: Vec<ChangedLeaf>,
     /// Transaction token for SSI tracking and physical page-lock ownership.
     /// Its id is independent of the registry's local session key.
     txn_token: TxnToken,
@@ -743,6 +863,7 @@ impl ConcurrentHandle {
             global_read_witnesses: Vec::new(),
             write_index: PageMap::default(),
             global_write_witnesses: Vec::new(),
+            changed_leaves: Vec::new(),
             txn_token,
             has_in_rw: Cell::new(false),
             has_out_rw: Cell::new(false),
@@ -897,6 +1018,7 @@ impl ConcurrentHandle {
         if !self.global_write_witnesses.is_empty() {
             self.global_write_witnesses.clear();
         }
+        self.forget_changed_leaves();
         self.txn_token = txn_token;
         self.has_in_rw.set(false);
         self.has_out_rw.set(false);
@@ -1105,12 +1227,16 @@ impl ConcurrentHandle {
     pub fn mark_committed(&mut self) {
         self.state = TransactionState::Committed;
         self.clear_publication_pending();
+        // The images hold pages of the transaction's read cache, which gives
+        // its buffers back when the transaction is recycled.
+        self.forget_changed_leaves();
     }
 
     /// Mark the transaction as aborted.
     pub fn mark_aborted(&mut self) {
         self.state = TransactionState::Aborted;
         self.clear_publication_pending();
+        self.forget_changed_leaves();
     }
 
     fn clear_publication_pending(&mut self) {
@@ -1301,8 +1427,8 @@ impl ConcurrentHandle {
     /// Record a granular write witness for fine-grained SSI.
     ///
     /// Looks for a duplicate among all witnesses filed under the same page, and
-    /// a cell is filed under its b-tree's root: record the cells of a commit
-    /// with [`Self::refine_leaf_table_write_witnesses`].
+    /// a cell is filed under its b-tree's root: name the rows of a commit with
+    /// [`Self::name_changed_leaves`].
     pub fn record_write_witness(&mut self, key: WitnessKey) {
         if let WitnessKey::Cell {
             btree_root, tag, ..
@@ -1346,6 +1472,7 @@ impl ConcurrentHandle {
         if let Some(summaries) = &self.witness_summaries_cache {
             return summaries.clone();
         }
+        self.compare_changed_leaves();
         let summaries = WitnessSummaries::build(self);
         self.witness_summaries_cache = Some(summaries.clone());
         summaries
@@ -1468,65 +1595,87 @@ impl ConcurrentHandle {
         roots
     }
 
-    /// Replace the implicit coarse `WitnessKey::Page(leaf_page)` write witness
-    /// of each leaf in `leaves` (its page, the root of its B-tree, the tags of
-    /// its changed cells) with the exact modified table-cell witnesses proven
-    /// by a diff of the staged leaf page against its snapshot base (GH#548).
-    ///
-    /// Leaves `page_states` (FCW & page locks) untouched so FCW and merge-ladder
-    /// checks continue to observe `leaf_page`, while SSI evaluates rw-edges at
-    /// exact cell granularity (still conflicting with any range-scan
-    /// `WitnessKey::Page` witness on `leaf_page` or `btree_root`).
-    ///
-    /// Takes all the leaves of a commit at once. A cell is filed under the root
-    /// of its B-tree, so looking for a duplicate at every cell cost the square
-    /// of the rows a commit changed, under the registry lock
-    /// (bd-commit-witness-n2-3t936). Here the cells join their files first, and
-    /// each file is freed of duplicates once. There are some when a commit that
-    /// ended in BUSY is tried again.
-    pub fn refine_leaf_table_write_witnesses<'a>(
-        &mut self,
-        leaves: impl IntoIterator<Item = (PageNumber, PageNumber, &'a [u64])>,
-    ) {
-        let mut roots: smallvec::SmallVec<[PageNumber; 4]> = smallvec::SmallVec::new();
-        for (leaf_page, btree_root, cell_tags) in leaves {
-            if cell_tags.is_empty() {
-                continue;
-            }
-            if let Some(witnesses) = self.write_index.get_mut(&leaf_page) {
-                witnesses
-                    .retain(|existing| !matches!(existing, WitnessKey::Page(p) if *p == leaf_page));
-                if witnesses.is_empty() {
-                    self.write_index.remove(&leaf_page);
-                }
-            }
-            for &tag in cell_tags {
-                self.record_cell_write_intent(btree_root, tag);
-            }
-            self.write_index
-                .entry(btree_root)
-                .or_default()
-                .extend(cell_tags.iter().map(|&tag| WitnessKey::Cell {
-                    btree_root,
-                    leaf_page,
-                    tag,
-                }));
-            if roots.last() != Some(&btree_root) {
-                roots.push(btree_root);
-            }
+    /// The root under which the changed rows of each of `leaves` (distinct
+    /// pages) can be named, in their order: that of the cells read there
+    /// ([`Self::cell_read_roots`]), that of the entries placed there
+    /// ([`Self::covered_leaf_root`]), or the leaf itself where the transaction
+    /// read no page beside it and page 1. `None` for a leaf that stands as a
+    /// whole.
+    #[must_use]
+    pub fn changed_leaf_roots(
+        &self,
+        leaves: &[PageNumber],
+    ) -> smallvec::SmallVec<[Option<PageNumber>; 4]> {
+        let mut roots = self.cell_read_roots(leaves);
+        for (root, leaf) in roots.iter_mut().zip(leaves) {
+            *root = root.or_else(|| self.covered_leaf_root(*leaf)).or_else(|| {
+                self.read_set
+                    .iter()
+                    .all(|page| *page == PageNumber::ONE || page == leaf)
+                    .then_some(*leaf)
+            });
         }
-        if roots.is_empty() {
+        roots
+    }
+
+    /// Name the table leaves that the commit now being attempted changed
+    /// (GH#548), in place of those an earlier attempt named.
+    ///
+    /// SSI then judges its writes there by the rows, not by the page, so
+    /// transactions that change different rows of a leaf are no conflict,
+    /// while a scan of the leaf still is one with each of its rows. The pages
+    /// stay in `page_states`: first-committer-wins and the merge ladder go on
+    /// comparing them.
+    ///
+    /// Leaves given with their images are compared when a validation first
+    /// asks for the rows, which can be under the registry lock: pass only a
+    /// few of them. A transaction alone in its process is never asked.
+    ///
+    /// The names hold until the attempt ends: the commit publishes, the
+    /// transaction aborts, or the [`PublicationPendingLease`] is dropped.
+    pub fn name_changed_leaves(&mut self, mut leaves: Vec<ChangedLeaf>) {
+        if leaves.is_empty() && self.changed_leaves.is_empty() {
             return;
         }
-        roots.sort_unstable();
-        roots.dedup();
-        for root in roots {
-            if let Some(witnesses) = self.write_index.get_mut(&root) {
-                witnesses.sort_unstable();
-                witnesses.dedup();
-            }
-        }
+        leaves.sort_unstable_by_key(|leaf| leaf.page);
+        self.changed_leaves = leaves;
         self.invalidate_witness_summaries();
+    }
+
+    /// The commit attempt is over: every written leaf stands as a whole again.
+    fn forget_changed_leaves(&mut self) {
+        self.name_changed_leaves(Vec::new());
+    }
+
+    /// Compare the images of the changed leaves that came with them.
+    fn compare_changed_leaves(&mut self) {
+        if !self.changed_leaves.iter().any(ChangedLeaf::is_in_images) {
+            return;
+        }
+        let leaves = std::mem::take(&mut self.changed_leaves);
+        let pages: smallvec::SmallVec<[PageNumber; 4]> =
+            leaves.iter().map(|leaf| leaf.page).collect();
+        let roots = self.changed_leaf_roots(&pages);
+        self.changed_leaves = leaves
+            .into_iter()
+            .zip(roots)
+            .filter_map(|(leaf, root)| match &leaf.rows {
+                ChangedRows::Known { .. } => Some(leaf),
+                ChangedRows::InImages {
+                    base,
+                    staged,
+                    page_size,
+                    reserved_per_page,
+                } => ChangedLeaf::compared(
+                    leaf.page,
+                    root?,
+                    base.as_bytes(),
+                    staged,
+                    *page_size,
+                    *reserved_per_page,
+                ),
+            })
+            .collect();
     }
 
     /// Returns witness keys for all read pages (for SSI validation).
@@ -1551,20 +1700,52 @@ impl ConcurrentHandle {
     }
 
     /// Returns witness keys for all written pages (for SSI validation).
+    ///
+    /// A leaf whose changed rows are known ([`Self::name_changed_leaves`])
+    /// comes as those rows, any other written page as itself.
     #[must_use]
     pub fn write_witness_keys(&self) -> Vec<WitnessKey> {
+        let known_rows = |leaf: &ChangedLeaf| match &leaf.rows {
+            ChangedRows::Known { tags, .. } => tags.len(),
+            ChangedRows::InImages { .. } => 0,
+        };
         let capacity = self.global_write_witnesses.len()
             + self
                 .write_index
                 .values()
                 .map(smallvec::SmallVec::len)
-                .sum::<usize>();
+                .sum::<usize>()
+            + self.changed_leaves.iter().map(known_rows).sum::<usize>();
         let mut keys = Vec::with_capacity(capacity);
         for witnesses in self.write_index.values() {
-            keys.extend(witnesses.iter().cloned());
+            keys.extend(
+                witnesses
+                    .iter()
+                    .filter(|key| !self.is_page_of_known_rows(key))
+                    .cloned(),
+            );
+        }
+        for leaf in &self.changed_leaves {
+            if let ChangedRows::Known { btree_root, tags } = &leaf.rows {
+                keys.extend(tags.iter().map(|&tag| WitnessKey::Cell {
+                    btree_root: *btree_root,
+                    leaf_page: leaf.page,
+                    tag,
+                }));
+            }
         }
         keys.extend(self.global_write_witnesses.iter().cloned());
         keys
+    }
+
+    /// Whether `key` is the page of a changed leaf whose rows are known.
+    fn is_page_of_known_rows(&self, key: &WitnessKey) -> bool {
+        let WitnessKey::Page(page) = key else {
+            return false;
+        };
+        self.changed_leaves
+            .binary_search_by_key(page, |leaf| leaf.page)
+            .is_ok_and(|at| !self.changed_leaves[at].is_in_images())
     }
 
     #[must_use]
@@ -2320,9 +2501,9 @@ impl ConcurrentRegistry {
     /// with it. Called under the registry guard right after a successful plan.
     /// Session ids are never reused and owner ids strictly increase, so the
     /// token check is an exact-identity receipt: a mismatch changes nothing.
-    /// The returned lease clears the mark when dropped (see
-    /// [`PublicationPendingLease`]); the caller drops it right before it
-    /// publishes, or on any path that does not publish.
+    /// The returned lease clears the mark when it ends (see
+    /// [`PublicationPendingLease`]); the caller withdraws it right before it
+    /// publishes and drops it on any path that does not publish.
     ///
     /// # Errors
     ///
@@ -2352,7 +2533,11 @@ impl ConcurrentRegistry {
         if !self.pending_publication_sessions.contains(&session_id) {
             self.pending_publication_sessions.push(session_id);
         }
-        Ok(PublicationPendingLease { handle, txn_token })
+        Ok(PublicationPendingLease {
+            handle,
+            txn_token,
+            publishes: false,
+        })
     }
 
     /// Drop pending-publication entries whose session has published, aborted
@@ -3928,6 +4113,7 @@ fn hydrate_finalize_witness_state(
         return None;
     }
 
+    handle.compare_changed_leaves();
     let mut read_keys = handle.read_witness_keys();
     read_keys.sort_unstable();
     let mut write_keys = handle.write_witness_keys();
@@ -6129,23 +6315,23 @@ mod tests {
     use crate::ssi_validation::{ActiveTxnView, SsiAbortReason};
 
     use super::{
-        ActiveEdgeDiscoveryIndex, CommittedHistory, CommittedReaderInfo, CommittedWriterInfo,
-        ConcurrentHandle, ConcurrentRegistry, FcwResult, HandleView, HandleViewFlags,
-        HandleViewParts, MAX_CONCURRENT_WRITERS, OwnerAllocationDomain, WitnessKeySummary,
-        WitnessSummaries, active_incoming_candidates, active_outgoing_candidates, concurrent_abort,
-        concurrent_clear_page_state, concurrent_commit, concurrent_commit_read_only,
-        concurrent_commit_with_ssi, concurrent_free_page, concurrent_is_metadata_exempt,
-        concurrent_mark_metadata_exempt, concurrent_page_is_freed,
-        concurrent_page_is_synthetic_conflict_only, concurrent_page_read_status,
-        concurrent_page_state, concurrent_prepare_write_page, concurrent_read_page,
-        concurrent_restore_page_state, concurrent_rollback_to_savepoint, concurrent_savepoint,
-        concurrent_stage_prepared_write_marker, concurrent_track_write_conflict_page,
-        concurrent_write_metadata_page, concurrent_write_page,
-        finalize_prepared_concurrent_commit_with_ssi, prepare_concurrent_commit_with_ssi,
-        record_registry_commit_lock_hold, record_registry_commit_lock_hold_decomposed,
-        record_registry_commit_lock_wait, registry_commit_lock_metrics,
-        reset_registry_commit_lock_metrics, same_txn_identity, summarize_witness_keys,
-        validate_first_committer_wins, witness_is_page,
+        ActiveEdgeDiscoveryIndex, ChangedLeaf, ChangedRows, CommittedHistory, CommittedReaderInfo,
+        CommittedWriterInfo, ConcurrentHandle, ConcurrentRegistry, FcwResult, HandleView,
+        HandleViewFlags, HandleViewParts, LEAF_COMPARISONS, MAX_CONCURRENT_WRITERS,
+        OwnerAllocationDomain, WitnessKeySummary, WitnessSummaries, active_incoming_candidates,
+        active_outgoing_candidates, concurrent_abort, concurrent_clear_page_state,
+        concurrent_commit, concurrent_commit_read_only, concurrent_commit_with_ssi,
+        concurrent_free_page, concurrent_is_metadata_exempt, concurrent_mark_metadata_exempt,
+        concurrent_page_is_freed, concurrent_page_is_synthetic_conflict_only,
+        concurrent_page_read_status, concurrent_page_state, concurrent_prepare_write_page,
+        concurrent_read_page, concurrent_restore_page_state, concurrent_rollback_to_savepoint,
+        concurrent_savepoint, concurrent_stage_prepared_write_marker,
+        concurrent_track_write_conflict_page, concurrent_write_metadata_page,
+        concurrent_write_page, finalize_prepared_concurrent_commit_with_ssi,
+        prepare_concurrent_commit_with_ssi, record_registry_commit_lock_hold,
+        record_registry_commit_lock_hold_decomposed, record_registry_commit_lock_wait,
+        registry_commit_lock_metrics, reset_registry_commit_lock_metrics, same_txn_identity,
+        summarize_witness_keys, validate_first_committer_wins, witness_is_page,
     };
 
     fn test_snapshot(high: u64) -> Snapshot {
@@ -9645,12 +9831,52 @@ mod tests {
         assert!(overlapping > keys.len() && overlapping < keys.len() * keys.len());
     }
 
-    /// bd-commit-witness-n2-3t936: given all at once, the leaves of a commit
-    /// get the roots and the cells they get one by one: a root only where the
-    /// point reads belong to one b-tree, and each changed cell once, however
-    /// often a commit that is tried again names it.
+    /// A table leaf whose cells are `rows`, each a rowid and a value.
+    fn table_leaf(rows: &[(u8, u8)]) -> Vec<u8> {
+        let mut page = vec![0; PageSize::DEFAULT.as_usize()];
+        page[0] = 0x0D;
+        page[4] = u8::try_from(rows.len()).expect("a few rows");
+        let mut start = page.len();
+        for (place, &(rowid, value)) in rows.iter().enumerate() {
+            start -= 4;
+            page[start..start + 4].copy_from_slice(&[2, rowid, 1, value]);
+            let pointer = u16::try_from(start).expect("a page offset").to_be_bytes();
+            page[8 + 2 * place..10 + 2 * place].copy_from_slice(&pointer);
+        }
+        page
+    }
+
+    /// The leaf `page` changed from `base` to `staged`, not compared yet.
+    fn leaf_to_compare(page: PageNumber, base: &[(u8, u8)], staged: &[(u8, u8)]) -> ChangedLeaf {
+        ChangedLeaf::to_compare(
+            page,
+            PageData::from_vec(table_leaf(base)),
+            table_leaf(staged),
+            PageSize::DEFAULT,
+            0,
+        )
+    }
+
+    fn known_leaf(page: PageNumber, btree_root: PageNumber, tags: Vec<u64>) -> ChangedLeaf {
+        ChangedLeaf {
+            page,
+            rows: ChangedRows::Known { btree_root, tags },
+        }
+    }
+
+    fn sorted_write_witnesses(handle: &ConcurrentHandle) -> Vec<WitnessKey> {
+        let mut keys = handle.write_witness_keys();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// bd-commit-witness-n2-3t936, bd-wr3zd: asked for all at once, the leaves
+    /// of a commit get the roots they get one by one, a root only where the
+    /// point reads belong to one b-tree. Named, their rows stand in place of
+    /// their pages. A commit tried again names them anew, and no row of its
+    /// earlier attempt is left.
     #[test]
-    fn test_leaves_refined_together_equal_leaves_refined_one_by_one() {
+    fn test_changed_leaves_stand_by_the_rows_of_the_last_attempt_alone() {
         /// The root of `leaf`, by a pass over the reads for this leaf alone.
         fn root_of(handle: &ConcurrentHandle, leaf: PageNumber) -> Option<PageNumber> {
             let roots: BTreeSet<PageNumber> = handle
@@ -9673,29 +9899,31 @@ mod tests {
             }
         }
 
-        /// Refine one leaf, looking for each cell among all those before it.
-        fn refine_one(
-            handle: &mut ConcurrentHandle,
-            leaf_page: PageNumber,
-            btree_root: PageNumber,
-            cell_tags: &[u64],
-        ) {
-            if cell_tags.is_empty() {
-                return;
+        /// A transaction with these reads that wrote pages 1 to 8, the rows of
+        /// `leaves` alone on those it names.
+        fn writer_of(
+            reads: &[WitnessKey],
+            leaves: &[(PageNumber, PageNumber, Vec<u64>)],
+        ) -> ConcurrentHandle {
+            let mut handle = ConcurrentHandle::new(test_snapshot(10), test_token(3015));
+            for read in reads {
+                handle.record_read_witness(read.clone());
             }
-            if let Some(witnesses) = handle.write_index.get_mut(&leaf_page) {
-                witnesses.retain(|existing| !witness_is_page(existing, leaf_page));
-                if witnesses.is_empty() {
-                    handle.write_index.remove(&leaf_page);
+            for page in (1..=8).map(test_page) {
+                match leaves.iter().find(|(leaf, ..)| *leaf == page) {
+                    None => handle.record_write_witness(WitnessKey::Page(page)),
+                    Some((leaf_page, btree_root, tags)) => {
+                        for &tag in tags {
+                            handle.record_write_witness(WitnessKey::Cell {
+                                btree_root: *btree_root,
+                                leaf_page: *leaf_page,
+                                tag,
+                            });
+                        }
+                    }
                 }
             }
-            for &tag in cell_tags {
-                handle.record_write_witness(WitnessKey::Cell {
-                    btree_root,
-                    leaf_page,
-                    tag,
-                });
-            }
+            handle
         }
 
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
@@ -9705,13 +9933,12 @@ mod tests {
             state ^= state << 17;
             u32::try_from(state % u64::from(bound)).expect("below a u32 bound")
         };
-        let (mut one_root, mut several_roots, mut named_again) = (0, 0, 0);
+        let (mut one_root, mut several_roots, mut named_no_more) = (0, 0, 0);
         for case in 0..600 {
-            let mut together = ConcurrentHandle::new(test_snapshot(10), test_token(3014));
-            let mut apart = ConcurrentHandle::new(test_snapshot(10), test_token(3015));
+            let mut reads = Vec::new();
             for _ in 0..below(12) {
                 let page = test_page(1 + below(8));
-                let key = match below(5) {
+                reads.push(match below(5) {
                     0 => WitnessKey::Page(page),
                     1 => WitnessKey::KeyRange {
                         btree_root: test_page(1 + below(3)),
@@ -9723,26 +9950,27 @@ mod tests {
                         leaf_page: page,
                         tag: u64::from(below(4)),
                     },
-                };
-                together.record_read_witness(key.clone());
-                apart.record_read_witness(key);
+                });
             }
-            for page in (1..=8).map(test_page) {
-                together.record_write_witness(WitnessKey::Page(page));
-                apart.record_write_witness(WitnessKey::Page(page));
-            }
+            let mut together = writer_of(&reads, &[]);
+            let mut named_before: Vec<(PageNumber, PageNumber, Vec<u64>)> = Vec::new();
             // The second round is the commit tried again.
             for round in 0..2 {
                 let mut leaves: Vec<(PageNumber, PageNumber, Vec<u64>)> = Vec::new();
                 for page in (1..=8).map(test_page) {
                     if below(2) == 0 {
-                        let tags = (0..below(5)).map(|_| u64::from(below(6))).collect();
+                        let tags: BTreeSet<u64> =
+                            (0..=below(4)).map(|_| u64::from(below(6))).collect();
                         let at = usize::try_from(below(3))
                             .expect("a usize")
                             .min(leaves.len());
-                        leaves.insert(at, (page, test_page(1 + below(3)), tags));
+                        leaves.insert(
+                            at,
+                            (page, test_page(1 + below(3)), tags.into_iter().collect()),
+                        );
                     }
                 }
+                let mut apart = writer_of(&reads, &leaves);
                 let pages: Vec<PageNumber> = leaves.iter().map(|(page, ..)| *page).collect();
                 let roots = together.cell_read_roots(&pages);
                 let expected: Vec<_> = pages.iter().map(|&page| root_of(&apart, page)).collect();
@@ -9754,24 +9982,28 @@ mod tests {
                     .filter(|(page, root)| root.is_none() && apart.cell_read_leaves.contains(page))
                     .count();
 
-                // A view built before must not outlive the refinement.
+                // A view built before must not outlive the naming.
                 drop(HandleView::new(&mut together));
-                drop(HandleView::new(&mut apart));
-                together.refine_leaf_table_write_witnesses(
+                together.name_changed_leaves(
                     leaves
                         .iter()
-                        .map(|(leaf, root, tags)| (*leaf, *root, tags.as_slice())),
+                        .map(|(page, root, tags)| known_leaf(*page, *root, tags.clone()))
+                        .collect(),
                 );
-                for (leaf, root, tags) in &leaves {
-                    refine_one(&mut apart, *leaf, *root, tags);
-                }
-                let mut keys = together.write_witness_keys();
-                keys.sort_unstable();
-                let mut expected = apart.write_witness_keys();
-                expected.sort_unstable();
-                assert_eq!(keys, expected, "case {case}, round {round}: {leaves:?}");
-                assert_eq!(together.intent_ops(), apart.intent_ops());
-                named_again += usize::from(together.intent_ops().len() > keys.len());
+                assert_eq!(
+                    sorted_write_witnesses(&together),
+                    sorted_write_witnesses(&apart),
+                    "case {case}, round {round}: {leaves:?}"
+                );
+                assert!(
+                    together.intent_ops().is_empty(),
+                    "naming rows is no statement of the transaction"
+                );
+                named_no_more += named_before
+                    .iter()
+                    .filter(|(page, ..)| !pages.contains(page))
+                    .count();
+                named_before.clone_from(&leaves);
                 let together = HandleView::new(&mut together);
                 let apart = HandleView::new(&mut apart);
                 for page in (1..=8).map(test_page) {
@@ -9793,10 +10025,250 @@ mod tests {
             }
         }
         assert!(
-            one_root > 100 && several_roots > 100 && named_again > 100,
+            one_root > 100 && several_roots > 100 && named_no_more > 100,
             "leaves with one root {one_root}, with several {several_roots}, \
-             rounds that named a cell again {named_again}"
+             named by the first attempt alone {named_no_more}"
         );
+    }
+
+    /// bd-wr3zd: the rows a commit attempt names stand for their leaf until
+    /// the attempt ends. A lease dropped without a publication (the physical
+    /// write was refused, the merge failed) leaves the transaction open to
+    /// change other rows of the leaf, so the whole leaf stands again. The
+    /// lease of a commit that publishes keeps them for the finalizer.
+    #[test]
+    fn test_rows_named_by_a_commit_attempt_end_with_it() {
+        let (root, leaf) = (test_page(2), test_page(7));
+        let row = |tag| WitnessKey::Cell {
+            btree_root: root,
+            leaf_page: leaf,
+            tag,
+        };
+        let mut registry = ConcurrentRegistry::new();
+        let writer = registry.begin_concurrent(test_snapshot(10)).unwrap();
+        let token = registry.get(writer).unwrap().txn_token();
+        {
+            let mut handle = registry.get_mut(writer).unwrap();
+            handle.record_read_witness(row(5));
+            handle.record_write_witness(WitnessKey::Page(leaf));
+        }
+        let peer = registry.begin_concurrent(test_snapshot(10)).unwrap();
+        registry.get_mut(peer).unwrap().record_read_witness(row(6));
+
+        for published in [false, true] {
+            registry
+                .get_mut(writer)
+                .unwrap()
+                .name_changed_leaves(vec![known_leaf(leaf, root, vec![5])]);
+            let lease = registry.mark_publication_pending(writer, token).unwrap();
+            assert!(!registry.pending_publication_blocks(peer));
+            if published {
+                lease.withdraw_to_publish();
+            } else {
+                drop(lease);
+            }
+            let handle = registry.get(writer).unwrap();
+            assert!(!handle.is_publication_pending());
+            let expected = if published {
+                row(5)
+            } else {
+                WitnessKey::Page(leaf)
+            };
+            assert_eq!(
+                handle.write_witness_keys(),
+                [expected],
+                "published {published}"
+            );
+        }
+        // Nor may an attempt that names nothing keep the rows of one before.
+        registry
+            .get_mut(writer)
+            .unwrap()
+            .name_changed_leaves(Vec::new());
+        let lease = registry.mark_publication_pending(writer, token).unwrap();
+        assert!(
+            registry.pending_publication_blocks(peer),
+            "the peer read a row of a leaf whose changed rows are not known"
+        );
+        drop(lease);
+
+        // Images are pages of the transaction's read cache: an ended
+        // transaction holds none.
+        for committed in [false, true] {
+            let mut handle = ConcurrentHandle::new(test_snapshot(10), test_token(3016));
+            handle.name_changed_leaves(vec![leaf_to_compare(leaf, &[(5, 1)], &[(5, 2)])]);
+            if committed {
+                handle.mark_committed();
+            } else {
+                handle.mark_aborted();
+            }
+            assert!(handle.changed_leaves.is_empty(), "committed {committed}");
+        }
+    }
+
+    /// bd-w4pr1.38.66: a leaf given with its images is compared when a peer
+    /// first asks for its rows, and once. The commit of a transaction alone in
+    /// its process compares nothing; a peer that begins between its validation
+    /// and its publication still finds the rows, not the page, in the history.
+    #[test]
+    fn test_changed_leaves_are_compared_only_for_a_peer() {
+        let (root, leaf) = (test_page(2), test_page(7));
+        let row = |tag| WitnessKey::Cell {
+            btree_root: root,
+            leaf_page: leaf,
+            tag,
+        };
+        let comparisons = || LEAF_COMPARISONS.with(std::cell::Cell::get);
+        for peer_begins in [false, true] {
+            let locks = InProcessPageLockTable::new();
+            let index = CommitIndex::new();
+            let mut registry = ConcurrentRegistry::new();
+            let writer = registry.begin_concurrent(test_snapshot(10)).unwrap();
+            {
+                let mut handle = registry.get_mut(writer).unwrap();
+                handle.record_read_witness(row(5));
+                concurrent_write_page(&mut handle, &locks, leaf, test_data()).unwrap();
+                handle.record_write_witness(WitnessKey::Page(leaf));
+                handle.name_changed_leaves(vec![leaf_to_compare(
+                    leaf,
+                    &[(4, 1), (5, 1), (6, 1)],
+                    &[(4, 1), (5, 2), (6, 1)],
+                )]);
+            }
+            let before = comparisons();
+            let prepared = prepare_concurrent_commit_with_ssi(
+                &mut registry,
+                &index,
+                &locks,
+                writer,
+                CommitSeq::new(11),
+            )
+            .unwrap();
+            assert!(prepared.used_uncontended_prepare_fast_path());
+            let lease = registry
+                .mark_publication_pending(writer, prepared.txn_token())
+                .unwrap();
+            assert_eq!(comparisons(), before, "alone, nobody asks for the rows");
+
+            if peer_begins {
+                for (tag, blocked) in [(5, true), (6, false)] {
+                    let peer = registry.begin_concurrent(test_snapshot(10)).unwrap();
+                    registry
+                        .get_mut(peer)
+                        .unwrap()
+                        .record_read_witness(row(tag));
+                    assert_eq!(
+                        registry.pending_publication_blocks(peer),
+                        blocked,
+                        "a reader of row {tag}"
+                    );
+                }
+            }
+            lease.withdraw_to_publish();
+            finalize_prepared_concurrent_commit_with_ssi(
+                &mut registry,
+                &index,
+                &locks,
+                &prepared,
+                CommitSeq::new(11),
+            );
+            assert_eq!(comparisons(), before + usize::from(peer_begins));
+            let written: Vec<WitnessKey> = registry
+                .committed_writers
+                .iter()
+                .flat_map(|writer| writer.keys.clone())
+                .collect();
+            let expected = if peer_begins {
+                vec![row(5)]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(written, expected, "peer begins {peer_begins}");
+        }
+    }
+
+    /// A leaf stands as a whole where its rows cannot be named: its reads
+    /// leave more than one root open, its images are no table leaves, or a
+    /// changed row has an overflow chain.
+    #[test]
+    fn test_leaves_whose_rows_cannot_be_named_stand_as_a_whole() {
+        let leaf = test_page(7);
+        let row_of = |root: u32| WitnessKey::Cell {
+            btree_root: test_page(root),
+            leaf_page: leaf,
+            tag: 5,
+        };
+        let changed = || leaf_to_compare(leaf, &[(5, 1)], &[(5, 2)]);
+        let whole = [WitnessKey::Page(leaf)];
+
+        let mut no_leaf = table_leaf(&[(5, 2)]);
+        no_leaf[0] = 0x0A;
+        // Row 5 with 5,000 bytes, of which the leaf holds the first 908.
+        let mut overflowing = table_leaf(&[(5, 2)]);
+        let cell = overflowing.len() - 1000;
+        overflowing[cell..cell + 3].copy_from_slice(&[0xA7, 0x08, 5]);
+        overflowing[8..10].copy_from_slice(&u16::try_from(cell).unwrap().to_be_bytes());
+        let images = |staged: Vec<u8>| {
+            ChangedLeaf::to_compare(
+                leaf,
+                PageData::from_vec(table_leaf(&[(5, 1)])),
+                staged,
+                PageSize::DEFAULT,
+                0,
+            )
+        };
+        let cases: [(&str, &[WitnessKey], ChangedLeaf, &[WitnessKey]); 7] = [
+            ("one root", &[row_of(2)], changed(), &[row_of(2)]),
+            (
+                "no page read beside it and page 1",
+                &[WitnessKey::Page(test_page(1)), WitnessKey::Page(leaf)],
+                changed(),
+                &[row_of(7)],
+            ),
+            ("two roots", &[row_of(2), row_of(3)], changed(), &whole),
+            (
+                "another page read, no cell",
+                &[WitnessKey::Page(test_page(9)), WitnessKey::Page(leaf)],
+                changed(),
+                &whole,
+            ),
+            ("no leaf any more", &[row_of(2)], images(no_leaf), &whole),
+            ("overflow", &[row_of(2)], images(overflowing), &whole),
+            (
+                "nothing changed",
+                &[row_of(2)],
+                images(table_leaf(&[(5, 1)])),
+                &whole,
+            ),
+        ];
+        for (case, reads, change, expected) in cases {
+            let mut handle = ConcurrentHandle::new(test_snapshot(10), test_token(3017));
+            for read in reads {
+                handle.record_read_witness(read.clone());
+            }
+            handle.record_write_witness(WitnessKey::Page(leaf));
+            handle.name_changed_leaves(vec![change]);
+            assert_eq!(handle.write_witness_keys(), whole, "{case}, not compared");
+            drop(HandleView::new(&mut handle));
+            assert_eq!(handle.write_witness_keys(), expected, "{case}");
+        }
+
+        // An insert reads the leaf only to place its row there (bd-idxmg).
+        for (roots, expected) in [(&[2][..], [row_of(2)]), (&[2, 3], whole)] {
+            let mut handle = ConcurrentHandle::new(test_snapshot(10), test_token(3017));
+            handle.record_read_witness(WitnessKey::Page(test_page(9)));
+            for root in roots {
+                handle.record_covered_leaf_read(test_page(*root), leaf);
+            }
+            handle.record_write_witness(WitnessKey::Page(leaf));
+            handle.name_changed_leaves(vec![changed()]);
+            drop(HandleView::new(&mut handle));
+            assert_eq!(
+                handle.write_witness_keys(),
+                expected,
+                "placed under {roots:?}"
+            );
+        }
     }
 
     #[test]
@@ -11704,11 +12176,16 @@ mod tests {
                     3 | 4 => handle.record_read_witness(cell),
                     5 => handle.record_write_witness(WitnessKey::Page(page)),
                     6 => handle.record_write_witness(cell),
-                    7 => handle.refine_leaf_table_write_witnesses([(
-                        page,
-                        test_page(1 + below(2)),
-                        [u64::from(below(3))].as_slice(),
-                    )]),
+                    // Commit attempts, the last of which names no leaf.
+                    7 => handle.name_changed_leaves(match below(3) {
+                        0 => vec![known_leaf(
+                            page,
+                            test_page(1 + below(2)),
+                            vec![u64::from(below(3))],
+                        )],
+                        1 => vec![leaf_to_compare(page, &[(1, 1), (2, 1)], &[(1, 1), (2, 2)])],
+                        _ => Vec::new(),
+                    }),
                     // A peer's commit asks for the summaries.
                     _ => drop(HandleView::new(&mut handle)),
                 }

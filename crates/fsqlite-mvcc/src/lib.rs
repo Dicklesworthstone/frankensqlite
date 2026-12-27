@@ -405,7 +405,7 @@ mod metadata_publication_contract_tests {
 }
 
 pub use begin_concurrent::{
-    ActiveSessionCount, ConcurrentHandle, ConcurrentPageState, ConcurrentRegistry,
+    ActiveSessionCount, ChangedLeaf, ConcurrentHandle, ConcurrentPageState, ConcurrentRegistry,
     ConcurrentSavepoint, FcwResult, MAX_CONCURRENT_WRITERS, PreparedConcurrentCommit,
     PublicationPendingLease, RegistryCommitLockMetrics, SharedConcurrentHandle, SsiResult,
     concurrent_abort, concurrent_clear_page_state, concurrent_commit, concurrent_commit_read_only,

@@ -368,8 +368,8 @@ use fsqlite_wal::{WalFile, WalSalts};
 #[cfg(feature = "diagnostic-pragmas")]
 use fsqlite_mvcc::SsiReadSetSummary;
 use fsqlite_mvcc::{
-    ActiveSessionCount, AllocatorKey, CommitIndex, ConcurrentHandle, ConcurrentRegistry,
-    ConcurrentRowIdAllocator,
+    ActiveSessionCount, AllocatorKey, ChangedLeaf, CommitIndex, ConcurrentHandle,
+    ConcurrentRegistry, ConcurrentRowIdAllocator,
     ConcurrentSavepoint, FcwResult, FlatCombiningMetrics, GcScheduler, GcTickResult, GcTodo,
     InProcessPageLockTable, MvccError, PreparedConcurrentCommit, PublicationPendingLease,
     RowIdAllocError, RowidAllocSavepointMark, SharedConcurrentHandle, SharedSessionRowIdCache,
@@ -3862,10 +3862,6 @@ struct PreparedSafeMerge {
     latest_seq: CommitSeq,
     merged_page: Vec<u8>,
     committed_page: Vec<u8>,
-    /// Exact changed rowids between `base_page` and `txn_page` computed during
-    /// the fast leaf merge so SSI witness refinement avoids re-diffing the page.
-    /// Empty for an index leaf, whose write witness stays the whole page.
-    txn_changed_rowids: Vec<i64>,
 }
 
 /// One index leaf as this transaction's snapshot, its committed peers and the
@@ -45110,8 +45106,8 @@ impl Connection {
         }
 
         let want_commit_metrics = !fsqlite_observability::metrics::metrics_disabled();
-        let precomputed_leaf_refinements =
-            self.precompute_concurrent_leaf_write_refinements(&txn, &freed_pending_pages, false);
+        let changed_leaves =
+            self.changed_leaves_of_commit(&txn, session_id, &freed_pending_pages, false);
         let mut concurrent_plan: Option<PreparedConcurrentCommit> = None;
         let (commit_started_at, publication_lease, unlocked_write) = {
             let mut registry = lock_registry_for_commit(&self.concurrent_registry);
@@ -45127,15 +45123,10 @@ impl Connection {
                 });
             }
             let started = registry.acquired_at();
-            Self::apply_precomputed_leaf_write_refinements(
-                &registry,
-                session_id,
-                &precomputed_leaf_refinements,
-            );
             let plan_ref = match self.plan_concurrent_commit_with_registry(
                 &mut registry,
                 None,
-                &[],
+                changed_leaves,
                 &pending_conflict_pages,
                 &freed_pending_pages,
                 false,
@@ -45199,7 +45190,7 @@ impl Connection {
                 );
                 let mut pub_guard =
                     lock_registry_for_publication(&self.concurrent_registry, unlocked_write);
-                drop(publication_lease);
+                publication_lease.withdraw_to_publish();
                 let commit_card =
                     self.finalize_concurrent_commit_with_registry(&mut pub_guard, plan, committed_seq);
                 let finished_now = pub_guard.finish_returning_now();
@@ -45694,8 +45685,8 @@ impl Connection {
         }
 
         let want_commit_metrics = !fsqlite_observability::metrics::metrics_disabled();
-        let precomputed_leaf_refinements =
-            self.precompute_concurrent_leaf_write_refinements(&txn, &freed_pending_pages, false);
+        let changed_leaves =
+            self.changed_leaves_of_commit(&txn, session_id, &freed_pending_pages, false);
         let mut concurrent_plan: Option<PreparedConcurrentCommit> = None;
         let (
             commit_metrics_started,
@@ -45713,15 +45704,10 @@ impl Connection {
             }
             let started = want_commit_metrics.then(|| registry.acquired_at());
             let begin_seq = registry.get(session_id).map(|handle| handle.snapshot().high);
-            Self::apply_precomputed_leaf_write_refinements(
-                &registry,
-                session_id,
-                &precomputed_leaf_refinements,
-            );
             let plan_ref = match self.plan_concurrent_commit_with_registry(
                 &mut registry,
                 None,
-                &[],
+                changed_leaves,
                 &pending_conflict_pages,
                 &freed_pending_pages,
                 false,
@@ -45780,7 +45766,7 @@ impl Connection {
                 let mut pub_guard =
                     lock_registry_for_publication(&self.concurrent_registry, unlocked_write);
                 let io_latency = pub_guard.acquired_at().saturating_duration_since(released_at);
-                drop(publication_lease);
+                publication_lease.withdraw_to_publish();
                 let commit_card = self.finalize_concurrent_commit_with_registry(
                     &mut pub_guard,
                     plan,
@@ -94336,6 +94322,19 @@ impl Connection {
         // began.
         let serialized_schema_change =
             ok && !is_concurrent_txn && txn_has_pending_writes && schema_change_boundary;
+        let commit_session_id = if ok && is_concurrent_txn && txn_has_pending_writes {
+            *self.concurrent_session_id.borrow()
+        } else {
+            None
+        };
+        let changed_leaves = commit_session_id.map_or_else(Vec::new, |session_id| {
+            self.changed_leaves_of_commit(
+                &txn,
+                session_id,
+                &freed_pending_pages,
+                schema_change_boundary,
+            )
+        });
         // bd-i0tn6: validation first waits out any pending publication it must
         // observe (see `lock_registry_for_commit_validation`); a cancelled wait
         // takes the plan-failure path below.
@@ -94415,7 +94414,7 @@ impl Connection {
                             match self.plan_concurrent_commit_with_registry(
                                 registry,
                                 Some(&mut txn),
-                                &prepared_safe_merges,
+                                changed_leaves,
                                 &pending_conflict_pages,
                                 &freed_pending_pages,
                                 schema_change_boundary,
@@ -94815,7 +94814,9 @@ impl Connection {
                             );
                             // bd-i0tn6: withdraw the pending mark under the
                             // guard, immediately before publication.
-                            drop(publication_lease.take());
+                            if let Some(lease) = publication_lease.take() {
+                                lease.withdraw_to_publish();
+                            }
                             let commit_card = self.finalize_concurrent_commit_with_registry(
                                 registry,
                                 plan,
@@ -118453,10 +118454,11 @@ impl Connection {
                 abort_bucket = Some("other");
                 break;
             };
-            let Some(base_page) = txn.snapshot_base_page_bytes(page) else {
+            let Some(base_page) = txn.snapshot_base_page(page) else {
                 abort_bucket = Some("other");
                 break;
             };
+            let base_page = base_page.as_bytes();
             let Some(committed_page) = txn.read_latest_committed_page_bytes(cx, page).await? else {
                 abort_bucket = Some("other");
                 break;
@@ -118489,9 +118491,9 @@ impl Connection {
                 let leaf = IndexLeafVersions {
                     page,
                     index_root,
-                    base: &base_page,
+                    base: base_page,
                     committed: &committed_page,
-                    txn: &txn_page,
+                    txn: txn_page,
                 };
                 let layout = (page_size, reserved_per_page);
                 match self
@@ -118506,7 +118508,6 @@ impl Connection {
                             latest_seq,
                             merged_page: merged.page,
                             committed_page,
-                            txn_changed_rowids: Vec::new(),
                         });
                         continue;
                     }
@@ -118519,9 +118520,9 @@ impl Connection {
 
             let btree_ref = fsqlite_types::BtreeRef::Table(fsqlite_types::TableId::new(page.get()));
             match fsqlite_mvcc::merge_leaf_table_pages_safe(
-                &base_page,
+                base_page,
                 &committed_page,
-                &txn_page,
+                txn_page,
                 page_size,
                 reserved_per_page,
                 btree_ref,
@@ -118537,7 +118538,6 @@ impl Connection {
                         latest_seq,
                         merged_page,
                         committed_page,
-                        txn_changed_rowids,
                     });
                 }
                 Ok(fsqlite_mvcc::LeafTableFastMergeOutcome::NoConflict {
@@ -118547,9 +118547,8 @@ impl Connection {
                     prepared.push(PreparedSafeMerge {
                         page,
                         latest_seq,
-                        merged_page: txn_page,
+                        merged_page: txn_page.to_vec(),
                         committed_page,
-                        txn_changed_rowids,
                     });
                 }
                 Ok(fsqlite_mvcc::LeafTableFastMergeOutcome::IntentBudgetExceeded) => {
@@ -118775,210 +118774,97 @@ impl Connection {
         Ok(Ok(merged))
     }
 
-    /// Precompute exact modified cell tags (`u64` rowid tags) for pure
-    /// non-overflow `LeafTable` (`0x0D`) mutations outside the shared
-    /// `concurrent_registry` lock using a single O(N) sorted-rowid pass
-    /// without BLAKE3 hashing or hash maps (GH#549).
-    fn precompute_concurrent_leaf_write_refinements(
-        &self,
-        txn: &TransactionKind,
-        freed_pending_pages: &[PageNumber],
-        schema_change_boundary: bool,
-    ) -> SmallVec<[(PageNumber, Vec<u64>); 4]> {
-        let mut out = SmallVec::new();
-        if schema_change_boundary
-            || !freed_pending_pages.is_empty()
-            || txn.has_allocated_or_freed_pages()
-        {
-            return out;
-        }
-        let page_size = self.pager.page_size();
-        let reserved_per_page = txn
-            .snapshot_base_page_bytes(PageNumber::ONE)
-            .and_then(|bytes| parse_database_header_checked(&bytes).ok())
-            .map_or(0u8, |header| header.reserved_per_page);
-
-        for page in txn.write_set_page_numbers() {
-            if page == PageNumber::ONE {
-                continue;
-            }
-            let (Some(base_page), Some(txn_page)) = (
-                txn.snapshot_base_page_bytes(page),
-                txn.staged_write_page_bytes(page),
-            ) else {
-                continue;
-            };
-            if base_page.first() != Some(&0x0D) || txn_page.first() != Some(&0x0D) {
-                continue;
-            }
-            let Ok(Some(changed_rowids)) = fsqlite_mvcc::diff_leaf_table_changed_rowids_no_overflow(
-                &base_page,
-                &txn_page,
-                page_size,
-                reserved_per_page,
-            ) else {
-                continue;
-            };
-            if changed_rowids.is_empty() {
-                continue;
-            }
-            let tags: Vec<u64> = changed_rowids
-                .into_iter()
-                .map(|rowid| u64::from_ne_bytes(rowid.to_ne_bytes()))
-                .collect();
-            out.push((page, tags));
-        }
-        out
-    }
-
-    fn apply_precomputed_leaf_write_refinements(
-        registry: &ConcurrentRegistry,
-        session_id: u64,
-        precomputed: &[(PageNumber, Vec<u64>)],
-    ) {
-        if precomputed.is_empty() {
-            return;
-        }
-        let mut refinements: SmallVec<[(PageNumber, PageNumber, &[u64]); 4]> = SmallVec::new();
-        {
-            let Some(handle) = registry.get(session_id) else {
-                return;
-            };
-            let pages: SmallVec<[PageNumber; 4]> =
-                precomputed.iter().map(|(page, _)| *page).collect();
-            let roots = handle.cell_read_roots(&pages);
-            for ((page, tags), root) in precomputed.iter().zip(roots) {
-                if tags.is_empty() {
-                    continue;
-                }
-                let root = root.or_else(|| handle.covered_leaf_root(*page));
-                let Some(btree_root) = root.or_else(|| {
-                    let only_this_non_header_page = handle
-                        .read_set()
-                        .iter()
-                        .all(|&rp| rp == PageNumber::ONE || rp == *page);
-                    only_this_non_header_page.then_some(*page)
-                }) else {
-                    continue;
-                };
-                refinements.push((*page, btree_root, tags.as_slice()));
-            }
-        }
-        if !refinements.is_empty()
-            && let Some(mut handle) = registry.get_mut(session_id)
-        {
-            handle.refine_leaf_table_write_witnesses(refinements);
-        }
-    }
-
-    /// Refine coarse page-level write witnesses on pure non-overflow `LeafTable`
-    /// (`0x0D`) mutations to exact `WitnessKey::Cell` witnesses derived by
-    /// diffing the transaction's staged leaf image against its snapshot base
-    /// image (GH#548, fast zero-BLAKE3 path GH#549).
+    /// The table leaves changed by `txn`, whose commit is about to be planned
+    /// (GH#548, bd-w4pr1.38.66). SSI judges its writes there by the changed
+    /// rows: writers of other rows of a leaf are no conflict, while a write
+    /// skew over the same row, or a scan of the leaf, still is one.
     ///
-    /// Runs synchronously BEFORE SSI validation for both first-committer and
-    /// merged transactions so disjoint same-leaf updates do not suffer false
-    /// page-level rw-cycles while true cell write skew and page-level range
-    /// scans still trigger full Cahill/Fekete SSI aborts.
-    fn refine_concurrent_leaf_write_witnesses(
+    /// Runs before the caller takes the registry lock (GH#549), since it costs
+    /// a pass over the cells of each leaf. A transaction alone in its process
+    /// is asked for the rows only if a peer begins before it has published, so
+    /// it passes the leaves on with their images, uncompared, unless they are
+    /// many.
+    ///
+    /// Empty when pages were taken or freed: rows may have moved between
+    /// leaves, so every written page stands as a whole.
+    fn changed_leaves_of_commit(
         &self,
-        registry: &ConcurrentRegistry,
-        session_id: u64,
         txn: &TransactionKind,
-        prepared_safe_merges: &[PreparedSafeMerge],
+        session_id: u64,
         freed_pending_pages: &[PageNumber],
         schema_change_boundary: bool,
-    ) {
+    ) -> Vec<ChangedLeaf> {
+        const MAX_LEAVES_TO_COMPARE_LATER: usize = 8;
+
         if schema_change_boundary
             || !freed_pending_pages.is_empty()
             || txn.has_allocated_or_freed_pages()
         {
-            return;
+            return Vec::new();
         }
         let page_size = self.pager.page_size();
         let reserved_per_page = txn
-            .snapshot_base_page_bytes(PageNumber::ONE)
-            .and_then(|bytes| parse_database_header_checked(&bytes).ok())
+            .snapshot_base_page(PageNumber::ONE)
+            .and_then(|page| parse_database_header_checked(page.as_bytes()).ok())
             .map_or(0u8, |header| header.reserved_per_page);
+        let leaf_images = |page| {
+            let staged = txn.staged_write_page_bytes(page)?;
+            let base = txn.snapshot_base_page(page)?;
+            let both_are_table_leaves =
+                staged.first() == Some(&0x0D) && base.as_bytes().first() == Some(&0x0D);
+            both_are_table_leaves.then_some((base, staged))
+        };
+        let mut pages = txn.write_set_page_numbers();
+        pages.retain(|page| *page != PageNumber::ONE);
 
-        let mut refinements: SmallVec<[(PageNumber, PageNumber, Vec<u64>); 4]> = SmallVec::new();
+        if pages.len() <= MAX_LEAVES_TO_COMPARE_LATER && self.concurrent_active_sessions.get() <= 1
         {
-            let Some(handle) = registry.get(session_id) else {
-                return;
-            };
-            let pages = txn.write_set_page_numbers();
-            let roots = handle.cell_read_roots(&pages);
-            for (page, root) in pages.into_iter().zip(roots) {
-                if page == PageNumber::ONE {
-                    continue;
-                }
-                let root = root.or_else(|| handle.covered_leaf_root(page));
-                let Some(btree_root) = root.or_else(|| {
-                    let only_this_non_header_page = handle
-                        .read_set()
-                        .iter()
-                        .all(|&rp| rp == PageNumber::ONE || rp == page);
-                    only_this_non_header_page.then_some(page)
-                }) else {
-                    continue;
-                };
-                if let Some(merge) = prepared_safe_merges.iter().find(|m| m.page == page) {
-                    if !merge.txn_changed_rowids.is_empty() {
-                        let tags: Vec<u64> = merge
-                            .txn_changed_rowids
-                            .iter()
-                            .map(|&rowid| u64::from_ne_bytes(rowid.to_ne_bytes()))
-                            .collect();
-                        refinements.push((page, btree_root, tags));
-                    }
-                    continue;
-                }
-                let (Some(base_page), Some(txn_page)) = (
-                    txn.snapshot_base_page_bytes(page),
-                    txn.staged_write_page_bytes(page),
-                ) else {
-                    continue;
-                };
-                if base_page.first() != Some(&0x0D) || txn_page.first() != Some(&0x0D) {
-                    continue;
-                }
-                let Ok(Some(changed_rowids)) =
-                    fsqlite_mvcc::diff_leaf_table_changed_rowids_no_overflow(
-                        &base_page,
-                        &txn_page,
+            return pages
+                .into_iter()
+                .filter_map(|page| {
+                    let (base, staged) = leaf_images(page)?;
+                    Some(ChangedLeaf::to_compare(
+                        page,
+                        base,
+                        staged.to_vec(),
                         page_size,
                         reserved_per_page,
-                    )
-                else {
-                    continue;
-                };
-                if changed_rowids.is_empty() {
-                    continue;
-                }
-                let tags: Vec<u64> = changed_rowids
-                    .into_iter()
-                    .map(|rowid| u64::from_ne_bytes(rowid.to_ne_bytes()))
-                    .collect();
-                refinements.push((page, btree_root, tags));
-            }
+                    ))
+                })
+                .collect();
         }
-        if !refinements.is_empty()
-            && let Some(mut handle) = registry.get_mut(session_id)
-        {
-            handle.refine_leaf_table_write_witnesses(
-                refinements.iter().map(|(leaf_page, btree_root, tags)| {
-                    (*leaf_page, *btree_root, tags.as_slice())
-                }),
-            );
-        }
+        let Some(handle) = self.concurrent_handle_for_session(session_id) else {
+            return Vec::new();
+        };
+        let roots = handle.lock().changed_leaf_roots(&pages);
+        pages
+            .into_iter()
+            .zip(roots)
+            .filter_map(|(page, root)| {
+                let root = root?;
+                let (base, staged) = leaf_images(page)?;
+                ChangedLeaf::compared(
+                    page,
+                    root,
+                    base.as_bytes(),
+                    staged,
+                    page_size,
+                    reserved_per_page,
+                )
+            })
+            .collect()
     }
 
+    /// `changed_leaves` are those of this commit attempt
+    /// ([`Self::changed_leaves_of_commit`]). They are named to the session
+    /// right before its validation, after every check that can refuse the
+    /// attempt and leave the transaction open.
     #[allow(clippy::too_many_lines)]
     fn plan_concurrent_commit_with_registry<'a>(
         &self,
         registry: &mut ConcurrentRegistry,
-        mut wal_txn: Option<&mut TransactionKind>,
-        prepared_safe_merges: &[PreparedSafeMerge],
+        wal_txn: Option<&mut TransactionKind>,
+        changed_leaves: Vec<ChangedLeaf>,
         pending_conflict_pages: &[PageNumber],
         freed_pending_pages: &[PageNumber],
         schema_change_boundary: bool,
@@ -119093,21 +118979,14 @@ impl Connection {
         // and re-plan here with a transaction on fallback.
         let begin_time_serializable = registry.get(session_id).is_none_or(|handle| {
             if handle.serializable()
-                && let Some(txn) = wal_txn.as_deref_mut()
+                && let Some(txn) = wal_txn
             {
                 txn.set_wal_serializable_reads(handle.wal_read_pages());
             }
             handle.serializable()
         });
-        if let Some(txn) = wal_txn.as_deref() {
-            self.refine_concurrent_leaf_write_witnesses(
-                registry,
-                session_id,
-                txn,
-                prepared_safe_merges,
-                freed_pending_pages,
-                schema_change_boundary,
-            );
+        if let Some(mut handle) = registry.get_mut(session_id) {
+            handle.name_changed_leaves(changed_leaves);
         }
         let audit_hash = session_id ^ planned_commit_seq.get();
         let gate_skipped_ssi =
@@ -119795,6 +119674,20 @@ impl Connection {
                 None
             };
             let validation_is_schema_change = schema_cookie_to_publish.is_some();
+            let changed_leaves_of_attempt = || {
+                let txn_guard = self.active_txn.borrow();
+                match (validation_session_id, txn_guard.as_ref()) {
+                    (Some(session_id), Some(txn)) if txn_has_pending_writes => self
+                        .changed_leaves_of_commit(
+                            txn,
+                            session_id,
+                            &freed_pending_pages,
+                            validation_is_schema_change,
+                        ),
+                    _ => Vec::new(),
+                }
+            };
+            let changed_leaves = changed_leaves_of_attempt();
             let mut commit_registry_guard =
                 if (is_concurrent_txn && txn_has_pending_writes) || serialized_write {
                     Some(
@@ -119818,8 +119711,9 @@ impl Connection {
                 });
             }
             // bd-i0tn6: the publication-pending mark of a successful plan,
-            // dropped right before publication or on any exit that does not
-            // publish (failed physical write, Busy retry, dropped future).
+            // withdrawn right before publication and dropped on any exit that
+            // does not publish (failed physical write, Busy retry, dropped
+            // future), which also ends the rows the attempt named (bd-wr3zd).
             let mut publication_lease: Option<PublicationPendingLease> = None;
             let mut concurrent_commit_plan: Option<PreparedConcurrentCommit> = None;
             let mut did_safe_merge = false;
@@ -119844,7 +119738,7 @@ impl Connection {
                     let plan_ref = match self.plan_concurrent_commit_with_registry(
                         registry,
                         active_txn_guard.as_mut(),
-                        &prepared_safe_merges,
+                        changed_leaves,
                         &pending_conflict_pages,
                         &freed_pending_pages,
                         schema_cookie_to_publish.is_some(),
@@ -119856,15 +119750,17 @@ impl Connection {
                             return Err(error);
                         }
                     };
+                    // Before the merges: if one fails, the transaction stays
+                    // open, and the dropped lease ends this attempt.
+                    publication_lease = Some(Self::mark_concurrent_commit_publication_pending(
+                        registry, plan_ref,
+                    )?);
                     if !prepared_safe_merges.is_empty()
                         && let Some(txn) = active_txn_guard.as_mut()
                     {
                         self.apply_prepared_safe_merges(txn, &prepared_safe_merges)?;
                         did_safe_merge = true;
                     }
-                    publication_lease = Some(Self::mark_concurrent_commit_publication_pending(
-                        registry, plan_ref,
-                    )?);
                     // End of the under-lock validate/reserve phase.
                     registry.mark_validate_done();
                 }
@@ -119968,6 +119864,7 @@ impl Connection {
                             break;
                         }
                         if commit_uses_registry {
+                            let changed_leaves = changed_leaves_of_attempt();
                             let mut retry_registry_guard = Some(
                                 self.lock_registry_for_commit_validation(
                                     cx,
@@ -119999,7 +119896,7 @@ impl Connection {
                                     let plan_ref = match self.plan_concurrent_commit_with_registry(
                                         registry,
                                         active_txn_guard.as_mut(),
-                                        &prepared_safe_merges,
+                                        changed_leaves,
                                         &pending_conflict_pages,
                                         &freed_pending_pages,
                                         schema_cookie_to_publish.is_some(),
@@ -120014,6 +119911,10 @@ impl Connection {
                                             return Err(error);
                                         }
                                     };
+                                    publication_lease =
+                                        Some(Self::mark_concurrent_commit_publication_pending(
+                                            registry, plan_ref,
+                                        )?);
                                     if !prepared_safe_merges.is_empty()
                                         && let Some(txn) = active_txn_guard.as_mut()
                                     {
@@ -120023,11 +119924,6 @@ impl Connection {
                                         )?;
                                         retry_did_safe_merge = true;
                                     }
-                                    publication_lease =
-                                        Some(Self::mark_concurrent_commit_publication_pending(
-                                            registry,
-                                            plan_ref,
-                                        )?);
                                 }
                             } else if serialized_schema_change
                                 && self.concurrent_write_generation.load(AtomicOrdering::Acquire)
@@ -120257,7 +120153,9 @@ impl Connection {
                     // immediately before publication; no validator can run in
                     // between, and the lease must release the handle so the
                     // finalizer can recycle it.
-                    drop(publication_lease.take());
+                    if let Some(lease) = publication_lease.take() {
+                        lease.withdraw_to_publish();
+                    }
                     let commit_card = self.finalize_concurrent_commit_with_registry(
                         registry,
                         plan,
@@ -390723,7 +390621,7 @@ mod pager_routing_tests {
         for sql in [
             "CREATE TABLE a (id INTEGER PRIMARY KEY, v INTEGER NOT NULL);",
             "CREATE TABLE b (id INTEGER PRIMARY KEY, v INTEGER NOT NULL);",
-            "INSERT INTO a VALUES (1, 0);",
+            "INSERT INTO a VALUES (1, 0), (2, 0);",
             "INSERT INTO b VALUES (1, 0);",
         ] {
             setup.execute(sql).await.unwrap();
@@ -390915,7 +390813,7 @@ mod pager_routing_tests {
     /// release. Runs on a default database (`repair_symbols` 0) and on one
     /// opted into WAL-FEC repair symbols.
     #[cfg(unix)]
-    fn i0tn6_disjoint_peer_case(repair_symbols: u8) {
+    fn i0tn6_disjoint_peer_case(repair_symbols: u8, b_sql: &'static [&'static str]) {
         use std::sync::atomic::Ordering;
         use std::time::{Duration, Instant};
         /// Only a B that cannot finish while A is parked comes near this; an
@@ -390931,10 +390829,9 @@ mod pager_routing_tests {
                 &["BEGIN;", "UPDATE a SET v = v + 1 WHERE id = 1;"],
             );
             let b_started = Instant::now();
-            let (b_done, b_progress, b_handle) = run_peer_statements(
-                &db,
-                &["BEGIN;", "UPDATE b SET v = v + 1 WHERE id = 1;", "COMMIT;"],
-            );
+            let (b_done, b_progress, b_handle) = run_peer_statements(&db, b_sql);
+            // The open, then each statement.
+            let b_all_steps = b_sql.len() + 1;
             // A stays parked, durable and unpublished, until this returns:
             // B's COMMIT result is received before A's release is sent.
             let b_in_window = b_done.recv_timeout(B_SAFETY_DEADLINE).ok();
@@ -390943,7 +390840,7 @@ mod pager_routing_tests {
             parked.release.send(()).unwrap();
             eprintln!(
                 "bd-c2mbm i0tn6 disjoint peer: repair_symbols={repair_symbols} \
-                 resolved_before_release={} elapsed={b_elapsed:?} steps={b_steps}/4",
+                 resolved_before_release={} elapsed={b_elapsed:?} steps={b_steps}/{b_all_steps}",
                 b_in_window.is_some()
             );
             let a_res = parked
@@ -390956,7 +390853,7 @@ mod pager_routing_tests {
                 let closed = b_handle.join().expect("B thread");
                 panic!(
                     "a disjoint peer must commit while A's durable commit waits to publish; \
-                     B had finished {b_steps} of its 4 steps (open, BEGIN, UPDATE, COMMIT) when \
+                     B had finished {b_steps} of its {b_all_steps} steps (the open, {b_sql:?}) when \
                      the {B_SAFETY_DEADLINE:?} deadline released A, and resolved only after the \
                      release ({late:?}; close {closed:?})"
                 );
@@ -390980,9 +390877,32 @@ mod pager_routing_tests {
     }
 
     #[cfg(unix)]
+    const I0TN6_WRITES_B: [&str; 3] = ["BEGIN;", "UPDATE b SET v = v + 1 WHERE id = 1;", "COMMIT;"];
+
+    #[cfg(unix)]
     #[test]
     fn i0tn6_disjoint_peer_commits_while_a_durable_commit_is_unpublished() {
-        i0tn6_disjoint_peer_case(0);
+        i0tn6_disjoint_peer_case(0, &I0TN6_WRITES_B);
+    }
+
+    /// GH#548, bd-w4pr1.38.66: B also reads the other row of the leaf A
+    /// changed. A was alone when it validated, so nobody had compared that
+    /// leaf by then. B's validation must do it and see that A changed row 1
+    /// alone. A build that lets A's leaf stand as a whole makes B wait for the
+    /// release. The peer that reads row 1 must wait:
+    /// `i0tn6_peer_reading_unpublished_writes_waits_for_publication`.
+    #[cfg(unix)]
+    #[test]
+    fn i0tn6_peer_reading_another_row_of_an_unpublished_leaf_commits() {
+        i0tn6_disjoint_peer_case(
+            0,
+            &[
+                "BEGIN;",
+                "SELECT v FROM a WHERE id = 2;",
+                "UPDATE b SET v = v + 1 WHERE id = 1;",
+                "COMMIT;",
+            ],
+        );
     }
 
     /// bd-c2mbm: the same on a database opted into WAL-FEC repair symbols,
@@ -390990,7 +390910,7 @@ mod pager_routing_tests {
     #[cfg(all(unix, feature = "native"))]
     #[test]
     fn i0tn6_disjoint_peer_commits_while_a_durable_commit_is_unpublished_with_wal_fec() {
-        i0tn6_disjoint_peer_case(2);
+        i0tn6_disjoint_peer_case(2, &I0TN6_WRITES_B);
     }
 
     /// bd-i0tn6 S3: a peer that read a page A wrote could form an SSI edge

@@ -46668,17 +46668,12 @@ where
         self.write_pages_sorted.clone()
     }
 
-    fn staged_write_page_bytes(&self, page_no: PageNumber) -> Option<Vec<u8>> {
-        self.write_set
-            .get(&page_no)
-            .map(|staged| staged.as_page_bytes().to_vec())
+    fn staged_write_page_bytes(&self, page_no: PageNumber) -> Option<&[u8]> {
+        self.write_set.get(&page_no).map(StagedPage::as_page_bytes)
     }
 
-    fn snapshot_base_page_bytes(&self, page_no: PageNumber) -> Option<Vec<u8>> {
-        self.txn_read_cache
-            .borrow()
-            .get(&page_no)
-            .map(|page| page.as_bytes().to_vec())
+    fn snapshot_base_page(&self, page_no: PageNumber) -> Option<PageData> {
+        self.txn_read_cache.borrow().get(&page_no).cloned()
     }
 
     fn read_latest_committed_page_bytes<'a>(
