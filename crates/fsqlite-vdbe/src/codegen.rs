@@ -38882,44 +38882,53 @@ pub fn codegen_insert(
                 && stmt.upsert.is_empty()
                 && stmt.returning.is_empty()
                 && stmt.with.is_none()
-                && let Some(source) = insert_transfer_source(select_stmt, table, schema, stmt_level) =>
+                && let Some(transfer) = insert_transfer_source(select_stmt, table, schema, stmt_level) =>
         {
-            codegen_insert_transfer(
-                b,
-                source,
-                table,
-                table_cursor,
-                effective_rowid_oe(table, stmt_level),
-                ctx,
-            );
+            let rowid_oe = effective_rowid_oe(table, stmt_level);
+            if insert_transfer_needs_empty_target(table) {
+                // Stock tests such a target for emptiness at run time and
+                // copies row by row when it holds a row (insert.c
+                // `emptyDestTest`): a row already there could need other
+                // rowids in the index entries, or break a UNIQUE index that
+                // the copied keys are not checked against.
+                let copy_label = b.emit_label();
+                let row_by_row_label = b.emit_label();
+                let done_label = b.emit_label();
+                b.emit_jump_to_label(Opcode::Rewind, table_cursor, 0, copy_label, P4::None, 0);
+                b.emit_jump_to_label(Opcode::Goto, 0, 0, row_by_row_label, P4::None, 0);
+                b.resolve_label(copy_label);
+                codegen_insert_transfer(b, &transfer, table, table_cursor, rowid_oe, ctx);
+                b.emit_jump_to_label(Opcode::Goto, 0, 0, done_label, P4::None, 0);
+                b.resolve_label(row_by_row_label);
+                codegen_insert_select_row_by_row(
+                    b,
+                    stmt,
+                    select_stmt,
+                    table_cursor,
+                    table,
+                    schema,
+                    target_alias,
+                    ctx,
+                    oe_flag,
+                    stmt_level,
+                )?;
+                b.resolve_label(done_label);
+            } else {
+                codegen_insert_transfer(b, &transfer, table, table_cursor, rowid_oe, ctx);
+            }
         }
         InsertSource::Select(select_stmt) => {
-            let target_mapping = build_insert_target_mapping(&stmt.columns, table)?;
-
-            let expected_cols = if let Some(mapping) = target_mapping.as_ref() {
-                Some(mapping.expected_source_cols)
-            } else {
-                Some(table.columns.len())
-            };
-
-            codegen_insert_select(
+            codegen_insert_select_row_by_row(
                 b,
+                stmt,
                 select_stmt,
                 table_cursor,
                 table,
                 schema,
-                &stmt.returning,
                 target_alias,
                 ctx,
                 oe_flag,
                 stmt_level,
-                expected_cols,
-                target_mapping
-                    .as_ref()
-                    .and_then(|mapping| mapping.explicit_rowid_source_pos),
-                target_mapping
-                    .as_ref()
-                    .map(|mapping| mapping.col_mapping.as_slice()),
             )?;
         }
         InsertSource::DefaultValues => {
@@ -40574,15 +40583,15 @@ fn type_affinity_for_char(ch: char) -> TypeAffinity {
 /// target takes rows only from a STRICT source, and its CHECK constraints
 /// must be the source's. The rowid conflict action is ABORT or ROLLBACK.
 ///
-/// This first cut also needs a target with no index, so no index entry has
-/// to be copied and no target row can make the copy fall back (stock tests an
-/// indexed target for emptiness at run time).
+/// Every index of the target needs an equivalent index of the source
+/// ([`transfer_compatible_index`], stock's `xferCompatibleIndex`), whose
+/// entries are copied as they are stored; the source may have more indexes.
 fn insert_transfer_source<'a>(
     select: &SelectStatement,
     target: &TableSchema,
     schema: &'a [TableSchema],
     stmt_level: Option<ConflictAction>,
-) -> Option<&'a TableSchema> {
+) -> Option<InsertTransfer<'a>> {
     if select.with.is_some()
         || !select.body.compounds.is_empty()
         || !select.order_by.is_empty()
@@ -40630,7 +40639,6 @@ fn insert_transfer_source<'a>(
         || source.without_rowid
         || target.without_rowid
         || (target.strict && !source.strict)
-        || !target.indexes.is_empty()
         || source.columns.len() != target.columns.len()
         || !matches!(effective_rowid_oe(target, stmt_level), OE_ABORT | OE_ROLLBACK)
     {
@@ -40666,26 +40674,118 @@ fn insert_transfer_source<'a>(
                 .iter()
                 .zip(&source.check_constraints)
                 .all(|(to, from)| to.expr == from.expr));
-    same_checks.then_some(source)
+    if !same_checks {
+        return None;
+    }
+    let same_names = target
+        .columns
+        .iter()
+        .zip(&source.columns)
+        .all(|(to, from)| to.name.eq_ignore_ascii_case(&from.name));
+    let source_indexes = target
+        .indexes
+        .iter()
+        .map(|to| {
+            source
+                .indexes
+                .iter()
+                .find(|from| transfer_compatible_index(to, target, from, source, same_names))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    Some(InsertTransfer {
+        source,
+        source_indexes,
+    })
 }
 
-/// Copy every record of `source` into `target` as it is stored (bd-j4e7a), as
-/// stock's transfer optimization does for a table with no index: each source
-/// cell's record bytes are inserted with no decoding and no re-encoding, so
-/// the target stores exactly the source's bytes. A rowid alias keeps each
-/// row's rowid, and `Insert` raises the rowid's conflict (`rowid_oe`) as the
-/// row-by-row path does; a table without one gets new rowids, as stock gives
-/// it. `write_cursor` is already open on `target`.
+/// What `INSERT INTO target SELECT * FROM source` copies as stored (bd-j4e7a):
+/// the source table, and for each index of the target, in its order, the
+/// source index whose entries it takes.
+struct InsertTransfer<'a> {
+    source: &'a TableSchema,
+    source_indexes: Vec<&'a IndexSchema>,
+}
+
+/// Whether the entries of `from`, an index of `source`, are entries of `to`,
+/// an index of `target`, as stock's `xferCompatibleIndex` decides: the same
+/// uniqueness and declared conflict action, and term by term the same column
+/// (by position: the two tables' columns already match position by position),
+/// sort order and collation. An expression term or a partial-index WHERE has
+/// to be the same SQL, and only counts when both tables name their columns
+/// alike, since the SQL refers to columns by name. Anything else, such as the
+/// same collation spelled on the column in one index and on the term in the
+/// other, sends the statement row by row.
+fn transfer_compatible_index(
+    to: &IndexSchema,
+    target: &TableSchema,
+    from: &IndexSchema,
+    source: &TableSchema,
+    same_names: bool,
+) -> bool {
+    let same_text = |lhs: Option<&str>, rhs: Option<&str>| match (lhs, rhs) {
+        (None, None) => true,
+        (Some(lhs), Some(rhs)) => same_names && lhs == rhs,
+        _ => false,
+    };
+    let same_collation = |lhs: Option<&str>, rhs: Option<&str>| match (lhs, rhs) {
+        (None, None) => true,
+        (Some(lhs), Some(rhs)) => lhs.eq_ignore_ascii_case(rhs),
+        _ => false,
+    };
+    let terms = to.key_term_count();
+    to.is_unique == from.is_unique
+        && to.conflict_action == from.conflict_action
+        && terms == from.key_term_count()
+        && same_text(to.where_clause.as_deref(), from.where_clause.as_deref())
+        && (0..terms).all(|slot| {
+            let same_term = match (
+                to.key_term_column(target, slot),
+                from.key_term_column(source, slot),
+            ) {
+                (Some(to_column), Some(from_column)) => to_column == from_column,
+                (None, None) => same_text(to.key_term_sql(slot), from.key_term_sql(slot)),
+                _ => false,
+            };
+            same_term
+                && to.key_term_descending(slot) == from.key_term_descending(slot)
+                && same_collation(to.key_term_collation(slot), from.key_term_collation(slot))
+        })
+}
+
+/// Whether the copy must find `target` empty, which stock tests at run time
+/// before it copies (insert.c `emptyDestTest`): a table without a rowid alias
+/// that has an index keeps the source's rowids, which a row already in the
+/// target could hold, and the copied keys of a UNIQUE index are not checked
+/// against the target's (a conflict action other than ABORT or ROLLBACK, the
+/// third case, never reaches the copy here).
+fn insert_transfer_needs_empty_target(target: &TableSchema) -> bool {
+    (!target.indexes.is_empty() && !target.columns.iter().any(|column| column.is_ipk))
+        || target.indexes.iter().any(|index| index.is_unique)
+}
+
+/// Copy every record of the source into `target` as it is stored (bd-j4e7a),
+/// as stock's transfer optimization does: each source cell's record bytes
+/// are inserted with no decoding and no re-encoding, so the target stores
+/// exactly the source's bytes. A rowid alias keeps each row's rowid, and
+/// `Insert` raises the rowid's conflict (`rowid_oe`) as the row-by-row path
+/// does. A table without one gets new rowids when it has no index, as stock
+/// gives it; with an index, which holds rowids, it keeps the source's, and the
+/// caller has made sure the target is empty. Then each target index takes
+/// the entries of its source index as they are stored, from the first key to
+/// the last. `write_cursor` is open on `target` and the next cursors on its
+/// indexes, in order.
 fn codegen_insert_transfer(
     b: &mut ProgramBuilder,
-    source: &TableSchema,
+    transfer: &InsertTransfer<'_>,
     target: &TableSchema,
     write_cursor: i32,
     rowid_oe: u16,
     ctx: &CodegenContext,
 ) {
-    debug_assert!(target.indexes.is_empty());
-    let read_cursor = write_cursor + 1;
+    let source = transfer.source;
+    debug_assert_eq!(transfer.source_indexes.len(), target.indexes.len());
+    #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
+    let read_cursor = write_cursor + 1 + target.indexes.len() as i32;
     let rowid_reg = b.alloc_reg();
     let record_reg = b.alloc_reg();
     let done_label = b.emit_label();
@@ -40699,7 +40799,7 @@ fn codegen_insert_transfer(
     );
     b.emit_jump_to_label(Opcode::Rewind, read_cursor, 0, done_label, P4::None, 0);
     let loop_body = b.current_addr();
-    if target.columns.iter().any(|column| column.is_ipk) {
+    if target.columns.iter().any(|column| column.is_ipk) || !target.indexes.is_empty() {
         b.emit_op(Opcode::Rowid, read_cursor, rowid_reg, 0, P4::None, 0);
     } else {
         b.emit_op(
@@ -40731,6 +40831,81 @@ fn codegen_insert_transfer(
     b.emit_op(Opcode::Next, read_cursor, loop_body as i32, 0, P4::None, 0);
     b.resolve_label(done_label);
     b.emit_op(Opcode::Close, read_cursor, 0, 0, P4::None, 0);
+
+    // Each index's entries, key by key (stock's index loop). The key already
+    // holds the row's rowid, which the table copy kept.
+    let key_reg = b.alloc_reg();
+    #[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
+    for (offset, (to, from)) in target.indexes.iter().zip(&transfer.source_indexes).enumerate() {
+        let index_cursor = write_cursor + 1 + offset as i32;
+        let index_done = b.emit_label();
+        b.emit_op(
+            Opcode::OpenRead,
+            read_cursor,
+            from.root_page,
+            0,
+            P4::Index(from.name.clone()),
+            0,
+        );
+        b.emit_jump_to_label(Opcode::Rewind, read_cursor, 0, index_done, P4::None, 0);
+        let index_loop = b.current_addr();
+        b.emit_op(Opcode::RowData, read_cursor, key_reg, 0, P4::None, 0);
+        b.emit_op(
+            Opcode::IdxInsert,
+            index_cursor,
+            key_reg,
+            0,
+            P4::Table(to.name.clone()),
+            0,
+        );
+        b.emit_op(Opcode::Next, read_cursor, index_loop as i32, 0, P4::None, 0);
+        b.resolve_label(index_done);
+        b.emit_op(Opcode::Close, read_cursor, 0, 0, P4::None, 0);
+    }
+}
+
+/// `INSERT INTO target SELECT ...` row by row: each source row's values are
+/// computed and stored as an INSERT of those values would store them.
+#[allow(clippy::too_many_arguments)]
+fn codegen_insert_select_row_by_row(
+    b: &mut ProgramBuilder,
+    stmt: &InsertStatement,
+    select_stmt: &SelectStatement,
+    table_cursor: i32,
+    table: &TableSchema,
+    schema: &[TableSchema],
+    target_alias: Option<&str>,
+    ctx: &CodegenContext,
+    oe_flag: u16,
+    stmt_level: Option<ConflictAction>,
+) -> Result<(), CodegenError> {
+    let target_mapping = build_insert_target_mapping(&stmt.columns, table)?;
+
+    let expected_cols = if let Some(mapping) = target_mapping.as_ref() {
+        Some(mapping.expected_source_cols)
+    } else {
+        Some(table.columns.len())
+    };
+
+    codegen_insert_select(
+        b,
+        select_stmt,
+        table_cursor,
+        table,
+        schema,
+        &stmt.returning,
+        target_alias,
+        ctx,
+        oe_flag,
+        stmt_level,
+        expected_cols,
+        target_mapping
+            .as_ref()
+            .and_then(|mapping| mapping.explicit_rowid_source_pos),
+        target_mapping
+            .as_ref()
+            .map(|mapping| mapping.col_mapping.as_slice()),
+    )
 }
 
 /// Emit the INSERT loop for `INSERT INTO target SELECT ... FROM source`.
