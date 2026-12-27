@@ -359,6 +359,75 @@ const FOREIGN_KEYS: &[Script] = &[
     },
 ];
 
+const TWELVE_ROWS: &str = "INSERT INTO t(id, a, c) VALUES (1, 1, 1), (2, 2, 2), (3, 3, 3), \
+                           (4, 4, 4), (5, 1, 5), (6, 2, 6), (7, 3, 7), (8, 4, 8), (9, 1, 9), \
+                           (10, 2, 10), (11, 3, 11), (12, 9, 12)";
+
+/// A WHERE is tested once for a row, whatever the row comes from: a join, a
+/// subquery, a compound, a window or a table function. A second test of
+/// `tick() % 2 = 0` calls it more often than stock does and keeps other rows.
+const FILTERS: &[Script] = &[
+    Script {
+        name: "filters_over_joins",
+        steps: &[
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a, c)",
+            TWELVE_ROWS,
+            "CREATE TABLE d(x INTEGER PRIMARY KEY, y)",
+            "INSERT INTO d VALUES (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four')",
+            "SELECT count(*) FROM t LEFT JOIN d ON d.x = t.a WHERE tick() % 2 = 0",
+            CALLS,
+            "SELECT t.id, d.y FROM t LEFT JOIN d ON d.x = t.a WHERE tick() % 3 = 0 ORDER BY t.id",
+            CALLS,
+            "SELECT d.y, count(*), sum(t.id) FROM t LEFT JOIN d ON d.x = t.a \
+             WHERE tick() % 2 = 0 GROUP BY d.y ORDER BY d.y",
+            CALLS,
+            // Terms that read the outer table, and one ahead of the call. Stock tests
+            // them before it looks for the partner, so each row has one here.
+            "INSERT INTO d VALUES (9, 'nine')",
+            "SELECT count(*), sum(t.id) FROM t CROSS JOIN d ON d.x = t.a \
+             WHERE (tick() + t.c * 0) % 2 = 0",
+            CALLS,
+            "SELECT count(*), sum(t.id) FROM t LEFT JOIN d ON d.x = t.a \
+             WHERE t.c > 4 AND (tick() + t.c * 0) % 2 = 0",
+            CALLS,
+            "CREATE TABLE s AS SELECT t.id, d.y FROM t LEFT JOIN d ON d.x = t.a \
+             WHERE tick() % 2 = 0",
+            "SELECT * FROM s",
+            CALLS,
+            "INSERT INTO s SELECT t.id, d.y FROM t LEFT JOIN d ON d.x = t.a WHERE tick() % 5 = 0",
+            "SELECT * FROM s",
+            CALLS,
+        ],
+        refused: 0,
+    },
+    Script {
+        name: "filters_over_other_sources",
+        steps: &[
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a, c)",
+            TWELVE_ROWS,
+            "SELECT count(*), sum(id) FROM (SELECT id FROM t LIMIT 10) WHERE tick() % 2 = 0",
+            CALLS,
+            "SELECT id FROM (SELECT id FROM t LIMIT 11) WHERE tick() % 3 = 0",
+            CALLS,
+            "SELECT count(*), sum(k) FROM (SELECT id AS k FROM t UNION ALL SELECT 100) \
+             WHERE tick() % 2 = 0",
+            CALLS,
+            "SELECT count(*), sum(r) FROM (SELECT row_number() OVER (ORDER BY c) AS r FROM t) \
+             WHERE tick() % 2 = 0",
+            CALLS,
+            "SELECT count(*), sum(value) FROM json_each('[1, 2, 3, 4, 5, 6, 7]') \
+             WHERE tick() % 2 = 0",
+            CALLS,
+            "SELECT value FROM json_each('[1, 2, 3, 4, 5, 6, 7, 8, 9]') WHERE tick() % 4 = 0",
+            CALLS,
+            "SELECT count(*), sum(n) FROM (SELECT a, count(*) AS n FROM t GROUP BY a) \
+             WHERE tick() % 2 = 0",
+            CALLS,
+        ],
+        refused: 0,
+    },
+];
+
 /// The built-in functions, whose values no test can predict: what the
 /// observers saw is compared with what is stored.
 const BUILT_INS: &[Script] = &[Script {
@@ -573,6 +642,35 @@ fn triggers_see_the_values_and_rows_the_statement_writes() {
 #[test]
 fn foreign_keys_check_the_values_and_rows_the_statement_writes() {
     assert_scripts_match_stock(FOREIGN_KEYS);
+}
+
+#[test]
+fn a_filter_tests_each_row_once() {
+    assert_scripts_match_stock(FILTERS);
+}
+
+/// Where a row of the outer table has several partners, a WHERE that reads no
+/// table is tested once for each joined row. Stock tests it once for the outer
+/// row, before it looks for the partners, and so keeps all of them or none.
+#[test]
+fn a_filter_over_a_join_to_many_tests_each_joined_row_once() {
+    asupersync::test_utils::run_test(|| async {
+        let conn = open_frank(":memory:").await;
+        for sql in [
+            "CREATE TABLE t(id INTEGER PRIMARY KEY, a, c)",
+            TWELVE_ROWS,
+            "CREATE TABLE m(k, v)",
+            "INSERT INTO m VALUES (1, 'a'), (1, 'b'), (2, 'c'), (2, 'd'), (2, 'e'), (4, 'f')",
+        ] {
+            conn.execute(sql).await.unwrap();
+        }
+        let joined = "SELECT count(*) FROM t LEFT JOIN m ON m.k = t.a WHERE tick() > 0";
+        let rows = frank_step(&conn, joined, false).await;
+        assert_eq!(rows, Ok(vec![vec!["21".to_owned()]]));
+        // The call that asks is the 22nd.
+        let calls = frank_step(&conn, CALLS, false).await;
+        assert_eq!(calls, Ok(vec![vec!["22".to_owned()]]));
+    });
 }
 
 #[test]

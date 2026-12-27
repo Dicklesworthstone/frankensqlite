@@ -152380,6 +152380,17 @@ impl Connection {
             })
             .await?;
         }
+        // A WHERE pushed into the primary scan has been tested whole on each of
+        // its rows. The filters below may test it again, unless it is volatile:
+        // of the rows that passed `random() % 2 = 0` a second test would keep
+        // half. Stock tests such a term once, for the outer row.
+        let effective_where_clause_for_eval =
+            effective_where_clause_for_eval.filter(|where_expr| {
+                primary_where_pushdown.is_none()
+                    || keyset_stream_active
+                    || has_missing_content
+                    || !self.expr_is_volatile(where_expr)
+            });
 
         // ── 4. Perform joins ──
         // Start with primary table rows as "left" side.
