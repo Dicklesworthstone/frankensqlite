@@ -98668,7 +98668,8 @@ impl Connection {
                         // expression (bd-hh8k2). The table's own expressions
                         // already resolve cleanly. Unlike CREATE TABLE, an
                         // unknown function is not reported here: stock's
-                        // schema reload defers it (bd-crtfn).
+                        // schema reload defers it (bd-crtfn), to the row
+                        // check below when one runs (bd-acufn).
                         let mut resolution_error = None;
                         for constraint in &col_def.constraints {
                             if let ColumnConstraintKind::Check(expr) = &constraint.kind {
@@ -99075,7 +99076,34 @@ impl Connection {
                         quote_identifier(&table.name),
                         violation_predicates
                     );
-                    let validation = self.fk_validation_query(&check_sql, &[]).await;
+                    // bd-acufn: stock's quick_check codes what it checks
+                    // before it reads a row, so a function no registry knows
+                    // fails the ALTER on an empty table too: the new column's
+                    // generated expression when the check reads the column
+                    // (computed first in each row), then its CHECKs unless
+                    // they are ignored.
+                    let reads_column = type_read.is_some() || null_predicate.is_some();
+                    let generated = col_def.constraints.iter().filter_map(|c| match &c.kind {
+                        ColumnConstraintKind::Generated { expr, .. } if reads_column => {
+                            Some((expr, TableExprSite::ROW_CHECK_GENERATED))
+                        }
+                        _ => None,
+                    });
+                    let checks = col_def.constraints.iter().filter_map(|c| match &c.kind {
+                        ColumnConstraintKind::Check(expr) if !check_exprs.is_empty() => {
+                            Some((expr, TableExprSite::ROW_CHECK_CHECK))
+                        }
+                        _ => None,
+                    });
+                    let unknown_function = generated.chain(checks).find_map(|(expr, site)| {
+                        let mut error = None;
+                        self.resolve_table_expr(expr, site, &mut error);
+                        error.filter(|message| message.starts_with("no such function: "))
+                    });
+                    let validation = match unknown_function {
+                        Some(message) => Err(FrankenError::FunctionError(message)),
+                        None => self.fk_validation_query(&check_sql, &[]).await,
+                    };
                     if !matches!(&validation, Ok(rows) if rows.is_empty()) {
                         if let Some(slot) = self
                             .schema
@@ -99104,6 +99132,20 @@ impl Connection {
                                 return Err(FrankenError::FunctionError(
                                     "constraint failed".to_owned(),
                                 ));
+                            }
+                            // bd-acufn: stock's quick_check codes the column's
+                            // expressions from the reloaded schema, whose
+                            // resolution deferred an unknown name, so its
+                            // codegen reports it: "unknown function: NAME()",
+                            // on an empty table too.
+                            Err(FrankenError::FunctionError(message))
+                                if message.starts_with("no such function: ") =>
+                            {
+                                let name =
+                                    message.strip_prefix("no such function: ").unwrap_or_default();
+                                return Err(FrankenError::FunctionError(format!(
+                                    "unknown function: {name}()"
+                                )));
                             }
                             Err(err) => return Err(err),
                         };
@@ -226355,7 +226397,8 @@ struct TableExprSite {
     /// Report a function no registry knows, as stock's CREATE TABLE does
     /// ("no such function: NAME", bd-crtfn). ALTER TABLE ADD COLUMN does
     /// not: stock resolves the new column while it reloads the schema, which
-    /// defers that error to the code that calls the function.
+    /// defers that error to the code that calls the function, the row check
+    /// stock then runs as a quick_check (bd-acufn).
     reports_unknown_functions: bool,
 }
 
@@ -226375,6 +226418,14 @@ impl TableExprSite {
     const ADD_COLUMN_GENERATED: Self = Self {
         generated: true,
         reports_unknown_functions: false,
+    };
+    const ROW_CHECK_CHECK: Self = Self {
+        generated: false,
+        reports_unknown_functions: true,
+    };
+    const ROW_CHECK_GENERATED: Self = Self {
+        generated: true,
+        reports_unknown_functions: true,
     };
 }
 

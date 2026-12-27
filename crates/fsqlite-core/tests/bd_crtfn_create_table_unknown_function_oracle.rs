@@ -12,7 +12,10 @@
 //! What must not change: a schema written while its function was registered
 //! still opens and reads without it, in fsqlite as in stock, whichever
 //! engine wrote it; ALTER TABLE ADD COLUMN still defers an unknown name, as
-//! stock's schema reload does; an application function resolves; and no
+//! stock's schema reload does, to the row check stock runs after adding a
+//! CHECK constraint, a NOT NULL generated column or a column of a STRICT
+//! table, which reports "unknown function: NAME()" (bd-acufn); an
+//! application function resolves; and no
 //! name stock's `pragma_function_list` lists is refused unless fsqlite's own
 //! SELECT refuses it too. On an attached database CREATE TABLE resolves the
 //! connection's application functions and refuses an unknown name, as on main.
@@ -114,7 +117,47 @@ const CASES: &[(&[&str], &str)] = &[
     // ALTER TABLE ADD COLUMN defers an unknown name; its other errors stand.
     (TABLE_T, "ALTER TABLE t ADD COLUMN z AS (nosuch(x))"),
     (TABLE_T, "ALTER TABLE t ADD COLUMN w CHECK (abs(w, 1))"),
+    // bd-acufn: the row check stock runs after adding a CHECK constraint, a
+    // NOT NULL generated column or a column of a STRICT table compiles the
+    // deferred name, on an empty table too; ignore_check_constraints skips
+    // the CHECK constraints in it.
+    (TABLE_T, "ALTER TABLE t ADD COLUMN w CHECK (nosuch(w))"),
+    (TABLE_T_ROW, "ALTER TABLE t ADD COLUMN w CHECK (nosuch(w))"),
+    (
+        TABLE_T_ROW,
+        "ALTER TABLE t ADD COLUMN v NOT NULL DEFAULT 1 CHECK (NoSuch(v))",
+    ),
+    (
+        TABLE_T_ROW,
+        "ALTER TABLE t ADD COLUMN w CHECK (w IS NULL OR nosuch(w))",
+    ),
+    (
+        TABLE_T,
+        "ALTER TABLE t ADD COLUMN g AS (nosuch(x)) NOT NULL",
+    ),
+    (
+        TABLE_T_ROW,
+        "ALTER TABLE t ADD COLUMN g AS (nosuch(x)) NOT NULL",
+    ),
+    (
+        &["CREATE TABLE s(x INT) STRICT"],
+        "ALTER TABLE s ADD COLUMN g INT AS (nosuch(x))",
+    ),
+    (
+        &["CREATE TABLE s(x INT) STRICT", "INSERT INTO s VALUES (1)"],
+        "ALTER TABLE s ADD COLUMN g INT AS (nosuch(x))",
+    ),
+    (
+        &[
+            "CREATE TABLE t(x)",
+            "INSERT INTO t VALUES (1)",
+            "PRAGMA ignore_check_constraints = ON",
+        ],
+        "ALTER TABLE t ADD COLUMN w CHECK (nosuch(w))",
+    ),
 ];
+
+const TABLE_T_ROW: &[&str] = &["CREATE TABLE t(x)", "INSERT INTO t VALUES (1)"];
 
 const SCHEMA: &str = "SELECT 'main', type, name, sql FROM sqlite_schema \
      UNION ALL SELECT 'temp', type, name, sql FROM sqlite_temp_schema ORDER BY 1, 3";
