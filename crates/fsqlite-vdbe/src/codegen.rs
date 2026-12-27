@@ -62544,11 +62544,17 @@ fn emit_scalar_subquery_uncached(
         // path that materializes the matching rows, sorts by the ORDER BY terms,
         // and reads the (OFFSET+1)-th result value. (An OFFSET without ORDER BY
         // has an unspecified order in SQLite, so that keeps the first-row scan.)
-        // A rowid equality matches at most one row, so its order is moot.
+        // A rowid equality matches at most one row, so its order is moot. An
+        // OFFSET is not: it skips that row (bd-b27yl).
+        let has_offset = subquery
+            .limit
+            .as_ref()
+            .is_some_and(|limit| limit.offset.is_some());
         if subquery.order_by.is_empty()
-            || where_clause.as_deref().is_some_and(|where_expr| {
-                extract_exists_rowid_probe(where_expr, table, sub_alias).is_some()
-            })
+            || (!has_offset
+                && where_clause.as_deref().is_some_and(|where_expr| {
+                    extract_exists_rowid_probe(where_expr, table, sub_alias).is_some()
+                }))
         {
             // Non-aggregate scalar subquery: the first matching row's first
             // column value. The walk visits rows in rowid order, as a scan

@@ -618,6 +618,28 @@ const STATEMENTS: &[(&str, &[i64])] = &[
          SET n = (SELECT m.id FROM m WHERE m.a = excluded.n ORDER BY m.c DESC LIMIT 1)",
         &[],
     ),
+    // bd-b27yl: the one row that a rowid equality finds is the row that an
+    // OFFSET skips, whatever the ORDER BY.
+    (
+        "UPDATE u SET n = (SELECT t.g FROM t WHERE t.id = u.id ORDER BY t.r LIMIT 1 OFFSET 1), \
+         r = (SELECT t.r FROM t WHERE t.id = u.id AND t.g > 1 ORDER BY t.n LIMIT 1 OFFSET 0)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT t.id FROM t WHERE rowid = u.id ORDER BY t.n LIMIT 1 OFFSET ?1), \
+         r = (SELECT t.id FROM t WHERE t.id = u.id ORDER BY t.n LIMIT -1 OFFSET ?2)",
+        &[-1, 1],
+    ),
+    (
+        "DELETE FROM u WHERE (SELECT t.id FROM t WHERE t.id = u.id AND t.g > 1 \
+         ORDER BY t.n LIMIT 1 OFFSET 1) > 0 OR u.id = 7",
+        &[],
+    ),
+    (
+        "INSERT INTO u(id, n) SELECT id, n FROM t WHERE id < 30 ON CONFLICT(id) DO UPDATE \
+         SET n = (SELECT t.id FROM t WHERE t.id = excluded.id ORDER BY t.n LIMIT 1 OFFSET 1)",
+        &[],
+    ),
     // bd-w4pr1.38.84: EXISTS with an equality on the first column of a wider
     // index alone, with NULL keys, probe values of every storage class and
     // other terms that the index entry or the row answers.
