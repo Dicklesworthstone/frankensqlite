@@ -353,7 +353,8 @@ use fsqlite_mvcc::{
     ConcurrentRowIdAllocator,
     ConcurrentSavepoint, FcwResult, FlatCombiningMetrics, GcScheduler, GcTickResult, GcTodo,
     InProcessPageLockTable, MvccError, PreparedConcurrentCommit, PublicationPendingLease,
-    RowidAllocSavepointMark, SharedConcurrentHandle, SharedSessionRowIdCache, SsiDecisionCard,
+    RowIdAllocError, RowidAllocSavepointMark, SharedConcurrentHandle, SharedSessionRowIdCache,
+    SsiDecisionCard,
     SsiDecisionCardDraft,
     SsiDecisionQuery,
     SsiDecisionType, SsiEProcessConfig, SsiEProcessGate, SsiEProcessSnapshot, SsiEvidenceLedger,
@@ -19734,10 +19735,13 @@ pub struct Connection {
     concurrent_txn_rowid_mark: RefCell<Option<RowidAllocSavepointMark>>,
     /// bd-w4pr1.9: per-connection session-scoped cache of reserved rowid ranges
     /// drawn from `_shared_mvcc_state.rowid_allocator`. Lazily initialized on
-    /// first concurrent VDBE execution and shared with `VdbeEngine` via `Rc` so
-    /// direct-insert-only and 1-row autocommit paths pay zero heap allocation
-    /// and zero `RefCell` borrow overhead.
+    /// first concurrent VDBE execution, or on the first implicit rowid a direct
+    /// insert takes beside another open connection, and shared with
+    /// `VdbeEngine` via `Arc`.
     concurrent_rowid_cache: std::cell::OnceCell<Arc<SharedSessionRowIdCache>>,
+    /// bd-dirid: the rowid a direct insert lane last took from the shared
+    /// allocator, until its row lands or the lane gives it back.
+    direct_insert_allocated_rowid: Cell<Option<i64>>,
     /// Private `:memory:` direct-DML roots already registered with the
     /// concurrent write surface for the current session. Direct mutation
     /// fast paths can update transaction-local state before any page bytes are
@@ -22284,6 +22288,7 @@ impl Connection {
             concurrent_session_id: RefCell::new(None),
             concurrent_txn_rowid_mark: RefCell::new(None),
             concurrent_rowid_cache: std::cell::OnceCell::new(),
+            direct_insert_allocated_rowid: Cell::new(None),
             memory_concurrent_synced_write_roots: RefCell::new(SmallVec::new()),
             cached_concurrent_handle: RefCell::new(None),
             concurrent_lock_table: Arc::clone(&shared_mvcc_state.lock_table),
@@ -23593,6 +23598,7 @@ impl Connection {
             concurrent_session_id: RefCell::new(None),
             concurrent_txn_rowid_mark: RefCell::new(None),
             concurrent_rowid_cache: std::cell::OnceCell::new(),
+            direct_insert_allocated_rowid: Cell::new(None),
             memory_concurrent_synced_write_roots: RefCell::new(SmallVec::new()),
             cached_concurrent_handle: RefCell::new(None),
             concurrent_lock_table: Arc::clone(&shared_mvcc_state.lock_table),
@@ -51156,35 +51162,33 @@ impl Connection {
                     // selects an insertion strategy, just like the allocator
                     // floor probe in the VDBE. Witnessing the rightmost leaf
                     // here can turn a disjoint split and append into a false
-                    // SSI pivot. The actual key probe and the implicit rowid
-                    // allocation below still record their reads.
+                    // SSI pivot. The actual key probe still records its read.
                     let last_rowid = cursor.rowid(execution_cx).await?;
                     (rowid, rowid > last_rowid, false)
                 } else {
                     (rowid, true, false)
                 }
-            } else if let Some(hint) = prepared_append_hint.as_ref() {
-                match hint.last_rowid.checked_add(1) {
-                    Some(rowid) => (rowid, true, true),
-                    None => (
-                        random_unused_direct_insert_rowid(cursor, execution_cx, |_| false).await?,
-                        false,
-                        false,
-                    ),
-                }
-            } else if let Some(rowid) = memdb_next_rowid_hint {
-                (rowid, true, false)
-            } else if cursor.last(execution_cx).await? {
-                match cursor.rowid(execution_cx).await?.checked_add(1) {
-                    Some(rowid) => (rowid, true, false),
-                    None => (
-                        random_unused_direct_insert_rowid(cursor, execution_cx, |_| false).await?,
-                        false,
-                        false,
-                    ),
-                }
             } else {
-                (1, true, false)
+                // The largest rowid this transaction sees, 0 for an empty
+                // table. As in the engine's `NewRowid`, it is only the floor
+                // of a rowid the engine picks, so no read is recorded.
+                let visible_max = if let Some(hint) = prepared_append_hint.as_ref() {
+                    hint.last_rowid
+                } else if let Some(next_rowid) = memdb_next_rowid_hint {
+                    next_rowid.saturating_sub(1)
+                } else if cursor.last_without_read_witness(execution_cx).await? {
+                    cursor.rowid(execution_cx).await?
+                } else {
+                    0
+                };
+                match self.direct_insert_implicit_rowid(direct.root_page, visible_max)? {
+                    Some(rowid) => (rowid, true, prepared_append_hint.is_some()),
+                    None => (
+                        random_unused_direct_insert_rowid(cursor, execution_cx, |_| false).await?,
+                        false,
+                        false,
+                    ),
+                }
             };
         record_hot_path_duration(
             &FSQLITE_PREPARED_DIRECT_INSERT_CURSOR_SETUP_TIME_NS,
@@ -51840,6 +51844,17 @@ impl Connection {
         let mut prepared_append_hint =
             self.take_prepared_direct_insert_append_hint_for_root(direct.root_page);
 
+        // The rowid chosen for a row that names none. A lane that cannot place
+        // the row leaves it for the next one, unless a larger rowid is there.
+        let chosen_rowid = Cell::new(None);
+        let next_rowid = |visible_max: i64| -> Result<Option<i64>> {
+            if chosen_rowid.get().is_none_or(|rowid| rowid <= visible_max) {
+                chosen_rowid
+                    .set(self.direct_insert_implicit_rowid(direct.root_page, visible_max)?);
+            }
+            Ok(chosen_rowid.get())
+        };
+
         let hint_target_rowid = if let Some(append_hint) = prepared_append_hint.as_mut() {
             if append_hint.cached_leaf.as_ref().is_some_and(|cached_leaf| {
                 cached_leaf.leaf_page() != append_hint.leaf_page
@@ -51850,7 +51865,7 @@ impl Connection {
             let target = match explicit_rowid {
                 Some(r) if r > append_hint.last_rowid => Some(r),
                 Some(_) => None,
-                None => append_hint.last_rowid.checked_add(1),
+                None => next_rowid(append_hint.last_rowid)?,
             };
             if target.is_none() {
                 *self.prepared_direct_insert_append_hint.borrow_mut() = prepared_append_hint;
@@ -51891,6 +51906,7 @@ impl Connection {
             root_page_i32: i32,
             usable_size: u32,
             explicit_rowid: Option<i64>,
+            next_rowid: &dyn Fn(i64) -> Result<Option<i64>>,
             hint_target_rowid: Option<i64>,
             prepared_append_hint: &mut Option<PreparedDirectInsertAppendHint>,
             gap_hint: Option<TableLeafGapHint>,
@@ -51964,7 +51980,7 @@ impl Connection {
                     let ac_target_rowid = match explicit_rowid {
                         Some(r) if r > ac_hint.leaf_hint.last_rowid() => Some(r),
                         Some(_) => None,
-                        None => ac_hint.leaf_hint.last_rowid().checked_add(1),
+                        None => next_rowid(ac_hint.leaf_hint.last_rowid())?,
                     };
                     if let Some(target_rowid) = ac_target_rowid
                         && fsqlite_btree::try_append_prevalidated_table_leaf_sync(
@@ -51994,6 +52010,7 @@ impl Connection {
                     root,
                     usable_size,
                     explicit_rowid,
+                    next_rowid,
                     record_bytes,
                 )? {
                     let leaf_page = outcome.leaf_hint.leaf_page();
@@ -52021,6 +52038,7 @@ impl Connection {
                 root,
                 usable_size,
                 explicit_rowid,
+                next_rowid,
                 record_bytes,
             )? {
                 let leaf_page = leaf_hint.leaf_page();
@@ -52081,6 +52099,7 @@ impl Connection {
                 direct.root_page,
                 usable_size,
                 explicit_rowid,
+                &next_rowid,
                 hint_target_rowid,
                 &mut prepared_append_hint,
                 gap_hint,
@@ -52107,6 +52126,7 @@ impl Connection {
                 direct.root_page,
                 usable_size,
                 explicit_rowid,
+                &next_rowid,
                 hint_target_rowid,
                 &mut prepared_append_hint,
                 gap_hint,
@@ -52171,6 +52191,9 @@ impl Connection {
             Ok(None) => {
                 if let Some(hint) = prepared_append_hint {
                     *self.prepared_direct_insert_append_hint.borrow_mut() = Some(hint);
+                }
+                if let Some(rowid) = chosen_rowid.get() {
+                    self.give_back_direct_insert_rowid(direct.root_page, rowid);
                 }
                 return Ok(SyncDirectInsertOutcome::Fallback);
             }
@@ -89173,13 +89196,99 @@ impl Connection {
         }
     }
 
+    /// The open concurrent session and its shared-allocator key for the table
+    /// rooted at `root_page`.
+    fn concurrent_rowid_session_key(&self, root_page: i32) -> Option<(u64, AllocatorKey)> {
+        let session_id = (*self.concurrent_session_id.borrow())?;
+        let table_id = fsqlite_types::TableId::new(u32::try_from(root_page).ok()?);
+        let schema_epoch = SchemaEpoch::new((*self.schema_cookie.borrow()).into());
+        Some((
+            session_id,
+            AllocatorKey {
+                schema_epoch,
+                table_id,
+            },
+        ))
+    }
+
+    /// bd-dirid: the rowid a direct insert lane gives a row that names none,
+    /// `visible_max` being the largest rowid of the table in this
+    /// transaction's view (0 for an empty table). `None` at the top of the
+    /// rowid range, where the caller picks a random one.
+    ///
+    /// A connection that has the file to itself takes `visible_max + 1`, as
+    /// stock does. Two overlapping concurrent transactions that both did so
+    /// would store two rows under one key, which no page merge can reconcile,
+    /// so beside another open connection the rowid comes from the allocator
+    /// their sessions share, as the engine's `NewRowid` takes it.
+    #[inline]
+    fn direct_insert_implicit_rowid(
+        &self,
+        root_page: i32,
+        visible_max: i64,
+    ) -> Result<Option<i64>> {
+        if self.concurrent_txn.get()
+            && !self.pager.is_memory()
+            && (0..i64::MAX).contains(&visible_max)
+            && self
+                ._shared_mvcc_state
+                .open_connection_count
+                .load(AtomicOrdering::Relaxed)
+                > 1
+            && let Some((session_id, key)) = self.concurrent_rowid_session_key(root_page)
+        {
+            let cache = self
+                .concurrent_rowid_cache
+                .get_or_init(|| Arc::new(SharedSessionRowIdCache::new()));
+            let rowid = match cache.allocate_above_visible_max(
+                &self._shared_mvcc_state.rowid_allocator,
+                key,
+                visible_max,
+                0,
+                fsqlite_types::RowIdMode::Normal,
+                session_id,
+                self.concurrent_rowid_statement.get(),
+                self.concurrent_begin_write_generation.get(),
+            ) {
+                Ok(rowid) => Some(rowid.get()),
+                // The shared floor reached the top of the rowid range.
+                Err(RowIdAllocError::Exhausted) => None,
+                Err(error) => {
+                    return Err(FrankenError::internal(format!(
+                        "direct insert rowid allocation: {error}"
+                    )));
+                }
+            };
+            self.direct_insert_allocated_rowid.set(rowid);
+            return Ok(rowid);
+        }
+        Ok(visible_max.checked_add(1))
+    }
+
+    /// bd-dirid: give back the rowid a direct insert lane chose for a row it
+    /// did not write, if the shared allocator handed it out.
+    fn give_back_direct_insert_rowid(&self, root_page: i32, rowid: i64) {
+        if self.direct_insert_allocated_rowid.take() == Some(rowid)
+            && let Some(cache) = self.concurrent_rowid_cache.get()
+            && let Some((session_id, key)) = self.concurrent_rowid_session_key(root_page)
+        {
+            cache.rewind_unlanded_one(
+                &self._shared_mvcc_state.rowid_allocator,
+                session_id,
+                key,
+                rowid,
+            );
+        }
+    }
+
     /// bd-w4pr1.9: keep mixed VDBE + direct-simple-insert transactions
     /// consistent if a prior VDBE insert in the same concurrent transaction
     /// cached an unused rowid range for `root_page`. Zero-borrow fast path when
-    /// no VDBE batch ranges exist.
+    /// no batch ranges exist, or when the rowid came out of that range.
     #[inline]
     fn note_direct_insert_rowid_for_concurrent_cache(&self, root_page: i32, rowid: i64) {
-        if let Some(cache) = self.concurrent_rowid_cache.get()
+        if self.direct_insert_allocated_rowid.take() != Some(rowid)
+            && let Some(cache) = self.concurrent_rowid_cache.get()
             && cache.has_ranges()
         {
             self.note_direct_insert_rowid_for_concurrent_cache_slow(cache, root_page, rowid);
@@ -89194,15 +89303,8 @@ impl Connection {
         root_page: i32,
         rowid: i64,
     ) {
-        let Some(session_id) = *self.concurrent_session_id.borrow() else {
+        let Some((session_id, key)) = self.concurrent_rowid_session_key(root_page) else {
             return;
-        };
-        let Ok(root_page_u32) = u32::try_from(root_page) else {
-            return;
-        };
-        let key = AllocatorKey {
-            schema_epoch: SchemaEpoch::new((*self.schema_cookie.borrow()).into()),
-            table_id: fsqlite_types::TableId::new(root_page_u32),
         };
         if cache.flush_key_to(&self._shared_mvcc_state.rowid_allocator, session_id, key) {
             self._shared_mvcc_state

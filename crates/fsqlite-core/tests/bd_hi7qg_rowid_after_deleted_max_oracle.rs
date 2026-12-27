@@ -10,17 +10,19 @@
 //! session holds a claim on the table and no write commit became visible since
 //! the inserting transaction began. The single-row INSERT that `execute` and
 //! `prepare` run takes `max(rowid) + 1` from its own cursor and never asks the
-//! allocator. Each case runs on `:memory:`, on a file through `execute`,
-//! through `prepare`, and through `query` with `RETURNING id`, and compares
-//! every inserted rowid, the table, `sqlite_sequence` and the integrity check
-//! with stock's.
+//! allocator while its connection has the file to itself; beside another open
+//! connection it asks as well (bd-dirid). Each case runs on `:memory:`, on a
+//! file through `execute`, through `prepare`, both again beside an idle
+//! connection, and through `query` with `RETURNING id`, and compares every
+//! inserted rowid, the table, `sqlite_sequence` and the integrity check with
+//! stock's.
 //!
 //! The allocator's refusals (a live claim of another session, a write commit
 //! since BEGIN, AUTOINCREMENT) are pinned by the fsqlite-mvcc unit tests
 //! `a_deleted_maximum_is_reused_only_when_provably_free` and
 //! `a_rewind_after_a_lowering_never_reissues_a_peers_rowid`. Through SQL two
-//! writers that pick the same rowid always meet on the leaf that holds it
-//! first, as a page-lock refusal or a snapshot conflict, so the two-writer test
+//! writers meet on the leaf that holds their rows, as a page-lock refusal, a
+//! snapshot conflict or a merge, so the two-writer test
 //! here checks the end state: every committed row stored exactly once, every
 //! refused one not at all, and the file intact, on both insert lanes.
 //!
@@ -76,6 +78,7 @@ fn tag_r(value: &rusqlite::types::Value) -> String {
 fn stock_rows(db: &rusqlite::Connection, sql: &str) -> Rows {
     let mut statement = db
         .prepare(sql)
+        // ubs:ignore - integration test helper; the panic is the test's failure report.
         .unwrap_or_else(|e| panic!("stock prepare `{sql}`: {e}"));
     let columns = statement.column_count();
     statement
@@ -84,14 +87,17 @@ fn stock_rows(db: &rusqlite::Connection, sql: &str) -> Rows {
                 .map(|i| tag_r(&row.get_unwrap::<_, rusqlite::types::Value>(i)))
                 .collect::<Vec<_>>())
         })
+        // ubs:ignore - integration test helper; the panic is the test's failure report.
         .unwrap_or_else(|e| panic!("stock query `{sql}`: {e}"))
         .collect::<rusqlite::Result<Vec<_>>>()
+        // ubs:ignore - integration test helper; the panic is the test's failure report.
         .unwrap_or_else(|e| panic!("stock rows `{sql}`: {e}"))
 }
 
 async fn frank_rows(conn: &Connection, sql: &str) -> Rows {
     conn.query(sql)
         .await
+        // ubs:ignore - integration test helper; the panic is the test's failure report.
         .unwrap_or_else(|e| panic!("fsqlite query `{sql}`: {e}"))
         .iter()
         .map(|row| row.values().iter().map(tag_f).collect())
@@ -106,6 +112,11 @@ enum Lane {
     File,
     /// A file through `prepare` and `execute`.
     Prepared,
+    /// As `File`, with a second connection open on the file: the direct lane
+    /// asks the shared allocator.
+    FileBesidePeer,
+    /// As `Prepared`, with a second connection open on the file.
+    PreparedBesidePeer,
     /// A file; every INSERT, the setup's included, carries `RETURNING id`
     /// and runs through `query`: a VDBE program and the shared allocator.
     Returning,
@@ -162,6 +173,29 @@ const CASES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "a rolled-back transaction of several inserts leaves no gap",
+        &[
+            "BEGIN",
+            "INSERT INTO k(v) VALUES ('a')",
+            "INSERT INTO k(v) VALUES ('b')",
+            "INSERT INTO k(v) VALUES ('c')",
+            "ROLLBACK",
+            "INSERT INTO k(v) VALUES ('after')",
+        ],
+    ),
+    (
+        "an explicit rowid between implicit ones, in one transaction",
+        &[
+            "BEGIN",
+            "INSERT INTO k(v) VALUES ('a')",
+            "INSERT INTO k(v) VALUES ('b')",
+            "INSERT INTO k(id, v) VALUES (50, 'explicit')",
+            "INSERT INTO k(v) VALUES ('c')",
+            "COMMIT",
+            "INSERT INTO k(v) VALUES ('after')",
+        ],
+    ),
+    (
         "a row below the maximum deleted keeps max + 1",
         &[
             "DELETE FROM k WHERE id = 2",
@@ -201,9 +235,11 @@ async fn run_step(stock: &rusqlite::Connection, conn: &Connection, lane: Lane, s
     if !sql.starts_with("INSERT") {
         stock
             .execute_batch(sql)
+            // ubs:ignore - integration test helper; the panic is the test's failure report.
             .unwrap_or_else(|e| panic!("stock {label}: {e}"));
         conn.execute(sql)
             .await
+            // ubs:ignore - integration test helper; the panic is the test's failure report.
             .unwrap_or_else(|e| panic!("fsqlite {label}: {e}"));
         return;
     }
@@ -216,11 +252,16 @@ async fn run_step(stock: &rusqlite::Connection, conn: &Connection, lane: Lane, s
                 "the rowids {label} took"
             );
         }
-        Lane::Memory | Lane::File | Lane::Prepared => {
+        Lane::Memory
+        | Lane::File
+        | Lane::Prepared
+        | Lane::FileBesidePeer
+        | Lane::PreparedBesidePeer => {
             stock
                 .execute_batch(sql)
+                // ubs:ignore - integration test helper; the panic is the test's failure report.
                 .unwrap_or_else(|e| panic!("stock {label}: {e}"));
-            let result = if matches!(lane, Lane::Prepared) {
+            let result = if matches!(lane, Lane::Prepared | Lane::PreparedBesidePeer) {
                 match conn.prepare(sql).await {
                     Ok(statement) => statement.execute().await.map(|_| ()),
                     Err(error) => Err(error),
@@ -228,6 +269,7 @@ async fn run_step(stock: &rusqlite::Connection, conn: &Connection, lane: Lane, s
             } else {
                 conn.execute(sql).await.map(|_| ())
             };
+            // ubs:ignore - integration test helper; the panic is the test's failure report.
             result.unwrap_or_else(|e| panic!("fsqlite {label}: {e}"));
             assert_eq!(
                 frank_rows(conn, "SELECT last_insert_rowid()").await,
@@ -243,16 +285,30 @@ fn implicit_rowid_after_a_deleted_maximum_matches_stock() {
     let _serial = serial();
     asupersync::test_utils::run_test(|| async {
         for &(name, steps) in CASES {
-            for lane in [Lane::Memory, Lane::File, Lane::Prepared, Lane::Returning] {
+            for lane in [
+                Lane::Memory,
+                Lane::File,
+                Lane::Prepared,
+                Lane::FileBesidePeer,
+                Lane::PreparedBesidePeer,
+                Lane::Returning,
+            ] {
                 let stock = rusqlite::Connection::open_in_memory().expect("stock");
                 let dir = tempfile::tempdir().expect("tempdir");
                 let path = match lane {
                     Lane::Memory => ":memory:".to_owned(),
-                    Lane::File | Lane::Prepared | Lane::Returning => {
-                        dir.path().join("rowid.db").to_string_lossy().into_owned()
-                    }
+                    Lane::File
+                    | Lane::Prepared
+                    | Lane::FileBesidePeer
+                    | Lane::PreparedBesidePeer
+                    | Lane::Returning => dir.path().join("rowid.db").to_string_lossy().into_owned(),
                 };
-                let conn = Connection::open(path).await.expect("fsqlite");
+                let conn = Connection::open(path.clone()).await.expect("fsqlite");
+                let peer = if matches!(lane, Lane::FileBesidePeer | Lane::PreparedBesidePeer) {
+                    Some(Connection::open(path).await.expect("an idle peer"))
+                } else {
+                    None
+                };
                 for sql in SETUP.into_iter().chain(steps.iter().copied()) {
                     run_step(&stock, &conn, lane, sql).await;
                 }
@@ -262,6 +318,9 @@ fn implicit_rowid_after_a_deleted_maximum_matches_stock() {
                         stock_rows(&stock, query),
                         "[{name}] {lane:?}: {query}"
                     );
+                }
+                if let Some(peer) = peer {
+                    peer.close().await.expect("close the peer");
                 }
             }
         }
@@ -316,8 +375,9 @@ struct Writer {
     pending: Vec<&'static str>,
 }
 
-/// bd-hi7qg: the prepared single-row INSERT lane takes `max(rowid) + 1` from
-/// its own cursor and never asks the shared allocator, so two writers on one
+/// bd-hi7qg: the prepared single-row INSERT lane took `max(rowid) + 1` from
+/// its own cursor and never asked the shared allocator (it does since
+/// bd-dirid, beside another open connection), so two writers on one
 /// file can pick the same rowid there, on that lane alone or against an
 /// allocator insert. That may end in a refused write (the leaf's page lock),
 /// a refused write or COMMIT (first-committer-wins on the leaf), never in a

@@ -1251,11 +1251,42 @@ const APPENDS: &[(&str, &[&str], &[&str], bool)] = &[
     ),
 ];
 
+/// How a statement reaches the engine. A single-row INSERT through `execute`
+/// or `prepare` takes the direct insert lanes, through `query` it does not.
+#[derive(Clone, Copy, Debug)]
+enum Entry {
+    Query,
+    Execute,
+    Prepare,
+}
+
 /// Run `statements` in `conn`'s open transaction and commit it, or roll it back
 /// at the first refusal.
 async fn run_and_commit(conn: &Connection, statements: &[&str]) -> Result<(), FrankenError> {
+    run_and_commit_through(conn, Entry::Query, statements).await
+}
+
+/// [`run_and_commit`] with the INSERTs through `entry`.
+async fn run_and_commit_through(
+    conn: &Connection,
+    entry: Entry,
+    statements: &[&str],
+) -> Result<(), FrankenError> {
     for &sql in statements.iter().chain(&["COMMIT;"]) {
-        if let Err(error) = conn.query(sql).await {
+        let entry = if sql.starts_with("INSERT") {
+            entry
+        } else {
+            Entry::Query
+        };
+        let result = match entry {
+            Entry::Query => conn.query(sql).await.map(drop),
+            Entry::Execute => conn.execute(sql).await.map(drop),
+            Entry::Prepare => match conn.prepare(sql).await {
+                Ok(statement) => statement.execute().await.map(drop),
+                Err(error) => Err(error),
+            },
+        };
+        if let Err(error) = result {
             if conn.in_transaction() {
                 conn.execute("ROLLBACK;").await.expect("roll back");
             }
@@ -1275,8 +1306,12 @@ fn two_appends_to_one_leaf_both_commit() {
         let mut wrong = Vec::new();
         // One leaf that is the table's root, and one below it.
         for rows in [5, 1200] {
-            for &(what, first, second, both) in APPENDS {
-                let case = format!("{what}, {rows} rows");
+            for (entry, &(what, first, second, both)) in
+                [Entry::Query, Entry::Execute, Entry::Prepare]
+                    .into_iter()
+                    .flat_map(|entry| APPENDS.iter().map(move |append| (entry, append)))
+            {
+                let case = format!("{what}, {rows} rows, {entry:?}");
                 let dir = tempfile::tempdir().expect("tempdir");
                 let path = dir.path().join("append.db");
                 let a = open_wal_concurrent(&path, "SAFE").await;
@@ -1290,8 +1325,10 @@ fn two_appends_to_one_leaf_both_commit() {
                 let b = open_wal_concurrent(&path, "SAFE").await;
                 a.execute("BEGIN CONCURRENT;").await.unwrap();
                 b.execute("BEGIN CONCURRENT;").await.unwrap();
-                run_and_commit(&a, first).await.expect("the first");
-                let result = run_and_commit(&b, second).await;
+                run_and_commit_through(&a, entry, first)
+                    .await
+                    .expect("the first");
+                let result = run_and_commit_through(&b, entry, second).await;
                 let stats = b.write_merge_stats();
                 let committed = match &result {
                     Ok(()) if both => {

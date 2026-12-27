@@ -19426,6 +19426,10 @@ pub fn try_append_prevalidated_table_leaf_sync<P: PageReader + PageWriter>(
 /// interior ancestor pages traversed so callers can record exact SSI read
 /// witnesses on subsequent prevalidated appends (`bd-ih8ak` Lever 5 v11).
 ///
+/// A row without an `explicit_rowid` gets the one `next_rowid` returns for the
+/// table's last rowid (0 for an empty table), which must lie above it; the
+/// append is declined when that returns none.
+///
 /// # Errors
 ///
 /// Returns an error on cancellation, pager corruption, MVCC snapshot conflict,
@@ -19436,6 +19440,7 @@ pub fn try_append_resident_rightmost_leaf_with_path_sync<P: PageReader + PageWri
     root_page: PageNumber,
     usable_size: u32,
     explicit_rowid: Option<i64>,
+    next_rowid: &dyn Fn(i64) -> Result<Option<i64>>,
     payload: &[u8],
 ) -> Result<Option<RightmostLeafAppendOutcome>> {
     observe_cursor_cancellation(cx)?;
@@ -19452,6 +19457,8 @@ pub fn try_append_resident_rightmost_leaf_with_path_sync<P: PageReader + PageWri
             return Ok(None);
         }
         let header_offset = cell::header_offset_for_page(pgno);
+        // The page's header and, for a leaf, its last rowid: 0 for the empty
+        // root of an empty table, none for a leaf that cannot be appended to.
         let mut step: Option<(BtreePageHeader, Option<Option<i64>>)> = None;
         let Some(visit_res) = pager.try_visit_resident_btree_page_bytes(cx, pgno, &mut |bytes| {
             if bytes.len() < min_page_len {
@@ -19465,12 +19472,8 @@ pub fn try_append_resident_rightmost_leaf_with_path_sync<P: PageReader + PageWri
                     step = Some((header, None));
                 }
                 cell::BtreePageType::LeafTable => {
-                    let resolved_rowid = if header.cell_count == 0 {
-                        if depth == 1 {
-                            Some(explicit_rowid.unwrap_or(1))
-                        } else {
-                            None
-                        }
+                    let last_rowid = if header.cell_count == 0 {
+                        (depth == 1).then_some(0)
                     } else {
                         let last_ptr_off = header_offset
                             + usize::from(header.page_type.header_size())
@@ -19485,13 +19488,8 @@ pub fn try_append_resident_rightmost_leaf_with_path_sync<P: PageReader + PageWri
                                     cell_off,
                                 )
                             })
-                            .and_then(|last_rowid| match explicit_rowid {
-                                Some(r) if r > last_rowid => Some(r),
-                                Some(_) => None,
-                                None => last_rowid.checked_add(1),
-                            })
                     };
-                    step = Some((header, Some(resolved_rowid)));
+                    step = Some((header, Some(last_rowid)));
                 }
                 _ => {}
             }
@@ -19499,10 +19497,10 @@ pub fn try_append_resident_rightmost_leaf_with_path_sync<P: PageReader + PageWri
             return Ok(None);
         };
         visit_res?;
-        let Some((header, leaf_rowid_opt)) = step else {
+        let Some((header, leaf_last_rowid)) = step else {
             return Ok(None);
         };
-        match leaf_rowid_opt {
+        match leaf_last_rowid {
             None => {
                 let Some(right_child) = header.right_child else {
                     return Ok(None);
@@ -19510,7 +19508,16 @@ pub fn try_append_resident_rightmost_leaf_with_path_sync<P: PageReader + PageWri
                 interior_pages.push(pgno);
                 pgno = right_child;
             }
-            Some(Some(rowid)) => break (pgno, header, rowid),
+            Some(Some(last_rowid)) => {
+                let target_rowid = match explicit_rowid {
+                    Some(rowid) => Some(rowid),
+                    None => next_rowid(last_rowid)?,
+                };
+                match target_rowid.filter(|&r| r > last_rowid || header.cell_count == 0) {
+                    Some(rowid) => break (pgno, header, rowid),
+                    None => return Ok(None),
+                }
+            }
             Some(None) => return Ok(None),
         }
     };
@@ -19558,6 +19565,7 @@ pub fn try_append_resident_rightmost_leaf_sync<P: PageReader + PageWriter>(
     root_page: PageNumber,
     usable_size: u32,
     explicit_rowid: Option<i64>,
+    next_rowid: &dyn Fn(i64) -> Result<Option<i64>>,
     payload: &[u8],
 ) -> Result<Option<(i64, TableAppendHint)>> {
     Ok(try_append_resident_rightmost_leaf_with_path_sync(
@@ -19566,6 +19574,7 @@ pub fn try_append_resident_rightmost_leaf_sync<P: PageReader + PageWriter>(
         root_page,
         usable_size,
         explicit_rowid,
+        next_rowid,
         payload,
     )?
     .map(|outcome| (outcome.rowid, outcome.leaf_hint)))
@@ -37357,12 +37366,14 @@ mod tests {
             let root = pn(2);
             let cx = Cx::new();
             let mut store = WitnessStagedStore::new(MemPageStore::with_empty_table(root, USABLE));
+            let next = |last: i64| Ok(last.checked_add(1));
 
             // 1. Empty single-page table: implicit rowid resolves to 1.
-            let (rid1, mut hint) =
-                try_append_resident_rightmost_leaf_sync(&mut store, &cx, root, USABLE, None, b"r1")
-                    .unwrap()
-                    .expect("empty single-page root should accept sync append");
+            let (rid1, mut hint) = try_append_resident_rightmost_leaf_sync(
+                &mut store, &cx, root, USABLE, None, &next, b"r1",
+            )
+            .unwrap()
+            .expect("empty single-page root should accept sync append");
             assert_eq!(rid1, 1);
             assert_eq!(hint.leaf_page(), root);
             assert_eq!(hint.last_rowid(), 1);
@@ -37394,6 +37405,7 @@ mod tests {
                     root,
                     USABLE,
                     Some(2),
+                    &next,
                     b"dup"
                 )
                 .unwrap()
@@ -37403,6 +37415,25 @@ mod tests {
                 store.inner.pages.get(&root.get()).unwrap(),
                 &bytes_before_dup
             );
+            // Nor may the caller's choice of rowid land at or below the last
+            // one, and a caller that has none to give declines the append.
+            for chosen in [Some(2), Some(1), None] {
+                let declined = try_append_resident_rightmost_leaf_sync(
+                    &mut store,
+                    &cx,
+                    root,
+                    USABLE,
+                    None,
+                    &|_| Ok(chosen),
+                    b"dup",
+                )
+                .unwrap();
+                assert!(declined.is_none(), "{chosen:?}");
+                assert_eq!(
+                    store.inner.pages.get(&root.get()).unwrap(),
+                    &bytes_before_dup
+                );
+            }
 
             // 4. Header-drift guard: external write advances page header; stale hint MUST reject.
             let stale_hint_before_drift = hint.clone();
@@ -37468,6 +37499,7 @@ mod tests {
                 root,
                 USABLE,
                 None,
+                &next,
                 b"multi-121",
             )
             .unwrap()
