@@ -1820,26 +1820,41 @@ impl ConcurrentRowIdAllocator {
         requested_count: u32,
     ) -> Result<AllocatedRange, RowIdAllocError> {
         let max_rowid = (visible_max > 0).then(|| RowId::new(visible_max));
-        let derived = TableAllocatorState::new(max_rowid, sqlite_sequence_seq, mode);
+        let mut derived = TableAllocatorState::new(max_rowid, sqlite_sequence_seq, mode);
         let floor = derived.next_rowid;
         let floor_high_water = derived.autoincrement_high_water;
         self.raise_epoch(key);
         let mut session_reservations = self.session_reservations.lock();
         let mut tables = self.tables.lock();
-        let state = match tables.entry(key) {
+        let (state, raised_from) = match tables.entry(key) {
             std::collections::hash_map::Entry::Occupied(entry) => {
                 let state = entry.into_mut();
-                if state.raise_to(&derived, mode) {
+                let prior = PriorTableState::Present {
+                    next_rowid: state.next_rowid,
+                    high_water: state.autoincrement_high_water,
+                    depth: state.depth,
+                };
+                let is_raised = state.raise_to(&derived, mode);
+                if is_raised {
                     state.depth = state.depth.wrapping_add(1);
                     state.run = None;
                 }
-                state
+                (state, is_raised.then_some(prior))
             }
             std::collections::hash_map::Entry::Vacant(entry) => {
                 self.tables_nonempty.store(true, Ordering::Release);
-                entry.insert(derived)
+                derived.depth = 1;
+                (entry.insert(derived), Some(PriorTableState::Absent))
             }
         };
+        // bd-j0gh6: rows this transaction wrote without the allocator can have
+        // raised the floor. Counted as an operation of the session, the raise is
+        // undone with them by a ROLLBACK (TO), instead of standing for a peer
+        // whose rowids must stay. It is none of the statement: a failed one
+        // leaves the rows before it, and the floor above them.
+        if let Some(prior) = raised_from {
+            self.note_session_op_locked(&mut session_reservations, session_id, key, prior, None, 0);
+        }
         // The claim test, the lowering and this session's claim are one step
         // under both locks, so no claim can land between them.
         //
@@ -3614,6 +3629,91 @@ mod tests {
         );
         alloc.rewind_to_mark(&mark);
         assert_eq!(alloc.next_rowid(&k), Some(101));
+    }
+
+    /// bd-j0gh6: a transaction that has the file to itself writes single rows
+    /// without the allocator, whose floor its next allocation then raises. A
+    /// rollback to a savepoint undoes that raise with the rows, be the table
+    /// known to the allocator or not. Before the fix it stood for a peer.
+    #[test]
+    fn a_rewind_undoes_the_floor_its_own_session_raised() {
+        const OWN: u64 = 10;
+        const PEER: u64 = 20;
+        for mode in [RowIdMode::Normal, RowIdMode::AutoIncrement] {
+            for is_known in [false, true] {
+                for peer_draws in [false, true] {
+                    let alloc = ConcurrentRowIdAllocator::new(epoch(1));
+                    let k = key(1, 1);
+                    // A live peer's claim keeps the floor from being lowered.
+                    alloc.claim_table(k, PEER);
+                    let above = |visible_max: i64, session: u64, statement: u64| {
+                        alloc
+                            .allocate_one_above_visible_max(
+                                k,
+                                visible_max,
+                                0,
+                                mode,
+                                session,
+                                statement,
+                                0,
+                            )
+                            .unwrap()
+                            .get()
+                    };
+                    if is_known {
+                        assert_eq!(above(2, OWN, 1), 3);
+                    }
+                    let mark = alloc.mark_savepoint(OWN);
+                    // Rows 4..=8 went in unannounced.
+                    assert_eq!(above(8, OWN, 2), 9);
+                    // The next statement fails: 4..=9 stay, and the floor
+                    // above them.
+                    assert_eq!(above(9, OWN, 3), 10);
+                    alloc.rewind_statement(OWN, 3);
+                    assert_eq!(alloc.next_rowid(&k), Some(10));
+                    if peer_draws {
+                        assert_eq!(above(3, PEER, 1), 10);
+                    }
+                    alloc.rewind_to_mark(&mark);
+                    let label = format!("{mode:?}, known {is_known}, peer draws {peer_draws}");
+                    let expected = if peer_draws { 11 } else { 4 };
+                    assert_eq!(above(3, OWN, 4), expected, "{label}");
+                }
+            }
+        }
+    }
+
+    /// The failed statement of the test above, when it is the one that raised
+    /// the floor: the rows before it keep it (bd-j0gh6).
+    #[test]
+    fn a_statement_rewind_keeps_the_floor_over_the_rows_before_it() {
+        for is_known in [false, true] {
+            let alloc = ConcurrentRowIdAllocator::new(epoch(1));
+            let k = key(1, 1);
+            alloc.claim_table(k, 20);
+            let above = |visible_max: i64, session: u64, statement: u64| {
+                alloc
+                    .allocate_one_above_visible_max(
+                        k,
+                        visible_max,
+                        0,
+                        RowIdMode::Normal,
+                        session,
+                        statement,
+                        0,
+                    )
+                    .unwrap()
+                    .get()
+            };
+            if is_known {
+                assert_eq!(above(2, 10, 1), 3);
+            }
+            assert_eq!(above(8, 10, 2), 9);
+            alloc.rewind_statement(10, 2);
+            // The peer sees none of the rows 4..=8 and must not get their
+            // numbers.
+            assert_eq!(above(3, 20, 1), 9, "known {is_known}");
+        }
     }
 
     /// bd-u65rh / bd-failed-insert-rowid-floor-l53w4: explicit-rowid floor

@@ -219,6 +219,58 @@ const CASES: &[(&str, &[&str])] = &[
             "INSERT INTO a(v) VALUES ('again')",
         ],
     ),
+    // bd-j0gh6: a single row can take `max(rowid) + 1` without the shared
+    // allocator, which a row with others then finds behind.
+    (
+        "single rows and a pair, both rolled back to a savepoint, leave no gap",
+        &[
+            "BEGIN",
+            "INSERT INTO k(v) VALUES ('kept')",
+            "SAVEPOINT s",
+            "INSERT INTO k(v) VALUES ('a')",
+            "INSERT INTO k(v) VALUES ('b')",
+            "INSERT INTO k(v) VALUES ('c'), ('d')",
+            "INSERT INTO k(v) VALUES ('e')",
+            "ROLLBACK TO s",
+            "INSERT INTO k(v) VALUES ('f'), ('g')",
+            "INSERT INTO k(v) VALUES ('h')",
+            "RELEASE s",
+            "COMMIT",
+            "INSERT INTO k(v) VALUES ('i'), ('j')",
+        ],
+    ),
+    (
+        "the same in a table that only had single rows before",
+        &[
+            "CREATE TABLE fresh(id INTEGER PRIMARY KEY, v TEXT)",
+            "INSERT INTO fresh(v) VALUES ('one')",
+            "INSERT INTO fresh(v) VALUES ('two')",
+            "BEGIN",
+            "SAVEPOINT s",
+            "INSERT INTO fresh(v) VALUES ('a')",
+            "INSERT INTO fresh(v) VALUES ('b')",
+            "INSERT INTO fresh(v) VALUES ('c'), ('d')",
+            "ROLLBACK TO s",
+            "INSERT INTO fresh(v) VALUES ('e'), ('f')",
+            "COMMIT",
+            "INSERT INTO fresh(v) VALUES ('g'), ('h')",
+        ],
+    ),
+    (
+        "a failed statement between them gives back its own rowids alone",
+        &[
+            "BEGIN",
+            "INSERT INTO k(v) VALUES ('a')",
+            "INSERT OR IGNORE INTO k(id, v) VALUES (1, 'refused'), (2, 'too')",
+            "SAVEPOINT s",
+            "INSERT INTO k(v) VALUES ('b')",
+            "INSERT INTO k(v) SELECT v FROM k",
+            "ROLLBACK TO s",
+            "INSERT INTO k(v) SELECT v FROM k",
+            "COMMIT",
+            "INSERT INTO k(v) VALUES ('after')",
+        ],
+    ),
 ];
 
 const CHECKS: [&str; 4] = [
