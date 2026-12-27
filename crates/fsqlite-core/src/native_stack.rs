@@ -355,19 +355,23 @@ Max core file size        0                    unlimited            bytes
             .expect("spawn")
             .join()
             .expect("join");
-        let left = std::thread::Builder::new()
-            .stack_size(4 * MIB)
-            .spawn(super::remaining)
-            .expect("spawn")
-            .join()
-            .expect("join")
-            .expect("a spawned thread's stack bounds are known");
         // glibc may give the thread the cached stack of one that exited, up
         // to four times the size asked for: after an 8 MiB test thread ends,
-        // a 4 MiB request gets its 8 MiB stack.
-        assert!(
-            (3 * MIB..16 * MIB).contains(&left),
-            "a 4 MiB thread reported {left} bytes left"
-        );
+        // a 4 MiB request gets its 8 MiB stack. That is also what the main
+        // thread's usual limit would give, so the 64 MiB thread is the one
+        // that shows the answer to be its own (bd-1vaon).
+        for asked in [4 * MIB, 64 * MIB] {
+            let left = std::thread::Builder::new()
+                .stack_size(asked)
+                .spawn(super::remaining)
+                .expect("spawn")
+                .join()
+                .expect("join")
+                .expect("a spawned thread's stack bounds are known");
+            assert!(
+                (asked - MIB..asked * 4).contains(&left),
+                "a {asked}-byte thread reported {left} bytes left"
+            );
+        }
     }
 }
