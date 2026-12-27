@@ -10,7 +10,7 @@
 //! NOCASE cases are isolated so a divergence is clean.
 #![recursion_limit = "512"]
 
-use fsqlite::Connection;
+use fsqlite::{Connection, Row};
 use fsqlite_types::SqliteValue;
 
 fn render_frank(v: &SqliteValue) -> String {
@@ -26,12 +26,15 @@ fn render_frank(v: &SqliteValue) -> String {
     }
 }
 
+fn render_rows(rows: &[Row]) -> Vec<Vec<String>> {
+    rows.iter()
+        .map(|row| row.values().iter().map(render_frank).collect())
+        .collect()
+}
+
 async fn frank_rows(conn: &Connection, sql: &str) -> Result<Vec<Vec<String>>, String> {
     let rows = conn.query(sql).await.map_err(|e| e.to_string())?;
-    Ok(rows
-        .iter()
-        .map(|row| row.values().iter().map(render_frank).collect())
-        .collect())
+    Ok(render_rows(&rows))
 }
 
 fn sqlite_rows(conn: &rusqlite::Connection, sql: &str) -> Result<Vec<Vec<String>>, String> {
@@ -141,6 +144,154 @@ fn distinct_multi_column_combinations() {
             "distinct_multi_column_combinations",
         )
         .await;
+    });
+}
+
+/// 240 rows, most of them equal to others in every output but `id`, with an
+/// index on each column that a filter of one key reads.
+const LIMITED_SCHEMA: &[&str] = &[
+    "CREATE TABLE t (id INTEGER PRIMARY KEY, a INTEGER, b INTEGER, c TEXT, \
+     e TEXT COLLATE NOCASE, r REAL, n INTEGER, x)",
+    "INSERT INTO t WITH RECURSIVE i(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM i WHERE i < 240) \
+     SELECT i, i / 6, i % 2, CASE WHEN i % 10 THEN 'k' ELSE 'm' END, \
+     CASE WHEN i % 2 THEN 'x' ELSE 'X' END, i / 40, CASE WHEN i % 5 THEN NULL ELSE i % 3 END, \
+     CASE i % 4 WHEN 0 THEN 1 WHEN 1 THEN 1.0 ELSE 'x' END FROM i ORDER BY i",
+    "CREATE INDEX t_c ON t (c)",
+    "CREATE INDEX t_e ON t (e)",
+    "CREATE INDEX t_r ON t (r)",
+    "CREATE INDEX t_n ON t (n)",
+    "CREATE INDEX t_x ON t (x)",
+    "CREATE VIEW v AS SELECT * FROM t",
+];
+
+/// bd-lgjue: a LIMIT and an OFFSET count the rows that a DISTINCT leaves. The walk
+/// of one key of an index counted every row it met, and the equal ones went only
+/// afterwards: `SELECT DISTINCT a ... WHERE c = 'k' LIMIT 3` gave one row.
+#[test]
+fn distinct_counts_limit_and_offset_after_equal_rows_are_gone() {
+    const OUTPUTS: &[&str] = &["a", "a, b", "a / 2", "e", "x", "id, a", "*"];
+    const KEYS: &[(&str, &str)] = &[
+        ("c", "'k'"),
+        ("e", "'x'"),
+        ("r", "2"),
+        ("n", "1"),
+        ("x", "1"),
+        ("n", "7"),
+    ];
+    const ORDERS: &[&str] = &["", " ORDER BY id", " ORDER BY id DESC"];
+    const ENDS: &[&str] = &[
+        "",
+        " LIMIT 3",
+        " LIMIT 3 OFFSET 2",
+        " LIMIT -1 OFFSET 2",
+        " LIMIT 0",
+        " LIMIT 100",
+    ];
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("a folder for the database");
+        let file = dir.path().join("distinct.db");
+        let file = file.to_str().expect("a path in UTF-8");
+        for path in [":memory:", file] {
+            let f = Connection::open(path).await.unwrap();
+            let r = rusqlite::Connection::open_in_memory().unwrap();
+            for sql in LIMITED_SCHEMA {
+                f.execute(sql).await.unwrap();
+                r.execute_batch(sql).unwrap();
+            }
+            let mut wrong = Vec::new();
+            let mut told_apart = 0;
+            for (column, key) in KEYS {
+                let value = key.parse().map_or_else(
+                    |_| SqliteValue::Text(key.trim_matches('\'').into()),
+                    SqliteValue::Integer,
+                );
+                for (outputs, order, end) in OUTPUTS.iter().flat_map(|outputs| {
+                    ORDERS
+                        .iter()
+                        .flat_map(move |order| ENDS.iter().map(move |end| (*outputs, *order, *end)))
+                }) {
+                    // Without DISTINCT every row counts, equal or not.
+                    for distinct in ["DISTINCT ", ""] {
+                        let of_key = |key: &str| {
+                            format!(
+                                "SELECT {distinct}{outputs} FROM t WHERE {column} = {key}{order}{end}"
+                            )
+                        };
+                        let sql = of_key(key);
+                        let stock = sqlite_rows(&r, &sql).unwrap();
+                        if !distinct.is_empty() {
+                            // What counting first would give.
+                            let counted_first = sqlite_rows(
+                                &r,
+                                &format!(
+                                    "SELECT DISTINCT * FROM \
+                                     (SELECT {outputs} FROM t WHERE {column} = {key}{order}{end})"
+                                ),
+                            )
+                            .unwrap();
+                            told_apart += usize::from(counted_first.len() != stock.len());
+                        }
+                        let subquery = of_key(&format!("(SELECT {key})"));
+                        let bound = of_key("?1");
+                        let values = std::slice::from_ref(&value);
+                        let prepared = f.prepare(&bound).await.unwrap();
+                        for (form, ours) in [
+                            ("text", f.query(&sql).await),
+                            ("subquery", f.query(&subquery).await),
+                            ("bound", f.query_with_params(&bound, values).await),
+                            ("prepared", prepared.query_with_params(values).await),
+                        ] {
+                            let ours = ours.map(|rows| render_rows(&rows));
+                            if ours.as_ref().ok() != Some(&stock) {
+                                wrong.push(format!(
+                                    "{path} {form}: {sql}\n  ours:  {ours:?}\n  stock: {stock:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(
+                wrong.is_empty(),
+                "{} answers differ from stock's\n{}",
+                wrong.len(),
+                wrong[..wrong.len().min(8)].join("\n")
+            );
+            assert!(
+                told_apart > 150,
+                "only {told_apart} statements tell the two ways of counting apart"
+            );
+
+            // Wherever such a SELECT stands.
+            let source = "SELECT DISTINCT a FROM t WHERE c = 'k'";
+            for sql in [
+                format!("CREATE TABLE made AS {source} LIMIT 4"),
+                format!("INSERT INTO made {source} ORDER BY id DESC LIMIT 5 OFFSET 1"),
+            ] {
+                f.execute(&sql).await.unwrap();
+                r.execute_batch(&sql).unwrap();
+            }
+            let nested = [
+                "SELECT a FROM made ORDER BY rowid".to_owned(),
+                format!("SELECT count(*) FROM ({source} LIMIT 4)"),
+                format!("WITH q AS ({source} LIMIT 4) SELECT count(*), sum(a) FROM q"),
+                format!("SELECT * FROM ({source} LIMIT 4) UNION ALL SELECT 99"),
+                format!("SELECT ({source} LIMIT 1 OFFSET 3)"),
+                format!("SELECT ({source} ORDER BY id DESC LIMIT 1 OFFSET 3)"),
+                format!("SELECT count(*) FROM t WHERE a IN ({source} LIMIT 4)"),
+                "SELECT DISTINCT a FROM v WHERE c = 'k' LIMIT 3".to_owned(),
+                "SELECT DISTINCT e FROM v WHERE 'k' = c LIMIT 3".to_owned(),
+                // Not by one key of an index: right before as well.
+                "SELECT count(*) FROM (SELECT DISTINCT a FROM t WHERE c IN ('k', 'm') LIMIT 3)"
+                    .to_owned(),
+                "SELECT count(*) FROM (SELECT DISTINCT a FROM t WHERE c = 'k' AND a > 3 LIMIT 3)"
+                    .to_owned(),
+                "SELECT count(*) FROM (SELECT DISTINCT a FROM t WHERE r > 1 LIMIT 3 OFFSET 2)"
+                    .to_owned(),
+            ];
+            let nested = nested.iter().map(String::as_str).collect::<Vec<_>>();
+            check(&f, &r, &nested, path).await;
+        }
     });
 }
 

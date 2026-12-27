@@ -5815,6 +5815,7 @@ pub fn codegen_select(
                                                 columns,
                                                 where_clause.as_deref(),
                                                 stmt.limit.as_ref(),
+                                                distinct,
                                                 out_regs,
                                                 out_col_count,
                                                 done_label,
@@ -5855,6 +5856,7 @@ pub fn codegen_select(
                                         columns,
                                         where_clause.as_deref(),
                                         stmt.limit.as_ref(),
+                                        distinct,
                                         out_regs,
                                         out_col_count,
                                         done_label,
@@ -5899,6 +5901,7 @@ pub fn codegen_select(
                                     columns,
                                     where_clause.as_deref(),
                                     stmt.limit.as_ref(),
+                                    distinct,
                                     out_regs,
                                     out_col_count,
                                     done_label,
@@ -6102,6 +6105,7 @@ pub fn codegen_select(
             columns,
             where_clause.as_deref(),
             stmt.limit.as_ref(),
+            distinct,
             out_regs,
             out_col_count,
             done_label,
@@ -6172,6 +6176,7 @@ pub fn codegen_select(
             columns,
             where_clause.as_deref(),
             stmt.limit.as_ref(),
+            distinct,
             out_regs,
             out_col_count,
             done_label,
@@ -6196,6 +6201,7 @@ pub fn codegen_select(
             columns,
             where_clause.as_deref(),
             stmt.limit.as_ref(),
+            distinct,
             out_regs,
             out_col_count,
             done_label,
@@ -7490,6 +7496,7 @@ fn codegen_select_index_equality_scan(
     columns: &[ResultColumn],
     where_clause: Option<&Expr>,
     limit_clause: Option<&LimitClause>,
+    distinct: Distinctness,
     out_regs: i32,
     out_col_count: i32,
     done_label: crate::Label,
@@ -7603,6 +7610,28 @@ fn codegen_select_index_equality_scan(
 
     let (limit_reg, offset_reg) =
         emit_limit_offset_registers(b, limit_clause, fast_path_done_label);
+    // A LIMIT and an OFFSET count the rows that a DISTINCT leaves, so equal ones
+    // go here (bd-lgjue). Where nothing is counted, the caller drops them.
+    let seen_rows =
+        (distinct == Distinctness::Distinct && limit_clause.is_some()).then_some(idx_cursor + 1);
+    if let Some(seen_rows) = seen_rows {
+        emit_open_seen_rows(b, seen_rows, columns, table, table_alias, out_col_count);
+    }
+    // Only the outputs tell whether the OFFSET of a DISTINCT counts a row.
+    let offset_before_reads = offset_reg.filter(|_| seen_rows.is_none());
+    let emit_leave_out_seen_row = |b: &mut ProgramBuilder, skip_label: crate::Label| {
+        if let Some(seen_rows) = seen_rows {
+            emit_skip_seen_row(b, seen_rows, out_regs, out_col_count, skip_label);
+            if let Some(off_r) = offset_reg {
+                b.emit_jump_to_label(Opcode::IfPos, off_r, 1, skip_label, P4::None, 0);
+            }
+        }
+    };
+    let emit_close_seen_rows = |b: &mut ProgramBuilder| {
+        if let Some(seen_rows) = seen_rows {
+            b.emit_op(Opcode::Close, seen_rows, 0, 0, P4::None, 0);
+        }
+    };
 
     // A composite index must be positioned with a true one-field prefix
     // record. Padding unconstrained trailing terms with NULL is not a block
@@ -7900,7 +7929,7 @@ fn codegen_select_index_equality_scan(
     }
     // OFFSET applies to rows that satisfy WHERE, and projection expressions must
     // not run for filtered-out candidates. Keep both after the residual filter.
-    if let Some(off_r) = offset_reg {
+    if let Some(off_r) = offset_before_reads {
         b.emit_jump_to_label(Opcode::IfPos, off_r, 1, idx_skip_label, P4::None, 0);
     }
     if let Some(covering_output) = covering_output.as_ref() {
@@ -7927,6 +7956,7 @@ fn codegen_select_index_equality_scan(
     } else {
         emit_column_reads(b, cursor, columns, table, table_alias, schema, out_regs)?;
     }
+    emit_leave_out_seen_row(b, idx_skip_label);
     b.emit_op(Opcode::ResultRow, out_regs, out_col_count, 0, P4::None, 0);
     if let Some(lim_r) = limit_reg {
         b.emit_jump_to_label(
@@ -8009,10 +8039,11 @@ fn codegen_select_index_equality_scan(
                 skip_label,
             );
         }
-        if let Some(off_r) = offset_reg {
+        if let Some(off_r) = offset_before_reads {
             b.emit_jump_to_label(Opcode::IfPos, off_r, 1, skip_label, P4::None, 0);
         }
         emit_column_reads(b, cursor, columns, table, table_alias, schema, out_regs)?;
+        emit_leave_out_seen_row(b, skip_label);
         b.emit_op(Opcode::ResultRow, out_regs, out_col_count, 0, P4::None, 0);
         if let Some(lim_r) = limit_reg {
             b.emit_jump_to_label(Opcode::DecrJumpZero, lim_r, 0, done_label, P4::None, 0);
@@ -8036,10 +8067,12 @@ fn codegen_select_index_equality_scan(
         b.resolve_label(done_label);
         b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
         b.emit_op(Opcode::Close, cursor, 0, 0, P4::None, 0);
+        emit_close_seen_rows(b);
         b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
         if !needs_table_lookup {
             b.resolve_label(fast_path_done_label);
             b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
+            emit_close_seen_rows(b);
             b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
         }
     } else {
@@ -8052,6 +8085,7 @@ fn codegen_select_index_equality_scan(
         if needs_table_lookup {
             b.emit_op(Opcode::Close, cursor, 0, 0, P4::None, 0);
         }
+        emit_close_seen_rows(b);
         b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
     }
     b.resolve_label(end_label);
@@ -9479,6 +9513,63 @@ fn codegen_select_or_index_union(
     b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
     b.resolve_label(end_label);
     Ok(())
+}
+
+/// Open the set of the rows that a DISTINCT has put out, or skipped for its
+/// OFFSET.
+fn emit_open_seen_rows(
+    b: &mut ProgramBuilder,
+    seen_rows: i32,
+    columns: &[ResultColumn],
+    table: &TableSchema,
+    table_alias: Option<&str>,
+    out_col_count: i32,
+) {
+    let collations = (0..result_column_count_usize(columns, table))
+        .map(|slot| {
+            result_output_slot_collation(slot, columns, table, table_alias)
+                .unwrap_or_else(|| "BINARY".to_owned())
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    b.emit_op(
+        Opcode::OpenAutoindex,
+        seen_rows,
+        out_col_count,
+        0,
+        P4::Str(collations),
+        OPFLAG_MEMBERSHIP_SET,
+    );
+}
+
+/// Go to `seen_label` if the result row is in `seen_rows`, else add it. Nothing
+/// else reads the set, so the probe leaves no position in it.
+fn emit_skip_seen_row(
+    b: &mut ProgramBuilder,
+    seen_rows: i32,
+    out_regs: i32,
+    out_col_count: i32,
+    seen_label: crate::Label,
+) {
+    let record = b.alloc_temp();
+    b.emit_op(
+        Opcode::MakeRecord,
+        out_regs,
+        out_col_count,
+        record,
+        P4::None,
+        0,
+    );
+    b.emit_jump_to_label(
+        Opcode::Found,
+        seen_rows,
+        record,
+        seen_label,
+        P4::None,
+        OPFLAG_PROBE_MEMBERSHIP_ONLY,
+    );
+    b.emit_op(Opcode::IdxInsert, seen_rows, record, 0, P4::None, 0);
+    b.free_temp(record);
 }
 
 #[derive(Clone, Copy)]
@@ -13461,24 +13552,16 @@ fn codegen_select_distinct_scan(
     covering_index: Option<&IndexSchema>,
     descending: bool,
 ) -> Result<(), CodegenError> {
-    let num_data_cols = result_column_count_usize(columns, table);
     let distinct_cursor = cursor + 1;
-    let distinct_collations = (0..num_data_cols)
-        .map(|slot| {
-            result_output_slot_collation(slot, columns, table, table_alias)
-                .unwrap_or_else(|| "BINARY".to_owned())
-        })
-        .collect::<Vec<_>>()
-        .join(",");
 
     let (limit_reg, offset_reg) = emit_limit_offset_registers(b, limit_clause, done_label);
-    b.emit_op(
-        Opcode::OpenAutoindex,
+    emit_open_seen_rows(
+        b,
         distinct_cursor,
+        columns,
+        table,
+        table_alias,
         out_col_count,
-        0,
-        P4::Str(distinct_collations),
-        OPFLAG_MEMBERSHIP_SET,
     );
 
     // Open either the narrower covering index (bd-1bs3h) or the table for reading.
@@ -13556,34 +13639,7 @@ fn codegen_select_distinct_scan(
         emit_column_reads(b, cursor, columns, table, table_alias, schema, out_regs)?;
     }
 
-    let distinct_record = b.alloc_temp();
-    b.emit_op(
-        Opcode::MakeRecord,
-        out_regs,
-        out_col_count,
-        distinct_record,
-        P4::None,
-        0,
-    );
-    // Only this probe and the insert below touch `distinct_cursor`, and a row
-    // already seen jumps straight to the next one.
-    b.emit_jump_to_label(
-        Opcode::Found,
-        distinct_cursor,
-        distinct_record,
-        skip_label,
-        P4::None,
-        OPFLAG_PROBE_MEMBERSHIP_ONLY,
-    );
-    b.emit_op(
-        Opcode::IdxInsert,
-        distinct_cursor,
-        distinct_record,
-        0,
-        P4::None,
-        0,
-    );
-    b.free_temp(distinct_record);
+    emit_skip_seen_row(b, distinct_cursor, out_regs, out_col_count, skip_label);
 
     if let Some(off_r) = offset_reg {
         b.emit_jump_to_label(Opcode::IfPos, off_r, 1, skip_label, P4::None, 0);
@@ -71425,6 +71481,96 @@ mod tests {
         );
     }
 
+    /// bd-lgjue: a LIMIT and an OFFSET count the rows a DISTINCT leaves, in the
+    /// walk of an index and in the scan behind a seek that can miss rows.
+    #[test]
+    fn a_walk_of_equal_keys_counts_only_the_rows_a_distinct_leaves() {
+        let counting_ops = |sql: &str, is_exact: bool| {
+            let stmt = select_sql(sql);
+            let SelectCore::Select {
+                distinct,
+                columns,
+                where_clause,
+                ..
+            } = &stmt.body.select
+            else {
+                panic!("not a plain SELECT: {sql}");
+            };
+            let mut table = bd_2dgf5_table();
+            if !is_exact {
+                table.indexes[0].key_sort_directions = vec![SortDirection::Desc];
+            }
+            let mut b = ProgramBuilder::new();
+            let out_regs = b.alloc_regs(1);
+            let done_label = b.emit_label();
+            let end_label = b.emit_label();
+            codegen_select_index_equality_scan(
+                &mut b,
+                0,
+                &table,
+                None,
+                std::slice::from_ref(&table),
+                columns,
+                where_clause.as_deref(),
+                stmt.limit.as_ref(),
+                *distinct,
+                out_regs,
+                1,
+                done_label,
+                end_label,
+                &table.indexes[0],
+                &placeholder(1),
+                false,
+                false,
+                None,
+            )
+            .expect("the equality seek should compile");
+            b.finish()
+                .expect("program should finish")
+                .ops()
+                .iter()
+                .map(|op| op.opcode)
+                .filter(|opcode| {
+                    matches!(
+                        opcode,
+                        Opcode::Found
+                            | Opcode::IdxInsert
+                            | Opcode::IfPos
+                            | Opcode::ResultRow
+                            | Opcode::DecrJumpZero
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        for (is_exact, walks) in [(true, 1), (false, 2)] {
+            assert_eq!(
+                counting_ops(
+                    "SELECT DISTINCT v FROM t WHERE k = ?1 LIMIT 3 OFFSET 2",
+                    is_exact
+                ),
+                [
+                    Opcode::Found,
+                    Opcode::IdxInsert,
+                    Opcode::IfPos,
+                    Opcode::ResultRow,
+                    Opcode::DecrJumpZero,
+                ]
+                .repeat(walks),
+                "equal rows go before the OFFSET and the LIMIT count, exact seek: {is_exact}"
+            );
+            assert_eq!(
+                counting_ops("SELECT v FROM t WHERE k = ?1 LIMIT 3 OFFSET 2", is_exact),
+                [Opcode::IfPos, Opcode::ResultRow, Opcode::DecrJumpZero].repeat(walks),
+                "without DISTINCT every row counts, exact seek: {is_exact}"
+            );
+            assert_eq!(
+                counting_ops("SELECT DISTINCT v FROM t WHERE k = ?1", is_exact),
+                [Opcode::ResultRow].repeat(walks),
+                "without a LIMIT the caller drops the equal rows, exact seek: {is_exact}"
+            );
+        }
+    }
+
     // === Test: SELECT DISTINCT with ORDER BY ===
     #[test]
     fn test_codegen_select_distinct_with_order_by() {
@@ -73680,6 +73826,7 @@ mod tests {
             &columns,
             Some(&where_clause),
             None,
+            Distinctness::All,
             out_regs,
             columns.len() as i32,
             done_label,
