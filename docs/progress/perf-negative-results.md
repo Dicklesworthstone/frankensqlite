@@ -94,6 +94,41 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-27 - KEPT, MAINTENANCE (bd-w4pr1.38.84: EXISTS and ordered subqueries of a write seek their index; at 1,000 rows 673-987x stock before and 3.5-6.4x after, stock live, and linear; still a loss)
+
+- Target: `DELETE … WHERE NOT EXISTS (…)`, `UPDATE … WHERE EXISTS (…)`, `SET n = EXISTS (…)` and `SET n = (SELECT … ORDER BY ts
+  DESC LIMIT 1)` over an index whose first column alone is pinned: clearing orphans, storing the latest value of a group.
+- Cause: `emit_exists_subquery` took an index of one column, or a wider one with two columns pinned; `emit_scalar_subquery_ordered`
+  always scanned the table to fill its sorter. So each row of the statement read the whole inner table.
+- Change (codegen.rs): one pinned column of a wider index will do, unless an index of that column alone answers it; the sorter is
+  filled by `emit_scalar_subquery_rows`, which seeks.
+- Arms: stock = the 3.54.1 shell (5fa46c83.., library 3ce84df8..), twice (null exact), before = the code of 4a57e2573 without bd-lgjue
+  (9a86f43a..), after = 2d3ca0ab7 on 8c0c73a6a (e3ed75b1..). One invocation, thinkstation1 (Threadripper PRO 5975WX), governor
+  `performance`, shared host, load about 6. `:memory:`, `usr` with 500 and 1,000 rows, `ev` with four times as many and an index on
+  `(uid, ts)`; million user instructions above the setup; same tables afterwards in every arm:
+
+  | Statement | stock 500 / 1,000 | before | after | after / stock at 1,000 |
+  |---|---|---|---|---|
+  | `DELETE … WHERE NOT EXISTS (… uid = id)` | 0.90 / 1.96 | 484.48 / 1,934.82 | 5.15 / 10.41 | 5.3x |
+  | `UPDATE … WHERE EXISTS (… uid = id AND kind = 3)` | 2.20 / 4.54 | 763.48 / 3,053.36 | 7.94 / 15.67 | 3.5x |
+  | `SET n = EXISTS (… uid = id)` | 1.06 / 2.16 | 485.92 / 1,937.70 | 6.83 / 13.73 | 6.4x |
+  | `SET n = (… ORDER BY ts DESC LIMIT 1)` | 1.96 / 4.81 | 915.67 / 3,651.70 | 14.25 / 28.00 | 5.8x |
+  | control: `SET n = (SELECT count(*) …)` | 2.37 / 5.11 | 8.85 / 16.84 | 8.85 / 16.83 | 3.3x |
+  | control: `SET n = (SELECT max(ts) …)` | 1.98 / 4.25 | 12.76 / 25.32 | 12.78 / 25.30 | 6.0x |
+
+- Prediction (linear, at most 2.3x from 500 to 1,000 rows, at most 12x stock at 1,000, controls within 1%): MET. Kill line (another
+  answer than stock's, a control more than 2% dearer): not reached.
+- Not touched, and still 5 to 10x stock on a file of 40,000 rows: subqueries that seek already and test a term the index entry could
+  answer (`o.cust = p.id AND o.id % 16 = 0`: 14.7 | 138.4 | 138.4). That is bd-w4pr1.38.83.
+- LOSS that stays: the ordered form reads the whole group where stock reads one entry of an index that delivers the order. 100 rows of
+  `usr`, 400 of `ev` for each: 0.55 | 3,685 | 219, still 402x stock. Nested programs for writes are the cure (bd-w4pr1.38.85).
+- Among rows that tie under the ORDER BY it can take another one than stock does then, which SQL leaves open.
+- Keepers: `bd_rl7ak_scalar_subquery_seeks` (fsqlite-core, local-only): 118 statements as stock in memory and in a file, and opcode
+  bounds that a scan per row exceeds. Four of them are bd-b27yl (a dropped OFFSET, in v0.6.0 too), found by the write grid of
+  bd-w4pr1.38.83 and fixed beside this.
+- Retry: none. The code goes once SET values, RETURNING, UPSERT and the filters of writes run nested programs (bd-w4pr1.38.85).
+- Landed: 7499dad31.
+
 ## 2026-12-27 - KEPT, MAINTENANCE, PREDICTION MISSED (bd-w4pr1.38.67: a one-row INSERT into a table with indexes stays on the direct route; 3.5-4.0x stock before and 2.2-2.8x after in autocommit, 1.7-2.2x before and 0.72-1.6x after inside a transaction, stock live)
 
 - Target: the ordinary insert: one row, a table with one to three indexes or a UNIQUE key.
