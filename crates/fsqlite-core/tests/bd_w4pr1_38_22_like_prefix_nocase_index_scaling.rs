@@ -7,7 +7,9 @@
 //! this keeper is the only test of its binary. Before the walk the count grew
 //! with the table: one `Next`, `Column` and LIKE per row. Each statement's
 //! opcodes and time are printed before the assertion, so a run on the old code
-//! records the same numbers.
+//! records the same numbers. The statement the bead measured ends in ORDER BY
+//! id; it and an ORDER BY of another column walk the index and sort what the
+//! walk finds, where they read the whole table before.
 
 use std::time::{Duration, Instant};
 
@@ -86,6 +88,8 @@ fn a_like_prefix_through_a_nocase_index_does_not_scale_with_the_table() {
         for sql in [
             "SELECT id FROM t WHERE name LIKE 'needle%'",
             "SELECT id, pad FROM t WHERE name LIKE 'NEEDLE%'",
+            "SELECT id FROM t WHERE name LIKE 'needle%' ORDER BY id",
+            "SELECT id, pad FROM t WHERE name LIKE 'NEEDLE%' ORDER BY pad DESC",
         ] {
             let (small_opcodes, small_time) = measure(&small, sql).await;
             let (large_opcodes, large_time) = measure(&large, sql).await;

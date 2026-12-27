@@ -149,9 +149,10 @@ const CASES: &[Case] = &[
     case("nocase index", NOCASE_INDEX, Seek::Scan, "SELECT id FROM t WHERE name NOT LIKE 'user1%'"),
     case("nocase index", NOCASE_INDEX, Seek::Scan, "SELECT id FROM t WHERE name GLOB 'user1*'"),
     case("nocase index", NOCASE_INDEX, Seek::ScanAsSet, "SELECT id FROM t WHERE name LIKE 'user1%' AND v > 1"),
-    // An ORDER BY the NOCASE walk does not follow: the sort is bd-w4pr1.38.22's next step.
-    case("nocase index", NOCASE_INDEX, Seek::Scan, "SELECT id FROM t WHERE name LIKE 'user1%' ORDER BY id"),
-    case("nocase index", NOCASE_INDEX, Seek::Scan, "SELECT id FROM t WHERE name LIKE 'user1%' ORDER BY name"),
+    // An ORDER BY the NOCASE walk does not follow: the walk reads the range and
+    // the rows are sorted, as stock searches tn and uses a temp B-tree.
+    case("nocase index", NOCASE_INDEX, Seek::Nocase, "SELECT id FROM t WHERE name LIKE 'user1%' ORDER BY id"),
+    case("nocase index", NOCASE_INDEX, Seek::Nocase, "SELECT id FROM t WHERE name LIKE 'user1%' ORDER BY name"),
     case("nocase index", NOCASE_INDEX, Seek::Scan, "SELECT count(*) FROM t WHERE name LIKE 'user1%'"),
     // The column's own collation.
     case("nocase column", NOCASE_COLUMN, Seek::Nocase, "SELECT id FROM t WHERE name LIKE 'user1%'"),

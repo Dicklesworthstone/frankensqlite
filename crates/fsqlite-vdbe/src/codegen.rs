@@ -4313,93 +4313,13 @@ pub fn codegen_select(
     {
         None
     } else {
-        extract_column_range_target(where_clause.as_deref(), table, table_alias)
-            .and_then(|(col_name, range)| {
-                // All-index search: a composite `(col, …)` index declared before `idx_col` shadows it
-                // in `index_for_column`, and filtering that result with `?` would decline even though a
-                // usable single-column index exists — full-scanning `WHERE col <range>` (non-aggregate
-                // mirror of bd-agg-range-shadowed-index). Search every index instead.
-                let idx = table.indexes.iter().find(|idx| {
-                    idx.supports_direct_column_lookup()
-                        && idx.key_term_count() == 1
-                        && !idx.key_term_descending(0)
-                        && index_key_is_binary(idx, 0)
-                        && idx
-                            .columns
-                            .first()
-                            .is_some_and(|c| c.eq_ignore_ascii_case(&col_name))
-                })?;
-                // bd-wimmv/bd-ss48y follow-up: the single-column range seek streams in `(col, rowid)`
-                // order (single-key index), so it satisfies a deterministic `ORDER BY col, <rowid>`
-                // (or bare `ORDER BY col` when the index is UNIQUE — no ties) without a sorter —
-                // otherwise it falls to a sorter. Any other ORDER BY declines.
-                if !stmt.order_by.is_empty()
-                    && !range_order_by_is_deterministic(
-                        &col_name,
-                        &stmt.order_by,
-                        table,
-                        table_alias,
-                        idx.is_unique,
-                        false,
-                    )
-                {
-                    return None;
-                }
-                if !index_range_fast_path_is_safe(table, table_alias, schema, idx, 0, &range) {
-                    return None;
-                }
-                Some((col_name, idx, range))
-            })
-            .or_else(|| {
-                // bd-4hs1g: a single-column ascending partial index whose
-                // predicate is implied by WHERE discharges its predicate
-                // conjuncts, leaving a pure range on its key column.
-                table.indexes.iter().find_map(|idx| {
-                    if idx.where_clause.is_none()
-                        || idx.key_term_count() != 1
-                        || idx.key_term_descending(0)
-                    {
-                        return None;
-                    }
-                    let (col_name, range) = extract_column_range_target_for_index(
-                        where_clause.as_deref(),
-                        table,
-                        table_alias,
-                        idx,
-                    )?;
-                    if !idx
-                        .columns
-                        .first()
-                        .is_some_and(|c| c.eq_ignore_ascii_case(&col_name))
-                    {
-                        return None;
-                    }
-                    if !stmt.order_by.is_empty()
-                        && !range_order_by_is_deterministic(
-                            &col_name,
-                            &stmt.order_by,
-                            table,
-                            table_alias,
-                            idx.is_unique,
-                            false,
-                        )
-                    {
-                        return None;
-                    }
-                    if !index_range_fast_path_is_safe(table, table_alias, schema, idx, 0, &range) {
-                        return None;
-                    }
-                    Some((col_name, idx, range))
-                })
-            })
-            .or_else(|| {
-                // bd-w4pr1.38.22: the walk is in NOCASE order, which no ORDER
-                // BY of the column's own collation follows.
-                if !stmt.order_by.is_empty() || table.without_rowid {
-                    return None;
-                }
-                nocase_like_prefix_index_range(where_clause.as_deref(), table, table_alias)
-            })
+        select_index_range_target(
+            where_clause.as_deref(),
+            table,
+            table_alias,
+            schema,
+            &stmt.order_by,
+        )
     };
     // Check for a simple indexed equality probe (only for non-aggregate queries).
     // We probe with [bound_value, i64::MIN] so SeekGE anchors on the first
@@ -6384,6 +6304,76 @@ pub fn codegen_select(
                     done_label,
                     end_label,
                     OrderedScanInput::IndexInProbe(&in_plan.target),
+                    ctx,
+                );
+            }
+        }
+        // bd-w4pr1.38.22: a WHERE that is one index range, or one
+        // case-insensitive LIKE prefix, whose order the ORDER BY does not take
+        // reads the range's rows and sorts them, as stock does (SEARCH ...
+        // USING INDEX, USE TEMP B-TREE FOR ORDER BY), instead of putting the
+        // whole table through the sorter's filter. A walk in ORDER BY order
+        // (the rowid's or an index's) can stop at a LIMIT, and without row
+        // counts there is no telling which reads less, so under a LIMIT that
+        // walk keeps the statement; so does an ORDER BY index that covers it,
+        // and one whose walk is bounded by its equality prefix or by a range
+        // on its next key column (bd-dduz1: `c > ? ORDER BY c` seeks to the
+        // range and leaves at its end), which reads only the range, in order.
+        let ordered_range = if ordered_eq_seek.is_none()
+            && time_travel.is_none()
+            && from_index_hint.is_none()
+            && distinct == Distinctness::All
+            && group_by.is_empty()
+            && having.is_none()
+            && !table.without_rowid
+            && rowid_range_residual.is_none()
+            && ordered_select_placeholders_are_canonical(
+                columns,
+                where_clause.as_deref(),
+                &stmt.order_by,
+                stmt.limit.as_ref(),
+            ) {
+            select_index_range_target(where_clause.as_deref(), table, table_alias, schema, &[]).map(
+                |(_, index, range)| OrderedIndexRange {
+                    index,
+                    target: planner_index_range_target_from_column_range(&range),
+                    like_retest: range.like_retest,
+                },
+            )
+        } else {
+            None
+        };
+        if let Some(range) = ordered_range.as_ref() {
+            let walk_keeps = order_by_index_plan.as_ref().is_some_and(|plan| {
+                plan.covering_output.is_some()
+                    || plan.equality_prefix_len > 0
+                    || ordered_scan_key_bounds(
+                        where_clause.as_deref(),
+                        table,
+                        table_alias,
+                        &plan.index,
+                        0,
+                    )
+                    .is_some()
+            }) || (stmt.limit.is_some()
+                && (rowid_walk_dir.is_some() || order_by_index_plan.is_some()));
+            if !walk_keeps {
+                return codegen_select_ordered_scan(
+                    b,
+                    cursor,
+                    table,
+                    table_alias,
+                    schema,
+                    columns,
+                    where_clause.as_deref(),
+                    &stmt.order_by,
+                    stmt.limit.as_ref(),
+                    distinct,
+                    out_regs,
+                    out_col_count,
+                    done_label,
+                    end_label,
+                    OrderedScanInput::IndexRange(range),
                     ctx,
                 );
             }
@@ -9733,6 +9723,158 @@ fn codegen_select_index_range_scan(
     let idx_cursor = cursor + 1;
     let (limit_reg, offset_reg) = emit_limit_offset_registers(b, limit_clause, done_label);
 
+    let bounds = emit_index_range_bounds(b, table, idx_schema, &index_range, done_label);
+    // WITHOUT ROWID index entries carry a PK suffix instead of a trailing
+    // rowid (bd-rjaff): covering resolution is rowid-table shaped, so route
+    // WITHOUT ROWID through the table-lookup path below.
+    let wr_pk_indices = if table.without_rowid {
+        Some(without_rowid_pk_indices(table)?)
+    } else {
+        None
+    };
+    let covering_output = if wr_pk_indices.is_some() {
+        None
+    } else {
+        resolve_covering_output_sources(columns, table, table_alias, idx_schema)
+    };
+    let covering_expr_projection = covering_output.is_none()
+        && wr_pk_indices.is_none()
+        && columns_covered_by_index_expr(columns, table, table_alias, idx_schema);
+    let needs_table_lookup = covering_output.is_none() && !covering_expr_projection;
+
+    if needs_table_lookup {
+        b.emit_op(
+            Opcode::OpenRead,
+            cursor,
+            table.root_page,
+            0,
+            P4::Table(table.name.clone()),
+            0,
+        );
+    }
+    b.emit_op(
+        Opcode::OpenRead,
+        idx_cursor,
+        idx_schema.root_page,
+        0,
+        P4::Index(idx_schema.name.clone()),
+        0,
+    );
+
+    emit_index_range_walk(
+        b,
+        idx_cursor,
+        idx_schema,
+        &index_range,
+        like_retest,
+        &bounds,
+        done_label,
+        |b, skip_label| {
+            if let Some(pk_indices) = wr_pk_indices.as_ref() {
+                // WITHOUT ROWID: read the PK suffix stored after the index key terms
+                // and position the table b-tree on it (prefix probe; fall-through
+                // leaves the cursor on the matching row).
+                emit_without_rowid_index_to_table_seek(
+                    b, table, cursor, idx_cursor, idx_schema, pk_indices, skip_label,
+                );
+                if let Some(off_r) = offset_reg {
+                    b.emit_jump_to_label(Opcode::IfPos, off_r, 1, skip_label, P4::None, 0);
+                }
+                emit_column_reads(b, cursor, columns, table, table_alias, schema, out_regs)?;
+            } else {
+                let needs_rowid = needs_table_lookup
+                    || covering_output
+                        .as_ref()
+                        .is_some_and(|srcs| srcs.iter().any(|s| matches!(s, CoveringOutputSource::Rowid)))
+                    || (covering_expr_projection
+                        && !table
+                            .indexes
+                            .iter()
+                            .any(|c| std::ptr::eq(c, idx_schema) || c.name == idx_schema.name));
+                let rowid_reg = if needs_rowid {
+                    let reg = b.alloc_reg();
+                    b.emit_op(Opcode::IdxRowid, idx_cursor, reg, 0, P4::None, 0);
+                    reg
+                } else {
+                    0
+                };
+
+                if needs_table_lookup {
+                    b.emit_jump_to_label(
+                        Opcode::SeekRowid,
+                        cursor,
+                        rowid_reg,
+                        skip_label,
+                        P4::None,
+                        0,
+                    );
+                }
+
+                if let Some(off_r) = offset_reg {
+                    b.emit_jump_to_label(Opcode::IfPos, off_r, 1, skip_label, P4::None, 0);
+                }
+
+                if let Some(covering_output) = &covering_output {
+                    emit_covering_output_reads(b, idx_cursor, rowid_reg, covering_output, out_regs);
+                } else if covering_expr_projection {
+                    emit_covering_expr_column_reads(
+                        b,
+                        idx_cursor,
+                        rowid_reg,
+                        cursor,
+                        table,
+                        table_alias,
+                        schema,
+                        idx_schema,
+                        columns,
+                        out_regs,
+                    );
+                } else {
+                    emit_column_reads(b, cursor, columns, table, table_alias, schema, out_regs)?;
+                }
+            }
+
+            b.emit_op(Opcode::ResultRow, out_regs, out_col_count, 0, P4::None, 0);
+            if let Some(lim_r) = limit_reg {
+                b.emit_jump_to_label(Opcode::DecrJumpZero, lim_r, 0, done_label, P4::None, 0);
+            }
+            Ok(())
+        },
+    )?;
+
+    b.resolve_label(done_label);
+    b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
+    if needs_table_lookup {
+        b.emit_op(Opcode::Close, cursor, 0, 0, P4::None, 0);
+    }
+    b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
+    b.resolve_label(end_label);
+
+    Ok(())
+}
+
+/// The bounds of a single-column index range, evaluated once before its walk
+/// ([`emit_index_range_bounds`]), and the register the walk reads each key
+/// into.
+struct IndexRangeBounds {
+    /// The lower probe's first register, and its bound.
+    lower_probe: Option<(i32, PlannerIndexRangeBound)>,
+    /// The registers of the lower probe: the bound, then a rowid floor on a
+    /// rowid table.
+    lower_probe_fields: i32,
+    upper_reg: Option<i32>,
+    current_key_reg: Option<i32>,
+}
+
+/// Evaluates the bounds of `index_range` on `idx_schema`'s single key
+/// column. A NULL bound jumps to `done_label`: no key lies beyond it.
+fn emit_index_range_bounds(
+    b: &mut ProgramBuilder,
+    table: &TableSchema,
+    idx_schema: &IndexSchema,
+    index_range: &PlannerIndexRangeTarget,
+    done_label: crate::Label,
+) -> IndexRangeBounds {
     // bd-u6tbr / bd-xiojw follow-up: coerce a runtime-typed bound (a placeholder) to the indexed
     // column's affinity so the seek positions identically to the full-scan filter, which applies
     // the comparison affinity. A literal already in the column's affinity class is left
@@ -9798,43 +9940,33 @@ fn codegen_select_index_range_scan(
             .as_ref()
             .is_some_and(|(_, bound)| !bound.inclusive))
     .then(|| b.alloc_reg());
-    // WITHOUT ROWID index entries carry a PK suffix instead of a trailing
-    // rowid (bd-rjaff): covering resolution is rowid-table shaped, so route
-    // WITHOUT ROWID through the table-lookup path below.
-    let wr_pk_indices = if table.without_rowid {
-        Some(without_rowid_pk_indices(table)?)
-    } else {
-        None
-    };
-    let covering_output = if wr_pk_indices.is_some() {
-        None
-    } else {
-        resolve_covering_output_sources(columns, table, table_alias, idx_schema)
-    };
-    let covering_expr_projection = covering_output.is_none()
-        && wr_pk_indices.is_none()
-        && columns_covered_by_index_expr(columns, table, table_alias, idx_schema);
-    let needs_table_lookup = covering_output.is_none() && !covering_expr_projection;
-
-    if needs_table_lookup {
-        b.emit_op(
-            Opcode::OpenRead,
-            cursor,
-            table.root_page,
-            0,
-            P4::Table(table.name.clone()),
-            0,
-        );
+    IndexRangeBounds {
+        lower_probe,
+        lower_probe_fields,
+        upper_reg,
+        current_key_reg,
     }
-    b.emit_op(
-        Opcode::OpenRead,
-        idx_cursor,
-        idx_schema.root_page,
-        0,
-        P4::Index(idx_schema.name.clone()),
-        0,
-    );
+}
 
+/// Walks `idx_cursor` over the entries between `bounds` in key order (twice
+/// for a LIKE prefix: see [`KeyRangeWalk`]), passing over the keys a LIKE
+/// retest rejects. `body` emits the work for one entry, jumping to the label
+/// it is given to go on to the next. The walk ends at `done_label`.
+#[allow(clippy::too_many_arguments)]
+fn emit_index_range_walk(
+    b: &mut ProgramBuilder,
+    idx_cursor: i32,
+    idx_schema: &IndexSchema,
+    index_range: &PlannerIndexRangeTarget,
+    like_retest: Option<(&Expr, Option<&Expr>)>,
+    bounds: &IndexRangeBounds,
+    done_label: crate::Label,
+    body: impl FnOnce(&mut ProgramBuilder, crate::Label) -> Result<(), CodegenError>,
+) -> Result<(), CodegenError> {
+    let lower_probe = &bounds.lower_probe;
+    let lower_probe_fields = bounds.lower_probe_fields;
+    let upper_reg = bounds.upper_reg;
+    let current_key_reg = bounds.current_key_reg;
     let walk = KeyRangeWalk::begin(b, index_range.like_prefix, done_label);
     if let Some((lower_reg, _)) = lower_probe.as_ref() {
         let probe_record_reg = b.alloc_reg();
@@ -9915,74 +10047,7 @@ fn codegen_select_index_range_scan(
         );
     }
 
-    if let Some(pk_indices) = wr_pk_indices.as_ref() {
-        // WITHOUT ROWID: read the PK suffix stored after the index key terms
-        // and position the table b-tree on it (prefix probe; fall-through
-        // leaves the cursor on the matching row).
-        emit_without_rowid_index_to_table_seek(
-            b, table, cursor, idx_cursor, idx_schema, pk_indices, skip_label,
-        );
-        if let Some(off_r) = offset_reg {
-            b.emit_jump_to_label(Opcode::IfPos, off_r, 1, skip_label, P4::None, 0);
-        }
-        emit_column_reads(b, cursor, columns, table, table_alias, schema, out_regs)?;
-    } else {
-        let needs_rowid = needs_table_lookup
-            || covering_output
-                .as_ref()
-                .is_some_and(|srcs| srcs.iter().any(|s| matches!(s, CoveringOutputSource::Rowid)))
-            || (covering_expr_projection
-                && !table
-                    .indexes
-                    .iter()
-                    .any(|c| std::ptr::eq(c, idx_schema) || c.name == idx_schema.name));
-        let rowid_reg = if needs_rowid {
-            let reg = b.alloc_reg();
-            b.emit_op(Opcode::IdxRowid, idx_cursor, reg, 0, P4::None, 0);
-            reg
-        } else {
-            0
-        };
-
-        if needs_table_lookup {
-            b.emit_jump_to_label(
-                Opcode::SeekRowid,
-                cursor,
-                rowid_reg,
-                skip_label,
-                P4::None,
-                0,
-            );
-        }
-
-        if let Some(off_r) = offset_reg {
-            b.emit_jump_to_label(Opcode::IfPos, off_r, 1, skip_label, P4::None, 0);
-        }
-
-        if let Some(covering_output) = &covering_output {
-            emit_covering_output_reads(b, idx_cursor, rowid_reg, covering_output, out_regs);
-        } else if covering_expr_projection {
-            emit_covering_expr_column_reads(
-                b,
-                idx_cursor,
-                rowid_reg,
-                cursor,
-                table,
-                table_alias,
-                schema,
-                idx_schema,
-                columns,
-                out_regs,
-            );
-        } else {
-            emit_column_reads(b, cursor, columns, table, table_alias, schema, out_regs)?;
-        }
-    }
-
-    b.emit_op(Opcode::ResultRow, out_regs, out_col_count, 0, P4::None, 0);
-    if let Some(lim_r) = limit_reg {
-        b.emit_jump_to_label(Opcode::DecrJumpZero, lim_r, 0, done_label, P4::None, 0);
-    }
+    body(b, skip_label)?;
 
     b.resolve_label(skip_label);
 
@@ -9992,15 +10057,6 @@ fn codegen_select_index_range_scan(
     if let (Some((lower_reg, _)), Some(upper_reg)) = (lower_probe.as_ref(), upper_reg) {
         walk.end(b, [*lower_reg, upper_reg], b'A', done_label);
     }
-
-    b.resolve_label(done_label);
-    b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
-    if needs_table_lookup {
-        b.emit_op(Opcode::Close, cursor, 0, 0, P4::None, 0);
-    }
-    b.emit_op(Opcode::Halt, 0, 0, 0, P4::None, 0);
-    b.resolve_label(end_label);
-
     Ok(())
 }
 
@@ -13639,6 +13695,16 @@ enum OrderedScanInput<'a, 't> {
     FullTable,
     EqualitySeek(&'a OuterEqualitySeek<'t>),
     IndexInProbe(&'a IndexConstInList<'t, 'a>),
+    IndexRange(&'a OrderedIndexRange<'t, 'a>),
+}
+
+/// bd-w4pr1.38.22: a single-column index range (or case-insensitive LIKE
+/// prefix) that pass 1 walks, looking each entry's row up and testing the
+/// whole WHERE on it.
+struct OrderedIndexRange<'t, 'a> {
+    index: &'t IndexSchema,
+    target: PlannerIndexRangeTarget,
+    like_retest: Option<(&'a Expr, Option<&'a Expr>)>,
 }
 
 /// Index cursor and covering sources for a pass-1 row of [`codegen_select_ordered_scan`].
@@ -14257,6 +14323,51 @@ fn codegen_select_ordered_scan(
                     emit_pass1_row(b, skip_row, covering_row)
                 },
             )?;
+            b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
+        }
+        OrderedScanInput::IndexRange(range) => {
+            let idx_cursor = sorter_cursor + 1;
+            let walk_done = b.emit_label();
+            let bounds =
+                emit_index_range_bounds(b, table, range.index, &range.target, walk_done);
+            b.emit_op(
+                Opcode::OpenRead,
+                idx_cursor,
+                range.index.root_page,
+                0,
+                P4::Index(range.index.name.clone()),
+                0,
+            );
+            emit_index_range_walk(
+                b,
+                idx_cursor,
+                range.index,
+                &range.target,
+                range.like_retest,
+                &bounds,
+                walk_done,
+                |b, skip_row| {
+                    let rowid_reg = b.alloc_reg();
+                    b.emit_op(Opcode::IdxRowid, idx_cursor, rowid_reg, 0, P4::None, 0);
+                    b.emit_jump_to_label(
+                        Opcode::SeekRowid,
+                        cursor,
+                        rowid_reg,
+                        skip_row,
+                        P4::None,
+                        0,
+                    );
+                    // The walk holds the range's rows; the whole WHERE still
+                    // decides each one.
+                    if let Some(where_expr) = where_clause {
+                        emit_where_filter(
+                            b, where_expr, cursor, table, table_alias, schema, skip_row,
+                        );
+                    }
+                    emit_pass1_row(b, skip_row, None)
+                },
+            )?;
+            b.resolve_label(walk_done);
             b.emit_op(Opcode::Close, idx_cursor, 0, 0, P4::None, 0);
         }
         OrderedScanInput::FullTable | OrderedScanInput::EqualitySeek(_) => {
@@ -56495,6 +56606,106 @@ fn composite_index_prefix_range_target<'a>(
 /// differently) and is left to the sorter; DESC/NULLS clauses decline. Shared by the single-column
 /// and composite range seeks (both stream `(range_col, rowid)` when `range_col` is the last key
 /// term).
+/// The single-column index range that a WHERE made only of bounds on one
+/// column (or of one case-insensitive LIKE prefix) can walk instead of the
+/// table, and its index. `order_by` is the order the walk itself must
+/// deliver: empty when a sorter orders the rows afterwards (bd-w4pr1.38.22).
+fn select_index_range_target<'a, 't>(
+    where_clause: Option<&'a Expr>,
+    table: &'t TableSchema,
+    table_alias: Option<&str>,
+    schema: &[TableSchema],
+    order_by: &[OrderingTerm],
+) -> Option<(String, &'t IndexSchema, ColumnRangeTarget<'a>)> {
+    extract_column_range_target(where_clause, table, table_alias)
+        .and_then(|(col_name, range)| {
+            // All-index search: a composite `(col, …)` index declared before `idx_col` shadows it
+            // in `index_for_column`, and filtering that result with `?` would decline even though a
+            // usable single-column index exists — full-scanning `WHERE col <range>` (non-aggregate
+            // mirror of bd-agg-range-shadowed-index). Search every index instead.
+            let idx = table.indexes.iter().find(|idx| {
+                idx.supports_direct_column_lookup()
+                    && idx.key_term_count() == 1
+                    && !idx.key_term_descending(0)
+                    && index_key_is_binary(idx, 0)
+                    && idx
+                        .columns
+                        .first()
+                        .is_some_and(|c| c.eq_ignore_ascii_case(&col_name))
+            })?;
+            // bd-wimmv/bd-ss48y follow-up: the single-column range seek streams in `(col, rowid)`
+            // order (single-key index), so it satisfies a deterministic `ORDER BY col, <rowid>`
+            // (or bare `ORDER BY col` when the index is UNIQUE — no ties) without a sorter —
+            // otherwise it falls to a sorter. Any other ORDER BY declines.
+            if !order_by.is_empty()
+                && !range_order_by_is_deterministic(
+                    &col_name,
+                    order_by,
+                    table,
+                    table_alias,
+                    idx.is_unique,
+                    false,
+                )
+            {
+                return None;
+            }
+            if !index_range_fast_path_is_safe(table, table_alias, schema, idx, 0, &range) {
+                return None;
+            }
+            Some((col_name, idx, range))
+        })
+        .or_else(|| {
+            // bd-4hs1g: a single-column ascending partial index whose
+            // predicate is implied by WHERE discharges its predicate
+            // conjuncts, leaving a pure range on its key column.
+            table.indexes.iter().find_map(|idx| {
+                if idx.where_clause.is_none()
+                    || idx.key_term_count() != 1
+                    || idx.key_term_descending(0)
+                {
+                    return None;
+                }
+                let (col_name, range) = extract_column_range_target_for_index(
+                    where_clause,
+                    table,
+                    table_alias,
+                    idx,
+                )?;
+                if !idx
+                    .columns
+                    .first()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(&col_name))
+                {
+                    return None;
+                }
+                if !order_by.is_empty()
+                    && !range_order_by_is_deterministic(
+                        &col_name,
+                        order_by,
+                        table,
+                        table_alias,
+                        idx.is_unique,
+                        false,
+                    )
+                {
+                    return None;
+                }
+                if !index_range_fast_path_is_safe(table, table_alias, schema, idx, 0, &range) {
+                    return None;
+                }
+                Some((col_name, idx, range))
+            })
+        })
+        .or_else(|| {
+            // bd-w4pr1.38.22: the walk is in NOCASE order, which no ORDER
+            // BY of the column's own collation follows.
+            if !order_by.is_empty() || table.without_rowid {
+                return None;
+            }
+            nocase_like_prefix_index_range(where_clause, table, table_alias)
+        })
+}
+
 fn range_order_by_is_deterministic(
     range_col: &str,
     order_by: &[OrderingTerm],
