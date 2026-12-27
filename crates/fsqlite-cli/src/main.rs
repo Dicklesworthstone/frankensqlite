@@ -44,6 +44,8 @@ const ANSI_MAGENTA: &str = "\x1b[35m";
 const ANSI_YELLOW: &str = "\x1b[33m";
 const ANSI_DIM: &str = "\x1b[2m";
 
+// Each flag is one of stock sqlite3's independent command-line options.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CliOptions {
     db_path: String,
@@ -56,6 +58,8 @@ struct CliOptions {
     verify_policy_id: u32,
     verify_slack: u32,
     force_batch: bool,
+    /// `-bail`: stop at the first error, as `.bail on` does.
+    bail: bool,
     show_help: bool,
     show_version: bool,
 }
@@ -169,6 +173,8 @@ enum ParameterTable {
     Made,
 }
 
+// Each flag is one of stock sqlite3's independent shell settings.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OutputOptions {
     mode: OutputMode,
@@ -176,6 +182,15 @@ struct OutputOptions {
     headers_explicit: bool,
     /// `.timer on`: print stock sqlite3's `Run Time:` line after each statement.
     timer: bool,
+    /// `.echo on` (stock `MFLG_ECHO`): write each line of input, and each SQL
+    /// batch before it runs, to the output first.
+    echo: bool,
+    /// `.changes on` (stock `SHFLG_CountChanges`): after each SQL batch that
+    /// succeeds, write `changes: N   total_changes: M`.
+    count_changes: bool,
+    /// `.bail on` or `-bail` (stock `bail_on_error`): a script stops at its
+    /// first error. The terminal's own input never does.
+    bail: bool,
     /// Written between the values of a row in list, csv and quote modes
     /// (`.separator COL`).
     column_separator: Vec<u8>,
@@ -197,6 +212,9 @@ impl Default for OutputOptions {
             headers: false,
             headers_explicit: false,
             timer: false,
+            echo: false,
+            count_changes: false,
+            bail: false,
             // sqlite3's default list mode joins columns with a bare `|`
             // (`SEP_Column`), which its oracle-diff tooling reads back.
             column_separator: b"|".to_vec(),
@@ -558,6 +576,98 @@ impl<E: Write, W: Write> Write for ErrorsAfterOutput<'_, E, W> {
     }
 }
 
+/// Where the shell writes what it prints (stock `p->out`): standard output,
+/// or what `.output` or `.once` named. Prompts and line editing always use
+/// standard output ([`ShellOutput::terminal`]).
+struct ShellOutput<W: Write> {
+    stdout: W,
+    redirect: Option<OutputRedirect>,
+    /// Stock `nPopOutput`: `.once` sets 2, each dot command takes one off and
+    /// an SQL batch ends it; at 0 the output goes back to standard output.
+    pop_output: u8,
+}
+
+enum OutputRedirect {
+    File(io::BufWriter<std::fs::File>),
+    Stderr(io::Stderr),
+    /// `.output off`, which stock sends to `/dev/null`.
+    Discard,
+}
+
+impl<W: Write> ShellOutput<W> {
+    const fn new(stdout: W) -> Self {
+        Self {
+            stdout,
+            redirect: None,
+            pop_output: 0,
+        }
+    }
+
+    /// Standard output itself, whatever `.output` says.
+    fn terminal(&mut self) -> &mut W {
+        &mut self.stdout
+    }
+
+    /// Stock `output_reset`: back to standard output, after writing out and
+    /// closing any file.
+    fn reset(&mut self) -> io::Result<()> {
+        match self.redirect.take() {
+            Some(OutputRedirect::File(mut file)) => file.flush(),
+            Some(OutputRedirect::Stderr(mut stderr)) => stderr.flush(),
+            Some(OutputRedirect::Discard) | None => Ok(()),
+        }
+    }
+
+    /// The end of a dot command (stock `meta_command_exit`).
+    fn after_dot_command(&mut self) -> io::Result<()> {
+        if self.pop_output > 0 {
+            self.pop_output -= 1;
+            if self.pop_output == 0 {
+                return self.reset();
+            }
+        }
+        Ok(())
+    }
+
+    /// The end of an SQL batch (stock `process_input` after `runOneSqlLine`).
+    fn after_sql_batch(&mut self) -> io::Result<()> {
+        if self.pop_output > 0 {
+            self.pop_output = 0;
+            return self.reset();
+        }
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for ShellOutput<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match &mut self.redirect {
+            None => self.stdout.write(buf),
+            Some(OutputRedirect::File(file)) => file.write(buf),
+            Some(OutputRedirect::Stderr(stderr)) => stderr.write(buf),
+            Some(OutputRedirect::Discard) => Ok(buf.len()),
+        }
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        match &mut self.redirect {
+            None => self.stdout.write_all(buf),
+            Some(OutputRedirect::File(file)) => file.write_all(buf),
+            Some(OutputRedirect::Stderr(stderr)) => stderr.write_all(buf),
+            Some(OutputRedirect::Discard) => Ok(()),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match &mut self.redirect {
+            None => self.stdout.flush(),
+            Some(OutputRedirect::File(file)) => file.flush(),
+            Some(OutputRedirect::Stderr(stderr)) => stderr.flush(),
+            Some(OutputRedirect::Discard) => Ok(()),
+        }
+    }
+}
+
 /// Stack of the thread the shell runs on (see [`run_on_shell_thread`]).
 ///
 /// Since v0.6.0, fsqlite-core polls each top-level SELECT on the running stack
@@ -831,7 +941,11 @@ where
                 return 1;
             }
         };
-    let mut output_options = OutputOptions::default();
+    let mut output_options = OutputOptions {
+        bail: options.bail,
+        ..OutputOptions::default()
+    };
+    let mut out = ShellOutput::new(out);
 
     // Keep every post-open exit inside this block so shutdown is awaited for
     // EOF, dot-command exit, startup failure and command-mode completion.
@@ -842,7 +956,7 @@ where
                 &mut connection,
                 &mut current_db_path,
                 &mut output_options,
-                out,
+                &mut out,
                 err,
                 shell_options.nested_script(None),
             )
@@ -866,7 +980,7 @@ where
                     &mut current_db_path,
                     &mut output_options,
                     command,
-                    out,
+                    &mut out,
                     err,
                 )
                 .await;
@@ -882,7 +996,7 @@ where
             &mut current_db_path,
             &mut output_options,
             input,
-            out,
+            &mut out,
             err,
             shell_options,
         )
@@ -890,8 +1004,14 @@ where
     }
     .await;
 
+    // Write out and close a file `.output` left open.
+    let output_closed = out.reset();
     if let Err(error) = connection.close_in_place().await {
         let _ = writeln!(err, "error: closing database: {error}");
+        return 1;
+    }
+    if let Err(error) = output_closed {
+        let _ = writeln!(err, "error: {error}");
         return 1;
     }
     exit_code
@@ -916,6 +1036,7 @@ where
     let mut verify_policy_id_set = false;
     let mut verify_slack_set = false;
     let mut force_batch = false;
+    let mut bail = false;
     let mut show_help = false;
     let mut show_version = false;
 
@@ -946,6 +1067,9 @@ where
             }
             "-batch" | "--batch" => {
                 force_batch = true;
+            }
+            "-bail" | "--bail" => {
+                bail = true;
             }
             "-init" | "--init" => {
                 if verify_proof_path.is_some() {
@@ -1116,6 +1240,7 @@ where
         verify_policy_id,
         verify_slack,
         force_batch,
+        bail,
         show_help,
         show_version,
     })
@@ -1195,7 +1320,7 @@ async fn run_command<W, E>(
     current_db_path: &mut String,
     output_options: &mut OutputOptions,
     command: &str,
-    out: &mut W,
+    out: &mut ShellOutput<W>,
     err: &mut E,
 ) -> i32
 where
@@ -1230,7 +1355,7 @@ async fn run_repl<R, W, E>(
     current_db_path: &mut String,
     output_options: &mut OutputOptions,
     input: &mut R,
-    out: &mut W,
+    out: &mut ShellOutput<W>,
     err: &mut E,
     shell_options: ShellOptions<'_>,
 ) -> i32
@@ -1263,7 +1388,7 @@ fn execute_script_file<'a, W, E>(
     connection: &'a mut Connection,
     current_db_path: &'a mut String,
     output_options: &'a mut OutputOptions,
-    out: &'a mut W,
+    out: &'a mut ShellOutput<W>,
     err: &'a mut E,
     shell_options: ShellOptions<'a>,
 ) -> Pin<Box<dyn Future<Output = Option<ShellOutcome>> + 'a>>
@@ -1563,7 +1688,7 @@ async fn run_shell<R, W, E>(
     current_db_path: &mut String,
     output_options: &mut OutputOptions,
     input: &mut R,
-    out: &mut W,
+    out: &mut ShellOutput<W>,
     err: &mut E,
     shell_options: ShellOptions<'_>,
 ) -> Option<ShellOutcome>
@@ -1591,14 +1716,35 @@ where
             // Never execute the rest of a script after an interrupted query.
             return None;
         }
+        if had_error && output_options.bail && matches!(shell_options.input, ShellInput::Script(_))
+        {
+            // `.bail on` (stock `process_input`): a script stops at its first
+            // error; the terminal's own input goes on.
+            return Some(ShellOutcome {
+                flow: ShellFlow::Continue,
+                had_error,
+            });
+        }
         if matches!(shell_options.input, ShellInput::Prompt) {
             let prompt = render_prompt(current_db_path, &pending_sql, shell_options);
-            if write!(out, "{prompt}").and_then(|()| out.flush()).is_err() {
+            let terminal = out.terminal();
+            if write!(terminal, "{prompt}")
+                .and_then(|()| terminal.flush())
+                .is_err()
+            {
                 return None;
             }
         }
 
-        if pending_sql.is_empty() && editor.is_none() && script_operation.is_none() {
+        // `.echo`, `.changes` and a `.once` in force act around each batch,
+        // which the slow path below does.
+        if pending_sql.is_empty()
+            && editor.is_none()
+            && script_operation.is_none()
+            && !output_options.echo
+            && !output_options.count_changes
+            && out.pop_output == 0
+        {
             // Zero-copy single-line fast path (`bd-ih8ak` Lever 5 v12): borrow
             // complete `\n`-terminated UTF-8 SQL lines straight from `BufRead`
             // without clearing, copying into, or re-validating `line_buffer`.
@@ -1618,7 +1764,7 @@ where
                         if let Ok(line) = std::str::from_utf8(raw_line) {
                             let trimmed = trim_fast(line);
                             let consume_len = nl_pos + 1;
-                            if trimmed.is_empty() {
+                            if line_is_all_whitespace(trimmed) {
                                 Some(consume_len)
                             } else if trimmed.as_bytes()[0] == b'.' {
                                 None
@@ -1701,7 +1847,7 @@ where
                     &prompt,
                     &plain,
                     shell_options.colorize_prompts,
-                    out,
+                    out.terminal(),
                 )
                 .await
         } else {
@@ -1729,7 +1875,8 @@ where
         if bytes_read == 0 {
             if !pending_sql.trim().is_empty() {
                 let _binding = operation.map(|cx| connection.bind_operation_cx(cx));
-                had_error |= !execute_sql(
+                echo_input(out, output_options, trim_c_space_start(&pending_sql));
+                let ran = execute_sql(
                     connection,
                     operation,
                     pending_sql.trim(),
@@ -1738,6 +1885,8 @@ where
                     err,
                 )
                 .await;
+                had_error |= !ran;
+                finish_sql_batch(connection, output_options, out, err, ran);
             }
             return Some(ShellOutcome {
                 flow: ShellFlow::Continue,
@@ -1750,46 +1899,53 @@ where
         let pending_was_empty = pending_sql.is_empty();
 
         if pending_was_empty || trim_fast(&pending_sql).is_empty() {
-            if let Some(&first_byte) = trimmed.as_bytes().first() {
-                if first_byte == b'.' {
-                    if matches!(trimmed, ".exit" | ".quit") {
+            if line_is_all_whitespace(trimmed) {
+                // Stock swallows a line of only spaces and comments while no
+                // statement is pending, so a dot command after it still runs.
+                echo_input(out, output_options, line);
+                continue;
+            }
+            if trimmed.starts_with('.') {
+                echo_input(out, output_options, line);
+                if matches!(trimmed, ".exit" | ".quit") {
+                    return Some(ShellOutcome {
+                        flow: ShellFlow::Exit,
+                        had_error,
+                    });
+                }
+
+                if trimmed == ".help" {
+                    if write_repl_help(out).is_err() {
+                        return None;
+                    }
+                    finish_dot_command(out, err);
+                    continue;
+                }
+
+                match try_execute_dot_command(
+                    trimmed,
+                    connection,
+                    current_db_path,
+                    output_options,
+                    out,
+                    err,
+                    shell_options.nested_script(operation),
+                    &mut had_error,
+                )
+                .await
+                {
+                    DotCommandResult::NotHandled => {}
+                    DotCommandResult::Continue => {
+                        finish_dot_command(out, err);
+                        continue;
+                    }
+                    DotCommandResult::Exit => {
                         return Some(ShellOutcome {
                             flow: ShellFlow::Exit,
                             had_error,
                         });
                     }
-
-                    if trimmed == ".help" {
-                        if write_repl_help(out).is_err() {
-                            return None;
-                        }
-                        continue;
-                    }
-
-                    match try_execute_dot_command(
-                        trimmed,
-                        connection,
-                        current_db_path,
-                        output_options,
-                        out,
-                        err,
-                        shell_options.nested_script(operation),
-                        &mut had_error,
-                    )
-                    .await
-                    {
-                        DotCommandResult::NotHandled => {}
-                        DotCommandResult::Continue => continue,
-                        DotCommandResult::Exit => {
-                            return Some(ShellOutcome {
-                                flow: ShellFlow::Exit,
-                                had_error,
-                            });
-                        }
-                    }
                 }
-            } else {
-                continue;
             }
         }
 
@@ -1797,6 +1953,7 @@ where
         if pending_was_empty {
             let pending = scan_pending_input(line);
             if pending.complete {
+                echo_input(out, output_options, trim_c_space_start(line));
                 // Single-line statement fast path (bd-ih8ak): avoid copying
                 // `line` into `pending_sql`, re-trimming, and clearing.
                 let ran = if pending.lone_plain_statement
@@ -1816,6 +1973,7 @@ where
                     execute_sql(connection, operation, trimmed, output_options, out, err).await
                 };
                 had_error |= !ran;
+                finish_sql_batch(connection, output_options, out, err, ran);
             } else {
                 pending_sql.push_str(line);
             }
@@ -1827,6 +1985,7 @@ where
 
         let pending = scan_pending_input(&pending_sql);
         if pending.complete {
+            echo_input(out, output_options, trim_c_space_start(&pending_sql));
             let sql = trim_fast(&pending_sql);
             // The scan has already found what `execute_sql` would look for.
             let ran = if pending.lone_plain_statement
@@ -1838,8 +1997,79 @@ where
                 execute_sql(connection, operation, sql, output_options, out, err).await
             };
             had_error |= !ran;
+            finish_sql_batch(connection, output_options, out, err, ran);
             pending_sql.clear();
         }
+    }
+}
+
+/// `.echo on`: write a line of input, or an SQL batch, as stock's
+/// `echo_group_input` does, to wherever output goes.
+fn echo_input<W: Write>(out: &mut W, output_options: &OutputOptions, text: &str) {
+    if output_options.echo {
+        let _ = writeln!(out, "{text}");
+    }
+}
+
+/// `text` without the leading bytes C's `isspace` skips, as stock keeps the
+/// first line of a batch it echoes.
+fn trim_c_space_start(text: &str) -> &str {
+    text.trim_start_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r'])
+}
+
+/// Stock's `line_is_all_whitespace`: only spaces, `--` comments and closed
+/// `/* */` comments. A line that opens a block comment it does not close is
+/// SQL to accumulate.
+fn line_is_all_whitespace(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut at = 0;
+    while at < bytes.len() {
+        match bytes[at] {
+            b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r' => at += 1,
+            b'/' if bytes.get(at + 1) == Some(&b'*') => {
+                match bytes[at + 2..].windows(2).position(|pair| pair == b"*/") {
+                    Some(end) => at += 2 + end + 2,
+                    None => return false,
+                }
+            }
+            b'-' if bytes.get(at + 1) == Some(&b'-') => {
+                match bytes[at + 2..].iter().position(|&byte| byte == b'\n') {
+                    Some(end) => at += 2 + end + 1,
+                    None => return true,
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// What follows an SQL batch in stock's `process_input`: the `.changes` line
+/// when the batch succeeded, then the end of a `.once`.
+fn finish_sql_batch<W: Write, E: Write>(
+    connection: &Connection,
+    output_options: &OutputOptions,
+    out: &mut ShellOutput<W>,
+    err: &mut E,
+    ran: bool,
+) {
+    if ran && output_options.count_changes {
+        let _ = writeln!(
+            out,
+            "changes: {}   total_changes: {}",
+            connection.last_change_count(),
+            connection.total_change_count()
+        );
+    }
+    if let Err(error) = out.after_sql_batch() {
+        let _ = writeln!(err, "error: {error}");
+    }
+}
+
+/// The end of a dot command: a `.once` counts it.
+fn finish_dot_command<W: Write, E: Write>(out: &mut ShellOutput<W>, err: &mut E) {
+    if let Err(error) = out.after_dot_command() {
+        let _ = writeln!(err, "error: {error}");
     }
 }
 
@@ -3546,7 +3776,7 @@ async fn try_execute_dot_command<W, E>(
     connection: &mut Connection,
     current_db_path: &mut String,
     output_options: &mut OutputOptions,
-    out: &mut W,
+    out: &mut ShellOutput<W>,
     err: &mut E,
     shell_options: ShellOptions<'_>,
     had_error: &mut bool,
@@ -3817,6 +4047,50 @@ where
                 let _ = writeln!(err, "error: {error}");
                 *had_error = true;
             }
+        }
+        return DotCommandResult::Continue;
+    }
+
+    // bd-shdot: stock's `.bail`, `.changes` and `.echo` take one boolean
+    // (`booleanValue`) and print their usage line for any other count.
+    for (name, min_len, usage) in [
+        ("bail", 3, "Usage: .bail on|off"),
+        ("changes", 3, "Usage: .changes on|off"),
+        ("echo", 1, "Usage: .echo on|off"),
+    ] {
+        if let Some(arg) = abbreviated_command_arg(trimmed, name, min_len) {
+            if let [value] = split_dot_command_args(arg).as_slice() {
+                let value = shell_boolean_value(value, err);
+                match name {
+                    "bail" => output_options.bail = value,
+                    "changes" => output_options.count_changes = value,
+                    _ => output_options.echo = value,
+                }
+            } else {
+                let _ = writeln!(err, "{usage}");
+                *had_error = true;
+            }
+            return DotCommandResult::Continue;
+        }
+    }
+
+    // Stock `.databases` (any prefix from `.da`), which ignores arguments.
+    if abbreviated_command_arg(trimmed, "databases", 2).is_some() {
+        if let Err(error) = write_database_list(connection, out).await {
+            let _ = writeln!(err, "error: {error}");
+            *had_error = true;
+        }
+        return DotCommandResult::Continue;
+    }
+
+    // Stock `.output` (any prefix) and `.once` (from `.on`).
+    let output_command = abbreviated_command_arg(trimmed, "output", 1)
+        .map(|arg| (false, arg))
+        .or_else(|| abbreviated_command_arg(trimmed, "once", 2).map(|arg| (true, arg)));
+    if let Some((once, arg)) = output_command {
+        if let Err(message) = redirect_output(out, once, &split_dot_command_args(arg)) {
+            let _ = writeln!(err, "{message}");
+            *had_error = true;
         }
         return DotCommandResult::Continue;
     }
@@ -4508,6 +4782,128 @@ async fn parameter_values(connection: &Connection, sql: &str) -> Vec<SqliteValue
         }
     }
     values
+}
+
+/// The stock shell's `booleanValue`: a word of digits, or of `0x` and hex
+/// digits, is true when the low 32 bits of its value are not all zero; `on`
+/// and `yes` are true and `off` and `no` false, in any case. Any other word is
+/// reported and taken as false, and the command does not fail.
+fn shell_boolean_value<E: Write>(word: &[u8], err: &mut E) -> bool {
+    let digits = match word.strip_prefix(b"0x") {
+        Some(hex) => {
+            2 + hex
+                .iter()
+                .take_while(|byte| byte.is_ascii_hexdigit())
+                .count()
+        }
+        None => word.iter().take_while(|byte| byte.is_ascii_digit()).count(),
+    };
+    if digits > 0 && digits == word.len() {
+        return (shell_integer_value(word) & 0xffff_ffff) != 0;
+    }
+    if word.eq_ignore_ascii_case(b"on") || word.eq_ignore_ascii_case(b"yes") {
+        return true;
+    }
+    if !(word.eq_ignore_ascii_case(b"off") || word.eq_ignore_ascii_case(b"no")) {
+        let _ = writeln!(
+            err,
+            "ERROR: Not a boolean value: \"{}\". Assuming \"no\".",
+            String::from_utf8_lossy(word)
+        );
+    }
+    false
+}
+
+/// Stock `.databases`: `NAME: FILE r/w` for each database `PRAGMA
+/// database_list` names, `""` for one with no file. Stock also says `r/o` for
+/// a read-only database and adds ` read-txn` or ` write-txn` to one a
+/// transaction has read or written; the engine reports neither, so this shell
+/// always says `r/w` and adds nothing.
+async fn write_database_list<W: Write>(connection: &Connection, out: &mut W) -> Result<(), String> {
+    let rows = connection
+        .query("PRAGMA database_list")
+        .await
+        .map_err(|error| error.to_string())?;
+    for row in &rows {
+        let (Some(name), Some(file)) = (
+            row.get(1).and_then(SqliteValue::as_text),
+            row.get(2).and_then(SqliteValue::as_text),
+        ) else {
+            continue;
+        };
+        let file = if file.is_empty() { "\"\"" } else { file };
+        writeln!(out, "{name}: {file} r/w").map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Stock `.output ?FILE?` and `.once ?FILE?` (`dotCmdOutput`): send what the
+/// shell prints to FILE (created or emptied), `off` (nowhere), `stdout` or
+/// `stderr`: from now on for `.output`, for the next SQL batch or dot command
+/// only for `.once`. No FILE means standard output; `--bom` writes a UTF-8
+/// byte-order mark first. An argument error changes nothing. Stock's pipe
+/// (`|COMMAND`), its editor and spreadsheet forms (`-e`, `-x`, `-w`,
+/// `--plain`), `--keep`, `--show`, `--error-prefix` and `memory` are refused.
+fn redirect_output<W: Write>(
+    out: &mut ShellOutput<W>,
+    once: bool,
+    args: &[Vec<u8>],
+) -> Result<(), String> {
+    let command = if once { ".once" } else { ".output" };
+    let mut bom = false;
+    let mut target: Option<&[u8]> = None;
+    for arg in args {
+        let shown = String::from_utf8_lossy(arg);
+        if let Some(option) = arg.strip_prefix(b"-") {
+            let option = option.strip_prefix(b"-").unwrap_or(option);
+            if option == b"bom" {
+                bom = true;
+                continue;
+            }
+            return Err(
+                if matches!(
+                    option,
+                    b"e" | b"x" | b"w" | b"plain" | b"keep" | b"show" | b"error-prefix"
+                ) {
+                    format!("error: {command} {shown} is not supported by this shell")
+                } else {
+                    format!("error: {command}: unknown option {shown}")
+                },
+            );
+        }
+        if target.is_some() {
+            return Err(format!("error: {command}: surplus argument \"{shown}\""));
+        }
+        if arg.first() == Some(&b'|') || arg.as_slice() == b"memory" {
+            return Err(format!(
+                "error: {command} {shown} is not supported by this shell"
+            ));
+        }
+        target = Some(arg);
+    }
+    out.pop_output = if once { 2 } else { 0 };
+    out.reset().map_err(|error| format!("error: {error}"))?;
+    out.redirect = match target.unwrap_or(b"stdout") {
+        b"stdout" => None,
+        b"stderr" => Some(OutputRedirect::Stderr(io::stderr())),
+        b"off" => Some(OutputRedirect::Discard),
+        path => {
+            let path = String::from_utf8_lossy(path);
+            match std::fs::File::create(path.as_ref()) {
+                Ok(file) => Some(OutputRedirect::File(io::BufWriter::new(file))),
+                Err(_) => {
+                    return Err(format!(
+                        "Error: cannot open \"{path}\"\nError: cannot write to \"{path}\""
+                    ));
+                }
+            }
+        }
+    };
+    if bom {
+        out.write_all(b"\xef\xbb\xbf")
+            .map_err(|error| format!("error: {error}"))?;
+    }
+    Ok(())
 }
 
 /// The stock shell's `integerValue` (shell.c), which reads the number of
@@ -5897,11 +6293,12 @@ where
 {
     writeln!(
         out,
-        "Usage: fsqlite [DB_PATH [SQL...]] [-c|--command SQL] [-batch|--batch] [-init FILE]\n\
+        "Usage: fsqlite [DB_PATH [SQL...]] [-c|--command SQL] [-batch|--batch] [-bail] [-init FILE]\n\
          \n\
          Each SQL argument after DB_PATH runs as its own command, as in stock sqlite3.\n\
          Piped input runs in batch mode automatically (no prompts).\n\
          `-batch` forces batch mode even on a TTY.\n\
+         `-bail` stops at the first error (`.bail on`).\n\
          `-init FILE` executes a startup script before command mode or the REPL.\n\
          `-V` / `--version` prints the binary version and exits.\n\
          Dot commands in command mode are also supported: `fsqlite -c \".schema\"`.\n\
@@ -5929,6 +6326,10 @@ where
         out,
         "Dot commands:\n\
          \n\
+         .bail on|off  Stop a script at its first error\n\
+         .changes on|off Print the change counts after each statement\n\
+         .databases    List the names and files of the open databases\n\
+         .echo on|off  Print each command before it runs\n\
          .help         Show this help\n\
          .open FILE    Re-open the shell against another database\n\
          .tables ?PAT  List tables and views, optionally filtered by LIKE pattern\n\
@@ -5941,6 +6342,8 @@ where
          \x20             table, markdown or insert ?TABLE?\n\
          .separator COL ?ROW? Set the column and row separators\n\
          .nullvalue STR Print STR in place of NULL\n\
+         .once ?FILE?  Send the output of the next command to FILE\n\
+         .output ?FILE? Send output to FILE, or to stdout when there is none\n\
          .headers on|off Toggle column headers for row output (`.header` alias also works)\n\
          .timer on|off Print `Run Time: real ... user ... sys ...` after each statement\n\
          .timeout MS   Wait up to MS milliseconds for a locked database (0 or less: fail at once)\n\
