@@ -18149,6 +18149,86 @@ impl Drop for TimeTravelCatalogGuard<'_> {
     }
 }
 
+/// bd-temp-hides-vtab-wv3xs: while a statement that names `main.<name>`
+/// runs, shows main's virtual table `<name>` in place of the TEMP table that
+/// hides it, so the statement takes the paths it takes with nothing hidden,
+/// the module's writes included; when dropped (an error or a cancellation
+/// too), hides it again. It hides it again from the catalog as the statement
+/// left it, so a change the statement made to main's entry stays. Both
+/// directions rebuild the name index and drop the compilation caches, as
+/// [`TimeTravelCatalogGuard`] does.
+struct HiddenMainVtabGuard<'a> {
+    conn: &'a Connection,
+    /// The names this guard shows (lowercase); their TEMP entries wait in
+    /// [`Connection::parked_temp_tables`].
+    names: Vec<String>,
+}
+
+impl<'a> HiddenMainVtabGuard<'a> {
+    fn install(conn: &'a Connection, names: Vec<String>) -> Self {
+        let mut shown = Vec::with_capacity(names.len());
+        for name in names {
+            let position = conn
+                .schema
+                .borrow()
+                .iter()
+                .position(|table| table.name.eq_ignore_ascii_case(&name));
+            let Some(position) = position else {
+                continue;
+            };
+            let Some(main_table) = conn.shadowed_main_tables.borrow_mut().remove(&name) else {
+                continue;
+            };
+            let temp_table = std::mem::replace(&mut conn.schema.borrow_mut()[position], main_table);
+            conn.temp_table_names.borrow_mut().remove(&name);
+            conn.parked_temp_tables
+                .borrow_mut()
+                .push((name.clone(), temp_table));
+            shown.push(name);
+        }
+        if !shown.is_empty() {
+            conn.rebuild_schema_indices();
+            conn.clear_compilation_reuse_caches();
+        }
+        Self { conn, names: shown }
+    }
+}
+
+impl Drop for HiddenMainVtabGuard<'_> {
+    fn drop(&mut self) {
+        if self.names.is_empty() {
+            return;
+        }
+        let parked: Vec<_> = {
+            let mut all = self.conn.parked_temp_tables.borrow_mut();
+            let (mine, others) = std::mem::take(&mut *all)
+                .into_iter()
+                .partition(|(name, _)| self.names.contains(name));
+            *all = others;
+            mine
+        };
+        self.names.clear();
+        for (name, temp_table) in parked {
+            {
+                let mut schema = self.conn.schema.borrow_mut();
+                match schema.iter().position(|table| table.name.eq_ignore_ascii_case(&name)) {
+                    Some(position) => {
+                        let main_table = std::mem::replace(&mut schema[position], temp_table);
+                        self.conn
+                            .shadowed_main_tables
+                            .borrow_mut()
+                            .insert(name.clone(), main_table);
+                    }
+                    None => schema.push(temp_table),
+                }
+            }
+            self.conn.temp_table_names.borrow_mut().insert(name);
+        }
+        self.conn.rebuild_schema_indices();
+        self.conn.clear_compilation_reuse_caches();
+    }
+}
+
 /// The pages one `:memory:` pager commit changed, recorded only when that
 /// commit advanced the pager's sequence from `from` to exactly `to`
 /// (GH#494). A capture at `to` whose previous image was read at `from` then
@@ -19090,6 +19170,11 @@ pub struct Connection {
     /// resolve to the `TEMP` table; restored into `schema` when the `TEMP`
     /// table is dropped, and consulted to resolve `main.<name>` references.
     shadowed_main_tables: TxnRestorableCell<HashMap<String, TableSchema>>,
+    /// bd-temp-hides-vtab-wv3xs: TEMP tables a [`HiddenMainVtabGuard`] has
+    /// taken out of `schema` while a statement names `main.<name>`, by name.
+    /// Their rows stay in `db`, and a reload restores them as it restores the
+    /// TEMP tables `schema` holds.
+    parked_temp_tables: RefCell<Vec<(String, TableSchema)>>,
     /// View definitions stored in-memory.
     views: TxnRestorableCell<Vec<ViewDef>>,
     /// HashMap side-index for O(1) view lookup by lowercase name and exact
@@ -22031,6 +22116,7 @@ impl Connection {
             next_temp_root_page: Cell::new(TEMP_MEMDB_ROOT_START),
             materialized_temp_root_pages: RefCell::new(HashSet::new()),
             shadowed_main_tables: TxnRestorableCell::new(HashMap::new()),
+            parked_temp_tables: RefCell::new(Vec::new()),
             views: TxnRestorableCell::new(Vec::new()),
             views_by_name: RefCell::new(HashMap::new()),
             triggers: TxnRestorableCell::new(Vec::new()),
@@ -23336,6 +23422,7 @@ impl Connection {
             next_temp_root_page: Cell::new(TEMP_MEMDB_ROOT_START),
             materialized_temp_root_pages: RefCell::new(HashSet::new()),
             shadowed_main_tables: TxnRestorableCell::new(HashMap::new()),
+            parked_temp_tables: RefCell::new(Vec::new()),
             views: TxnRestorableCell::new(Vec::new()),
             views_by_name: RefCell::new(HashMap::new()),
             triggers: TxnRestorableCell::new(Vec::new()),
@@ -29863,7 +29950,16 @@ impl Connection {
         })
     }
 
+    /// Whether an unqualified `table_name` reaches a live virtual table: one
+    /// of main's, unless a TEMP table of the name hides it
+    /// (bd-temp-hides-vtab-wv3xs).
     fn has_live_vtab_instance(&self, table_name: &str) -> bool {
+        self.has_main_vtab_instance(table_name) && !self.name_is_hidden_by_temp(table_name)
+    }
+
+    /// Whether main has a live virtual table called `table_name`, hidden by a
+    /// TEMP table or not.
+    fn has_main_vtab_instance(&self, table_name: &str) -> bool {
         let vtabs = self.vtab_instances.borrow();
         if vtabs.is_empty() {
             return false;
@@ -29873,6 +29969,96 @@ impl Connection {
         } else {
             vtabs.contains_key(table_name)
         }
+    }
+
+    /// bd-temp-hides-vtab-wv3xs: whether a TEMP table called `table_name`
+    /// exists, so an unqualified reference reaches it and not main's table.
+    fn name_is_hidden_by_temp(&self, table_name: &str) -> bool {
+        let names = self.temp_table_names.borrow();
+        !names.is_empty() && names.contains(&table_name.to_ascii_lowercase())
+    }
+
+    /// bd-temp-hides-vtab-wv3xs: whether `name` reaches a live virtual table.
+    /// There are no TEMP virtual tables (bd-4yswv), so a `temp.` name never
+    /// does; `main.` reaches main's even while a TEMP table hides it from an
+    /// unqualified name. Another schema's name is asked as before.
+    fn reaches_live_vtab(&self, name: &QualifiedName) -> bool {
+        match name.schema.as_deref() {
+            None => self.has_live_vtab_instance(&name.name),
+            Some(schema) if schema.eq_ignore_ascii_case("temp") => false,
+            Some(_) => self.has_main_vtab_instance(&name.name),
+        }
+    }
+
+    /// [`Self::table_name_is_virtual`] for a qualified reference, with the
+    /// rules of [`Self::reaches_live_vtab`].
+    fn reference_is_virtual(&self, name: &QualifiedName) -> bool {
+        match name.schema.as_deref() {
+            None => self.table_name_is_virtual(&name.name),
+            Some(schema) if schema.eq_ignore_ascii_case("temp") => false,
+            Some(_) => self.main_table_is_virtual(&name.name),
+        }
+    }
+
+    /// bd-temp-hides-vtab-wv3xs: show main's virtual tables that `statement`
+    /// names as `main.<name>` and a TEMP table hides, until the guard drops.
+    fn install_hidden_main_vtab_guard(
+        &self,
+        statement: &Statement,
+    ) -> Result<Option<HiddenMainVtabGuard<'_>>> {
+        if self.shadowed_main_tables.borrow().is_empty() {
+            return Ok(None);
+        }
+        let names = self.hidden_main_vtabs_named(statement)?;
+        Ok((!names.is_empty()).then(|| HiddenMainVtabGuard::install(self, names)))
+    }
+
+    /// bd-temp-hides-vtab-wv3xs: the hidden main virtual tables `statement`
+    /// names as `main.<name>` (lowercase), for [`HiddenMainVtabGuard`]. Only
+    /// a SELECT, INSERT, UPDATE or DELETE is asked: DDL on such a table keeps
+    /// its own handling of a hidden main table. A statement that also names
+    /// one of them unqualified or as `temp.` is refused, as the two names need
+    /// different catalogs.
+    fn hidden_main_vtabs_named(&self, statement: &Statement) -> Result<Vec<String>> {
+        let mut main_names: Vec<String> = Vec::new();
+        let mut other_names: HashSet<String> = HashSet::new();
+        {
+            let mut note = |name: &QualifiedName| -> Result<()> {
+                let key = name.name.to_ascii_lowercase();
+                match name.schema.as_deref() {
+                    Some(schema) if schema.eq_ignore_ascii_case("main") => {
+                        if !main_names.contains(&key) {
+                            main_names.push(key);
+                        }
+                    }
+                    Some(schema) if !schema.eq_ignore_ascii_case("temp") => {}
+                    _ => {
+                        other_names.insert(key);
+                    }
+                }
+                Ok(())
+            };
+            match statement {
+                Statement::Select(select) => visit_select_qualified_names(select, &mut note)?,
+                Statement::Insert(insert) => visit_insert_qualified_names(insert, &mut note)?,
+                Statement::Update(update) => {
+                    visit_with_qualified_names(update.with.as_ref(), &mut note)?;
+                    visit_update_qualified_names(update, &mut note)?;
+                }
+                Statement::Delete(delete) => {
+                    visit_with_qualified_names(delete.with.as_ref(), &mut note)?;
+                    visit_delete_qualified_names(delete, &mut note)?;
+                }
+                _ => return Ok(Vec::new()),
+            }
+        }
+        main_names.retain(|name| self.has_main_vtab_instance(name) && self.name_is_hidden_by_temp(name));
+        if let Some(name) = main_names.iter().find(|name| other_names.contains(*name)) {
+            return Err(FrankenError::NotImplemented(format!(
+                "a statement that names both main.{name}, a virtual table, and the TEMP table {name} that hides it"
+            )));
+        }
+        Ok(main_names)
     }
 
     /// bd-4xgk8: whether schema SQL can be refused a virtual table at all:
@@ -29961,7 +30147,13 @@ impl Connection {
     /// or a persisted `CREATE VIRTUAL TABLE` recorded in the original DDL. Used
     /// to forbid column DDL on vtabs (GH #215).
     fn table_name_is_virtual(&self, table_name: &str) -> bool {
-        if self.has_live_vtab_instance(table_name) {
+        !self.name_is_hidden_by_temp(table_name) && self.main_table_is_virtual(table_name)
+    }
+
+    /// [`Self::table_name_is_virtual`] for main's table of the name, hidden by
+    /// a TEMP table or not (bd-temp-hides-vtab-wv3xs).
+    fn main_table_is_virtual(&self, table_name: &str) -> bool {
+        if self.has_main_vtab_instance(table_name) {
             return true;
         }
         if !self.has_any_virtual_table_ddl() {
@@ -30003,6 +30195,9 @@ impl Connection {
 
     #[cfg(feature = "ext-fts5")]
     fn has_live_fts5_instance(&self, table_name: &str) -> bool {
+        if self.name_is_hidden_by_temp(table_name) {
+            return false;
+        }
         let instances = self.vtab_instances.borrow();
         instances
             .get(&table_name.to_ascii_uppercase())
@@ -30016,9 +30211,7 @@ impl Connection {
     }
 
     fn has_primary_live_vtab_source(&self, select: &SelectStatement) -> bool {
-        has_primary_live_vtab_source_inner(select, |table_name| {
-            self.has_live_vtab_instance(table_name)
-        })
+        has_primary_live_vtab_source_inner(select, |name| self.reaches_live_vtab(name))
     }
 
     /// Whether a table of `from` (the first source, a joined one, or one inside
@@ -30035,7 +30228,7 @@ impl Connection {
             {
                 match source {
                     TableOrSubquery::Table { name, .. } => {
-                        if self.table_name_is_virtual(&name.name) {
+                        if self.reference_is_virtual(name) {
                             return true;
                         }
                     }
@@ -41253,6 +41446,9 @@ impl Connection {
                 Some(parsed) => parsed?,
                 None => self.parse_for_prepare(sql)?,
             };
+            // bd-temp-hides-vtab-wv3xs: validation and compile see main's
+            // virtual table for `main.<name>` a TEMP table hides.
+            let _hidden_main_vtabs = self.install_hidden_main_vtab_guard(parsed.as_ref())?;
             // bd-nnnd8: a schema or control statement runs from its text at
             // each step, so none of the query preparation below applies.
             if is_prepared_schema_statement(parsed.as_ref()) {
@@ -57457,6 +57653,8 @@ impl Connection {
                 path: PathBuf::from(&self.path),
             });
         }
+        // bd-temp-hides-vtab-wv3xs: from validation on.
+        let _hidden_main_vtabs = self.install_hidden_main_vtab_guard(statement)?;
         #[cfg(test)]
         record_trigger_stack_probe(trigger_probe_site::AFTER_BACKGROUND_STATUS);
         #[cfg(test)]
@@ -57731,7 +57929,7 @@ impl Connection {
             Statement::Insert(insert)
                 if insert.with.is_none()
                     && matches!(&insert.source, InsertSource::Select(_))
-                    && self.has_live_vtab_instance(insert.table.name.as_str())
+                    && self.reaches_live_vtab(&insert.table)
         )
     }
 
@@ -58785,6 +58983,10 @@ impl Connection {
         }
         self.reject_unsupported_attached_target_schema(statement)
             .map_err(|error| self.remap_unknown_attached_schema_for_statement(error, statement))?;
+        // bd-temp-hides-vtab-wv3xs: a statement that names `main.<name>` of a
+        // virtual table a TEMP table hides runs with the virtual table shown
+        // (a no-op under the guard execute_statement_once installed).
+        let _hidden_main_vtabs = self.install_hidden_main_vtab_guard(statement)?;
         // bd-1mcjr: stock SQLite rejects `TABLE.*` wildcards in RETURNING at
         // prepare time ("RETURNING may not use \"TABLE.*\" wildcards"), for any
         // DML target including an attached-schema-qualified one. Match it
@@ -70242,7 +70444,7 @@ impl Connection {
                 return false;
             }
         }
-        if self.has_live_vtab_instance(table_name) {
+        if self.reaches_live_vtab(&insert.table) {
             return false;
         }
         let insert_event = fsqlite_ast::TriggerEvent::Insert;
@@ -71119,7 +71321,7 @@ impl Connection {
             // Table bytecode finds no `f` in `WHERE f MATCH ...`, no `rank` and
             // no auxiliary function: a virtual table's rows are found by the
             // dispatcher (bd-ftswr).
-            || self.has_live_vtab_instance(&update.table.name.name)
+            || self.reaches_live_vtab(&update.table.name)
             || self.is_live_vtab_shadow_table(&update.table.name.name)
             || self.update_from_needs_select_path(update)
             || attached_dml_usage_requires_dispatch(determine_attached_update_schema(
@@ -71210,7 +71412,7 @@ impl Connection {
             || self.temp_target_is_missing(&delete.table.name).is_some()
             || self.view_index_of(&delete.table.name.name).is_some()
             // As for UPDATE.
-            || self.has_live_vtab_instance(&delete.table.name.name)
+            || self.reaches_live_vtab(&delete.table.name)
             || self.is_live_vtab_shadow_table(&delete.table.name.name)
             || attached_dml_usage_requires_dispatch(determine_attached_delete_schema(
                 delete, &registry,
@@ -74585,7 +74787,9 @@ impl Connection {
             let is_virtual = ddl
                 .get(&table.to_ascii_lowercase())
                 .is_some_and(|sql| is_virtual_table_sql(sql));
-            if !is_virtual {
+            // bd-temp-hides-vtab-wv3xs: a TEMP table that hides main's virtual
+            // table is what the name reaches; its b-tree is not the vtab's.
+            if !is_virtual || self.name_is_hidden_by_temp(&table) {
                 continue;
             }
             let has_backing_btree = schema
@@ -85024,6 +85228,9 @@ impl Connection {
 
     #[cfg(feature = "ext-fts5")]
     fn is_live_fts5_instance(&self, table_name: &str) -> bool {
+        if self.name_is_hidden_by_temp(table_name) {
+            return false;
+        }
         let key = table_name.to_ascii_uppercase();
         self.vtab_instances
             .borrow()
@@ -126710,7 +126917,13 @@ impl Connection {
     ) -> Result<Vec<TableSchema>> {
         let temp_names = self.temp_table_names.borrow();
         let materialized_roots = self.materialized_temp_root_pages.borrow();
-        if temp_names.is_empty() && materialized_roots.is_empty() {
+        let parked: Vec<TableSchema> = self
+            .parked_temp_tables
+            .borrow()
+            .iter()
+            .map(|(_, table)| table.clone())
+            .collect();
+        if temp_names.is_empty() && materialized_roots.is_empty() && parked.is_empty() {
             return Ok(Vec::new());
         }
         let captured: Vec<_> = self
@@ -126725,7 +126938,9 @@ impl Connection {
             .collect();
         drop(materialized_roots);
         drop(temp_names);
-        for temp_schema in &captured {
+        // A parked table gets its storage back here; its entry is still the
+        // guard's to restore, so it is not returned.
+        for temp_schema in captured.iter().chain(&parked) {
             let rows = self
                 .db
                 .borrow()
@@ -126926,7 +127141,9 @@ impl Connection {
     /// but TEMP has no table of the name; the merged visible schema would
     /// resolve it to MAIN's table, and stock reports `no such table: temp.X`.
     /// `None` otherwise, and for names with their own checks: views (refused
-    /// or rerouted before this), virtual tables and `sqlite_` names.
+    /// or rerouted before this) and `sqlite_` names. A virtual table of MAIN
+    /// is no exemption: there are no TEMP virtual tables (bd-4yswv), and a
+    /// `temp.` name never reaches MAIN's (bd-temp-hides-vtab-wv3xs).
     fn temp_target_is_missing<'a>(
         &self,
         target: &'a fsqlite_ast::QualifiedName,
@@ -126944,11 +127161,7 @@ impl Connection {
             .as_bytes()
             .get(..7)
             .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"sqlite_"));
-        if is_temp_table
-            || is_system_name
-            || self.table_name_is_virtual(name)
-            || self.view_index_of(name).is_some()
-        {
+        if is_temp_table || is_system_name || self.view_index_of(name).is_some() {
             return None;
         }
         Some(schema)
@@ -130966,9 +131179,9 @@ impl Connection {
         {
             return false;
         }
-        self.vtab_instances
-            .borrow()
-            .contains_key(&name.name.to_ascii_uppercase())
+        // bd-temp-hides-vtab-wv3xs: `temp.` and a hidden bare name reach the
+        // TEMP table.
+        self.reaches_live_vtab(name)
     }
 
     fn table_binding_supports_hidden_rowid_for_scan(&self, name: &QualifiedName) -> bool {
@@ -163189,13 +163402,13 @@ fn select_requires_local_attached_mixed_fallback(select: &SelectStatement) -> bo
 
 fn has_primary_live_vtab_source_inner(
     select: &SelectStatement,
-    has_instance: impl Fn(&str) -> bool,
+    has_instance: impl Fn(&QualifiedName) -> bool,
 ) -> bool {
     match &select.body.select {
         SelectCore::Select {
             from: Some(from), ..
         } if from.joins.is_empty() => match &from.source {
-            TableOrSubquery::Table { name, .. } => has_instance(&name.name),
+            TableOrSubquery::Table { name, .. } => has_instance(name),
             _ => false,
         },
         _ => false,
@@ -165079,6 +165292,42 @@ fn visit_update_qualified_name_sites_mut(
             visit_expr_qualified_name_sites_mut(offset, f);
         }
     }
+}
+
+/// The tables a WITH clause's CTE queries name (bd-temp-hides-vtab-wv3xs).
+fn visit_with_qualified_names(
+    with: Option<&fsqlite_ast::WithClause>,
+    f: &mut impl FnMut(&QualifiedName) -> Result<()>,
+) -> Result<()> {
+    if let Some(with) = with {
+        for cte in &with.ctes {
+            visit_select_qualified_names(&cte.query, f)?;
+        }
+    }
+    Ok(())
+}
+
+/// The tables an INSERT names: its target, its WITH clause, its source and
+/// RETURNING (bd-temp-hides-vtab-wv3xs).
+fn visit_insert_qualified_names(
+    insert: &fsqlite_ast::InsertStatement,
+    f: &mut impl FnMut(&QualifiedName) -> Result<()>,
+) -> Result<()> {
+    visit_with_qualified_names(insert.with.as_ref(), f)?;
+    f(&insert.table)?;
+    match &insert.source {
+        InsertSource::Values(rows) => {
+            for expr in rows.iter().flatten() {
+                visit_expr_qualified_names(expr, f)?;
+            }
+        }
+        InsertSource::Select(select) => visit_select_qualified_names(select, f)?,
+        InsertSource::DefaultValues => {}
+    }
+    for column in &insert.returning {
+        visit_result_column_qualified_names(column, f)?;
+    }
+    Ok(())
 }
 
 fn visit_delete_qualified_names(

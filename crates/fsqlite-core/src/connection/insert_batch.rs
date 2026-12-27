@@ -2994,7 +2994,9 @@ impl Connection {
 
         let table_name = &insert.table.name;
         let insert_event = fsqlite_ast::TriggerEvent::Insert;
-        let is_live_vtab = self.has_live_vtab_instance(table_name);
+        // bd-temp-hides-vtab-wv3xs: `temp.<name>` never reaches main's
+        // virtual table, nor does a name a TEMP table hides.
+        let is_live_vtab = self.reaches_live_vtab(&insert.table);
         let has_before_insert = self.has_matching_triggers(
             table_name,
             fsqlite_ast::TriggerTiming::Before,
