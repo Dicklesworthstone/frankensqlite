@@ -28314,17 +28314,14 @@ impl Connection {
     {
         let ddl_source = self.pending_ddl_source.borrow().clone();
         let alter_source = self.pending_alter_source.borrow().clone();
-        // bd-crtfn: stock has one function registry per connection, whichever
-        // database a statement names, so the DDL resolves the functions this
-        // connection knows (its application functions included) and refuses
-        // only a name it does not.
-        let functions = Arc::clone(&self.func_registry.borrow());
+        // bd-crtfn: the DDL resolves the functions this connection knows (its
+        // application functions included) and refuses only a name it does
+        // not; the attached connection takes this connection's registry for
+        // every delegated statement (inherit_function_registry, bd-attfn).
         self.with_attached_connection_async(schema, async move |conn| {
             *conn.pending_ddl_source.borrow_mut() = ddl_source;
             *conn.pending_alter_source.borrow_mut() = alter_source;
-            let own_functions = conn.func_registry.replace(functions);
             let result = f(conn).await;
-            *conn.func_registry.borrow_mut() = own_functions;
             conn.pending_ddl_source.borrow_mut().take();
             conn.pending_alter_source.borrow_mut().take();
             result
@@ -125386,7 +125383,8 @@ impl Connection {
     /// and `defer_foreign_keys` are settings of the whole connection in stock,
     /// so an attached database's statements obey the values main has when they
     /// run. Its connection kept the values of its own open, so foreign keys
-    /// went unenforced in an attached database.
+    /// went unenforced in an attached database. So are the registered
+    /// functions ([`Self::inherit_function_registry`], bd-attfn).
     fn inherit_connection_flags(&self, parent: &Self) {
         let (foreign_keys, recursive_triggers, case_sensitive_like) = {
             let p = parent.pragma_state.borrow();
@@ -125406,6 +125404,43 @@ impl Connection {
         if changed {
             self.expire_prepared_statements_for_pragma_flag();
         }
+        self.inherit_function_registry(parent);
+    }
+
+    /// bd-attfn: stock has one function registry per connection, so a
+    /// statement on an attached database calls the application functions the
+    /// connection registered, in its own expressions and in the attached
+    /// table's CHECK constraints, generated columns, expression indexes and
+    /// triggers. The attached database's connection had only the built-in
+    /// functions of its own open. It takes `parent`'s registry, and the state
+    /// registration keeps beside it, whenever the two differ, and drops what
+    /// it compiled against its own. As registration does, the displaced
+    /// functions are dropped only after the caches are cleared, since a user
+    /// function's Drop may re-enter the connection.
+    fn inherit_function_registry(&self, parent: &Self) {
+        let registry = Arc::clone(&parent.func_registry.borrow());
+        if Arc::ptr_eq(&self.func_registry.borrow(), &registry) {
+            return;
+        }
+        let displaced_registry = self.func_registry.replace(registry);
+        let displaced_windows = self
+            .custom_window_functions
+            .replace(parent.custom_window_functions.borrow().clone());
+        let displaced_aggregate_keys = self
+            .custom_aggregate_keys
+            .replace(Arc::clone(&parent.custom_aggregate_keys.borrow()));
+        self.custom_aggregate_registered
+            .set(parent.custom_aggregate_registered.get());
+        self.scalar_function_overridden
+            .set(parent.scalar_function_overridden.get());
+        self.like_or_glob_overridden
+            .set(parent.like_or_glob_overridden.get());
+        self.connection_registry_differs_from_base
+            .set(parent.connection_registry_differs_from_base.get());
+        self.note_function_registry_changed();
+        drop(displaced_windows);
+        drop(displaced_aggregate_keys);
+        drop(displaced_registry);
     }
 
     /// Returns `true` when `PRAGMA count_changes = ON` is active on this
