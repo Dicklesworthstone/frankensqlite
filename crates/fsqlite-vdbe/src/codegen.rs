@@ -4538,10 +4538,22 @@ pub fn codegen_select(
     // ONLY for a single ORDER BY term that resolves to the rowid; the IPK is unique so no tiebreaker is
     // needed. Unlike the index IN seek (value-then-rowid order), the rowid seek's order is exactly rowid
     // order, so this relaxation is rowid-IN-specific — `in_list_seek_allowed` stays strict for index_in.
+    // bd-82j26: a LIMIT/OFFSET is admitted as for the single-key lookup below
+    // (bd-kef4m): the seeks apply it to the rows they emit, which are already
+    // in the statement's order. A placeholder that reaches codegen unnumbered
+    // (a raw AST: the connection numbers `?` and named ones first) is
+    // declined, as the seek evaluates LIMIT before the WHERE and would number
+    // it out of order.
     let rowid_in_seek_allowed = !is_aggregate
         && from_index_hint.is_none()
         && (stmt.order_by.is_empty() || rowid_order.is_some())
-        && stmt.limit.is_none()
+        && stmt.limit.as_ref().is_none_or(|clause| {
+            !expr_contains_non_numbered_placeholder(&clause.limit)
+                && !clause
+                    .offset
+                    .as_ref()
+                    .is_some_and(expr_contains_non_numbered_placeholder)
+        })
         && distinct == Distinctness::All
         && group_by.is_empty()
         && having.is_none()
@@ -4674,6 +4686,7 @@ pub fn codegen_select(
             where_clause.as_deref(),
             has_residual,
             matches!(rowid_order, Some(SortDirection::Desc)),
+            stmt.limit.as_ref(),
         );
     }
     // GH #415: bind-time-constant rowid membership, same pre-directive routing as the literal list.
@@ -4692,6 +4705,7 @@ pub fn codegen_select(
             target,
             where_clause.as_deref(),
             matches!(rowid_order, Some(SortDirection::Desc)),
+            stmt.limit.as_ref(),
         );
     }
 
@@ -8610,9 +8624,13 @@ fn codegen_select_rowid_in_scan(
     // ascending, so we reverse. `false` emits ascending — the natural order and byte-identical to the
     // no-ORDER-BY callers. bd-nonagg-rowid-in-order.
     descending: bool,
+    // bd-82j26: the statement's LIMIT/OFFSET, applied to the rows emitted (`None`: no LIMIT, the
+    // pre-existing program).
+    limit_clause: Option<&LimitClause>,
 ) -> Result<(), CodegenError> {
     // Captured before any placeholder-emitting op (rowid values are integer literals).
     let where_placeholder_base = b.current_anon_placeholder();
+    let (limit_reg, offset_reg) = emit_limit_offset_registers(b, limit_clause, done_label);
     b.emit_op(
         Opcode::OpenRead,
         cursor,
@@ -8652,8 +8670,14 @@ fn codegen_select_rowid_in_scan(
                 next_value,
             );
         }
+        if let Some(offset) = offset_reg {
+            b.emit_jump_to_label(Opcode::IfPos, offset, 1, next_value, P4::None, 0);
+        }
         emit_column_reads(b, cursor, columns, table, table_alias, schema, out_regs)?;
         b.emit_op(Opcode::ResultRow, out_regs, out_col_count, 0, P4::None, 0);
+        if let Some(limit) = limit_reg {
+            b.emit_jump_to_label(Opcode::DecrJumpZero, limit, 0, done_label, P4::None, 0);
+        }
         b.resolve_label(next_value);
     }
     b.resolve_label(done_label);
@@ -8689,11 +8713,14 @@ fn codegen_select_rowid_in_const_scan(
     target: &RowidConstInList<'_>,
     where_clause: Option<&Expr>,
     descending: bool,
+    // bd-82j26: the statement's LIMIT/OFFSET, applied to the rows emitted.
+    limit_clause: Option<&LimitClause>,
 ) -> Result<(), CodegenError> {
     // The whole WHERE (when re-applied as a residual) numbers its anonymous `?`s from here; the
     // probe-set build numbers the list members from `base + anon_offset` so `v <> ? AND id IN
     // (?, ?)` binds the list to `?2`/`?3` exactly as the residual will.
     let where_placeholder_base = b.current_anon_placeholder();
+    let (limit_reg, offset_reg) = emit_limit_offset_registers(b, limit_clause, done_label);
     let probe_cursor = cursor + 1;
     b.emit_op(
         Opcode::OpenRead,
@@ -8752,8 +8779,14 @@ fn codegen_select_rowid_in_const_scan(
             next_value,
         );
     }
+    if let Some(offset) = offset_reg {
+        b.emit_jump_to_label(Opcode::IfPos, offset, 1, next_value, P4::None, 0);
+    }
     emit_column_reads(b, cursor, columns, table, table_alias, schema, out_regs)?;
     b.emit_op(Opcode::ResultRow, out_regs, out_col_count, 0, P4::None, 0);
+    if let Some(limit) = limit_reg {
+        b.emit_jump_to_label(Opcode::DecrJumpZero, limit, 0, done_label, P4::None, 0);
+    }
     b.resolve_label(next_value);
     b.emit_op(
         if descending {
@@ -68105,8 +68138,8 @@ mod tests {
         // bd-05cxn: a declined rowid IN-list scans the TABLE, in rowid order, which is the
         // order stock's rowid seek returns: an idx_t_k walk (410d63a80) returned id 10 for
         // `... LIMIT 1` and DISTINCT rows as 10, 5, where stock returns 5 and 5, 10.
+        // bd-82j26: a LIMIT no longer declines (pinned below); DISTINCT still does.
         for sql in [
-            "SELECT id FROM t WHERE id IN (5, 10) LIMIT 1",
             "SELECT DISTINCT id FROM t WHERE id IN (5, 10)",
             "SELECT id FROM t NOT INDEXED WHERE id IN (5, 10)",
         ] {
@@ -68121,6 +68154,29 @@ mod tests {
                 "`{sql}` must scan the table in rowid order, not walk idx_t_k"
             );
         }
+        // bd-82j26: the seeks emit rows in rowid order, so a LIMIT/OFFSET counts the rows they
+        // emit (`... LIMIT 1` returns 5, as stock's rowid seek does) instead of declining.
+        for sql in [
+            "SELECT id FROM t WHERE id IN (5, 10) LIMIT 1",
+            "SELECT id FROM t WHERE id IN (5, 10) LIMIT 1 OFFSET 1",
+        ] {
+            let ops = bd_2dgf5_program(sql);
+            assert_eq!(seek_rowids(sql), 2, "`{sql}` must seek each distinct rowid");
+            assert!(
+                !ops.iter().any(|op| op.opcode == Opcode::Rewind),
+                "`{sql}` must not full-scan"
+            );
+            assert!(
+                ops.iter().any(|op| op.opcode == Opcode::DecrJumpZero),
+                "`{sql}` must count the rows it emits against the LIMIT"
+            );
+        }
+        assert!(
+            bd_2dgf5_program("SELECT id FROM t WHERE id IN (5, 10) LIMIT 1 OFFSET 1")
+                .iter()
+                .any(|op| op.opcode == Opcode::IfPos),
+            "the OFFSET must skip rows the seeks emit"
+        );
         // NOT IN is a full scan in stock too, of the narrower covering index (stock: SCAN t
         // USING COVERING INDEX idx_t_k), which 410d63a80 (bd-1bs3h) now matches.
         let not_in_ops = bd_2dgf5_program("SELECT id FROM t WHERE id NOT IN (5, 10)");
@@ -68248,8 +68304,15 @@ mod tests {
         assert!(desc.iter().any(|op| op.opcode == Opcode::Prev && op.p1 == 1));
         assert!(!desc.iter().any(|op| op.opcode == Opcode::SorterOpen));
 
+        // bd-82j26: a LIMIT admits the probe-set seek; the rows it emits count against it.
+        let limited = program("SELECT v FROM t WHERE id IN (?1, ?2) LIMIT 1");
+        assert_eq!(table_walks(&limited), 0, "LIMIT walks the table cursor:\n{limited:#?}");
+        assert_eq!(table_seeks(&limited), 1, "LIMIT must seek from the probe-set loop body");
+        assert!(limited.iter().any(|op| op.opcode == Opcode::OpenAutoindex));
+        assert!(limited.iter().any(|op| op.opcode == Opcode::DecrJumpZero));
+
         // Declines: NOT IN, a non-constant member, a non-rowid column, a
-        // constant-only equality, LIMIT / DISTINCT (unchanged gates).
+        // constant-only equality, DISTINCT (an unchanged gate).
         for sql in [
             "SELECT v FROM t WHERE id NOT IN (?1, ?2)",
             "SELECT v FROM t WHERE id IN (?1, k)",
@@ -68257,7 +68320,6 @@ mod tests {
             "SELECT v FROM t WHERE v IN (?1, ?2)",
             "SELECT v FROM t WHERE id = ?1 OR k = ?2",
             "SELECT v FROM t WHERE id = ?1 OR 5 = ?2",
-            "SELECT v FROM t WHERE id IN (?1, ?2) LIMIT 1",
             "SELECT DISTINCT v FROM t WHERE id IN (?1, ?2)",
             "SELECT v FROM t WHERE id IN (?1, ?2) ORDER BY v",
         ] {
