@@ -130,7 +130,7 @@ share on a named workload, a named redesign or bead it waits for, a gate value t
 - Retry condition for the rest: a profile of an autocommit insert with one index that shows where the 47 thousand
   instructions above stock go.
 
-## 2026-12-27 - KEPT, MAINTENANCE, PREDICTION PARTLY MISSED (bd-w4pr1.38.64: ad hoc statements that differ in their literals share a program; a SELECT with another literal each time 4.5-9.4x stock before and 1.9-2.6x after, stock live; still a loss)
+## 2026-12-27 - KEPT ALTHOUGH ITS KILL LINE WAS CROSSED, MAINTENANCE, PREDICTION PARTLY MISSED (bd-w4pr1.38.64: ad hoc statements that differ in their literals share a program; a SELECT with another literal each time 4.5-9.4x stock before and 1.9-2.6x after, stock live; still a loss)
 
 - Target: applications that write their values into the text.
 - Cause: a text whose literals change was parsed, planned and compiled at every call, unless a byte scan knew its shape by
@@ -161,10 +161,16 @@ share on a named workload, a named redesign or bead it waits for, a gate value t
 
   On a WAL file the writes carry their commit: upsert 7.89 to 5.43x, UPDATE by text key 6.95 to 4.54x.
 - Prediction: the twelve rows of the bead between 2 and 3.2x. Met for ten; INSERT OR REPLACE and the upsert MISSED.
-- Kill line: a known shape 60 instructions dearer, a text that never comes back 3% dearer, any other answer. Not reached.
+- Kill line: a known shape 60 instructions dearer, a text that never comes back 3% dearer, any other answer. CROSSED by one
+  form of eleven. With new column names in every text (300 of each, `:memory:`, same arms): ten forms -6.0% to +1.5%
+  against main, `count(*), sum(v)` over a join 228,657 to 237,514 = +3.9% (stock 47,225). The second scan of the text costs
+  5.9 thousand there and its allocations 3 more (callgrind). Kept: the same join text again costs 36% less than on main,
+  with another literal 64% less.
 - Keepers: `bd_5310l_literal_parameterization_oracle` (fsqlite-core), `bd_8svl6_literal_execute_parameterization_oracle`
   (fsqlite), both with stock live and local-only.
 - Landed: da0b499ff.
+- Next step, on the bead: a connection whose shapes do not come back stops scanning for them, so that such a text costs
+  what it did.
 - Retry condition for IN lists: a short list of parameters compiles to the program of the same list of literals.
 
 ## 2026-12-27 - KEPT, MAINTENANCE (bd-wr3zd and the second step of bd-w4pr1.38.66: a commit compares the leaves it changed only when another transaction asks; UPDATE by rowid 4.28x stock before and 3.85x after, stock live; still a loss)
