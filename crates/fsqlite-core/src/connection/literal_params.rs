@@ -23,8 +23,8 @@
 //! since which row a bare column beside an aggregate reports depends on the
 //! plan; bd-dyt2n / bd-w4pr1.13.18), and `v` is an optionally signed decimal
 //! integer or `digits.digits`
-//! float, a string, or `NULL` (which stays in the text). Anything else is not
-//! parameterized and takes the ordinary text path: hex, exponents and blobs,
+//! float, a string, a blob, or `NULL` (which stays in the text). Anything else
+//! is not parameterized and takes the ordinary text path: hex and exponents,
 //! an integer too large for `i64` (SQLite reads it as REAL, and
 //! `-9223372036854775808` as an integer), and every byte the scan does not
 //! expect where it stands.
@@ -275,6 +275,12 @@ pub(super) fn try_match_insert_template_fast(
             };
             pos = next_pos;
             val
+        } else if matches!(first, b'x' | b'X') {
+            let Some((val, next_pos)) = parse_blob_literal_at(sql_bytes, pos) else {
+                return false;
+            };
+            pos = next_pos;
+            val
         } else {
             return false;
         };
@@ -401,6 +407,26 @@ fn parse_single_quoted_string_escaped_at(
             return Some((SqliteValue::from(value), quote + 1));
         }
     }
+}
+
+/// The value of the blob literal `x'...'` at `start`, and where it ends.
+/// `None` where the lexer sees no blob, or a malformed one: an odd number of
+/// digits, or another byte between the quotes.
+#[inline(never)]
+fn parse_blob_literal_at(bytes: &[u8], start: usize) -> Option<(SqliteValue, usize)> {
+    let [b'x' | b'X', b'\'', rest @ ..] = bytes.get(start..)? else {
+        return None;
+    };
+    let digits = rest.iter().position(|&byte| byte == b'\'')?;
+    let (pairs, []) = rest[..digits].as_chunks::<2>() else {
+        return None;
+    };
+    let digit = |byte: u8| char::from(byte).to_digit(16);
+    let mut value = Vec::with_capacity(pairs.len());
+    for &[high, low] in pairs {
+        value.push(u8::try_from(digit(high)? * 16 + digit(low)?).ok()?);
+    }
+    Some((SqliteValue::from(value), start + digits + 3))
 }
 
 /// Rewrite `sql` to its parameterized form when it is one of the shapes this
@@ -670,14 +696,18 @@ impl<'a> Scan<'a> {
         Some(value)
     }
 
-    /// One VALUES term or SET value: a signed number or a string (each
-    /// becomes a parameter) or `NULL` (kept as text).
+    /// One VALUES term or SET value: a signed number, a string or a blob
+    /// (each becomes a parameter) or `NULL` (kept as text).
     fn value(&mut self) -> Option<()> {
         let first = self.peek()?;
         let start = self.pos;
         if first == b'\'' {
             let value = self.string()?;
             self.slot(start, self.pos, value)
+        } else if matches!(first, b'x' | b'X') {
+            let (value, end) = parse_blob_literal_at(self.bytes, start)?;
+            self.pos = end;
+            self.slot(start, end, value)
         } else if first.is_ascii_alphabetic() {
             self.keyword("null")
         } else {
@@ -1726,7 +1756,7 @@ fn data_step(row: &Row) -> Option<(&str, i64, i64, &str)> {
 
 /// The same recognition built on the SQL lexer's own tokens. It is what the
 /// byte scan above must agree with wherever the scan accepts a statement, and
-/// it accepts more (comments, hex, exponents, blobs); it costs several times
+/// it accepts more (comments, hex, exponents); it costs several times
 /// as much, which is why it is only the yardstick.
 #[cfg(test)]
 mod lexer_reference {
@@ -2054,7 +2084,7 @@ mod tests {
     #[test]
     fn insert_literals_become_numbered_parameters_and_null_stays_text() {
         let statement = parameterize_literal_statement(
-            "INSERT INTO t(a, b, c, d) VALUES (7, -2.5, 'it''s', NULL);",
+            "INSERT INTO t(a, b, c, d, e) VALUES (7, -2.5, 'it''s', NULL, X'0aFf');",
         )
         .expect("recognized");
         assert_eq!(statement.kind, LiteralStatementKind::Insert);
@@ -2062,7 +2092,7 @@ mod tests {
         assert_eq!(statement.key_column, None);
         assert_eq!(
             statement.sql,
-            "INSERT INTO t(a, b, c, d) VALUES (?1, ?2, ?3, NULL);"
+            "INSERT INTO t(a, b, c, d, e) VALUES (?1, ?2, ?3, NULL, ?4);"
         );
         assert_eq!(
             statement.params.as_slice(),
@@ -2070,6 +2100,7 @@ mod tests {
                 SqliteValue::Integer(7),
                 SqliteValue::Float(-2.5),
                 SqliteValue::from("it's"),
+                SqliteValue::from(vec![0x0a, 0xff]),
             ]
         );
     }
@@ -2212,7 +2243,15 @@ mod tests {
         "INSERT INTO t VALUES (1_000)",
         "INSERT INTO t VALUES (12abc)",
         "INSERT INTO t VALUES (1.2.3)",
-        "INSERT INTO t VALUES (x'00ff')",
+        // No blobs to the lexer.
+        "INSERT INTO t VALUES (x'0')",
+        "INSERT INTO t VALUES (x'0g')",
+        "INSERT INTO t VALUES (x'0\u{e9}0')",
+        "INSERT INTO t VALUES (x'00)",
+        "INSERT INTO t VALUES (x '00')",
+        "INSERT INTO t VALUES (x)",
+        "INSERT INTO t VALUES (x'00''00')",
+        "INSERT INTO t VALUES (-x'00')",
         // Comments.
         "INSERT /* why */ INTO t VALUES (1)",
         "INSERT INTO t VALUES (1) -- tail",
@@ -2468,6 +2507,10 @@ mod tests {
             ".5",
             "5.",
             "x'00'",
+            "X'cAfE00fF'",
+            "x''",
+            "x'0'",
+            "x'zz'",
             "1 + 1",
             "a",
             "'a' 'b'",
@@ -2576,6 +2619,7 @@ mod tests {
             "INSERT INTO t VALUES(+ 7, - 3.25, 'café_λ');",
             "INSERT INTO t VALUES(9223372036854775807, 0, '');",
             "INSERT INTO t VALUES('swap_type', 12.5, 'long_string_exceeding_inline_smalltext_23_bytes');",
+            "INSERT INTO t VALUES(x'', X'0aFf', x'00');",
         ];
         for sql in positive_cases {
             let expected = parameterize_literal_statement(sql).expect(sql);
@@ -2598,6 +2642,9 @@ mod tests {
             "INSERT INTO t VALUES(-9223372036854775808, 3, 'row_1');",
             "INSERT INTO t VALUES(9223372036854775808, 3, 'row_1');",
             "INSERT INTO t VALUES(1, 3, 'unterminated);",
+            "INSERT INTO t VALUES(1, 3, x'0');",
+            "INSERT INTO t VALUES(1, 3, x'0g');",
+            "INSERT INTO t VALUES(1, 3, x'00);",
             "INSERT INTO t VALUES(1, 3, 'a', 4);",
             "INSERT INTO t VALUES(?1, ?2, ?3);",
             "SELECT * FROM t WHERE id = 1;",

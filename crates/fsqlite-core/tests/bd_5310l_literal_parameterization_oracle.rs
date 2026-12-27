@@ -70,9 +70,9 @@ const LITERALS: &[&str] = &[
     "x'00ff'",
     "x''",
     "NULL",
-    // Refused by the recognizer (as are the exponent, leading-dot, hex and
-    // blob spellings above), so both fsqlite forms take the text path; they
-    // stay in the matrix to pin that against stock as well.
+    // Refused by the recognizer (as are the exponent, leading-dot and hex
+    // spellings above), so both fsqlite forms take the text path; they stay
+    // in the matrix to pin that against stock as well.
     "9223372036854775808",
     "-9223372036854775808",
 ];

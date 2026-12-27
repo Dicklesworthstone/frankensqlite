@@ -293,7 +293,7 @@ use fsqlite_types::record::set_record_profile_enabled;
 use fsqlite_types::record::{
     ColumnOffset, NumericColumnValue, PrecomputedRecordHeader, RecordHotPathProfileSnapshot,
     RecordProfileScope, decode_column_from_offset, decode_column_from_offset_with_encoding,
-    decode_numeric_column_from_offset, decode_value, encode_batch,
+    decode_numeric_column_from_offset, decode_value_with_encoding, encode_batch,
     enter_record_profile_scope, parse_record, parse_record_header_into,
     parse_record_into_with_encoding, parse_record_projected_column_offsets,
     parse_record_with_encoding, REAL_AFFINITY_STORED_INTEGERS, real_affinity_stored_integer,
@@ -11315,7 +11315,8 @@ impl DirectInsertIndexEntries {
     }
 
     /// Adds the index record over `terms` to `keys`, its columns as the row's
-    /// record has them, and decodes it into `probe`.
+    /// record has them, and decodes it into `probe`. No database of another
+    /// encoding than UTF-8 comes here (`sync_direct_insert_is_ruled_out`).
     fn push_key(
         &mut self,
         terms: &[Option<usize>],
@@ -11364,7 +11365,12 @@ impl DirectInsertIndexEntries {
                 .get(field.body_offset as usize..)?
                 .get(..field.value_len as usize)?;
             keys.extend_from_slice(value);
-            probe.push(decode_value(field.serial_type, value, false)?);
+            probe.push(decode_value_with_encoding(
+                field.serial_type,
+                value,
+                TextEncoding::Utf8,
+                false,
+            )?);
         }
         Some(start..keys.len())
     }
