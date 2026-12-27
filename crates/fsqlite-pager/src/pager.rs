@@ -22275,6 +22275,7 @@ where
             tx.whole_image_replace = false;
             tx.whole_image_reserved_per_page = None;
             tx.wal_conflict_snapshot = state.wal_conflict_snapshot;
+            tx.refuse_stale_snapshot_at_first_write = false;
             tx.merged_page_bases.clear();
             tx.serializable_reads.clear();
             tx.header_reads = HeaderReads::default();
@@ -22358,6 +22359,7 @@ where
             whole_image_replace: false,
             whole_image_reserved_per_page: None,
             wal_conflict_snapshot: state.wal_conflict_snapshot,
+            refuse_stale_snapshot_at_first_write: false,
             merged_page_bases: TransactionBatchConflictBaselines::new(),
             serializable_reads: TransactionBatchPageNumbers::new(),
             header_reads: HeaderReads::default(),
@@ -32286,6 +32288,10 @@ where
     /// The backend's shared pinned snapshot can be replaced when a sibling
     /// transaction begins, so commit-time FCW validation must not reread it.
     wal_conflict_snapshot: Option<traits::WalPublicationSnapshot>,
+    /// bd-atttx: the first write is refused when a peer committed after
+    /// `wal_conflict_snapshot`
+    /// ([`TransactionHandle::refuse_stale_snapshot_at_first_write`]).
+    refuse_stale_snapshot_at_first_write: bool,
     /// GH#548: Exact committed peer images that the safe merge ladder merged
     /// against for specific write pages, validated under the WAL append gate.
     merged_page_bases: TransactionBatchConflictBaselines,
@@ -40005,6 +40011,22 @@ where
                         return Err(lock_error);
                     }
                     upgrade_lock.mark_lock_level_acquired();
+                    if self.refuse_stale_snapshot_at_first_write
+                        && self.journal_mode == JournalMode::Wal
+                        && let Err(refusal) = self.refuse_stale_wal_snapshot(cx, &inner).await
+                    {
+                        let cleanup_cx = cleanup_child_cx(cx);
+                        let _cleanup_mask = cleanup_cx.masked();
+                        let unlock_result = upgrade_lock.restore().await;
+                        drop(upgrade_lock);
+                        drop(physical_lock_window);
+                        return match unlock_result {
+                            Ok(()) => Err(refusal),
+                            Err(unlock_error) => Err(FrankenError::internal(format!(
+                                "writer upgrade refused a stale snapshot and could not restore SHARED: refusal={refusal}; unlock={unlock_error}"
+                            ))),
+                        };
+                    }
                     let writer_upgrade_gate = Arc::clone(&inner.maintenance_gate);
                     let recovery_check = self
                         .ensure_writer_upgrade_recovery_clean(&inner)
@@ -40039,6 +40061,46 @@ where
             TransactionMode::Immediate | TransactionMode::Exclusive => Err(FrankenError::internal(
                 "writer transaction lost writer role",
             )),
+        }
+    }
+
+    /// bd-atttx: refuse the first write of a transaction whose snapshot a peer
+    /// has committed past, as stock's `sqlite3WalBeginWriteTransaction` does once
+    /// it holds `WAL_WRITE_LOCK`: it compares the WAL-index header its read
+    /// transaction bound with the shared one and returns SQLITE_BUSY_SNAPSHOT
+    /// when they differ. The caller holds RESERVED, and with it WAL WRITE, so no
+    /// peer publishes while this runs. The shared header is read from the index
+    /// itself: the WAL backend's refresh refuses (BusyRecovery) while the
+    /// transaction's read binding is held. A transaction with no native read
+    /// binding, or a VFS without a shared index, keeps the check at COMMIT.
+    async fn refuse_stale_wal_snapshot(&self, cx: &Cx, inner: &PagerInner<V::File>) -> Result<()> {
+        if self.wal_conflict_snapshot.is_none() {
+            return Ok(());
+        }
+        let bound = with_wal_backend_read(&self.wal_backend, cx, |wal, _| {
+            Box::pin(async move { Ok(wal.native_read_binding().map(|binding| binding.header())) })
+        })
+        .await?;
+        let Some(bound) = bound else {
+            return Ok(());
+        };
+        let source = WalIndexShmSource {
+            db_file: Arc::clone(&inner.db_file),
+            cleanup_queue: Arc::downgrade(&self.group_commit_queue),
+            can_publish_reader_marks: !inner.access_mode.is_readonly(),
+            may_rebuild_index: inner.access_mode.may_rebuild_wal_index(),
+            cached_wal_index_header: Arc::clone(&inner.cached_wal_index_header),
+        };
+        let region = match source.map_region(cx, 0, false).await {
+            Ok(region) => region,
+            Err(FrankenError::Unsupported) => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        match source.read_shared_wal_index_header_cached(&region)? {
+            Some(live) if live != bound => Err(FrankenError::BusySnapshot {
+                conflicting_pages: "a peer committed after this transaction's snapshot".to_owned(),
+            }),
+            _ => Ok(()),
         }
     }
 }
@@ -41546,6 +41608,10 @@ where
 
     fn set_max_page_count(&mut self, max_page_count: u32) {
         self.max_page_count = max_page_count.clamp(1, fsqlite_types::limits::MAX_PAGE_COUNT);
+    }
+
+    fn refuse_stale_snapshot_at_first_write(&mut self) {
+        self.refuse_stale_snapshot_at_first_write = true;
     }
 
     fn note_freed_page_zeroed(&mut self, page_no: PageNumber) {

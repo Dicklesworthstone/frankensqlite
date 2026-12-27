@@ -28280,6 +28280,14 @@ impl Connection {
             self.native_program_depth(),
         );
         conn.inherit_connection_flags(self);
+        // bd-atttx: inside a transaction, a statement that reaches an attached
+        // database runs in that database's transaction, which the first such
+        // statement opens, as in stock. Its reads then share one snapshot, and
+        // DETACH refuses the database until the transaction ends. A write
+        // opened it already (`ensure_attached_child_transaction`).
+        if self.in_transaction.get() && !conn.in_transaction.get() {
+            Box::pin(self.enrol_attached_child(conn, AttachedEnrolment::Read)).await?;
+        }
         let prior_steps = conn.trigger_step_changes.get();
         let result = f(conn.as_ref()).await;
         // The caller accounts for the outer write via last_changes. Completed
@@ -28741,9 +28749,9 @@ impl Connection {
     /// - Autocommit (no outer txn): no-op — the delegated write autocommits on the
     ///   child connection exactly as before.
     /// - Explicit txn, no active savepoint: enroll the attached child as a
-    ///   participant by opening its own (concurrent) transaction, so the delegated
-    ///   write persists atomically with the outer COMMIT (and unwinds on ROLLBACK)
-    ///   instead of autocommitting immediately, un-rollback-ably.
+    ///   participant by opening its own transaction (IMMEDIATE, bd-atttx), so the
+    ///   delegated write persists atomically with the outer COMMIT (and unwinds on
+    ///   ROLLBACK) instead of autocommitting immediately, un-rollback-ably.
     /// - Explicit txn WITH an active savepoint: still rejected — savepoint fan-out
     ///   is a follow-up (a half-correct savepoint participation would silently
     ///   diverge cross-DB state).
@@ -28767,33 +28775,99 @@ impl Connection {
     }
 
     /// GH#244: open the attached child's own transaction (if not already open) so
-    /// it participates in the outer explicit transaction. The child promotes to
-    /// its default CONCURRENT mode.
+    /// it participates in the outer explicit transaction. bd-atttx: a write opens
+    /// it IMMEDIATE ([`Self::enrol_attached_child`]).
     async fn ensure_attached_child_transaction(&self, schema: &str) -> Result<()> {
-        // bd-qahvh: snapshot main's active savepoint stack (the borrow is dropped
-        // before the await) so a child that enrolls AFTER those savepoints were
-        // opened replays them and thus owns a matching savepoint to RELEASE /
-        // ROLLBACK TO. SQLite runs ONE savepoint stack across main + attached;
-        // frank's lazy per-child transactions must reconstruct it on enroll.
+        let key = attached_schema_key(schema);
+        let attached_connections = self.attached_connections.borrow();
+        let child = attached_connections.get(&key).ok_or_else(|| {
+            FrankenError::Internal(format!("attached connection missing for schema: {schema}"))
+        })?;
+        if child.in_transaction.get() {
+            return Ok(());
+        }
+        child.inherit_connection_flags(self);
+        Box::pin(self.enrol_attached_child(child, AttachedEnrolment::Write)).await
+    }
+
+    /// bd-atttx: open `child`'s transaction as part of this connection's one, as
+    /// stock opens an attached database's at the first statement that reaches it.
+    ///
+    /// The child's COMMIT runs after main's is durable, so nothing may refuse it
+    /// there. A write opens the transaction IMMEDIATE: the child holds its
+    /// database's write lock from that write on, on a snapshot taken under the
+    /// lock, as stock's writer does, and no peer commits under it. A read opens it
+    /// DEFERRED, so the transaction reads one snapshot; its first write is refused
+    /// with `BusySnapshot` when a peer committed after that snapshot, as stock
+    /// refuses it, instead of at the COMMIT. Main's `BEGIN IMMEDIATE` and
+    /// `EXCLUSIVE` open it in that mode. A read-only database is opened DEFERRED,
+    /// as stock begins only a read there.
+    ///
+    /// bd-qahvh: main's active savepoints are replayed on the child, so a later
+    /// RELEASE or ROLLBACK TO fans out to a matching child savepoint. SQLite runs
+    /// one savepoint stack across main and the attached databases.
+    async fn enrol_attached_child(&self, child: &Self, enrolment: AttachedEnrolment) -> Result<()> {
         let active_savepoints: Vec<String> = self
             .savepoints
             .borrow()
             .iter()
             .map(|entry| entry.name.clone())
             .collect();
-        self.with_attached_connection_async(schema, async |child| {
-            if !child.in_transaction.get() {
-                child
-                    .execute_begin(fsqlite_ast::BeginStatement { mode: None })
-                    .await?;
-                for name in &active_savepoints {
-                    let child_cx = child.op_cx()?;
-                    child.execute_savepoint_with_cx(&child_cx, name).await?;
+        let mode = match enrolment {
+            AttachedEnrolment::Read => fsqlite_ast::TransactionMode::Deferred,
+            _ if child.pager.is_readonly() => fsqlite_ast::TransactionMode::Deferred,
+            AttachedEnrolment::Write => fsqlite_ast::TransactionMode::Immediate,
+            AttachedEnrolment::Begin(mode) => mode,
+        };
+        Box::pin(child.execute_begin(fsqlite_ast::BeginStatement { mode: Some(mode) })).await?;
+        if mode == fsqlite_ast::TransactionMode::Deferred
+            && let Some(txn) = child.active_txn.borrow_mut().as_mut()
+        {
+            txn.refuse_stale_snapshot_at_first_write();
+        }
+        for name in &active_savepoints {
+            let child_cx = child.op_cx()?;
+            Box::pin(child.execute_savepoint_with_cx(&child_cx, name)).await?;
+        }
+        Ok(())
+    }
+
+    /// bd-atttx: main's `BEGIN IMMEDIATE` or `EXCLUSIVE` begins every attached
+    /// database in that mode too, as stock's does. A database that cannot begin
+    /// (one a peer holds) ends the whole transaction and fails the BEGIN: stock's
+    /// BEGIN holds every database or none.
+    async fn begin_attached_children_with_main(
+        &self,
+        cx: &Cx,
+        mode: fsqlite_ast::TransactionMode,
+    ) -> Result<()> {
+        let keys: Vec<String> = self.attached_connections.borrow().keys().cloned().collect();
+        for key in keys {
+            let outcome = {
+                let attached_connections = self.attached_connections.borrow();
+                match attached_connections.get(&key) {
+                    Some(child) if !child.in_transaction.get() => {
+                        child.inherit_connection_flags(self);
+                        Box::pin(self.enrol_attached_child(child, AttachedEnrolment::Begin(mode)))
+                            .await
+                    }
+                    _ => Ok(()),
                 }
+            };
+            if let Err(error) = outcome {
+                let full_rollback = fsqlite_ast::RollbackStatement { to_savepoint: None };
+                if let Err(rollback_error) =
+                    Box::pin(self.execute_rollback_with_cx(cx, &full_rollback)).await
+                {
+                    tracing::warn!(
+                        ?rollback_error,
+                        "bd-atttx: the rollback after an attached database refused BEGIN failed"
+                    );
+                }
+                return Err(error);
             }
-            Ok(())
-        })
-        .await
+        }
+        Ok(())
     }
 
     /// GH#244: keys of attached children currently enrolled in a transaction. The
@@ -113668,6 +113742,13 @@ impl Connection {
                 return Err(error);
             }
         };
+        let attached_mode = match begin.mode {
+            Some(
+                mode @ (fsqlite_ast::TransactionMode::Immediate
+                | fsqlite_ast::TransactionMode::Exclusive),
+            ) => Some(mode),
+            _ => None,
+        };
         self.finish_begin_with_open_txn(
             &cx,
             begin,
@@ -113677,7 +113758,15 @@ impl Connection {
             mirror_reload_deferred,
             begin_setup_start,
         )
-        .await
+        .await?;
+        // bd-atttx: the attached databases begin in the same mode, so the BEGIN
+        // fails when a peer holds one of them, and the transaction holds them all.
+        if let Some(mode) = attached_mode
+            && !self.attached_connections.borrow().is_empty()
+        {
+            Box::pin(self.begin_attached_children_with_main(&cx, mode)).await?;
+        }
+        Ok(())
     }
 
     /// The rest of `BEGIN` once its pager transaction is open: bring the
@@ -162966,6 +163055,18 @@ fn has_fallback_from_source(select: &SelectStatement) -> bool {
 struct AttachedSelectUsage {
     attached_schemas: HashSet<String>,
     mixed_with_main_or_unqualified: bool,
+}
+
+/// bd-atttx: what opens an attached database's transaction inside the main one
+/// (`Connection::enrol_attached_child`).
+#[derive(Debug, Clone, Copy)]
+enum AttachedEnrolment {
+    /// A statement read the database.
+    Read,
+    /// A statement writes it.
+    Write,
+    /// Main's `BEGIN IMMEDIATE` or `BEGIN EXCLUSIVE`, in that mode.
+    Begin(fsqlite_ast::TransactionMode),
 }
 
 fn attached_schema_key(schema: &str) -> String {

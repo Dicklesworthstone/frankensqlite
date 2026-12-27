@@ -1721,6 +1721,15 @@ pub trait TransactionHandle: sealed::Sealed + Send {
     /// transaction handle without mutating shared pager state (bd-ssgi3).
     fn set_max_page_count(&mut self, _max_page_count: u32) {}
 
+    /// bd-atttx: refuse this transaction's first write with `BusySnapshot`
+    /// when a peer committed after its snapshot, as stock's
+    /// `sqlite3WalBeginWriteTransaction` does, instead of letting it write on
+    /// the old snapshot and finding the conflict at COMMIT. For an attached
+    /// database's transaction that began with a read: its COMMIT runs after
+    /// the main database's, so a refusal there would leave the transaction
+    /// half committed.
+    fn refuse_stale_snapshot_at_first_write(&mut self) {}
+
     /// Remember that a freed page's contents were already cleared by its
     /// B-tree owner. FAST preserves that clearing if the page becomes a
     /// freelist trunk, without writing it when it remains a freelist leaf.
@@ -3317,6 +3326,10 @@ impl TransactionHandle for TransactionKind {
 
     fn set_max_page_count(&mut self, max_page_count: u32) {
         dispatch_transaction_kind!(self, txn => txn.set_max_page_count(max_page_count));
+    }
+
+    fn refuse_stale_snapshot_at_first_write(&mut self) {
+        dispatch_transaction_kind!(self, txn => txn.refuse_stale_snapshot_at_first_write());
     }
 
     fn note_freed_page_zeroed(&mut self, page_no: PageNumber) {
