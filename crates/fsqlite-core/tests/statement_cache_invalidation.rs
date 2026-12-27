@@ -771,6 +771,120 @@ fn test_reprepare_after_schema_changed_returns_correct_results() {
     });
 }
 
+/// An aggregate over a lookup join is compiled once for as long as its tables
+/// stay what they are, whichever way it is run, or twice from literal text,
+/// whose program is kept once the text has come back. Before, every run
+/// compiled it.
+#[test]
+fn an_aggregate_over_a_join_is_compiled_once_until_its_tables_change() {
+    use fsqlite_types::SqliteValue;
+
+    const SETUP: &str = "CREATE TABLE q(id INTEGER PRIMARY KEY, tid INTEGER);
+        CREATE TABLE t(id INTEGER PRIMARY KEY, flag INTEGER, v INTEGER);
+        CREATE INDEX t_flag ON t(flag);
+        INSERT INTO q VALUES(1, 2), (2, 4), (3, 5), (4, NULL);
+        INSERT INTO t VALUES(1, 1, 10), (2, 1, 20), (3, 0, 30), (4, 0, 40), (5, 1, 50);";
+    const JOIN: &str = "SELECT count(*), sum(t.v) FROM q JOIN t ON t.id = q.tid WHERE t.flag = ";
+    // Each moves the join to another table, another column or another index.
+    const CHANGES: [&str; 7] = [
+        "DROP INDEX t_flag",
+        "CREATE INDEX t_flag ON t(flag, v)",
+        "BEGIN; DROP TABLE t; CREATE TABLE t(v INTEGER, flag INTEGER, id INTEGER PRIMARY KEY);
+         INSERT INTO t VALUES(7, 1, 2)",
+        "ROLLBACK",
+        "DROP TABLE t; CREATE TABLE t(v INTEGER, flag INTEGER, id INTEGER PRIMARY KEY);
+         INSERT INTO t VALUES(8, 1, 2), (9, 1, 5), (10, 0, 4)",
+        "CREATE TEMP TABLE t(id INTEGER PRIMARY KEY, v INTEGER, flag INTEGER);
+         INSERT INTO temp.t VALUES(2, 1000, 1)",
+        "DROP TABLE temp.t",
+    ];
+    let bound = format!("{JOIN}?1");
+    let values = [
+        (SqliteValue::Integer(1), "1"),
+        (SqliteValue::Text("1".into()), "'1'"),
+        (SqliteValue::Float(0.0), "0.0"),
+        (SqliteValue::Text("x".into()), "'x'"),
+        (SqliteValue::Null, "NULL"),
+    ];
+    let misses = || cache_snapshot().3;
+
+    asupersync::test_utils::run_test(|| async {
+        let _profile_guard = HotPathProfileTestGuard::new();
+        let folder = tempfile::tempdir().expect("tempdir");
+        let file = folder.path().join("join.db");
+        for path in [":memory:", file.to_str().expect("UTF-8 path")] {
+            let stock = rusqlite::Connection::open_in_memory().expect("open stock");
+            stock.execute_batch(SETUP).expect("set stock up");
+            let ours = Connection::open(path).await.expect("open");
+            ours.execute_batch(SETUP).await.expect("set up");
+            let prepared = ours.prepare(&bound).await.expect("prepare");
+
+            for change in std::iter::once("SELECT 1").chain(CHANGES) {
+                stock.execute_batch(change).expect("change stock");
+                ours.execute_batch(change).await.expect("change");
+                let before = misses();
+                for round in 0..3 {
+                    if round == 1 {
+                        assert!(
+                            misses() > before,
+                            "{path}: {change} left the program in use"
+                        );
+                    }
+                    // The programs compiled for a text and for parameters.
+                    let mut compiled = [0, 0];
+                    for (value, literal) in &values {
+                        let text = format!("{JOIN}{literal}");
+                        let expected = stock
+                            .query_row(&text, [], |row| {
+                                Ok((row.get::<_, i64>(0)?, row.get::<_, Option<i64>>(1)?))
+                            })
+                            .expect("ask stock");
+                        let value = std::slice::from_ref(value);
+                        let start = misses();
+                        let from_text = ours.query(&text).await;
+                        let text_run = misses();
+                        let answers = [
+                            from_text,
+                            ours.query_with_params(&bound, value).await,
+                            prepared.query_with_params(value).await,
+                        ];
+                        compiled[0] += text_run - start;
+                        compiled[1] += misses() - text_run;
+                        for (way, answer) in ["text", "bound", "prepared"].iter().zip(answers) {
+                            let answer = answer.unwrap_or_else(|error| {
+                                panic!("{path}, {way}, {literal} after {change}: {error}")
+                            });
+                            assert_eq!(
+                                answer
+                                    .iter()
+                                    .map(|row| row.values().to_vec())
+                                    .collect::<Vec<_>>(),
+                                [[
+                                    SqliteValue::Integer(expected.0),
+                                    expected.1.map_or(SqliteValue::Null, SqliteValue::Integer),
+                                ]],
+                                "{path}, {way}, {literal} after {change}"
+                            );
+                        }
+                    }
+                    let texts = u64::try_from(values.len()).expect("a few");
+                    let most = [[texts, u64::MAX], [texts, 0], [0, 0]][round];
+                    assert!(
+                        compiled[0] <= most[0] && compiled[1] <= most[1],
+                        "{path}: round {round} after {change} compiled {compiled:?} programs"
+                    );
+                    assert!(
+                        change != "SELECT 1" || round != 1 || compiled[0] == texts,
+                        "{path}: a text's first run stored its program"
+                    );
+                }
+            }
+            drop(prepared);
+            ours.close().await.expect("close");
+        }
+    });
+}
+
 const PEER_DATABASE: &str = "FSQLITE_CORE_TEST_PEER_DATABASE";
 const PEER_SQL: &str = "FSQLITE_CORE_TEST_PEER_SQL";
 

@@ -18401,6 +18401,10 @@ const _: () = assert!(std::mem::size_of::<CompiledCacheEntry>() == 40);
 /// How many statement trees of each kind [`RenderedStatements`] keeps.
 const RENDERED_STATEMENTS_PER_KIND: usize = 4;
 
+/// How many statements run from literal text it keeps. Each is found by its
+/// address, so more of them cost little.
+const RENDERED_LITERALS: usize = 32;
+
 /// bd-5310l / bd-5h410: everything a top-level statement's pre-dispatch work
 /// reads that can change while its parsed tree stays the same (see
 /// [`Connection::validated_statement_guard`] for why these and no others).
@@ -18495,15 +18499,35 @@ struct RenderedStatement<T> {
 /// the whole tree again just to look its program up: about 6,500 instructions
 /// for a two-column INSERT. A statement run with bound parameters usually
 /// runs again with an identical tree, and identical trees render to identical
-/// text, so the last few trees of each kind are kept with theirs. A statement
-/// run from literal text is not kept: its tree differs with every literal,
-/// and holding a copy of it would cost a clone for a lookup that never hits.
+/// text, so the last few trees of each kind are kept with theirs. No copy is
+/// kept of the tree of a statement run from literal text, which differs with
+/// every literal: a run of the very same text has the parse cache's same tree,
+/// and is known by its address (bd-w4pr1.38.68).
 #[derive(Default)]
 struct RenderedStatements {
     inserts: Vec<RenderedStatement<Statement>>,
     selects: Vec<RenderedStatement<SelectStatement>>,
     updates: Vec<RenderedStatement<fsqlite_ast::UpdateStatement>>,
     deletes: Vec<RenderedStatement<fsqlite_ast::DeleteStatement>>,
+    /// The one run last first.
+    literals: VecDeque<RenderedLiteral>,
+}
+
+/// A statement that was run from literal text.
+struct RenderedLiteral {
+    /// The parse cache's statement. Holding it keeps another statement from
+    /// getting its address.
+    source: Arc<Statement>,
+    /// Once a run needed it, the canonical text of a tree the statement holds in
+    /// place, after that tree's address and before the text's compiled-cache key.
+    text: Option<(usize, Arc<str>, u64)>,
+}
+
+/// Whether `statement` holds `tree` itself, not a copy of it, in place.
+fn is_tree_of_statement<T>(statement: &Arc<Statement>, tree: &T) -> bool {
+    let base = Arc::as_ptr(statement).addr();
+    let end = base.saturating_add(std::mem::size_of::<Statement>());
+    (base..end).contains(&std::ptr::from_ref(tree).addr())
 }
 
 /// The canonical text of a dispatched statement: rendered for this execution,
@@ -18583,7 +18607,7 @@ mod rendered_statement_tests {
                     conn.rendered_statements.borrow().inserts.len() <= RENDERED_STATEMENTS_PER_KIND
                 );
             }
-            // Without parameters the tree is rendered and nothing is kept.
+            // Without parameters no copy of the tree is kept.
             let kept_before = conn.rendered_statements.borrow().inserts.len();
             let literal = parsed("INSERT INTO t(a, b) VALUES (10, 'x')");
             let (text, key) = conn.dispatch_statement_text(None, &literal, |seen| &mut seen.inserts);
@@ -18591,6 +18615,61 @@ mod rendered_statement_tests {
             assert_eq!(&*text, literal.to_string());
             assert_eq!(key, Connection::sql_hash(&literal.to_string()));
             assert_eq!(conn.rendered_statements.borrow().inserts.len(), kept_before);
+        });
+    }
+
+    #[test]
+    fn a_literal_statement_is_known_by_its_tree_alone() {
+        asupersync::test_utils::run_test(|| async {
+            let conn = Connection::open(":memory:").await.expect("open");
+            let text_of = |statement: &Arc<Statement>| {
+                let Statement::Select(tree) = statement.as_ref() else {
+                    panic!("a SELECT");
+                };
+                let (text, key) =
+                    conn.dispatch_statement_text(None, tree, |seen| &mut seen.selects);
+                assert_eq!(*text, format!("{tree:#}"));
+                assert_eq!(key, Connection::sql_hash(&text));
+                text
+            };
+            let is_same = |first: &DispatchStatementText, second: &DispatchStatementText| {
+                let (
+                    DispatchStatementText::Remembered(first),
+                    DispatchStatementText::Remembered(second),
+                ) = (first, second)
+                else {
+                    return false;
+                };
+                Arc::ptr_eq(first, second)
+            };
+            // Each tree is dropped before the next is parsed, into the memory it
+            // had unless something still holds it.
+            for number in 0..50 {
+                let statement = Arc::new(parsed(&format!("SELECT a FROM t WHERE b = {number}")));
+                let _top_level = conn.enter_top_level_statement(&statement);
+                // Half of them are asked for before their text is.
+                if number % 2 == 0 {
+                    assert!(conn.is_first_run_of_text(), "statement {number} is new");
+                    assert!(!conn.is_first_run_of_text(), "and then no longer");
+                    let rendered = conn.rendered_statements.borrow();
+                    assert!(rendered.literals[0].text.is_none(), "rendered for nothing");
+                }
+                let text = text_of(&statement);
+                assert!(
+                    is_same(&text, &text_of(&statement)),
+                    "one text for one tree"
+                );
+                // An equal tree that is not the parse cache's is rendered.
+                let copy = Arc::new(statement.as_ref().clone());
+                assert!(matches!(text_of(&copy), DispatchStatementText::Rendered(_)));
+                assert!(!conn.is_first_run_of_text(), "its text was asked for");
+            }
+            let rendered = conn.rendered_statements.borrow();
+            assert_eq!(rendered.literals.len(), RENDERED_LITERALS);
+            assert!(rendered.selects.is_empty(), "no copy of a tree is kept");
+            drop(rendered);
+            assert!(conn.is_first_run_of_text());
+            assert!(conn.is_first_run_of_text(), "no text is being run");
         });
     }
 }
@@ -59261,7 +59340,7 @@ impl Connection {
     /// kind shares that one's text instead of being rendered again (see
     /// [`RenderedStatements`]); `kind` picks the list. Equal trees render to
     /// equal text, so the key and the collision check are what rendering
-    /// would have produced.
+    /// would have produced. Without parameters only the very same tree does.
     fn dispatch_statement_text<T>(
         &self,
         params: Option<&[SqliteValue]>,
@@ -59271,13 +59350,45 @@ impl Connection {
     where
         T: Clone + PartialEq + std::fmt::Display,
     {
-        if params.is_none() {
-            let text = format!("{tree:#}");
-            let key = Self::sql_hash(&text);
-            return (DispatchStatementText::Rendered(text), key);
-        }
         let tree_addr = std::ptr::from_ref(tree).addr();
+        // The parse cache's statement for the text being run, if `tree` was
+        // borrowed from it. A rewritten tree has a place of its own.
+        let source_of_tree = || {
+            let top_level = self.top_level_statement.borrow();
+            top_level
+                .as_ref()
+                .filter(|source| is_tree_of_statement(source, tree))
+                .map(Arc::clone)
+        };
         let mut rendered = self.rendered_statements.borrow_mut();
+        if params.is_none() {
+            let seen = &mut rendered.literals;
+            let known = seen
+                .iter()
+                .position(|entry| is_tree_of_statement(&entry.source, tree))
+                .and_then(|position| seen.remove(position));
+            let (source, text, key) = match known {
+                Some(RenderedLiteral {
+                    source,
+                    text: Some((address, text, key)),
+                }) if address == tree_addr => (source, text, key),
+                known => {
+                    let text = format!("{tree:#}");
+                    let key = Self::sql_hash(&text);
+                    let source = known.map(|entry| entry.source).or_else(source_of_tree);
+                    let Some(source) = source else {
+                        return (DispatchStatementText::Rendered(text), key);
+                    };
+                    (source, Arc::from(text), key)
+                }
+            };
+            seen.push_front(RenderedLiteral {
+                source,
+                text: Some((tree_addr, Arc::clone(&text), key)),
+            });
+            seen.truncate(RENDERED_LITERALS);
+            return (DispatchStatementText::Remembered(text), key);
+        }
         let seen = kind(&mut rendered);
         // Fast O(1) pointer-identity check against entries pinned by a live
         // parse-cache `Arc<Statement>` before falling back to deep AST
@@ -59301,15 +59412,7 @@ impl Connection {
                 entry.key,
             );
         }
-        let source_guard = self
-            .top_level_statement
-            .borrow()
-            .as_ref()
-            .and_then(|arc| {
-                let base = Arc::as_ptr(arc).addr();
-                let end = base.saturating_add(std::mem::size_of::<Statement>());
-                (tree_addr >= base && tree_addr < end).then(|| (Arc::clone(arc), tree_addr))
-            });
+        let source_guard = source_of_tree().map(|source| (source, tree_addr));
         let text: Arc<str> = Arc::from(format!("{tree:#}"));
         let key = Self::sql_hash(&text);
         seen.truncate(RENDERED_STATEMENTS_PER_KIND - 1);
@@ -59323,6 +59426,28 @@ impl Connection {
             },
         );
         (DispatchStatementText::Remembered(text), key)
+    }
+
+    /// Whether [`RenderedStatements`] does not know the statement whose text is
+    /// being run, which it does from here on.
+    ///
+    /// Rendering its canonical text and storing its program costs a small
+    /// statement 7% of its run, for nothing if the text never comes back.
+    fn is_first_run_of_text(&self) -> bool {
+        let top_level = self.top_level_statement.borrow();
+        let Some(source) = top_level.as_ref() else {
+            return true;
+        };
+        let seen = &mut self.rendered_statements.borrow_mut().literals;
+        if seen.iter().any(|entry| Arc::ptr_eq(&entry.source, source)) {
+            return false;
+        }
+        seen.push_front(RenderedLiteral {
+            source: Arc::clone(source),
+            text: None,
+        });
+        seen.truncate(RENDERED_LITERALS);
+        true
     }
 
     /// Compile a statement, using the compiled cache when possible.
@@ -75775,9 +75900,28 @@ impl Connection {
         select: &SelectStatement,
         params: Option<&[SqliteValue]>,
     ) -> Result<Option<Vec<Row>>> {
+        let is_stored =
+            params.is_some() || !(self.bypass_compiled_cache.get() || self.is_first_run_of_text());
+        let program = if is_stored {
+            let (sql_text, sql_key) =
+                self.dispatch_statement_text(params, select, |seen| &mut seen.selects);
+            lean_future(|| {
+                self.compile_with_cache(sql_key, &sql_text, async |conn| {
+                    conn.compile_table_select(select).await
+                })
+            })
+            .await
+        } else {
+            if hot_path_profile_enabled() {
+                FSQLITE_COMPILED_CACHE_MISSES.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+            lean_future(|| self.compile_table_select(select))
+                .await
+                .map(Arc::new)
+        };
         // Any compile error, including a genuine one, falls back: the general
         // path reports it the way it always has.
-        let Ok(program) = self.compile_table_select(select).await else {
+        let Ok(program) = program else {
             return Ok(None);
         };
         let (rows, _, _) = self

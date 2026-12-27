@@ -48,7 +48,8 @@ fn comma_list_fn<T>(
 // Helper: quote an identifier if needed
 // ---------------------------------------------------------------------------
 
-// Keep this list in sync with `fsqlite-parser`'s `TokenKind::keyword_str`.
+// Keep this list in sync with `fsqlite-parser`'s `TokenKind::keyword_str`, and
+// sorted: `is_sql_keyword` searches it.
 const SQL_KEYWORDS: &[&str] = &[
     "ABORT",
     "ACTION",
@@ -205,10 +206,44 @@ const SQL_KEYWORDS: &[&str] = &[
 ];
 
 fn is_sql_keyword(name: &str) -> bool {
-    name.is_ascii()
-        && SQL_KEYWORDS
-            .iter()
-            .any(|keyword| keyword.eq_ignore_ascii_case(name))
+    SQL_KEYWORDS
+        .binary_search_by(|keyword| {
+            keyword
+                .bytes()
+                .cmp(name.bytes().map(|byte| byte.to_ascii_uppercase()))
+        })
+        .is_ok()
+}
+
+#[cfg(test)]
+mod keyword_tests {
+    use super::*;
+
+    #[test]
+    fn every_keyword_is_quoted_in_any_case_and_its_neighbours_are_not() {
+        assert!(SQL_KEYWORDS.is_sorted(), "the search needs sorted keywords");
+        for keyword in SQL_KEYWORDS {
+            let lower = keyword.to_ascii_lowercase();
+            let mixed = format!("{}{}", &keyword[..1], &lower[1..]);
+            for name in [*keyword, lower.as_str(), mixed.as_str()] {
+                assert_eq!(quote_ident_if_needed(name), format!("\"{name}\""));
+            }
+            for name in [
+                format!("{lower}_"),
+                format!("x{lower}"),
+                format!("{lower}9"),
+            ] {
+                assert_eq!(quote_ident_if_needed(&name), name);
+            }
+            let shorter = &lower[..lower.len() - 1];
+            let is_keyword = SQL_KEYWORDS
+                .iter()
+                .any(|other| other.eq_ignore_ascii_case(shorter));
+            assert_eq!(is_sql_keyword(shorter), is_keyword, "{shorter}");
+        }
+        assert!(!is_sql_keyword(""));
+        assert!(!is_sql_keyword("\u{17f}elect"), "a long s is no s");
+    }
 }
 
 /// Returns true if the name needs quoting (contains special chars or is a keyword).
