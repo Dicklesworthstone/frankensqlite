@@ -17205,7 +17205,7 @@ impl<P: PageWriter> BtCursor<P> {
                         columns: String::new(),
                     });
                 }
-                if cursor.at_eof {
+                if cursor.insert_seek_is_past_rightmost_key() {
                     cursor
                         .table_insert_from_current_position(cx, rowid, data)
                         .await?;
@@ -18968,7 +18968,9 @@ impl<P: PageWriter> BtreeCursorOps for BtCursor<P> {
                         columns: String::new(),
                     });
                 }
-                let rightmost_insert = cursor.at_eof;
+                // Past the leaf's last row is not yet past the table's: a
+                // divider can lie above every row of its leaf (bd-gapfc).
+                let rightmost_insert = cursor.insert_seek_is_past_rightmost_key();
                 cursor
                     .table_insert_from_current_position(cx, rowid, data)
                     .await?;
@@ -32530,6 +32532,72 @@ mod tests {
                 }
             }
             assert!(!cursor.next(&cx).await.unwrap());
+        });
+    }
+
+    /// bd-gapfc: SQLite leaves a divider as it is when the last row below it
+    /// goes, so a row can go past the last one of a leaf with more of the
+    /// table behind it. That leaf is not the end of the table: the next row
+    /// is not appended to it.
+    #[test]
+    fn test_table_insert_into_a_gap_below_a_divider_does_not_move_the_right_edge() {
+        run_async(async {
+            // The row for the gap fits on its leaf, or splits it. The row
+            // after it goes behind the divider, or past the last row.
+            for (gap_row, next_rowid) in [(8, 22), (8, 30), (3_000, 22), (3_000, 30)] {
+                for leaf_gap_hint in [false, true] {
+                    let mut store = MemPageStore::new(USABLE);
+                    store
+                        .pages
+                        .insert(2, build_interior_table(&[(pn(3), 10)], pn(4)));
+                    store
+                        .pages
+                        .insert(3, build_leaf_table(&[(1, &[b'L'; 900]), (5, &[b'L'; 900])]));
+                    store
+                        .pages
+                        .insert(4, build_leaf_table(&[(20, b"R20"), (25, b"R25")]));
+                    let cx = Cx::new();
+                    let mut cursor =
+                        BtCursor::new(PrefetchProbeStore::new(store), pn(2), USABLE, true);
+
+                    let row = vec![b'G'; gap_row];
+                    if leaf_gap_hint {
+                        cursor
+                            .table_insert_with_leaf_gap_hint(&cx, None, 7, &row)
+                            .await
+                            .unwrap();
+                    } else {
+                        cursor.table_insert(&cx, 7, &row).await.unwrap();
+                    }
+                    cursor.table_insert(&cx, next_rowid, b"next").await.unwrap();
+                    // Past the last row of the table: from here on the hint
+                    // for appends is right.
+                    cursor.table_insert(&cx, 40, b"last").await.unwrap();
+                    let hint = cursor.table_cached_rightmost_leaf_hint().unwrap();
+                    assert_eq!(hint.leaf_page(), pn(4));
+                    cursor.table_insert(&cx, 41, b"last").await.unwrap();
+
+                    let shape = format!("{gap_row} bytes, then {next_rowid}, {leaf_gap_hint}");
+                    validate_table_tree_invariants(&cursor.pager, pn(2), USABLE)
+                        .await
+                        .unwrap_or_else(|error| panic!("{shape}: {error}"));
+                    let mut expected = vec![1, 5, 7, 20, 25, next_rowid, 40, 41];
+                    expected.sort_unstable();
+                    let mut rows = Vec::new();
+                    assert!(cursor.first(&cx).await.unwrap());
+                    loop {
+                        rows.push(cursor.rowid(&cx).await.unwrap());
+                        if !cursor.next(&cx).await.unwrap() {
+                            break;
+                        }
+                    }
+                    assert_eq!(rows, expected, "{shape}");
+                    for rowid in expected {
+                        let seek = cursor.table_move_to(&cx, rowid).await.unwrap();
+                        assert!(seek.is_found(), "{shape}: {rowid}");
+                    }
+                }
+            }
         });
     }
 

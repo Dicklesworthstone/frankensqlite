@@ -394,6 +394,63 @@ fn fsqlite_reads_and_extends_stock_files() {
     });
 }
 
+/// bd-gapfc: when the last row of a leaf goes, stock leaves the divider above it as it is. The
+/// row that fills such a gap goes past the last row of its leaf, but the table goes on behind
+/// it: the next row of the same INSERT belongs at the end of the table, not on that leaf. The
+/// shadow tables of both modules take their rows in this way.
+#[test]
+fn one_insert_fills_a_gap_in_a_stock_file_and_then_the_end() {
+    asupersync::test_utils::run_test(|| async {
+        for (create, columns, coordinates) in [
+            ("rtree(id, c0, c1, +note)", "id, c0, c1, note", "1, 2, "),
+            ("fts5(note)", "rowid, note", ""),
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let ours = directory.path().join("frank.db");
+            let theirs = directory.path().join("stock.db");
+            let long = "x".repeat(90);
+            let setup = [
+                format!("CREATE VIRTUAL TABLE rt USING {create}"),
+                format!(
+                    "INSERT INTO rt({columns}) WITH RECURSIVE n(i) AS \
+                     (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400) \
+                     SELECT i, {coordinates} '{long}' FROM n"
+                ),
+            ];
+            run_stock(&theirs, &setup);
+            std::fs::copy(&theirs, &ours).unwrap();
+
+            // Among 80 neighbours are the last rows of at least one leaf of each shadow table
+            // (a leaf holds 26 to 40 rows).
+            let (id, _) = columns.split_once(',').unwrap();
+            for (gap, end) in (20..100).zip(401..) {
+                let delete = [format!("DELETE FROM rt WHERE {id} = {gap}")];
+                let insert = [format!(
+                    "INSERT INTO rt({columns}) VALUES ({gap}, {coordinates} 'gap {gap}'), \
+                     ({end}, {coordinates} 'end {end}')"
+                )];
+                run_stock(&theirs, &delete);
+                run_stock(&ours, &delete);
+                run_stock(&theirs, &insert);
+                run_frank(&ours, &insert).await;
+
+                let conn = rusqlite::Connection::open(&ours).unwrap();
+                assert_eq!(
+                    stock_scalar(&conn, "PRAGMA integrity_check"),
+                    "ok",
+                    "{create}: {delete:?} by stock, {insert:?}"
+                );
+            }
+            let rows = format!("SELECT {columns} FROM rt ORDER BY 1");
+            assert_eq!(
+                stock_rows(&rusqlite::Connection::open(&ours).unwrap(), &rows),
+                stock_rows(&rusqlite::Connection::open(&theirs).unwrap(), &rows),
+                "{create}"
+            );
+        }
+    });
+}
+
 async fn frank_error(conn: &Connection, sql: &str) -> String {
     match conn.execute(sql).await {
         Ok(_) => panic!("fsqlite `{sql}` should fail"),
