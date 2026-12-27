@@ -2305,24 +2305,32 @@ pub const REAL_AFFINITY_STORED_INTEGERS: std::ops::RangeInclusive<i64> =
 /// change.
 #[must_use]
 #[inline]
+pub fn real_affinity_stored_integer(value: &SqliteValue) -> Option<i64> {
+    match value {
+        SqliteValue::Float(real) => real_stored_as_integer(*real),
+        _ => None,
+    }
+}
+
+/// [`real_affinity_stored_integer`] of a real.
+#[must_use]
+#[inline]
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_precision_loss,
     clippy::float_cmp
 )]
-pub fn real_affinity_stored_integer(value: &SqliteValue) -> Option<i64> {
+pub fn real_stored_as_integer(real: f64) -> Option<i64> {
     const LOWEST: f64 = *REAL_AFFINITY_STORED_INTEGERS.start() as f64;
     const HIGHEST: f64 = *REAL_AFFINITY_STORED_INTEGERS.end() as f64;
-    match value {
-        // Within the range the conversion truncates exactly, so the real is
-        // integral when the integer converts back to it (`-0.0` to 0). This
-        // avoids `f64::fract`, an out-of-line `trunc` call on baseline x86-64.
-        SqliteValue::Float(real) if (LOWEST..=HIGHEST).contains(real) => {
-            let integer = *real as i64;
-            (integer as f64 == *real).then_some(integer)
-        }
-        _ => None,
+    // Within the range the conversion truncates exactly, so the real is
+    // integral when the integer converts back to it (`-0.0` to 0). This avoids
+    // `f64::fract`, an out-of-line `trunc` call on baseline x86-64.
+    if !(LOWEST..=HIGHEST).contains(&real) {
+        return None;
     }
+    let integer = real as i64;
+    (integer as f64 == real).then_some(integer)
 }
 
 /// The serial type and payload length a REAL-affinity column's record stores

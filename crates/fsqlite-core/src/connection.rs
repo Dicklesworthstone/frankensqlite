@@ -141,10 +141,10 @@ use fsqlite_btree::cursor::{
     TableLeafPayloadPatchRun, TeardownTask, TransactionPageIo,
 };
 use fsqlite_btree::{
-    BtreeCopyProfileSnapshot, BtreeCursorOps, BtreeLeafReuseSnapshot, PageReader, PageWriter,
-    QuotientFilter, TableAppendHint, TableLeafGapHint, btree_copy_profile_snapshot,
-    btree_leaf_reuse_snapshot, quotient_filter_hash_rowid, reset_btree_copy_profile,
-    reset_btree_leaf_reuse_profile,
+    BtreeCopyProfileSnapshot, BtreeCursorOps, BtreeLeafReuseSnapshot, IndexKeyOrder, PageReader,
+    PageWriter, PlannedIndexInsert, QuotientFilter, TableAppendHint, TableLeafGapHint,
+    btree_copy_profile_snapshot, btree_leaf_reuse_snapshot, quotient_filter_hash_rowid,
+    reset_btree_copy_profile, reset_btree_leaf_reuse_profile,
 };
 #[cfg(not(test))]
 use fsqlite_btree::{set_btree_copy_profile_enabled, set_btree_metrics_enabled};
@@ -280,11 +280,11 @@ use fsqlite_types::record::set_record_profile_enabled;
 use fsqlite_types::record::{
     ColumnOffset, NumericColumnValue, PrecomputedRecordHeader, RecordHotPathProfileSnapshot,
     RecordProfileScope, decode_column_from_offset, decode_column_from_offset_with_encoding,
-    decode_numeric_column_from_offset, encode_batch,
+    decode_numeric_column_from_offset, decode_value, encode_batch,
     enter_record_profile_scope, parse_record, parse_record_header_into,
     parse_record_into_with_encoding, parse_record_projected_column_offsets,
     parse_record_with_encoding, REAL_AFFINITY_STORED_INTEGERS, real_affinity_stored_integer,
-    record_profile_enabled,
+    real_stored_as_integer, record_profile_enabled,
     record_profile_snapshot, reset_record_profile, serialize_record_iter_into_with_encoding,
     serialize_record_iter_with_precomputed_header_into, serialize_record_with_encoding,
     try_build_runtime_precomputed_record_header,
@@ -298,7 +298,7 @@ use fsqlite_types::serial_type::{
 use fsqlite_types::sync_primitives::{Instant, OwnerCell, SharedOwnerCell, SystemTime};
 use fsqlite_types::value::{
     SqlLikeFastPathKind, SqlLikeFastPathMatcher, SqliteValue, binary_text_cmp,
-    classify_sql_like_fast_path, format_sqlite_float, sql_like_cased,
+    classify_sql_like_fast_path, format_sqlite_float, sql_like_cased, try_coerce_text_to_numeric,
 };
 use fsqlite_types::{
     BTreePageHeader, ComparisonAffinity, DatabaseHeader, EProcessConfig, EProcessOracle,
@@ -11207,6 +11207,212 @@ struct PreparedDirectSimpleInsert {
     or_conflict: Option<fsqlite_ast::ConflictAction>,
     has_strict_columns: bool,
     needs_param_one_integer_text: bool,
+    /// The indexes that take an entry for the row (bd-w4pr1.38.67). The records
+    /// of such a table keep a whole REAL as a real, as SQLite's do: the index
+    /// entries are cut from them.
+    indexes: Vec<PreparedDirectInsertIndex>,
+}
+
+/// An index over plain columns, as a direct insert writes its entries.
+#[derive(Debug, Clone)]
+struct PreparedDirectInsertIndex {
+    root_page: PageNumber,
+    /// The table's column behind each term of an entry. `None` is the rowid:
+    /// the last term, and an indexed INTEGER PRIMARY KEY.
+    terms: Vec<Option<usize>>,
+    descending: Vec<bool>,
+    collations: Vec<Option<String>>,
+    unique: bool,
+}
+
+/// The entries of one row in its table's indexes (bd-w4pr1.38.67).
+///
+/// They are planned and their leaves taken into the write set before the table
+/// row is written, and made after it ([`PlannedIndexInsert`]), so a row that
+/// one of them declines has not been written anywhere.
+#[derive(Debug, Default)]
+struct DirectInsertIndexEntries {
+    /// Where the row's record has its columns.
+    fields: Vec<ColumnOffset>,
+    /// The index records, one after another.
+    keys: Vec<u8>,
+    /// One of them decoded, to compare it with stored ones.
+    probe: Vec<SqliteValue>,
+    /// Each entry with its record's place in `keys`.
+    planned: Vec<(PlannedIndexInsert, std::ops::Range<usize>)>,
+}
+
+impl DirectInsertIndexEntries {
+    /// Plans the entries of the row with this `record` and `rowid` and takes
+    /// their leaves. `false` if one of them needs the ordinary insert.
+    #[allow(clippy::too_many_arguments)]
+    fn stage<P: PageReader + PageWriter>(
+        &mut self,
+        pager: &mut P,
+        cx: &Cx,
+        usable_size: u32,
+        indexes: &[PreparedDirectInsertIndex],
+        registry: &Mutex<CollationRegistry>,
+        record: &[u8],
+        rowid: i64,
+    ) -> Result<bool> {
+        self.keys.clear();
+        self.planned.clear();
+        if parse_record_header_into(record, &mut self.fields).is_none() {
+            return Ok(false);
+        }
+        for index in indexes {
+            let Some(key) = self.push_key(&index.terms, record, rowid) else {
+                return Ok(false);
+            };
+            let order = IndexKeyOrder {
+                descending: &index.descending,
+                collations: &index.collations,
+                registry,
+            };
+            let Some(planned) = PlannedIndexInsert::plan(
+                pager,
+                cx,
+                index.root_page,
+                usable_size,
+                order,
+                &self.keys[key.clone()],
+                &self.probe,
+                index.unique.then(|| index.terms.len() - 1),
+            )?
+            else {
+                return Ok(false);
+            };
+            self.planned.push((planned, key));
+        }
+        for (planned, _) in &self.planned {
+            if !planned.stage(pager, cx)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Makes the entries [`Self::stage`] took the leaves for.
+    fn write<P: PageReader + PageWriter>(&self, pager: &mut P, cx: &Cx) -> Result<()> {
+        for (planned, key) in &self.planned {
+            planned.write(pager, cx, &self.keys[key.clone()])?;
+        }
+        Ok(())
+    }
+
+    /// Adds the index record over `terms` to `keys`, its columns as the row's
+    /// record has them, and decodes it into `probe`.
+    fn push_key(
+        &mut self,
+        terms: &[Option<usize>],
+        record: &[u8],
+        rowid: i64,
+    ) -> Option<std::ops::Range<usize>> {
+        let Self {
+            fields,
+            keys,
+            probe,
+            ..
+        } = self;
+        let push_varint = |keys: &mut Vec<u8>, value: u64| {
+            let mut bytes = [0_u8; 9];
+            let len = write_varint(&mut bytes, value);
+            keys.extend_from_slice(&bytes[..len]);
+        };
+        let rowid_type = serial_type_for_integer(rowid);
+        let rowid_bytes = rowid.to_be_bytes();
+        let rowid_len = usize::try_from(serial_type_len(rowid_type)?).ok()?;
+        let rowid_bytes = &rowid_bytes[rowid_bytes.len() - rowid_len..];
+        let serial_type = |term: Option<usize>| match term {
+            Some(column) => fields.get(column).map(|field| field.serial_type),
+            None => Some(rowid_type),
+        };
+
+        let mut types_len = 0;
+        for &term in terms {
+            types_len += varint_len(serial_type(term)?);
+        }
+        let start = keys.len();
+        let header_size = Connection::prepared_direct_insert_record_header_size(types_len);
+        push_varint(keys, header_size as u64);
+        for &term in terms {
+            push_varint(keys, serial_type(term)?);
+        }
+        probe.clear();
+        for &term in terms {
+            let Some(column) = term else {
+                keys.extend_from_slice(rowid_bytes);
+                probe.push(SqliteValue::Integer(rowid));
+                continue;
+            };
+            let field = fields.get(column)?;
+            let value = record
+                .get(field.body_offset as usize..)?
+                .get(..field.value_len as usize)?;
+            keys.extend_from_slice(value);
+            probe.push(decode_value(field.serial_type, value, false)?);
+        }
+        Some(start..keys.len())
+    }
+}
+
+/// A direct insert into a table with indexes while it runs: the row's entries
+/// around the append of the table row (bd-w4pr1.38.67).
+struct IndexedDirectRow<'a> {
+    conn: &'a Connection,
+    indexes: &'a [PreparedDirectInsertIndex],
+    entries: std::cell::RefMut<'a, DirectInsertIndexEntries>,
+}
+
+impl<'a> IndexedDirectRow<'a> {
+    fn new(conn: &'a Connection, direct: &'a PreparedDirectSimpleInsert) -> Self {
+        Self {
+            conn,
+            indexes: &direct.indexes,
+            entries: conn.direct_insert_index_entries.borrow_mut(),
+        }
+    }
+
+    /// Takes the leaves for the entries of the row with this `record` and
+    /// `rowid`. `false`, with nothing written, when the program has to insert
+    /// the row.
+    fn begin<P: PageReader + PageWriter>(
+        &mut self,
+        pager: &mut P,
+        cx: &Cx,
+        usable_size: u32,
+        record: &[u8],
+        rowid: i64,
+    ) -> Result<bool> {
+        self.entries.stage(
+            pager,
+            cx,
+            usable_size,
+            self.indexes,
+            &self.conn.collation_registry,
+            record,
+            rowid,
+        )
+    }
+
+    /// Makes the entries of a row that has landed in the table.
+    fn finish<P: PageReader + PageWriter>(&self, pager: &mut P, cx: &Cx) -> Result<()> {
+        #[cfg(test)]
+        let written = if self.conn.fail_direct_index_entries_once.take() {
+            Err(FrankenError::internal("injected index entry failure"))
+        } else {
+            self.entries.write(pager, cx)
+        };
+        #[cfg(not(test))]
+        let written = self.entries.write(pager, cx);
+        if written.is_err() {
+            // The table has a row that an index lacks. No later statement may
+            // see that, and no commit may keep it.
+            self.conn.mark_transaction_cleanup_required();
+        }
+        written
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12411,7 +12617,13 @@ struct PreparedPrecompiledDml {
     stmt_journal_abort_profile: StmtJournalAbortProfile,
     runtime_requirements: TableExecutionRuntimeRequirements,
     static_runtime_inputs: Option<TableExecutionRuntimeInputs>,
+    /// The direct plan of an insert into a table without an index. The statement
+    /// has no program of its own.
     direct_simple_insert: Option<PreparedDirectSimpleInsert>,
+    /// The direct plan of an insert into a table with indexes (bd-w4pr1.38.67).
+    /// Only the synchronous row function runs it, and what it declines runs the
+    /// statement's program: that one reports every conflict.
+    indexed_simple_insert: Option<PreparedDirectSimpleInsert>,
     /// bd-5ofes (GH#496): precompiled child-FK validation plan for plain/ABORT
     /// VALUES inserts into tables with outbound FKs.
     prepared_insert_fk_plan: Option<PreparedInsertFkPlan>,
@@ -12425,6 +12637,15 @@ struct PreparedPrecompiledDml {
     /// before `OP_Insert` (`usesStmtJournal == 0`), so an immediate child FK
     /// violation leaves `last_insert_rowid()` unchanged.
     preserve_last_insert_rowid_on_immediate_fk_failure: bool,
+}
+
+impl PreparedPrecompiledDml {
+    /// The plan the synchronous direct row runs, if the statement has one.
+    fn sync_direct_insert(&self) -> Option<&PreparedDirectSimpleInsert> {
+        self.direct_simple_insert
+            .as_ref()
+            .or(self.indexed_simple_insert.as_ref())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -12549,8 +12770,7 @@ impl PreparedStatementTemplate {
             };
             matches!(dml.kind, PreparedDmlKind::Insert)
                 && dml
-                    .direct_simple_insert
-                    .as_ref()
+                    .sync_direct_insert()
                     .is_some_and(|direct| !direct.prefers_reusable_table_program())
         });
         let direct_update_delete = self
@@ -19683,6 +19903,8 @@ pub struct Connection {
     /// but reusing the backing buffer removes one heap allocation per row in
     /// hot repeated-execute loops.
     prepared_direct_insert_record_scratch: RefCell<Vec<u8>>,
+    /// Reusable buffers for the index entries of a direct INSERT.
+    direct_insert_index_entries: RefCell<DirectInsertIndexEntries>,
     /// Reusable row-value scratch for prepared direct-simple INSERT execution.
     ///
     /// Common hot rows are only a few columns wide; keep them inline so the
@@ -20562,6 +20784,10 @@ pub struct Connection {
     /// the reload that recovers connection state after it.
     #[cfg(test)]
     fail_autocommit_commit_once: Cell<bool>,
+    /// bd-w4pr1.38.67: one-shot failure of a direct insert between its table
+    /// row and its index entries.
+    #[cfg(test)]
+    fail_direct_index_entries_once: Cell<bool>,
     #[cfg(test)]
     fail_failed_commit_recovery_reload_once: Cell<bool>,
     /// One-shot failure after DROP COLUMN rewrites row storage but before it
@@ -22865,6 +23091,7 @@ impl Connection {
             cached_vdbe_engine: RefCell::new(None),
             statement_parse_scratch: RefCell::new(StatementParseScratch::default()),
             prepared_direct_insert_record_scratch: RefCell::new(Vec::new()),
+            direct_insert_index_entries: RefCell::new(DirectInsertIndexEntries::default()),
             prepared_direct_insert_row_scratch: RefCell::new(PreparedDirectInsertRowScratch::new()),
             prepared_direct_insert_text_scratch: RefCell::new(String::new()),
             prepared_direct_insert_cell_scratch: RefCell::new(Vec::new()),
@@ -23073,6 +23300,8 @@ impl Connection {
             fail_vacuum_rebind_once: Cell::new(false),
             #[cfg(test)]
             fail_autocommit_commit_once: Cell::new(false),
+            #[cfg(test)]
+            fail_direct_index_entries_once: Cell::new(false),
             #[cfg(test)]
             fail_failed_commit_recovery_reload_once: Cell::new(false),
             #[cfg(test)]
@@ -24194,6 +24423,7 @@ impl Connection {
             cached_vdbe_engine: RefCell::new(None),
             statement_parse_scratch: RefCell::new(StatementParseScratch::default()),
             prepared_direct_insert_record_scratch: RefCell::new(Vec::new()),
+            direct_insert_index_entries: RefCell::new(DirectInsertIndexEntries::default()),
             prepared_direct_insert_row_scratch: RefCell::new(PreparedDirectInsertRowScratch::new()),
             prepared_direct_insert_text_scratch: RefCell::new(String::new()),
             prepared_direct_insert_cell_scratch: RefCell::new(Vec::new()),
@@ -24404,6 +24634,8 @@ impl Connection {
             fail_vacuum_rebind_once: Cell::new(false),
             #[cfg(test)]
             fail_autocommit_commit_once: Cell::new(false),
+            #[cfg(test)]
+            fail_direct_index_entries_once: Cell::new(false),
             #[cfg(test)]
             fail_failed_commit_recovery_reload_once: Cell::new(false),
             #[cfg(test)]
@@ -44262,21 +44494,23 @@ impl Connection {
         // single `.await` point so SELECT / controls suffer zero frame growth.
         let mut sync_autocommit_needs_autocheckpoint = false;
         let mut sync_autocommit_handoff = None;
+        // Nothing changes between a declined row and the rewrite of its text
+        // below, so the row is not tried again there.
+        let mut row_declined_in_txn = false;
         if !self.pragma_state.borrow().count_changes {
             let mut mru_params = smallvec::SmallVec::<[SqliteValue; 4]>::new();
             if self.in_transaction.get() && self.active_txn.borrow().is_some() {
                 if let Some(dispatch) =
                     self.try_match_direct_simple_insert_mru_raw_sql_in_txn(sql, &mut mru_params)
-                    && let Some(sync_outcome) = self
-                        .try_query_literal_insert_via_prepared_direct_in_txn_sync_resolved(
-                            &dispatch,
-                            &mru_params,
-                        )
                 {
-                    return match sync_outcome {
-                        Ok(_affected) => Ok(Some(Vec::new())),
-                        Err(error) => Err(error),
-                    };
+                    match self.try_query_literal_insert_via_prepared_direct_in_txn_sync_resolved(
+                        &dispatch,
+                        &mru_params,
+                    ) {
+                        Some(Ok(_affected)) => return Ok(Some(Vec::new())),
+                        Some(Err(error)) => return Err(error),
+                        None => row_declined_in_txn = true,
+                    }
                 }
             } else if !self.in_transaction.get()
                 && !self.implicit_txn.get()
@@ -44350,6 +44584,7 @@ impl Connection {
             // append. Falls back cleanly with zero mutation on split/miss/conflict.
             if sync_autocommit_handoff.is_none()
                 && admission == LiteralParamAdmission::DirectSimpleInsertCandidate
+                && !row_declined_in_txn
                 && self.in_transaction.get()
                 && self.active_txn.borrow().is_some()
                 && let Some(sync_outcome) =
@@ -44570,6 +44805,27 @@ impl Connection {
         }
     }
 
+    /// The dispatch of `cached_entry` if the synchronous direct row may run it:
+    /// that of a direct insert, or of one into a table with indexes, which has
+    /// no asynchronous direct row (bd-w4pr1.38.67).
+    fn cached_entry_sync_insert_dispatch(
+        &self,
+        cached_entry: &PreparedCacheEntry,
+    ) -> Option<Arc<PreparedPrecompiledDml>> {
+        if let Some(PreparedDmlDispatch::Precompiled(dispatch)) =
+            cached_entry.template.dml_dispatch.as_ref()
+            && dispatch.indexed_simple_insert.is_some()
+        {
+            return (matches!(
+                dispatch.post_write_action,
+                PreparedInsertPostWriteAction::None
+            ) && !dispatch.rollback_on_constraint_violation
+                && self.cached_entry_direct_simple_insert_runtime_ok(cached_entry))
+            .then(|| Arc::clone(dispatch));
+        }
+        self.cached_entry_direct_simple_insert_dispatch(cached_entry)
+    }
+
     /// Fast raw-SQL match against the 1-slot MRU direct-simple INSERT template
     /// (`bd-ih8ak` Lever 5 v12).
     ///
@@ -44695,7 +44951,7 @@ impl Connection {
             ignore_check_constraints,
         );
         let cached_entry = self.lookup_prepared_cache(key, sql)?;
-        let dispatch = self.cached_entry_direct_simple_insert_dispatch(&cached_entry)?;
+        let dispatch = self.cached_entry_sync_insert_dispatch(&cached_entry)?;
         if cached_entry.template.schema_cookie == schema_cookie
             && cached_entry.template.schema_generation == schema_generation
             && cached_entry.template.function_registry_generation == function_registry_generation
@@ -44897,9 +45153,14 @@ impl Connection {
             return Outcome::FallbackUnopened;
         }
 
-        let Some(direct) = dispatch.direct_simple_insert.as_ref() else {
+        let Some(direct) = dispatch.sync_direct_insert() else {
             return Outcome::FallbackUnopened;
         };
+        if !direct.indexes.is_empty()
+            && self.sync_direct_insert_is_ruled_out(&dispatch.table_name, direct)
+        {
+            return Outcome::FallbackUnopened;
+        }
         let schema_cookie = self.schema_cookie();
         let schema_generation = self.schema_generation();
         if schema_cookie != cached_entry.template.schema_cookie
@@ -45909,17 +46170,31 @@ impl Connection {
                             Ok(()) => Err(error),
                             Err(rollback_error) => Err(rollback_error),
                         }
-                    } else if let Some(direct) = dispatch.direct_simple_insert.as_ref() {
-                        match Box::pin(self.execute_prepared_direct_simple_insert_async_fallback(
-                            &op_cx,
-                            &dispatch.table_name,
-                            direct,
-                            Some(&parameterized.params),
-                        ))
-                        .await
+                    } else {
+                        let inserted = if let Some(direct) = dispatch.direct_simple_insert.as_ref()
                         {
-                            Ok(last_insert_rowid) => {
-                                let affected = usize::from(last_insert_rowid.is_some());
+                            Box::pin(self.execute_prepared_direct_simple_insert_async_fallback(
+                                &op_cx,
+                                &dispatch.table_name,
+                                direct,
+                                Some(&parameterized.params),
+                            ))
+                            .await
+                            .map(|rowid| (usize::from(rowid.is_some()), rowid))
+                        } else {
+                            // A table with indexes: its program inserts the row
+                            // that the synchronous one declined.
+                            self.clear_prepared_direct_insert_append_hint();
+                            let prepared = cached_entry.template.instantiate(self);
+                            Box::pin(prepared.execute_table_program_dml_with_reuse(
+                                &op_cx,
+                                Some(&parameterized.params),
+                                true,
+                            ))
+                            .await
+                        };
+                        match inserted {
+                            Ok((affected, last_insert_rowid)) => {
                                 if let Some(rowid) = last_insert_rowid {
                                     self.set_last_insert_rowid_without_sync(rowid);
                                 }
@@ -45940,10 +46215,6 @@ impl Connection {
                                 }
                             }
                         }
-                    } else {
-                        Err(FrankenError::NotImplemented(
-                            "missing direct_simple_insert dispatch".to_owned(),
-                        ))
                     };
                     let commit_autocommit_on_error = result.as_ref().is_err_and(|error| {
                         self.statement_failure_keeps_rows(
@@ -46041,7 +46312,7 @@ impl Connection {
         dispatch: &PreparedPrecompiledDml,
         params: &[SqliteValue],
     ) -> Option<Result<usize>> {
-        let direct = dispatch.direct_simple_insert.as_ref()?;
+        let direct = dispatch.sync_direct_insert()?;
         let op_cx = self.op_cx_after_background_status();
         let profile_enabled = hot_path_profile_enabled();
         let execute_body_start = profile_enabled.then(Instant::now);
@@ -46444,7 +46715,7 @@ impl Connection {
         };
         let is_direct_simple_insert = prepared.precompiled_dml().is_some_and(|dispatch| {
             dispatch.kind == PreparedDmlKind::Insert
-                && dispatch.direct_simple_insert.as_ref().is_some_and(|direct| {
+                && dispatch.sync_direct_insert().is_some_and(|direct| {
                     !Self::direct_simple_insert_prefers_reusable_table_program(direct)
                 })
         });
@@ -46517,7 +46788,8 @@ impl Connection {
         };
         let Some(key) = statement.key_column.as_deref() else {
             if statement.kind == literal_params::LiteralStatementKind::Insert
-                && table_schema.indexes.is_empty()
+                && (table_schema.indexes.is_empty()
+                    || self.indexed_table_admits_direct_inserts(table_schema))
                 && !self.is_autoincrement_table(table)
                 && !table_schema.without_rowid
                 && table_schema.check_constraints.is_empty()
@@ -46587,6 +46859,22 @@ impl Connection {
         } else {
             LiteralParamAdmission::Rejected
         }
+    }
+
+    /// Whether a literal insert into a table with indexes has a direct row to
+    /// try, as [`Self::prepared_direct_simple_insert_plan`] decides for its
+    /// template. Only a table in a file has one.
+    #[cold]
+    #[inline(never)]
+    fn indexed_table_admits_direct_inserts(&self, table: &TableSchema) -> bool {
+        !self.pager.is_memory()
+            && table.indexes.iter().all(|index| {
+                index.supports_direct_column_lookup() && index.conflict_action.is_none()
+            })
+            && table
+                .columns
+                .iter()
+                .all(|column| column.strict_type.is_none())
     }
 
     #[cold]
@@ -47230,45 +47518,50 @@ impl Connection {
         self.background_status()?;
         self.settle_pending_transaction_cleanup().await?;
         if !self.is_encryption_locked() {
+            // As in `query_literal_statement_parameterized`.
+            let mut row_declined_in_txn = false;
             if self.in_transaction.get() && self.active_txn.borrow().is_some() {
                 let mut mru_params = smallvec::SmallVec::<[SqliteValue; 4]>::new();
                 if let Some(dispatch) =
                     self.try_match_direct_simple_insert_mru_raw_sql_in_txn(sql, &mut mru_params)
-                    && let Some(sync_result) = self
+                {
+                    if let Some(sync_result) = self
                         .try_query_literal_insert_via_prepared_direct_in_txn_sync_resolved(
                             &dispatch,
                             &mru_params,
                         )
-                {
-                    return sync_result;
+                    {
+                        return sync_result;
+                    }
+                    row_declined_in_txn = true;
                 }
             }
             if !self.parse_cache_holds(sql) {
                 let scratch = self.take_literal_params_sql_scratch();
                 match literal_params::parameterize_literal_statement_with_buf(sql, scratch) {
                     Ok(mut parameterized) => {
-                        let result = if self.literal_statement_may_run_parameterized(&parameterized)
-                            == LiteralParamAdmission::DirectSimpleInsertCandidate
-                        {
-                            if self.in_transaction.get()
-                                && self.active_txn.borrow().is_some()
-                                && let Some(sync_result) = self
-                                    .try_query_literal_insert_via_prepared_direct_in_txn_sync(
-                                        &parameterized,
-                                    )
+                        let result =
+                            if self.literal_statement_may_run_parameterized(&parameterized)
+                                == LiteralParamAdmission::DirectSimpleInsertCandidate
                             {
-                                sync_result.map(Some)
-                            } else {
-                                Box::pin(
-                                    self.try_execute_literal_insert_via_prepared_direct(
+                                if !row_declined_in_txn
+                                    && self.in_transaction.get()
+                                    && self.active_txn.borrow().is_some()
+                                    && let Some(sync_result) = self
+                                        .try_query_literal_insert_via_prepared_direct_in_txn_sync(
+                                            &parameterized,
+                                        )
+                                {
+                                    sync_result.map(Some)
+                                } else {
+                                    Box::pin(self.try_execute_literal_insert_via_prepared_direct(
                                         &parameterized,
-                                    ),
-                                )
-                                .await
-                            }
-                        } else {
-                            Ok(None)
-                        };
+                                    ))
+                                    .await
+                                }
+                            } else {
+                                Ok(None)
+                            };
                         self.return_literal_params_sql_scratch(std::mem::take(
                             &mut parameterized.sql,
                         ));
@@ -47883,10 +48176,80 @@ impl Connection {
                     .execute_inline_prepared_insert(stmt, dispatch, direct, params)
                     .await;
             }
+            if let Some(result) = self.try_inline_indexed_insert(stmt, params) {
+                return result;
+            }
             self.execute_prepared_autocommit_with_conflict_retry(stmt, params)
                 .await
         }))
         .await
+    }
+
+    /// One row into a table with indexes, inside an explicit transaction and
+    /// ahead of the statement savepoint its program would need. `None` leaves
+    /// the statement to the program, with nothing done. A statement prepared
+    /// for another schema is an error, as in [`Self::execute_inline_prepared_insert`]:
+    /// the caller prepares it again, and only then is it known who takes it.
+    fn try_inline_indexed_insert(
+        &self,
+        stmt: &PreparedStatement<'_>,
+        params: &[SqliteValue],
+    ) -> Option<Result<usize>> {
+        let dispatch = stmt.precompiled_dml()?;
+        let direct = dispatch.indexed_simple_insert.as_ref()?;
+        if stmt.may_observe_change_tracking
+            || !self.in_transaction.get()
+            || !self.can_inline_prepared_insert(stmt)
+        {
+            return None;
+        }
+        if !self.prepared_dml_schema_carried(stmt, params.len())
+            && let Err(error) = stmt.ensure_schema_identity_unchanged_after_local_refresh()
+        {
+            return Some(Err(error));
+        }
+        self.clear_table_program_error_state();
+        let result = self.try_explicit_indexed_insert(
+            &self.op_cx_after_background_status(),
+            dispatch,
+            direct,
+            (!params.is_empty()).then_some(params),
+        )?;
+        Some(self.finish_precompiled_dml(result))
+    }
+
+    /// The synchronous direct row of `direct`, with the statement's change
+    /// count and last rowid. `None` if the row declined, with nothing done.
+    fn try_explicit_indexed_insert(
+        &self,
+        execution_cx: &Cx,
+        dispatch: &PreparedPrecompiledDml,
+        direct: &PreparedDirectSimpleInsert,
+        params: Option<&[SqliteValue]>,
+    ) -> Option<Result<usize>> {
+        let outcome = self.try_execute_prepared_direct_simple_insert_sync(
+            execution_cx,
+            &dispatch.table_name,
+            direct,
+            params,
+        );
+        let result = match outcome {
+            Ok(SyncDirectInsertOutcome::Fallback) => return None,
+            Ok(SyncDirectInsertOutcome::Completed(rowid)) => {
+                if let Some(rowid) = rowid {
+                    self.set_last_insert_rowid_without_sync(rowid);
+                }
+                let affected = usize::from(rowid.is_some());
+                self.record_statement_changes_without_sync(affected);
+                Ok(affected)
+            }
+            Err(error) => {
+                self.reset_statement_change_count();
+                Err(error)
+            }
+        };
+        self.txn_metrics_note_write();
+        Some(result)
     }
 
     // Leave errors, SHM repair, tracing and forced instrumentation to
@@ -52977,6 +53340,36 @@ impl Connection {
         outcome.result
     }
 
+    /// One row into a table with indexes, in the transaction an autocommit
+    /// statement opened: its rowid, or `None`, with nothing done, for the
+    /// program. In an explicit transaction the row was tried before the
+    /// statement's savepoint ([`Self::try_inline_indexed_insert`]).
+    fn try_autocommit_indexed_insert(
+        &self,
+        execution_cx: &Cx,
+        stmt: &PreparedStatement<'_>,
+        table_name: &str,
+        params: Option<&[SqliteValue]>,
+    ) -> Result<Option<i64>> {
+        let Some(direct) = stmt
+            .precompiled_dml()
+            .and_then(|dispatch| dispatch.indexed_simple_insert.as_ref())
+            .filter(|_| !self.in_transaction.get())
+        else {
+            return Ok(None);
+        };
+        let outcome = self.try_execute_prepared_direct_simple_insert_sync(
+            execution_cx,
+            table_name,
+            direct,
+            params,
+        )?;
+        Ok(match outcome {
+            SyncDirectInsertOutcome::Completed(rowid) => rowid,
+            SyncDirectInsertOutcome::Fallback => None,
+        })
+    }
+
     async fn execute_precompiled_prepared_insert_dispatch(
         &self,
         execution_cx: &Cx,
@@ -53054,6 +53447,10 @@ impl Connection {
                     Err(error) => return Err(error),
                 }
             }
+        } else if let Some(rowid) =
+            self.try_autocommit_indexed_insert(execution_cx, stmt, table_name, params)?
+        {
+            (1, Some(rowid))
         } else {
             self.clear_prepared_direct_insert_append_hint();
             // bd-perf: Skip memdb refresh — VDBE uses storage cursors
@@ -53872,6 +54269,10 @@ impl Connection {
     /// enforcement, pending write runs, `OR REPLACE`, non-UTF-8, memdb mirror
     /// tracking, unverified key position, full/overflow leaf, cache miss, or MVCC
     /// busy lock) so callers fall back cleanly to the async cursor lane.
+    ///
+    /// A table with indexes gets the row's entries with it (bd-w4pr1.38.67),
+    /// and whatever would refuse the row is a decline too: the statement's
+    /// program inserts it then, and reports the conflict.
     #[allow(clippy::too_many_lines)]
     fn try_execute_prepared_direct_simple_insert_row_sync(
         &self,
@@ -53881,25 +54282,12 @@ impl Connection {
         params: Option<&[SqliteValue]>,
         autocommit_hint: Option<&mut Option<AutocommitTableAppendHint>>,
     ) -> Result<SyncDirectInsertOutcome> {
-        if self.pager.is_memory()
-            || self.pending_direct_update_leaf_patch_run_active.get()
-            || self.pending_direct_delete_leaf_run_active.get()
-            || self.pending_direct_insert_page_run_active.get()
-            || !matches!(self.db_text_encoding.get(), TextEncoding::Utf8)
-            || matches!(
-                direct.or_conflict,
-                Some(fsqlite_ast::ConflictAction::Replace)
-            )
-            || self.retained_autocommit_count_sum_cache.borrow().is_some()
-            || self.should_track_prepared_direct_insert_memdb_delta()
-            || (self.fk_enforcement_enabled()
-                && !self.suppress_inner_batched_insert_fk_check.get()
-                && self.table_has_outbound_foreign_keys(table_name))
-            || tracing::enabled!(target: "fsqlite.btree", tracing::Level::DEBUG)
+        if self.sync_direct_insert_is_ruled_out(table_name, direct)
             || self.active_txn.borrow().is_none()
         {
             return Ok(SyncDirectInsertOutcome::Fallback);
         }
+        let has_indexes = !direct.indexes.is_empty();
 
         let _lookaside_growth = StatementLookasideGrowthGuard::new(self);
         let profile_enabled = hot_path_profile_enabled();
@@ -53909,7 +54297,10 @@ impl Connection {
         let explicit_rowid: Option<i64>;
         if direct.prebuilt_constant_record.is_some() {
             explicit_rowid =
-                self.eval_prepared_direct_simple_insert_explicit_rowid_only(direct, params)?;
+                match self.eval_prepared_direct_simple_insert_explicit_rowid_only(direct, params) {
+                    Err(_) if has_indexes => return Ok(SyncDirectInsertOutcome::Fallback),
+                    rowid => rowid?,
+                };
         } else {
             let mut record_scratch = self.prepared_direct_insert_record_scratch.borrow_mut();
             let preserialize_start =
@@ -53929,14 +54320,15 @@ impl Connection {
                 &FSQLITE_PREPARED_DIRECT_INSERT_PRESERIALIZE_TIME_NS,
                 preserialize_start,
             );
-            match preserialize_result? {
-                PreparedDirectInsertRecordBuild::Serialized {
+            match preserialize_result {
+                Ok(PreparedDirectInsertRecordBuild::Serialized {
                     explicit_rowid: rowid,
-                } => {
+                }) => {
                     explicit_rowid = rowid;
                     record_scratch_guard = Some(record_scratch);
                 }
-                PreparedDirectInsertRecordBuild::Fallback => {
+                Err(error) if !has_indexes => return Err(error),
+                Ok(PreparedDirectInsertRecordBuild::Fallback) | Err(_) => {
                     return Ok(SyncDirectInsertOutcome::Fallback);
                 }
             }
@@ -54000,9 +54392,11 @@ impl Connection {
             && autocommit_hint.is_none()
             && self.in_transaction.get()
         {
+            // The rowid floor of an indexed row is raised past the table's last
+            // rowid, which a row in a gap is not.
             self.prepared_direct_insert_gap_hint
                 .get()
-                .filter(|hint| hint.root_page == direct.root_page)
+                .filter(|hint| hint.root_page == direct.root_page && !has_indexes)
                 .map(|hint| hint.leaf)
         } else {
             None
@@ -54018,7 +54412,14 @@ impl Connection {
             Gap(i64),
         }
 
+        /// Puts the row into its table, or an `indexed` one into its table and
+        /// the indexes on it.
+        ///
+        /// The indexed form is reached from in here, and this is never inlined,
+        /// for the sake of a row without indexes: a caller that takes its
+        /// result from one of two calls copies it twice, for 0.5% of the row.
         #[allow(clippy::too_many_arguments)]
+        #[inline(never)]
         fn run_sync_insert<P: PageReader + PageWriter>(
             pager: &mut P,
             execution_cx: &Cx,
@@ -54032,7 +54433,25 @@ impl Connection {
             gap_hint: Option<TableLeafGapHint>,
             autocommit_hint: Option<&mut Option<AutocommitTableAppendHint>>,
             record_bytes: &[u8],
+            indexed: Option<&mut IndexedDirectRow<'_>>,
         ) -> Result<Option<SyncInsertHit>> {
+            if let Some(row) = indexed {
+                return run_sync_indexed_insert(
+                    pager,
+                    execution_cx,
+                    root,
+                    root_page_i32,
+                    usable_size,
+                    explicit_rowid,
+                    next_rowid,
+                    hint_target_rowid,
+                    prepared_append_hint,
+                    gap_hint,
+                    autocommit_hint,
+                    record_bytes,
+                    row,
+                );
+            }
             if let (Some(hint), Some(rowid)) = (gap_hint, explicit_rowid)
                 && hint.covers(rowid)
             {
@@ -54172,8 +54591,71 @@ impl Connection {
             Ok(None)
         }
 
+        #[allow(clippy::too_many_arguments)]
+        fn run_sync_indexed_insert<P: PageReader + PageWriter>(
+            pager: &mut P,
+            execution_cx: &Cx,
+            root: PageNumber,
+            root_page_i32: i32,
+            usable_size: u32,
+            explicit_rowid: Option<i64>,
+            next_rowid: &dyn Fn(i64) -> Result<Option<i64>>,
+            hint_target_rowid: Option<i64>,
+            prepared_append_hint: &mut Option<PreparedDirectInsertAppendHint>,
+            gap_hint: Option<TableLeafGapHint>,
+            autocommit_hint: Option<&mut Option<AutocommitTableAppendHint>>,
+            record_bytes: &[u8],
+            row: &mut IndexedDirectRow<'_>,
+        ) -> Result<Option<SyncInsertHit>> {
+            // The entries hold the rowid, so it is settled before they are
+            // planned, and the row is appended under that one or not at all.
+            let rowid = if let Some(rowid) = hint_target_rowid.or(explicit_rowid) {
+                rowid
+            } else {
+                let hint = autocommit_hint.as_deref().and_then(Option::as_ref);
+                let rowid = match hint {
+                    Some(hint) => next_rowid(hint.leaf_hint.last_rowid())?,
+                    None => fsqlite_btree::next_resident_append_rowid_sync(
+                        pager,
+                        execution_cx,
+                        root,
+                        usable_size,
+                        next_rowid,
+                    )?,
+                };
+                let Some(rowid) = rowid else {
+                    return Ok(None);
+                };
+                rowid
+            };
+            if !row.begin(pager, execution_cx, usable_size, record_bytes, rowid)? {
+                return Ok(None);
+            }
+            let hit = run_sync_insert(
+                pager,
+                execution_cx,
+                root,
+                root_page_i32,
+                usable_size,
+                Some(rowid),
+                next_rowid,
+                hint_target_rowid,
+                prepared_append_hint,
+                gap_hint,
+                autocommit_hint,
+                record_bytes,
+                None,
+            )?;
+            if hit.is_some() {
+                row.finish(pager, execution_cx)?;
+            }
+            Ok(hit)
+        }
+
         let btree_insert_start = profile_enabled.then(Instant::now);
-        let insert_result = if let Some(session_id) = self.ensure_cached_concurrent_session_id()? {
+        let session_id = self.ensure_cached_concurrent_session_id()?;
+        let mut indexed = has_indexes.then(|| IndexedDirectRow::new(self, direct));
+        let insert_result = if let Some(session_id) = session_id {
             #[allow(clippy::cast_sign_loss)]
             let busy_timeout_ms = self.pragma_state.borrow().busy_timeout_ms.max(0) as u64;
             let schema_cookie = *self.schema_cookie.borrow();
@@ -54225,6 +54707,7 @@ impl Connection {
                 gap_hint,
                 autocommit_hint,
                 record_bytes,
+                indexed.as_mut(),
             );
             let txn_back = page_io.drain_with_stamp(schema_cookie);
             *self.active_txn.borrow_mut() = Some(txn_back);
@@ -54252,9 +54735,16 @@ impl Connection {
                 gap_hint,
                 autocommit_hint,
                 record_bytes,
+                indexed.as_mut(),
             )
         };
+        drop(indexed);
         drop(record_scratch_guard);
+        if !matches!(insert_result, Ok(Some(_)))
+            && let Some(rowid) = chosen_rowid.get()
+        {
+            self.give_back_direct_insert_rowid(direct.root_page, rowid);
+        }
 
         let rowid = match insert_result {
             Ok(Some(SyncInsertHit::Gap(rowid))) => {
@@ -54312,9 +54802,6 @@ impl Connection {
                 if let Some(hint) = prepared_append_hint {
                     *self.prepared_direct_insert_append_hint.borrow_mut() = Some(hint);
                 }
-                if let Some(rowid) = chosen_rowid.get() {
-                    self.give_back_direct_insert_rowid(direct.root_page, rowid);
-                }
                 return Ok(SyncDirectInsertOutcome::Fallback);
             }
             Err(error) => {
@@ -54330,9 +54817,38 @@ impl Connection {
         );
         self.abandon_exact_memdb_row_mirror();
         self.qf_record_insert(direct.root_page, rowid);
-        self.note_direct_insert_rowid_for_concurrent_cache(direct.root_page, rowid);
+        if has_indexes && explicit_rowid.is_some() {
+            self.claim_explicit_direct_insert_rowid(direct.root_page, rowid);
+        } else {
+            self.note_direct_insert_rowid_for_concurrent_cache(direct.root_page, rowid);
+        }
         let _ = self.cached_vdbe_engine.borrow_mut().take();
         Ok(SyncDirectInsertOutcome::Completed(Some(rowid)))
+    }
+
+    /// Whether the state of the connection keeps the synchronous direct insert
+    /// from running at all, whatever the row is.
+    #[inline]
+    fn sync_direct_insert_is_ruled_out(
+        &self,
+        table_name: &str,
+        direct: &PreparedDirectSimpleInsert,
+    ) -> bool {
+        self.pager.is_memory()
+            || self.pending_direct_update_leaf_patch_run_active.get()
+            || self.pending_direct_delete_leaf_run_active.get()
+            || self.pending_direct_insert_page_run_active.get()
+            || !matches!(self.db_text_encoding.get(), TextEncoding::Utf8)
+            || matches!(
+                direct.or_conflict,
+                Some(fsqlite_ast::ConflictAction::Replace)
+            )
+            || self.retained_autocommit_count_sum_cache.borrow().is_some()
+            || self.should_track_prepared_direct_insert_memdb_delta()
+            || (self.fk_enforcement_enabled()
+                && !self.suppress_inner_batched_insert_fk_check.get()
+                && self.table_has_outbound_foreign_keys(table_name))
+            || tracing::enabled!(target: "fsqlite.btree", tracing::Level::DEBUG)
     }
 
     async fn execute_prepared_direct_simple_insert(
@@ -56043,10 +56559,37 @@ impl Connection {
         }
     }
 
+    /// TEXT under NUMERIC, INTEGER or REAL affinity: the number it spells, or
+    /// the text as it is, such as a date in a DATETIME column
+    /// (bd-w4pr1.38.67). `None` for text that is not UTF-8, which takes the
+    /// value path.
+    fn prepared_direct_insert_text_as_number<'a>(
+        value: PreparedDirectInsertRecordValue<'a>,
+        text_scratch: &str,
+    ) -> Option<PreparedDirectInsertRecordValue<'a>> {
+        let text = match value {
+            PreparedDirectInsertRecordValue::TextBorrowed(bytes) => {
+                std::str::from_utf8(bytes).ok()?
+            }
+            PreparedDirectInsertRecordValue::TextScratch { start, len } => {
+                text_scratch.get(start..start + len)?
+            }
+            _ => return Some(value),
+        };
+        Some(match try_coerce_text_to_numeric(text) {
+            Some(SqliteValue::Integer(integer)) => {
+                PreparedDirectInsertRecordValue::Integer(integer)
+            }
+            Some(SqliteValue::Float(float)) => PreparedDirectInsertRecordValue::Float(float),
+            _ => value,
+        })
+    }
+
     #[allow(clippy::cast_precision_loss)]
     fn apply_prepared_direct_insert_record_affinity<'a>(
         value: PreparedDirectInsertRecordValue<'a>,
         affinity: TypeAffinity,
+        has_indexes: bool,
         text_scratch: &mut String,
     ) -> Option<PreparedDirectInsertRecordValue<'a>> {
         match affinity {
@@ -56072,12 +56615,14 @@ impl Connection {
                 }
             },
             // NUMERIC and INTEGER affinity coerce identically for storage (they
-            // differ only inside CAST): text falls back to the slow path, and a
-            // REAL with an integral, in-range value is reduced to INTEGER so
-            // e.g. `4.0` is stored as the integer `4`.
+            // differ only inside CAST): text that spells a number becomes it,
+            // and a REAL with an integral, in-range value is reduced to INTEGER
+            // so e.g. `4.0` is stored as the integer `4`.
             TypeAffinity::Numeric | TypeAffinity::Integer => match value {
                 PreparedDirectInsertRecordValue::TextBorrowed(_)
-                | PreparedDirectInsertRecordValue::TextScratch { .. } => None,
+                | PreparedDirectInsertRecordValue::TextScratch { .. } => {
+                    Self::prepared_direct_insert_text_as_number(value, text_scratch)
+                }
                 // Match the affinity used by the index and by the VM. The
                 // floating-point value -2^63 stays REAL, unlike an i64 bind.
                 PreparedDirectInsertRecordValue::Float(float) => {
@@ -56089,26 +56634,35 @@ impl Connection {
                 _ => Some(value),
             },
             // bd-wbefq: these values feed only the record, and this lane takes
-            // no table with an index or a CHECK, so SQLite's MakeRecord applies
-            // the affinity: an integer or an integral real from -2^47 to
-            // 2^47 - 1 (-0.0 included) is stored as an integer, any other
-            // integer as a real.
-            TypeAffinity::Real => match value {
-                PreparedDirectInsertRecordValue::TextBorrowed(_)
-                | PreparedDirectInsertRecordValue::TextScratch { .. } => None,
-                PreparedDirectInsertRecordValue::Integer(integer) => {
-                    Some(if REAL_AFFINITY_STORED_INTEGERS.contains(&integer) {
-                        value
-                    } else {
+            // no table with a CHECK, so without an index SQLite's MakeRecord
+            // applies the affinity: an integer or an integral real from -2^47
+            // to 2^47 - 1 (-0.0 included) is stored as an integer, any other
+            // integer as a real. An index has the affinity applied before the
+            // record is made, and then every one of them is stored as a real,
+            // which leaves -0.0 without its sign.
+            TypeAffinity::Real => {
+                let value = match value {
+                    PreparedDirectInsertRecordValue::TextBorrowed(_)
+                    | PreparedDirectInsertRecordValue::TextScratch { .. } => {
+                        Self::prepared_direct_insert_text_as_number(value, text_scratch)?
+                    }
+                    _ => value,
+                };
+                Some(match value {
+                    PreparedDirectInsertRecordValue::Integer(integer)
+                        if has_indexes || !REAL_AFFINITY_STORED_INTEGERS.contains(&integer) =>
+                    {
                         PreparedDirectInsertRecordValue::Float(integer as f64)
-                    })
-                }
-                PreparedDirectInsertRecordValue::Float(float) => Some(
-                    real_affinity_stored_integer(&SqliteValue::Float(float))
+                    }
+                    // Adding 0.0 changes no real but -0.0.
+                    PreparedDirectInsertRecordValue::Float(float) if has_indexes => {
+                        PreparedDirectInsertRecordValue::Float(float + 0.0)
+                    }
+                    PreparedDirectInsertRecordValue::Float(float) => real_stored_as_integer(float)
                         .map_or(value, PreparedDirectInsertRecordValue::Integer),
-                ),
-                _ => Some(value),
-            },
+                    _ => value,
+                })
+            }
         }
     }
 
@@ -56445,6 +56999,7 @@ impl Connection {
         // Per-column sub-timers only under deep mode: at ~48-52 ns per timed
         // region they otherwise dominate the counters they feed (bd-he3ua).
         let deep_profile = profile_enabled && dml_profile_deep_enabled();
+        let has_indexes = !direct.indexes.is_empty();
         if !deep_profile && !direct.needs_param_one_integer_text {
             text_scratch.clear();
             let mut explicit_rowid = None;
@@ -56500,6 +57055,7 @@ impl Connection {
                 let Some(value) = Self::apply_prepared_direct_insert_record_affinity(
                     raw_value,
                     affinity,
+                    has_indexes,
                     text_scratch,
                 ) else {
                     return Ok(PreparedDirectInsertRecordBuild::Fallback);
@@ -56588,6 +57144,7 @@ impl Connection {
             let value = Self::apply_prepared_direct_insert_record_affinity(
                 raw_value,
                 affinity,
+                has_indexes,
                 text_scratch,
             );
             let affinity_elapsed_ns = hot_path_elapsed_ns(affinity_start);
@@ -72528,10 +73085,14 @@ impl Connection {
                 if is_simple_values && !requires_deferred_dispatch {
                     let supports_direct_dispatch =
                         self.prepared_insert_supports_direct_dispatch(insert);
-                    let direct_simple_insert = if supports_direct_dispatch {
+                    let direct_plan = if supports_direct_dispatch {
                         self.prepared_direct_simple_insert_plan(insert).await?
                     } else {
                         None
+                    };
+                    let (direct_simple_insert, indexed_simple_insert) = match direct_plan {
+                        Some(direct) if !direct.indexes.is_empty() => (None, Some(direct)),
+                        direct => (direct, None),
                     };
                     let direct_compiled_insert =
                         direct_simple_insert.as_ref().is_some_and(|direct| {
@@ -72583,6 +73144,7 @@ impl Connection {
                                 static_runtime_inputs: self
                                     .prepared_static_table_runtime_inputs(runtime_requirements),
                                 direct_simple_insert,
+                                indexed_simple_insert,
                                 prepared_insert_fk_plan: self
                                     .build_prepared_insert_fk_plan(insert),
                                 insert_may_invalidate_fk_parent_cache: (insert.or_conflict
@@ -73055,7 +73617,6 @@ impl Connection {
         }
 
         if table.without_rowid
-            || !table.indexes.is_empty()
             || !table.check_constraints.is_empty()
             || self.prepared_insert_post_write_action(table_name)
                 != PreparedInsertPostWriteAction::None
@@ -73064,6 +73625,24 @@ impl Connection {
                 .iter()
                 .any(|column| column.generated_expr.is_some())
             || row_values.len() != table.columns.len()
+        {
+            return Ok(None);
+        }
+        let has_strict_columns = table
+            .columns
+            .iter()
+            .any(|column| column.strict_type.is_some());
+        // bd-w4pr1.38.67: a table with indexes keeps its program for what the
+        // direct row declines, so the plan is for rows that row function takes:
+        // no STRICT column, no victim of REPLACE, and no subquery, which is
+        // evaluated here once but by the program for each row.
+        let Some(indexes) = Self::prepared_direct_insert_indexes(table) else {
+            return Ok(None);
+        };
+        if !indexes.is_empty()
+            && (has_strict_columns
+                || resolved_insert.or_conflict == Some(fsqlite_ast::ConflictAction::Replace)
+                || insert_values_have_subquery(insert))
         {
             return Ok(None);
         }
@@ -73085,12 +73664,16 @@ impl Connection {
             .iter()
             .map(Self::compile_prepared_direct_simple_insert_expr)
             .collect::<Option<Vec<_>>>();
+        if !indexes.is_empty() && compiled_row_values.is_none() {
+            return Ok(None);
+        }
         let _lookaside_growth = StatementLookasideGrowthGuard::new(self);
         let prebuilt_constant_record = self
             .try_build_prepared_direct_simple_insert_constant_record(
                 &table.columns,
                 rowid_alias_col_idx,
                 compiled_row_values.as_deref(),
+                !indexes.is_empty(),
             );
         let lane =
             Self::classify_prepared_direct_simple_insert_lane(compiled_row_values.as_deref());
@@ -73105,10 +73688,6 @@ impl Connection {
         } else {
             (self.pager.page_size(), self.pager.committed_reserved_per_page())
         };
-        let has_strict_columns = table
-            .columns
-            .iter()
-            .any(|column| column.strict_type.is_some());
         let needs_param_one_integer_text = compiled_row_values.as_ref().is_some_and(|exprs| {
             exprs
                 .iter()
@@ -73128,7 +73707,41 @@ impl Connection {
             or_conflict: resolved_insert.or_conflict,
             has_strict_columns,
             needs_param_one_integer_text,
+            indexes,
         }))
+    }
+
+    /// The indexes of `table` as a direct insert writes them. `None` if one has
+    /// a key term that is not a plain column, or does not hold every row.
+    fn prepared_direct_insert_indexes(
+        table: &TableSchema,
+    ) -> Option<Vec<PreparedDirectInsertIndex>> {
+        let rowid_alias = table.rowid_alias_column();
+        let direct_index = |index: &IndexSchema| {
+            if !index.supports_direct_column_lookup() {
+                return None;
+            }
+            let key_terms = 0..index.key_term_count();
+            let mut terms = Vec::with_capacity(key_terms.len() + 1);
+            for term in key_terms.clone() {
+                let column = index.key_term_column(table, term)?;
+                let is_rowid = rowid_alias == Some(column) || table.columns[column].is_ipk;
+                terms.push((!is_rowid).then_some(column));
+            }
+            terms.push(None);
+            let collation = |term| index.key_term_collation(term).map(str::to_owned);
+            Some(PreparedDirectInsertIndex {
+                root_page: PageNumber::new(u32::try_from(index.root_page).ok()?)?,
+                terms,
+                descending: key_terms
+                    .clone()
+                    .map(|term| index.key_term_descending(term))
+                    .collect(),
+                collations: key_terms.map(collation).collect(),
+                unique: index.is_unique,
+            })
+        };
+        table.indexes.iter().map(direct_index).collect()
     }
 
     fn classify_prepared_direct_simple_insert_lane(
@@ -73146,6 +73759,7 @@ impl Connection {
         columns: &[ColumnInfo],
         rowid_alias_col_idx: Option<usize>,
         compiled_row_values: Option<&[PreparedDirectSimpleInsertExpr]>,
+        has_indexes: bool,
     ) -> Option<Vec<u8>> {
         let exprs = compiled_row_values?;
         if exprs.len() != columns.len() {
@@ -73178,10 +73792,11 @@ impl Connection {
             };
             let value = value.apply_affinity(Self::type_affinity_for_direct_insert(column.affinity));
             // bd-wbefq: these values feed only the record, which stores an
-            // integral real of a REAL column as SQLite's MakeRecord does (this
-            // lane takes no table with an index or a CHECK).
+            // integral real of a REAL column as SQLite's MakeRecord does. With
+            // an index on the table it stays a real there (this lane takes no
+            // table with a CHECK).
             values.push(match real_affinity_stored_integer(&value) {
-                Some(integer) if matches!(column.affinity, 'E' | 'e') => {
+                Some(integer) if !has_indexes && matches!(column.affinity, 'E' | 'e') => {
                     SqliteValue::Integer(integer)
                 }
                 _ => value,
@@ -92117,18 +92732,38 @@ impl Connection {
             return;
         };
         if cache.flush_key_to(&self._shared_mvcc_state.rowid_allocator, session_id, key) {
-            self._shared_mvcc_state
-                .rowid_allocator
-                .bump_explicit_floor_for_statement(
-                    key,
-                    (rowid > 0).then(|| fsqlite_types::RowId::new(rowid)),
-                    0,
-                    fsqlite_types::RowIdMode::Normal,
-                    session_id,
-                    self.concurrent_rowid_statement.get(),
-                    rowid,
-                );
+            self.raise_concurrent_rowid_floor(session_id, key, rowid);
         }
+    }
+
+    /// bd-w4pr1.38.67: raises the shared rowid floor past a rowid that a direct
+    /// insert was given and appended a row under, as the engine does for the
+    /// rows of a program, so that a concurrent row that names none gets
+    /// another.
+    fn claim_explicit_direct_insert_rowid(&self, root_page: i32, rowid: i64) {
+        let Some((session_id, key)) = self.concurrent_rowid_session_key(root_page) else {
+            return;
+        };
+        if let Some(cache) = self.concurrent_rowid_cache.get() {
+            cache.flush_key_to(&self._shared_mvcc_state.rowid_allocator, session_id, key);
+        }
+        self.raise_concurrent_rowid_floor(session_id, key, rowid);
+    }
+
+    /// Raises the shared rowid floor of a table past `rowid`, its largest, which
+    /// the concurrent session `session_id` just wrote there.
+    fn raise_concurrent_rowid_floor(&self, session_id: u64, key: AllocatorKey, rowid: i64) {
+        self._shared_mvcc_state
+            .rowid_allocator
+            .bump_explicit_floor_for_statement(
+                key,
+                (rowid > 0).then(|| fsqlite_types::RowId::new(rowid)),
+                0,
+                fsqlite_types::RowIdMode::Normal,
+                session_id,
+                self.concurrent_rowid_statement.get(),
+                rowid,
+            );
     }
 
     /// End the current concurrent session id and release its shared
@@ -287779,14 +288414,25 @@ mod tests {
             assert_eq!(conn.total_change_count(), usize::try_from(count).unwrap());
             conn.execute("COMMIT").await.unwrap();
 
-            // A new index changes the dispatch plan of the held handle.
-            conn.execute("CREATE INDEX ix ON t(k)").await.unwrap();
-            conn.execute("BEGIN").await.unwrap();
-            let entries = PREPARED_DISPATCH_ENTRIES.get();
-            let params = [SqliteValue::Integer(-1), SqliteValue::Null];
-            assert_eq!(stmt.execute_with_params(&params).await.unwrap(), 1);
-            assert_eq!(PREPARED_DISPATCH_ENTRIES.get(), entries + 1);
-            conn.execute("COMMIT").await.unwrap();
+            // A new index changes the dispatch plan of the held handle. The row
+            // still goes in directly, with its entry (bd-w4pr1.38.67), until an
+            // index is partial: whether it takes the row only the program knows.
+            for (index, dispatches) in [
+                ("CREATE INDEX ix ON t(k)", 0),
+                ("CREATE INDEX part ON t(k) WHERE k < 0", 1),
+            ] {
+                conn.execute(index).await.unwrap();
+                conn.execute("BEGIN").await.unwrap();
+                let entries = PREPARED_DISPATCH_ENTRIES.get();
+                let params = [SqliteValue::Integer(-1), SqliteValue::Null];
+                assert_eq!(stmt.execute_with_params(&params).await.unwrap(), 1);
+                assert_eq!(
+                    PREPARED_DISPATCH_ENTRIES.get() - entries,
+                    dispatches,
+                    "after {index}"
+                );
+                conn.execute("COMMIT").await.unwrap();
+            }
             drop(stmt);
             conn.close().await.unwrap();
 
@@ -287799,10 +288445,12 @@ mod tests {
                 assert_eq!(row.get::<_, i64>(1).unwrap(), n * 13);
                 assert_eq!(row.get::<_, String>(2).unwrap(), payload(n));
             }
-            let last = rows.next().unwrap().unwrap();
-            assert_eq!(last.get::<_, i64>(0).unwrap(), count + 1);
-            assert_eq!(last.get::<_, i64>(1).unwrap(), -1);
-            assert_eq!(last.get::<_, Option<String>>(2).unwrap(), None);
+            for n in count + 1..=count + 2 {
+                let last = rows.next().unwrap().unwrap();
+                assert_eq!(last.get::<_, i64>(0).unwrap(), n);
+                assert_eq!(last.get::<_, i64>(1).unwrap(), -1);
+                assert_eq!(last.get::<_, Option<String>>(2).unwrap(), None);
+            }
             assert!(rows.next().unwrap().is_none());
             let integrity: String = stock
                 .query_row("PRAGMA integrity_check", [], |r| r.get(0))
@@ -334946,6 +335594,73 @@ mod pager_routing_tests {
                         assert!(matches!(result, Err(FrankenError::Busy)), "{label}: {result:?}");
                         assert_eq!(content, [SqliteValue::Text("1a,2b/0/2".into())], "{label}");
                     }
+                }
+            }
+        });
+    }
+
+    /// bd-w4pr1.38.67: a direct insert that fails between its table row and its
+    /// index entries has broken the table's index in its transaction, so
+    /// neither the row nor anything else of that transaction may survive.
+    #[cfg(feature = "native")]
+    #[test]
+    fn a_direct_insert_without_its_index_entries_is_rolled_back() {
+        asupersync::test_utils::run_test(|| async {
+            let dir = tempfile::tempdir().unwrap();
+            for prepared in [true, false] {
+                for in_transaction in [true, false] {
+                    let what = format!("prepared={prepared}, in_transaction={in_transaction}");
+                    let path = dir.path().join(format!("{prepared}-{in_transaction}.db"));
+                    let conn = Connection::open(path.to_str().unwrap()).await.unwrap();
+                    conn.execute_batch(
+                        "PRAGMA journal_mode=WAL;
+                         CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT); CREATE INDEX t_v ON t(v);
+                         INSERT INTO t(v) VALUES('a'),('b')",
+                    )
+                    .await
+                    .unwrap();
+                    let stmt = conn.prepare("INSERT INTO t(v) VALUES(?1)").await.unwrap();
+                    let insert = async |v: &str| {
+                        if prepared {
+                            stmt.execute_with_params(&[SqliteValue::Text(v.into())])
+                                .await
+                                .map(|_| ())
+                        } else {
+                            conn.query(&format!("INSERT INTO t(v) VALUES('{v}')"))
+                                .await
+                                .map(|_| ())
+                        }
+                    };
+                    insert("warm").await.unwrap();
+                    if in_transaction {
+                        conn.execute("BEGIN").await.unwrap();
+                        insert("lost with its transaction").await.unwrap();
+                    }
+                    conn.fail_direct_index_entries_once.set(true);
+                    let error = insert("half").await.unwrap_err();
+                    assert!(
+                        error.to_string().contains("injected index entry failure"),
+                        "{what}: {error}"
+                    );
+                    assert!(!conn.fail_direct_index_entries_once.get(), "{what}");
+                    if in_transaction {
+                        assert!(
+                            conn.execute("COMMIT").await.is_err(),
+                            "{what}: the transaction has been rolled back"
+                        );
+                    }
+                    insert("after").await.unwrap();
+                    let rows = conn.query("SELECT v FROM t ORDER BY id").await.unwrap();
+                    let rows: Vec<&SqliteValue> = rows.iter().map(|row| &row.values()[0]).collect();
+                    let expected = ["a", "b", "warm", "after"].map(|v| SqliteValue::Text(v.into()));
+                    assert_eq!(rows, expected.iter().collect::<Vec<_>>(), "{what}");
+                    drop(stmt);
+                    conn.close().await.unwrap();
+                    let stock = rusqlite::Connection::open(&path).unwrap();
+                    let check: String = stock
+                        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+                        .unwrap();
+                    assert_eq!(check, "ok", "{what}");
                 }
             }
         });
@@ -382447,8 +383162,9 @@ mod pager_routing_tests {
                 .await
                 .unwrap();
 
+            // Text that is not UTF-8 is what a direct record cannot hold.
             let stmt = conn
-                .prepare("INSERT INTO t VALUES (?1, ('not_numeric_' || ?1));")
+                .prepare("INSERT INTO t VALUES (?1, (x'ff' || ?1));")
                 .await
                 .unwrap();
             let direct = stmt
@@ -382499,20 +383215,20 @@ mod pager_routing_tests {
             );
 
             let rows = conn
-                .query("SELECT id, score FROM t ORDER BY id;")
+                .query("SELECT id, typeof(score), hex(score) FROM t ORDER BY id;")
                 .await
                 .unwrap();
             assert_eq!(rows.len(), 16);
-            assert_eq!(rows[0].values()[0], SqliteValue::Integer(1));
-            assert_eq!(
-                rows[0].values()[1],
-                SqliteValue::Text("not_numeric_1".into())
-            );
-            assert_eq!(rows[15].values()[0], SqliteValue::Integer(16));
-            assert_eq!(
-                rows[15].values()[1],
-                SqliteValue::Text("not_numeric_16".into())
-            );
+            for (row, id, bytes) in [(&rows[0], 1, "FF31"), (&rows[15], 16, "FF3136")] {
+                assert_eq!(
+                    row.values(),
+                    [
+                        SqliteValue::Integer(id),
+                        SqliteValue::Text("text".into()),
+                        SqliteValue::Text(bytes.into()),
+                    ]
+                );
+            }
         });
     }
 

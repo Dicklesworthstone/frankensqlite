@@ -7715,23 +7715,22 @@ impl<P: PageReader> BtCursor<P> {
         &self,
         parsed_target: Option<&'a [SqliteValue]>,
     ) -> Option<LeadingProbe<'a>> {
-        let first = parsed_target?.first()?;
+        let parsed_target = parsed_target?;
         if !matches!(self.index_key_compare_encoding(), TextEncoding::Utf8) {
             return None;
         }
-        let term = match first {
-            SqliteValue::Integer(value) => LeadingTerm::Integer(*value),
-            SqliteValue::Text(text)
-                if self.index_collations.first().is_none_or(Option::is_none) =>
-            {
-                LeadingTerm::Text(text.as_bytes_direct())
-            }
-            _ => return None,
-        };
-        Some(LeadingProbe {
-            term,
-            descending: self.index_desc_flags.first().copied().unwrap_or(false),
-        })
+        self.index_key_order().leading_probe(parsed_target)
+    }
+
+    /// How this index orders stored keys that are compared as their bytes
+    /// ([`Self::index_key_compare_encoding`] is UTF-8).
+    #[inline]
+    fn index_key_order(&self) -> IndexKeyOrder<'_> {
+        IndexKeyOrder {
+            descending: &self.index_desc_flags,
+            collations: &self.index_collations,
+            registry: &self.collation_registry,
+        }
     }
 
     /// Binary search an interior index page to find which child to descend.
@@ -8134,29 +8133,6 @@ impl<P: PageReader> BtCursor<P> {
         lhs.partial_cmp(rhs)
     }
 
-    /// Order two TEXT key terms' exact bytes: built-in BINARY (and a missing
-    /// collation) in `encoding`, any other collation through the registry.
-    fn cmp_index_text_collated(
-        left: &[u8],
-        right: &[u8],
-        coll_name: Option<&str>,
-        registry: &CollationRegistry,
-        encoding: TextEncoding,
-    ) -> std::cmp::Ordering {
-        match coll_name {
-            Some(coll_name)
-                if !(coll_name.eq_ignore_ascii_case("BINARY")
-                    && registry.uses_builtin_implementation("BINARY")) =>
-            {
-                registry.find_for_comparison(coll_name).map_or_else(
-                    || binary_text_cmp(left, right, encoding),
-                    |collation| collation.compare(left, right),
-                )
-            }
-            _ => binary_text_cmp(left, right, encoding),
-        }
-    }
-
     /// Order a stored index key against the decoded probe key the way
     /// [`Self::compare_index_key_values`] orders the decoded stored key, but
     /// straight from the record bytes: one field at a time, stopping at the
@@ -8173,69 +8149,17 @@ impl<P: PageReader> BtCursor<P> {
         rhs: &[SqliteValue],
         bias: IndexSeekBias,
     ) -> Option<std::cmp::Ordering> {
-        let (header_size, header_varint_len) = read_varint(lhs_bytes)?;
-        let header_size = usize::try_from(header_size).ok()?;
-        if header_size > lhs_bytes.len() || header_size < header_varint_len {
-            return None;
-        }
-        // Validate the whole header first, as a full decode would, so a
-        // malformed record keeps the byte-order fallback.
-        let mut fields: SmallVec<[(u64, usize, usize); 8]> = SmallVec::new();
-        let mut offset = header_varint_len;
-        let mut body = header_size;
-        while offset < header_size {
-            let (serial_type, consumed) = read_varint(&lhs_bytes[offset..header_size])?;
-            offset += consumed;
-            let len = usize::try_from(serial_type_len(serial_type)?).ok()?;
-            let start = body;
-            body = body.checked_add(len)?;
-            if body > lhs_bytes.len() {
-                return None;
+        match self
+            .index_key_order()
+            .compare_shared_terms(lhs_bytes, rhs)?
+        {
+            SharedTerms::Differ { order, .. } => Some(order),
+            SharedTerms::Equal { terms }
+                if bias == IndexSeekBias::UpperBound && rhs.len() <= terms =>
+            {
+                Some(std::cmp::Ordering::Less)
             }
-            fields.push((serial_type, start, len));
-        }
-        if body != lhs_bytes.len() {
-            return None;
-        }
-        let mut registry = None;
-        for (idx, (&(serial_type, start, len), rhs_value)) in fields.iter().zip(rhs).enumerate() {
-            let coll_name = self
-                .index_collations
-                .get(idx)
-                .and_then(|coll| coll.as_deref());
-            let field = &lhs_bytes[start..start + len];
-            let mut ord = match (classify_serial_type(serial_type), rhs_value) {
-                (SerialTypeClass::Text, SqliteValue::Text(right)) => match coll_name {
-                    None => binary_text_cmp(field, right.as_bytes_direct(), TextEncoding::Utf8),
-                    Some(_) => {
-                        let registry = registry.get_or_insert_with(|| {
-                            self.collation_registry
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        });
-                        Self::cmp_index_text_collated(
-                            field,
-                            right.as_bytes_direct(),
-                            coll_name,
-                            registry,
-                            TextEncoding::Utf8,
-                        )
-                    }
-                },
-                _ => decode_value_with_encoding(serial_type, field, TextEncoding::Utf8, false)?
-                    .partial_cmp(rhs_value)?,
-            };
-            if self.index_desc_flags.get(idx).copied().unwrap_or(false) {
-                ord = ord.reverse();
-            }
-            if ord != std::cmp::Ordering::Equal {
-                return Some(ord);
-            }
-        }
-        if bias == IndexSeekBias::UpperBound && rhs.len() <= fields.len() {
-            Some(std::cmp::Ordering::Less)
-        } else {
-            Some(fields.len().cmp(&rhs.len()))
+            SharedTerms::Equal { terms } => Some(terms.cmp(&rhs.len())),
         }
     }
 
@@ -9237,6 +9161,145 @@ impl IndexSeekBias {
     }
 }
 
+/// How an index orders stored keys that are compared as their UTF-8 bytes.
+///
+/// A term without an entry in `descending` ascends, and one without an entry
+/// in `collations` (or with `None` there) is ordered by BINARY: so is the rowid
+/// that ends every key.
+#[derive(Clone, Copy)]
+pub struct IndexKeyOrder<'a> {
+    /// Which key terms descend.
+    pub descending: &'a [bool],
+    /// The key terms' named collations.
+    pub collations: &'a [Option<String>],
+    /// Where the named collations are looked up.
+    pub registry: &'a Mutex<CollationRegistry>,
+}
+
+/// How a stored key stands to a probe by the terms both have
+/// ([`IndexKeyOrder::compare_shared_terms`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SharedTerms {
+    /// Term `term` is the first that differs, and puts the stored key in this
+    /// order to the probe.
+    Differ {
+        term: usize,
+        order: std::cmp::Ordering,
+    },
+    /// No term differs. The stored key has `terms` terms.
+    Equal { terms: usize },
+}
+
+impl IndexKeyOrder<'_> {
+    /// Order two TEXT key terms' exact bytes: built-in BINARY as bytes, any
+    /// other collation through the registry.
+    fn compare_collated_text(
+        left: &[u8],
+        right: &[u8],
+        coll_name: &str,
+        registry: &CollationRegistry,
+    ) -> std::cmp::Ordering {
+        if coll_name.eq_ignore_ascii_case("BINARY")
+            && registry.uses_builtin_implementation("BINARY")
+        {
+            return binary_text_cmp(left, right, TextEncoding::Utf8);
+        }
+        registry.find_for_comparison(coll_name).map_or_else(
+            || binary_text_cmp(left, right, TextEncoding::Utf8),
+            |collation| collation.compare(left, right),
+        )
+    }
+
+    /// Order the key `record` against the decoded `probe` by the terms both
+    /// have. `None` for a malformed record, and for two terms that have no
+    /// order.
+    ///
+    /// Always inlined: every comparison of an index binary search that its
+    /// leading term does not decide runs through here.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn compare_shared_terms(&self, record: &[u8], probe: &[SqliteValue]) -> Option<SharedTerms> {
+        let (header_size, header_varint_len) = read_varint(record)?;
+        let header_size = usize::try_from(header_size).ok()?;
+        if header_size > record.len() || header_size < header_varint_len {
+            return None;
+        }
+        // Validate the whole header first, as a full decode would, so a
+        // malformed record keeps the byte-order fallback.
+        let mut fields: SmallVec<[(u64, usize, usize); 8]> = SmallVec::new();
+        let mut offset = header_varint_len;
+        let mut body = header_size;
+        while offset < header_size {
+            let (serial_type, consumed) = read_varint(&record[offset..header_size])?;
+            offset += consumed;
+            let len = usize::try_from(serial_type_len(serial_type)?).ok()?;
+            let start = body;
+            body = body.checked_add(len)?;
+            if body > record.len() {
+                return None;
+            }
+            fields.push((serial_type, start, len));
+        }
+        if body != record.len() {
+            return None;
+        }
+        let mut registry = None;
+        for (idx, (&(serial_type, start, len), probed)) in fields.iter().zip(probe).enumerate() {
+            let coll_name = self.collations.get(idx).and_then(|coll| coll.as_deref());
+            let field = &record[start..start + len];
+            let mut ord = match (classify_serial_type(serial_type), probed) {
+                (SerialTypeClass::Text, SqliteValue::Text(right)) => match coll_name {
+                    None => binary_text_cmp(field, right.as_bytes_direct(), TextEncoding::Utf8),
+                    Some(coll_name) => {
+                        let registry = registry.get_or_insert_with(|| {
+                            self.registry
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        });
+                        Self::compare_collated_text(
+                            field,
+                            right.as_bytes_direct(),
+                            coll_name,
+                            registry,
+                        )
+                    }
+                },
+                _ => decode_value_with_encoding(serial_type, field, TextEncoding::Utf8, false)?
+                    .partial_cmp(probed)?,
+            };
+            if self.descending.get(idx).copied().unwrap_or(false) {
+                ord = ord.reverse();
+            }
+            if ord != std::cmp::Ordering::Equal {
+                return Some(SharedTerms::Differ {
+                    term: idx,
+                    order: ord,
+                });
+            }
+        }
+        Some(SharedTerms::Equal {
+            terms: fields.len(),
+        })
+    }
+
+    /// The leading term of `probe` as a [`LeadingProbe`], when it is an
+    /// INTEGER, or TEXT of a term without a named collation.
+    #[inline]
+    fn leading_probe<'p>(&self, probe: &'p [SqliteValue]) -> Option<LeadingProbe<'p>> {
+        let term = match probe.first()? {
+            SqliteValue::Integer(value) => LeadingTerm::Integer(*value),
+            SqliteValue::Text(text) if self.collations.first().is_none_or(Option::is_none) => {
+                LeadingTerm::Text(text.as_bytes_direct())
+            }
+            _ => return None,
+        };
+        Some(LeadingProbe {
+            term,
+            descending: self.descending.first().copied().unwrap_or(false),
+        })
+    }
+}
+
 /// The leading term of an index probe key, on an index whose keys are
 /// compared as their stored bytes: an INTEGER (bd-w4pr1.13.15), or TEXT whose
 /// key term has no named collation (bd-9olbs).
@@ -9382,21 +9445,33 @@ impl<'a> LocalIndexCells<'a> {
     /// full so that it reports what it reported before.
     #[inline]
     fn record(self, idx: u16) -> Option<&'a [u8]> {
-        let mut pos = usize::from(*self.pointers.get(usize::from(idx))?);
-        if self.interior {
-            if self.page.get(pos..pos.checked_add(4)?)? == [0; 4] {
-                return None;
-            }
-            pos += 4;
-        }
-        let (payload_size, varint_len) = read_varint(self.page.get(pos..)?)?;
-        let payload_size = usize::try_from(payload_size).ok()?;
-        if payload_size > self.max_local {
+        let pos = usize::from(*self.pointers.get(usize::from(idx))?);
+        local_index_record(self.page, pos, self.interior, self.max_local)
+    }
+}
+
+/// The record of the index cell at `pos` of `page`, a page's usable prefix:
+/// what [`LocalIndexCells::record`] returns for that cell.
+#[inline]
+fn local_index_record(
+    page: &[u8],
+    mut pos: usize,
+    interior: bool,
+    max_local: usize,
+) -> Option<&[u8]> {
+    if interior {
+        if page.get(pos..pos.checked_add(4)?)? == [0; 4] {
             return None;
         }
-        let start = pos + varint_len;
-        self.page.get(start..start.checked_add(payload_size)?)
+        pos += 4;
     }
+    let (payload_size, varint_len) = read_varint(page.get(pos..)?)?;
+    let payload_size = usize::try_from(payload_size).ok()?;
+    if payload_size > max_local {
+        return None;
+    }
+    let start = pos + varint_len;
+    page.get(start..start.checked_add(payload_size)?)
 }
 
 /// One unit of remaining work in a bounded b-tree teardown
@@ -9446,19 +9521,93 @@ struct LeafInsertPlan {
 }
 
 impl LeafInsertPlan {
+    /// Plans a `cell_len`-byte cell at `insert_at` of the leaf `page_no`,
+    /// whose header is `header`, in the gap between the leaf's pointer array
+    /// and its cells. `None` when the gap has no room for the cell.
+    fn in_gap(
+        page_no: PageNumber,
+        header: &BtreePageHeader,
+        usable_size: u32,
+        insert_at: usize,
+        cell_len: usize,
+    ) -> Result<Option<Self>> {
+        let header_offset = cell::header_offset_for_page(page_no);
+        let old_len = usize::from(header.cell_count);
+        let ptr_array_end =
+            header_offset + usize::from(header.page_type.header_size()) + (old_len + 1) * 2;
+        // SQLite format floor (bd-bfnlm): allocate at least
+        // MIN_CELL_ALLOCATION bytes per cell; sub-4-byte leaf-index cells
+        // carry padding inside their allocation.
+        let alloc_len = cell_len.max(cell::MIN_CELL_ALLOCATION);
+        let Some(content_offset) = header
+            .content_offset(usable_size)
+            .checked_sub(alloc_len)
+            .filter(|&content_offset| ptr_array_end <= content_offset)
+        else {
+            debug!(
+                page_number = page_no.get(),
+                requested_insert_idx = insert_at,
+                reason = "content_underflow",
+                "leaf insert requires balance or compaction"
+            );
+            return Ok(None);
+        };
+        let mut new_header = *header;
+        new_header.cell_content_offset =
+            u32::try_from(content_offset).map_err(|_| FrankenError::DatabaseCorrupt {
+                detail: format!(
+                    "new leaf content offset {content_offset} exceeds u32 range on page {}",
+                    page_no.get()
+                ),
+            })?;
+        let new_cell_offset =
+            u16::try_from(content_offset).map_err(|_| FrankenError::DatabaseCorrupt {
+                detail: format!(
+                    "new leaf cell offset {content_offset} exceeds u16 range on page {}",
+                    page_no.get()
+                ),
+            })?;
+        new_header.cell_count =
+            header
+                .cell_count
+                .checked_add(1)
+                .ok_or_else(|| FrankenError::DatabaseCorrupt {
+                    detail: format!(
+                        "leaf page {} cell count exceeds u16 range during insert",
+                        page_no.get()
+                    ),
+                })?;
+        Ok(Some(Self {
+            header_offset,
+            old_len,
+            insert_at: insert_at.min(old_len),
+            alloc_len,
+            new_cell_offset,
+            new_header,
+            used_freeblock: false,
+        }))
+    }
+
     /// Writes the cell, its padding, its pointer and the new header into
     /// `page_bytes`, which hold the image the plan was made from.
     fn write(&self, page_bytes: &mut [u8], cell_data: &[u8]) {
+        let cell_start = usize::from(self.new_cell_offset);
+        page_bytes[cell_start..cell_start + cell_data.len()].copy_from_slice(cell_data);
+        self.link(page_bytes, cell_data.len());
+    }
+
+    /// The part of [`Self::write`] after the cell's `cell_len` own bytes.
+    #[inline]
+    fn link(&self, page_bytes: &mut [u8], cell_len: usize) {
         let ptr_array_start =
             self.header_offset + usize::from(self.new_header.page_type.header_size());
         let old_ptr_end = ptr_array_start + self.old_len * 2;
         let ins_off = ptr_array_start + self.insert_at * 2;
         let cell_start = usize::from(self.new_cell_offset);
-        page_bytes[cell_start..cell_start + cell_data.len()].copy_from_slice(cell_data);
-        if self.alloc_len > cell_data.len() {
+        if self.alloc_len > cell_len {
             // Zero any allocation padding past the encoded cell bytes so
             // page images stay deterministic.
-            page_bytes[cell_start + cell_data.len()..cell_start + self.alloc_len].fill(0);
+            page_bytes[cell_start + cell_len..cell_start + self.alloc_len].fill(0);
         }
         if self.insert_at < self.old_len {
             page_bytes.copy_within(ins_off..old_ptr_end, ins_off + 2);
@@ -11778,77 +11927,53 @@ impl<P: PageWriter> BtCursor<P> {
             ));
         }
         let leaf_page_no = entry.page_no;
-        let header_offset = cell::header_offset_for_page(leaf_page_no);
-        let content_offset = entry.header.content_offset(usable_size);
         let old_len = entry.cell_pointers.len();
+        debug_assert_eq!(old_len, usize::from(entry.header.cell_count));
         let insert_at = usize::from(insert_idx).min(old_len);
-        let ptr_array_end =
-            header_offset + usize::from(entry.header.page_type.header_size()) + (old_len + 1) * 2;
-        // SQLite format floor (bd-bfnlm): allocate at least
-        // MIN_CELL_ALLOCATION bytes per cell; sub-4-byte leaf-index cells
-        // carry padding inside their allocation.
-        let alloc_len = cell_len.max(cell::MIN_CELL_ALLOCATION);
-        if ptr_array_end > content_offset {
-            debug!(
-                page_number = leaf_page_no.get(),
-                requested_insert_idx = insert_idx,
-                reason = "pointer_array_overlap",
-                "leaf insert requires balance or compaction"
-            );
-            return Ok(None);
-        }
-        let mut used_freeblock = false;
-        let mut new_header = entry.header;
-        let new_cell_offset = if entry.header.first_freeblock != 0
-            && let Some(reused_offset) =
+        if entry.header.first_freeblock != 0 {
+            let header_offset = cell::header_offset_for_page(leaf_page_no);
+            let ptr_array_end = header_offset
+                + usize::from(entry.header.page_type.header_size())
+                + (old_len + 1) * 2;
+            if ptr_array_end > entry.header.content_offset(usable_size) {
+                debug!(
+                    page_number = leaf_page_no.get(),
+                    requested_insert_idx = insert_idx,
+                    reason = "pointer_array_overlap",
+                    "leaf insert requires balance or compaction"
+                );
+                return Ok(None);
+            }
+            let alloc_len = cell_len.max(cell::MIN_CELL_ALLOCATION);
+            if let Some(new_cell_offset) =
                 Self::try_allocate_table_leaf_freeblock(entry, alloc_len, usable_size)?
-        {
-            used_freeblock = true;
-            new_header = entry.header;
-            reused_offset
-        } else if let Some(new_content_offset) = content_offset.checked_sub(alloc_len)
-            && ptr_array_end <= new_content_offset
-        {
-            new_header.cell_content_offset =
-                u32::try_from(new_content_offset).map_err(|_| FrankenError::DatabaseCorrupt {
-                    detail: format!(
-                        "new leaf content offset {} exceeds u32 range on page {}",
-                        new_content_offset,
-                        leaf_page_no.get()
-                    ),
-                })?;
-            u16::try_from(new_content_offset).map_err(|_| FrankenError::DatabaseCorrupt {
-                detail: format!(
-                    "new leaf cell offset {} exceeds u16 range on page {}",
-                    new_content_offset,
-                    leaf_page_no.get()
-                ),
-            })?
-        } else {
-            debug!(
-                page_number = leaf_page_no.get(),
-                requested_insert_idx = insert_idx,
-                reason = "content_underflow",
-                "leaf insert requires balance or compaction"
-            );
-            return Ok(None);
-        };
-        new_header.cell_count =
-            u16::try_from(old_len + 1).map_err(|_| FrankenError::DatabaseCorrupt {
-                detail: format!(
-                    "leaf page {} cell count exceeds u16 range during insert",
-                    leaf_page_no.get()
-                ),
-            })?;
-        Ok(Some(LeafInsertPlan {
-            header_offset,
-            old_len,
+            {
+                let mut new_header = entry.header;
+                new_header.cell_count =
+                    u16::try_from(old_len + 1).map_err(|_| FrankenError::DatabaseCorrupt {
+                        detail: format!(
+                            "leaf page {} cell count exceeds u16 range during insert",
+                            leaf_page_no.get()
+                        ),
+                    })?;
+                return Ok(Some(LeafInsertPlan {
+                    header_offset,
+                    old_len,
+                    insert_at,
+                    alloc_len,
+                    new_cell_offset,
+                    new_header,
+                    used_freeblock: true,
+                }));
+            }
+        }
+        LeafInsertPlan::in_gap(
+            leaf_page_no,
+            &entry.header,
+            usable_size,
             insert_at,
-            alloc_len,
-            new_cell_offset,
-            new_header,
-            used_freeblock,
-        }))
+            cell_len,
+        )
     }
 
     /// Try to insert a cell directly onto the leaf page at the top of the
@@ -19566,38 +19691,44 @@ pub fn try_append_prevalidated_table_leaf_sync<P: PageReader + PageWriter>(
     Ok(true)
 }
 
-/// Synchronous rightmost-leaf append returning the traversed interior path.
+/// The leaf that takes a table's next row ([`resident_rightmost_table_leaf`]).
+struct ResidentRightmostLeaf {
+    page_no: PageNumber,
+    header: BtreePageHeader,
+    /// The rowid the row gets.
+    append_rowid: i64,
+    /// Pages from the root to the leaf, both counted.
+    depth: usize,
+}
+
+/// Descends to the rightmost leaf of the table b-tree at `root_page` over
+/// pages the transaction can read without waiting, and collects the interior
+/// pages passed in `interior_pages`.
 ///
-/// Like [`try_append_resident_rightmost_leaf_sync`], additionally returns the
-/// interior ancestor pages traversed so callers can record exact SSI read
-/// witnesses on subsequent prevalidated appends (`bd-ih8ak` Lever 5 v11).
+/// The row appended there gets `explicit_rowid`, or the one `next_rowid`
+/// returns for the table's last rowid (0 for an empty table). `None` when a
+/// page would have to be waited for or is not one of a table b-tree, when that
+/// rowid does not sort after the last one, and when `next_rowid` returns none.
 ///
-/// A row without an `explicit_rowid` gets the one `next_rowid` returns for the
-/// table's last rowid (0 for an empty table), which must lie above it; the
-/// append is declined when that returns none.
-///
-/// # Errors
-///
-/// Returns an error on cancellation, pager corruption, MVCC snapshot conflict,
-/// or B-tree invariant violation.
-pub fn try_append_resident_rightmost_leaf_with_path_sync<P: PageReader + PageWriter>(
-    pager: &mut P,
+/// Always inlined: the append was one function until
+/// [`next_resident_append_rowid_sync`] came to share its descent.
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn resident_rightmost_table_leaf<P: PageReader>(
+    pager: &P,
     cx: &Cx,
     root_page: PageNumber,
     usable_size: u32,
     explicit_rowid: Option<i64>,
     next_rowid: &dyn Fn(i64) -> Result<Option<i64>>,
-    payload: &[u8],
-) -> Result<Option<RightmostLeafAppendOutcome>> {
-    observe_cursor_cancellation(cx)?;
-
+    interior_pages: &mut smallvec::SmallVec<[PageNumber; 8]>,
+) -> Result<Option<ResidentRightmostLeaf>> {
     const MAX_DESCEND_DEPTH: usize = 20;
     let mut pgno = root_page;
-    let mut interior_pages = smallvec::SmallVec::<[PageNumber; 8]>::new();
     let mut depth = 0_usize;
     let min_page_len = usize::try_from(usable_size).unwrap_or(usize::MAX);
 
-    let (leaf_page_no, leaf_header, target_rowid) = loop {
+    loop {
         depth += 1;
         if depth > MAX_DESCEND_DEPTH {
             return Ok(None);
@@ -19655,18 +19786,380 @@ pub fn try_append_resident_rightmost_leaf_with_path_sync<P: PageReader + PageWri
                 pgno = right_child;
             }
             Some(Some(last_rowid)) => {
-                let target_rowid = match explicit_rowid {
+                let append_rowid = match explicit_rowid {
                     Some(rowid) => Some(rowid),
                     None => next_rowid(last_rowid)?,
                 };
-                match target_rowid.filter(|&r| r > last_rowid || header.cell_count == 0) {
-                    Some(rowid) => break (pgno, header, rowid),
-                    None => return Ok(None),
-                }
+                return Ok(append_rowid
+                    .filter(|&rowid| rowid > last_rowid || header.cell_count == 0)
+                    .map(|append_rowid| ResidentRightmostLeaf {
+                        page_no: pgno,
+                        header,
+                        append_rowid,
+                        depth,
+                    }));
             }
             Some(None) => return Ok(None),
         }
+    }
+}
+
+/// The rowid [`try_append_resident_rightmost_leaf_sync`] gives the next row
+/// that names none, without appending it: the one `next_rowid` returns for the
+/// table's last rowid.
+///
+/// A row of a table with indexes has its rowid in every index entry, and those
+/// are planned before the row is written ([`PlannedIndexInsert`]).
+///
+/// # Errors
+///
+/// Returns an error on cancellation or pager corruption, or that of
+/// `next_rowid`.
+pub fn next_resident_append_rowid_sync<P: PageReader>(
+    pager: &P,
+    cx: &Cx,
+    root_page: PageNumber,
+    usable_size: u32,
+    next_rowid: &dyn Fn(i64) -> Result<Option<i64>>,
+) -> Result<Option<i64>> {
+    observe_cursor_cancellation(cx)?;
+    let mut interior_pages = smallvec::SmallVec::<[PageNumber; 8]>::new();
+    Ok(resident_rightmost_table_leaf(
+        pager,
+        cx,
+        root_page,
+        usable_size,
+        None,
+        next_rowid,
+        &mut interior_pages,
+    )?
+    .map(|leaf| leaf.append_rowid))
+}
+
+/// An insert into an index, planned over pages the transaction can read
+/// without waiting and not made yet (bd-w4pr1.38.67).
+///
+/// An INSERT into a table with indexes changes one leaf of each, and has to
+/// change all of them or none. So it goes in steps: [`Self::plan`] for every
+/// index, which reads only; [`Self::stage`] for every index, which takes the
+/// leaves into the write set with their bytes as they are; the table row; and
+/// [`Self::write`] for every index, which has nothing left that could refuse.
+/// A decline before the table row leaves nothing to undo.
+#[derive(Debug, Clone, Copy)]
+pub struct PlannedIndexInsert {
+    root_page: PageNumber,
+    leaf_page: PageNumber,
+    /// The header of the leaf the plan was made from.
+    leaf_header: BtreePageHeader,
+    plan: LeafInsertPlan,
+    /// Pages from the root to the leaf, both counted.
+    depth: usize,
+}
+
+/// Where a page of an index b-tree sends a key that is being inserted.
+enum IndexInsertStep {
+    Child(PageNumber),
+    /// The leaf with this header, at this place among its cells.
+    Leaf(BtreePageHeader, usize),
+}
+
+/// The search of [`PlannedIndexInsert::plan`].
+struct IndexInsertSearch<'a> {
+    order: IndexKeyOrder<'a>,
+    probe: &'a [SqliteValue],
+    leading: Option<LeadingProbe<'a>>,
+    /// Two keys equal in this many terms collide.
+    unique_terms: Option<usize>,
+    usable_size: u32,
+}
+
+impl IndexInsertSearch<'_> {
+    /// The order of the stored key `record` to the new one. `None` when the
+    /// two collide under UNIQUE, when they are the same key, and when the
+    /// record is malformed.
+    fn compare(&self, record: &[u8]) -> Option<std::cmp::Ordering> {
+        if let Some(order) = self
+            .leading
+            .and_then(|leading| leading.order_record(record))
+        {
+            return Some(order);
+        }
+        match self.order.compare_shared_terms(record, self.probe)? {
+            SharedTerms::Differ { term, order }
+                if self.unique_terms.is_none_or(|unique| term < unique) =>
+            {
+                Some(order)
+            }
+            SharedTerms::Differ { .. } | SharedTerms::Equal { .. } => None,
+        }
+    }
+
+    /// Finds the key's way through `page`.
+    ///
+    /// The binary search ends between two cells it has compared, if the page
+    /// has them on both sides. Over the whole descent those include the keys
+    /// before and after the new one in the index, which is where a key that
+    /// collides with it stands.
+    fn step(&self, page_no: PageNumber, page: &[u8]) -> Option<IndexInsertStep> {
+        let page = page.get(..usize::try_from(self.usable_size).ok()?)?;
+        let header_offset = cell::header_offset_for_page(page_no);
+        let header = BtreePageHeader::parse(page, header_offset).ok()?;
+        if header.page_type.is_table() {
+            return None;
+        }
+        let interior = header.page_type.is_interior();
+        let max_local = cell::max_local_payload(self.usable_size, header.page_type) as usize;
+        let pointers = page
+            .get(header_offset + usize::from(header.page_type.header_size())..)?
+            .get(..usize::from(header.cell_count) * 2)?;
+        let cell_offset = |idx: usize| {
+            usize::from(u16::from_be_bytes([
+                pointers[idx * 2],
+                pointers[idx * 2 + 1],
+            ]))
+        };
+        let mut lo = 0_usize;
+        let mut hi = usize::from(header.cell_count);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let record = local_index_record(page, cell_offset(mid), interior, max_local)?;
+            match self.compare(record)? {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return None,
+            }
+        }
+        if !interior {
+            return Some(IndexInsertStep::Leaf(header, lo));
+        }
+        if lo == usize::from(header.cell_count) {
+            return header.right_child.map(IndexInsertStep::Child);
+        }
+        let at = cell_offset(lo);
+        let child: [u8; 4] = page.get(at..at.checked_add(4)?)?.try_into().ok()?;
+        PageNumber::new(u32::from_be_bytes(child)).map(IndexInsertStep::Child)
+    }
+}
+
+impl PlannedIndexInsert {
+    /// Plans the insert of the index record `key` into the index b-tree at
+    /// `root_page`.
+    ///
+    /// `probe` is `key` decoded: the indexed columns and then the rowid. Two
+    /// keys equal in the first `unique_terms` terms collide; `None` for an
+    /// index that is not UNIQUE. A NULL among those terms collides with
+    /// nothing.
+    ///
+    /// Returns `None`, having changed nothing, when a page of the path would
+    /// have to be waited for, `key` or a key it is compared with spills to an
+    /// overflow page, the leaf has no room, the index holds the key or one it
+    /// collides with, or a page is malformed. An ordinary insert handles each
+    /// of those, and reports the ones that are errors.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on cancellation or when the store fails to read.
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan<P: PageReader>(
+        pager: &P,
+        cx: &Cx,
+        root_page: PageNumber,
+        usable_size: u32,
+        order: IndexKeyOrder<'_>,
+        key: &[u8],
+        probe: &[SqliteValue],
+        unique_terms: Option<usize>,
+    ) -> Result<Option<Self>> {
+        observe_cursor_cancellation(cx)?;
+        if key.len() > cell::max_local_payload(usable_size, BtreePageType::LeafIndex) as usize {
+            return Ok(None);
+        }
+        let cell_len = varint_len(key.len() as u64) + key.len();
+        let search = IndexInsertSearch {
+            order,
+            probe,
+            leading: order.leading_probe(probe),
+            unique_terms: unique_terms.filter(|&terms| {
+                probe.len() >= terms && !probe[..terms].iter().any(SqliteValue::is_null)
+            }),
+            usable_size,
+        };
+        let mut page_no = root_page;
+        for depth in 1..=usize::from(BTREE_MAX_DEPTH) {
+            let mut step = None;
+            let Some(visited) =
+                pager.try_visit_resident_btree_page_bytes(cx, page_no, &mut |page| {
+                    step = search.step(page_no, page);
+                })
+            else {
+                return Ok(None);
+            };
+            visited?;
+            match step {
+                None => return Ok(None),
+                Some(IndexInsertStep::Child(child)) => page_no = child,
+                Some(IndexInsertStep::Leaf(leaf_header, insert_at)) => {
+                    let plan = LeafInsertPlan::in_gap(
+                        page_no,
+                        &leaf_header,
+                        usable_size,
+                        insert_at,
+                        cell_len,
+                    )?;
+                    return Ok(plan.map(|plan| Self {
+                        root_page,
+                        leaf_page: page_no,
+                        leaf_header,
+                        plan,
+                        depth,
+                    }));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Takes the leaf into the transaction's write set with its bytes as they
+    /// are: its page lock, its before-image for an open savepoint, and the
+    /// record an insert leaves of the leaf it read to place its entry
+    /// ([`PageReader::record_covered_leaf_read`]). `false`, with nothing
+    /// taken, when the store declines the page.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when another transaction has the page, or the store
+    /// fails.
+    pub fn stage<P: PageReader + PageWriter>(&self, pager: &mut P, cx: &Cx) -> Result<bool> {
+        if !self.change_leaf(pager, cx, &mut |_| {})? {
+            return Ok(false);
+        }
+        pager.record_covered_leaf_read(cx, self.root_page, self.leaf_page);
+        Ok(true)
+    }
+
+    /// Writes the cell of `key` into the leaf [`Self::stage`] took.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the store does not let the transaction change its
+    /// own staged page. The entry is then missing while the statement's other
+    /// changes are made, so the caller has to undo those.
+    pub fn write<P: PageReader + PageWriter>(
+        &self,
+        pager: &mut P,
+        cx: &Cx,
+        key: &[u8],
+    ) -> Result<()> {
+        let mut size = [0_u8; 9];
+        let size_len = write_varint(&mut size, key.len() as u64);
+        let size = &size[..size_len];
+        let start = usize::from(self.plan.new_cell_offset);
+        let mut write_cell = |page: &mut [u8]| {
+            page[start..start + size.len()].copy_from_slice(size);
+            page[start + size.len()..start + size.len() + key.len()].copy_from_slice(key);
+            self.plan.link(page, size.len() + key.len());
+        };
+        let written = change_staged_leaf(pager, self.leaf_page, &self.leaf_header, &mut write_cell)
+            || self.change_leaf(pager, cx, &mut write_cell)?;
+        if !written {
+            return Err(FrankenError::internal(format!(
+                "index leaf {} left the write set between an insert's plan and its write",
+                self.leaf_page.get()
+            )));
+        }
+        instrumentation::set_depth_gauge(self.depth);
+        instrumentation::record_operation(BtreeOpType::Insert);
+        Ok(())
+    }
+
+    /// Changes the leaf in the transaction's write set, taking it in first if
+    /// need be, as long as it is the leaf the plan was made from.
+    fn change_leaf<P: PageWriter>(
+        &self,
+        pager: &mut P,
+        cx: &Cx,
+        change: &mut dyn FnMut(&mut [u8]),
+    ) -> Result<bool> {
+        let taken = pager.try_stage_resident_page_and_mutate_checked_sync(
+            cx,
+            self.leaf_page,
+            &mut |page| is_leaf_with_header(page, self.leaf_page, &self.leaf_header),
+            change,
+        )?;
+        Ok(taken || change_staged_leaf(pager, self.leaf_page, &self.leaf_header, change))
+    }
+}
+
+/// Changes a leaf that the transaction has in its write set, if its header is
+/// still `header`.
+///
+/// This is the only way to a page the transaction has put at the end of the
+/// file, which a store declines to take in. After the first split of a bulk
+/// load every leaf that changes is one of those (bd-w4pr1.38.67).
+fn change_staged_leaf<P: PageWriter>(
+    pager: &mut P,
+    leaf_page: PageNumber,
+    header: &BtreePageHeader,
+    change: &mut dyn FnMut(&mut [u8]),
+) -> bool {
+    pager.try_mutate_staged_page_bytes_sync(leaf_page, &mut |page| {
+        let is_same = is_leaf_with_header(page, leaf_page, header);
+        if is_same {
+            change(page);
+        }
+        is_same
+    })
+}
+
+fn is_leaf_with_header(page: &[u8], page_no: PageNumber, header: &BtreePageHeader) -> bool {
+    BtreePageHeader::parse(page, cell::header_offset_for_page(page_no))
+        .is_ok_and(|parsed| parsed == *header)
+}
+
+/// Synchronous rightmost-leaf append returning the traversed interior path.
+///
+/// Like [`try_append_resident_rightmost_leaf_sync`], additionally returns the
+/// interior ancestor pages traversed so callers can record exact SSI read
+/// witnesses on subsequent prevalidated appends (`bd-ih8ak` Lever 5 v11).
+///
+/// A row without an `explicit_rowid` gets the one `next_rowid` returns for the
+/// table's last rowid (0 for an empty table), which must lie above it; the
+/// append is declined when that returns none.
+///
+/// # Errors
+///
+/// Returns an error on cancellation, pager corruption, MVCC snapshot conflict,
+/// or B-tree invariant violation.
+pub fn try_append_resident_rightmost_leaf_with_path_sync<P: PageReader + PageWriter>(
+    pager: &mut P,
+    cx: &Cx,
+    root_page: PageNumber,
+    usable_size: u32,
+    explicit_rowid: Option<i64>,
+    next_rowid: &dyn Fn(i64) -> Result<Option<i64>>,
+    payload: &[u8],
+) -> Result<Option<RightmostLeafAppendOutcome>> {
+    observe_cursor_cancellation(cx)?;
+
+    let mut interior_pages = smallvec::SmallVec::<[PageNumber; 8]>::new();
+    let Some(leaf) = resident_rightmost_table_leaf(
+        pager,
+        cx,
+        root_page,
+        usable_size,
+        explicit_rowid,
+        next_rowid,
+        &mut interior_pages,
+    )?
+    else {
+        return Ok(None);
     };
+    let ResidentRightmostLeaf {
+        page_no: leaf_page_no,
+        header: leaf_header,
+        append_rowid: target_rowid,
+        depth,
+    } = leaf;
 
     let Some(plan) = BtCursor::<P>::plan_table_leaf_local_append(
         usable_size,
@@ -19681,10 +20174,10 @@ pub fn try_append_resident_rightmost_leaf_with_path_sync<P: PageReader + PageWri
 
     let header_offset = cell::header_offset_for_page(leaf_page_no);
     let mutate_start = instrumentation::profile_start();
-    let staged =
-        pager.try_stage_resident_page_and_mutate_sync(cx, leaf_page_no, &mut |page_bytes| {
-            plan.write_into_page(page_bytes, header_offset, payload);
-        })?;
+    let mut append =
+        |page_bytes: &mut [u8]| plan.write_into_page(page_bytes, header_offset, payload);
+    let staged = pager.try_stage_resident_page_and_mutate_sync(cx, leaf_page_no, &mut append)?
+        || change_staged_leaf(pager, leaf_page_no, &leaf_header, &mut append);
     if !staged {
         return Ok(None);
     }
@@ -20252,6 +20745,10 @@ mod tests {
         resident_reads: bool,
         /// Pages staged that way that had no kept image.
         first_touch_stages: usize,
+        /// How many more pages it stages that way before it declines them.
+        stages_left: usize,
+        /// Whether `try_mutate_staged_page_bytes_sync` changes a kept image.
+        changes_kept_images: bool,
     }
 
     impl ImageKeepingStore {
@@ -20265,6 +20762,8 @@ mod tests {
                 in_place_changes: 0,
                 resident_reads: false,
                 first_touch_stages: 0,
+                stages_left: usize::MAX,
+                changes_kept_images: false,
             }
         }
 
@@ -20333,6 +20832,35 @@ mod tests {
 
     #[allow(clippy::manual_async_fn)]
     impl PageWriter for ImageKeepingStore {
+        fn try_mutate_staged_page_bytes_sync(
+            &mut self,
+            page_no: PageNumber,
+            mutate: &mut dyn FnMut(&mut [u8]) -> bool,
+        ) -> bool {
+            if !self.changes_kept_images {
+                return false;
+            }
+            let key = page_no.get();
+            let Some(image) = self.images.get_mut(&key) else {
+                return false;
+            };
+            if !mutate(image.as_bytes_mut()) {
+                return false;
+            }
+            self.in_place_changes += 1;
+            self.inner.pages.insert(key, image.as_bytes().to_vec());
+            true
+        }
+
+        fn try_stage_resident_page_and_mutate_sync(
+            &mut self,
+            cx: &Cx,
+            page_no: PageNumber,
+            mutate: &mut dyn FnMut(&mut [u8]),
+        ) -> Result<bool> {
+            self.try_stage_resident_page_and_mutate_checked_sync(cx, page_no, &mut |_| true, mutate)
+        }
+
         fn try_stage_resident_page_and_mutate_checked_sync(
             &mut self,
             _cx: &Cx,
@@ -20340,9 +20868,10 @@ mod tests {
             check: &mut dyn FnMut(&[u8]) -> bool,
             mutate: &mut dyn FnMut(&mut [u8]),
         ) -> Result<bool> {
-            if !self.resident_reads {
+            if !self.resident_reads || self.stages_left == 0 {
                 return Ok(false);
             }
+            self.stages_left -= 1;
             let key = page_no.get();
             let kept = self.images.get(&key).cloned();
             let first_touch = kept.is_none();
@@ -25879,6 +26408,443 @@ mod tests {
                     .unwrap()
             );
             assert_eq!(unheld.pager.page_writes + unheld.pager.in_place_changes, 0);
+        });
+    }
+
+    /// The orders the planned index inserts are tested under: which terms
+    /// descend, and their collations.
+    fn planned_insert_orders() -> [(Vec<bool>, Vec<Option<String>>); 3] {
+        [
+            (Vec::new(), Vec::new()),
+            (vec![true, false], vec![Some("NOCASE".to_owned()), None]),
+            (vec![false, true], vec![None, Some("RTRIM".to_owned())]),
+        ]
+    }
+
+    /// Key `i` of the planned insert tests: two columns of mixed storage
+    /// classes, then the rowid. Every 400th spills to an overflow page.
+    fn planned_insert_key(i: i32, rowid: i64) -> Vec<SqliteValue> {
+        let first = match i % 9 {
+            0 => SqliteValue::Null,
+            1 => SqliteValue::Float(f64::from(i) / 3.0 - 70.25),
+            2 => SqliteValue::Blob(Arc::from(format!("b{i}").as_bytes())),
+            3 | 4 => SqliteValue::Text(format!("Key {}", i / 4).as_str().into()),
+            5 => SqliteValue::Text(format!("kEY {}", i / 4).as_str().into()),
+            _ => SqliteValue::Integer(i64::from(i / 6) - 40),
+        };
+        let second = match i {
+            _ if i % 400 == 399 => SqliteValue::Blob(Arc::from(vec![0x5A_u8; 2_000])),
+            _ if i % 5 == 0 => SqliteValue::Text(format!("t{i}  ").as_str().into()),
+            _ => SqliteValue::Text(format!("t{i}").as_str().into()),
+        };
+        vec![first, second, SqliteValue::Integer(rowid)]
+    }
+
+    #[test]
+    fn a_planned_index_insert_builds_the_index_the_awaited_insert_builds() {
+        // bd-w4pr1.38.67. Keys arrive out of order. One index is built by the
+        // awaited insert alone; the other by planned inserts, and by the
+        // awaited one where the plan declines. Both hold the same bytes on
+        // every page. Staging a leaf leaves its bytes alone, and a plan that
+        // declines stages nothing.
+        run_async(async {
+            let cx = Cx::new();
+            let registry = Arc::new(Mutex::new(CollationRegistry::new()));
+            for (descending, collations) in planned_insert_orders() {
+                let mut reference = BtCursor::new_with_index_desc(
+                    MemPageStore::with_empty_index(pn(2), USABLE),
+                    pn(2),
+                    USABLE,
+                    false,
+                    descending.clone(),
+                );
+                let mut planned = BtCursor::new_with_index_desc(
+                    ImageKeepingStore::new(MemPageStore::with_empty_index(pn(2), USABLE), false)
+                        .with_resident_reads(),
+                    pn(2),
+                    USABLE,
+                    false,
+                    descending.clone(),
+                );
+                reference.set_index_collation_context(
+                    collations.clone(),
+                    Arc::clone(&registry),
+                    TextEncoding::Utf8,
+                );
+                planned.set_index_collation_context(
+                    collations.clone(),
+                    Arc::clone(&registry),
+                    TextEncoding::Utf8,
+                );
+                let order = IndexKeyOrder {
+                    descending: &descending,
+                    collations: &collations,
+                    registry: &registry,
+                };
+                let (mut made, mut declined, mut spilled) = (0_usize, 0_usize, false);
+                for step in 0..1_600_i32 {
+                    let i = (step * 7 + 5) % 1_600;
+                    let probe = planned_insert_key(i, i64::from(step) + 1);
+                    let key = serialize_record(&probe);
+                    let context = format!("{descending:?} {collations:?} {probe:?}");
+                    reference.index_insert(&cx, &key).await.unwrap();
+
+                    let before = planned.pager.inner.pages.clone();
+                    let plan = PlannedIndexInsert::plan(
+                        &planned.pager,
+                        &cx,
+                        pn(2),
+                        USABLE,
+                        order,
+                        &key,
+                        &probe,
+                        None,
+                    )
+                    .unwrap();
+                    if let Some(plan) = plan {
+                        assert!(plan.stage(&mut planned.pager, &cx).unwrap());
+                        assert_eq!(planned.pager.inner.pages, before, "{context}");
+                        plan.write(&mut planned.pager, &cx, &key).unwrap();
+                        planned.stack.clear();
+                        planned.clear_seek_cache();
+                        made += 1;
+                    } else {
+                        assert_eq!(planned.pager.inner.pages, before, "{context}");
+                        planned.index_insert(&cx, &key).await.unwrap();
+                        declined += 1;
+                        // Until a key has spilled, only a full leaf declines:
+                        // the awaited insert has to change more than one page.
+                        spilled |= i % 400 == 399;
+                        let changed = planned
+                            .pager
+                            .inner
+                            .pages
+                            .iter()
+                            .filter(|&(page, bytes)| before.get(page) != Some(bytes))
+                            .count();
+                        assert!(spilled || changed > 1, "{changed} changed, {context}");
+                    }
+                    assert_eq!(
+                        planned.pager.inner.pages, reference.pager.pages,
+                        "{context}"
+                    );
+                }
+                assert!(reference.pager.pages.len() > 10, "the index has levels");
+                // Four keys spill, and every search that meets one declines.
+                assert!(spilled, "no key spilled");
+                assert!(declined >= 8, "{made} made, {declined} declined");
+                assert!(made > 2 * declined, "{made} made, {declined} declined");
+            }
+        });
+    }
+
+    #[test]
+    fn a_planned_index_insert_declines_what_a_unique_index_refuses() {
+        // Every key of an index, those on its interior page included, is
+        // offered again under rowids before and after its own.
+        // The plan for an index that is not UNIQUE exists; the UNIQUE one's
+        // does not, unless a column of the key is NULL. Spelled so that only
+        // NOCASE calls it equal, a key collides under NOCASE alone. Keys the
+        // index does not have are planned the same with and without UNIQUE.
+        run_async(async {
+            let cx = Cx::new();
+            let registry = Arc::new(Mutex::new(CollationRegistry::new()));
+            let mut collisions = 0_usize;
+            for (descending, collations) in planned_insert_orders() {
+                let order = IndexKeyOrder {
+                    descending: &descending,
+                    collations: &collations,
+                    registry: &registry,
+                };
+                let mut index = BtCursor::new_with_index_desc(
+                    MemPageStore::with_empty_index(pn(2), USABLE),
+                    pn(2),
+                    USABLE,
+                    false,
+                    descending.clone(),
+                );
+                index.set_index_collation_context(
+                    collations.clone(),
+                    Arc::clone(&registry),
+                    TextEncoding::Utf8,
+                );
+                let nocase = collations.first().is_some_and(Option::is_some);
+                let stored = |i: i32| {
+                    let first = match i % 4 {
+                        0 => SqliteValue::Null,
+                        1 => SqliteValue::Integer(i64::from(i)),
+                        _ => SqliteValue::Text(format!("Key {i}").as_str().into()),
+                    };
+                    (first, SqliteValue::Text(format!("t{i}").as_str().into()))
+                };
+                for step in 0..2_000_i32 {
+                    let i = (step * 7 + 5) % 2_000;
+                    let (first, second) = stored(i);
+                    let rowid = SqliteValue::Integer(i64::from(i) * 10);
+                    index
+                        .index_insert(&cx, &serialize_record(&[first, second, rowid]))
+                        .await
+                        .unwrap();
+                }
+                let interior_cells: usize = index
+                    .pager
+                    .pages
+                    .values()
+                    .filter_map(|page| BtreePageHeader::parse(page, 0).ok())
+                    .filter(|header| header.page_type.is_interior())
+                    .map(|header| usize::from(header.cell_count))
+                    .sum();
+                assert!(interior_cells > 4, "{interior_cells} interior cells");
+                let store =
+                    ImageKeepingStore::new(index.pager.clone(), false).with_resident_reads();
+                let planned = |probe: &[SqliteValue], unique_terms: Option<usize>| {
+                    PlannedIndexInsert::plan(
+                        &store,
+                        &cx,
+                        pn(2),
+                        USABLE,
+                        order,
+                        &serialize_record(probe),
+                        probe,
+                        unique_terms,
+                    )
+                    .unwrap()
+                    .is_some()
+                };
+                let mut offered = 0_usize;
+                for i in 0..2_000_i32 {
+                    let (first, second) = stored(i);
+                    for rowid in [i64::from(i) * 10 - 1, i64::from(i) * 10 + 1] {
+                        let probe = [first.clone(), second.clone(), SqliteValue::Integer(rowid)];
+                        if !planned(&probe, None) {
+                            continue;
+                        }
+                        offered += 1;
+                        let collides = !first.is_null();
+                        collisions += usize::from(collides);
+                        assert_eq!(
+                            planned(&probe, Some(2)),
+                            !collides,
+                            "{descending:?} {collations:?} {probe:?}"
+                        );
+                        // Another second column makes the two keys differ.
+                        let other = [
+                            first.clone(),
+                            SqliteValue::Text(format!("t{i} x").as_str().into()),
+                            SqliteValue::Integer(rowid),
+                        ];
+                        assert_eq!(planned(&other, Some(2)), planned(&other, None), "{other:?}");
+                        if let SqliteValue::Text(text) = &first {
+                            let shouted = [
+                                SqliteValue::Text(
+                                    text.as_str().to_ascii_uppercase().as_str().into(),
+                                ),
+                                second.clone(),
+                                SqliteValue::Integer(rowid),
+                            ];
+                            if planned(&shouted, None) {
+                                assert_eq!(planned(&shouted, Some(2)), !nocase, "{shouted:?}");
+                            }
+                        }
+                    }
+                }
+                // Full leaves decline a key whatever the index is.
+                assert!(offered > 2_000, "{offered} keys offered");
+            }
+            assert!(collisions > 4_000, "{collisions} collisions");
+        });
+    }
+
+    #[test]
+    fn a_planned_index_insert_reports_a_store_that_drops_its_leaf() {
+        run_async(async {
+            let cx = Cx::new();
+            let registry = Mutex::new(CollationRegistry::new());
+            let order = IndexKeyOrder {
+                descending: &[],
+                collations: &[],
+                registry: &registry,
+            };
+            let mut store =
+                ImageKeepingStore::new(MemPageStore::with_empty_index(pn(2), USABLE), false)
+                    .with_resident_reads();
+            let probe = [SqliteValue::Integer(7), SqliteValue::Integer(1)];
+            let key = serialize_record(&probe);
+            let plan = |store: &ImageKeepingStore| {
+                PlannedIndexInsert::plan(store, &cx, pn(2), USABLE, order, &key, &probe, Some(1))
+                    .unwrap()
+            };
+            let empty = store.inner.pages.clone();
+
+            // The store declines the leaf: nothing is taken, nothing changes.
+            store.stages_left = 0;
+            let planned = plan(&store).expect("an empty root has room");
+            assert!(!planned.stage(&mut store, &cx).unwrap());
+            // It takes the leaf, and then declines to change it.
+            store.stages_left = 1;
+            assert!(planned.stage(&mut store, &cx).unwrap());
+            assert!(planned.write(&mut store, &cx, &key).is_err());
+            assert_eq!(store.inner.pages, empty);
+
+            // A leaf that has changed since the plan was made declines it.
+            store.stages_left = usize::MAX;
+            planned.write(&mut store, &cx, &key).unwrap();
+            assert!(!planned.stage(&mut store, &cx).unwrap());
+            // The key is there now, and collides with itself.
+            assert!(plan(&store).is_none());
+
+            // Without resident pages, and on a table, there is no plan.
+            store.resident_reads = false;
+            assert!(plan(&store).is_none());
+            let table =
+                ImageKeepingStore::new(MemPageStore::with_empty_table(pn(2), USABLE), false)
+                    .with_resident_reads();
+            assert!(plan(&table).is_none());
+        });
+    }
+
+    #[test]
+    fn the_next_append_rowid_is_the_one_the_append_gives() {
+        run_async(async {
+            let cx = Cx::new();
+            let mut table = BtCursor::new(
+                ImageKeepingStore::new(MemPageStore::with_empty_table(pn(2), USABLE), false)
+                    .with_resident_reads(),
+                pn(2),
+                USABLE,
+                true,
+            );
+            let after = |last: i64| Ok(last.checked_add(1));
+            let next = |store: &ImageKeepingStore| {
+                next_resident_append_rowid_sync(store, &cx, pn(2), USABLE, &after).unwrap()
+            };
+            assert_eq!(next(&table.pager), Some(1));
+            let record = serialize_record(&[SqliteValue::Text("row".repeat(20).as_str().into())]);
+            for rowid in 1..=600_i64 {
+                table.table_insert(&cx, rowid * 3, &record).await.unwrap();
+                assert_eq!(next(&table.pager), Some(rowid * 3 + 1));
+            }
+            assert!(table.pager.inner.pages.len() > 5, "the table has levels");
+            let append = |store: &mut ImageKeepingStore| {
+                try_append_resident_rightmost_leaf_sync(
+                    store,
+                    &cx,
+                    pn(2),
+                    USABLE,
+                    None,
+                    &after,
+                    &record,
+                )
+                .unwrap()
+                .map(|(rowid, _)| rowid)
+            };
+            // A leaf holds 60 of these rows, so the last one is full, and the
+            // next row starts another.
+            assert_eq!(append(&mut table.pager), None);
+            table.table_insert(&cx, 1_803, &record).await.unwrap();
+            assert_eq!(next(&table.pager), Some(1_804));
+            assert_eq!(append(&mut table.pager), Some(1_804));
+
+            // Another rowid than the one after the last, as the allocator that
+            // concurrent writers share gives it, has to lie above the last.
+            let given = |rowid: Option<i64>| {
+                let give = |last: i64| {
+                    assert_eq!(last, 1_804);
+                    Ok(rowid)
+                };
+                next_resident_append_rowid_sync(&table.pager, &cx, pn(2), USABLE, &give).unwrap()
+            };
+            assert_eq!(given(Some(1_900)), Some(1_900));
+            assert_eq!(given(Some(1_804)), None);
+            assert_eq!(given(None), None);
+
+            table.stack.clear();
+            table.clear_seek_cache();
+            table.table_insert(&cx, i64::MAX, &record).await.unwrap();
+            assert_eq!(next(&table.pager), None);
+            table.pager.resident_reads = false;
+            assert_eq!(next(&table.pager), None);
+        });
+    }
+
+    #[test]
+    fn a_leaf_only_its_transaction_has_takes_rows_and_entries() {
+        // bd-w4pr1.38.67: a store takes in no page that its transaction has put
+        // at the end of the file, and lets the transaction change it.
+        run_async(async {
+            let cx = Cx::new();
+            let row = serialize_record(&[SqliteValue::Integer(5)]);
+            let mut table = BtCursor::new(
+                ImageKeepingStore::new(MemPageStore::with_empty_table(pn(2), USABLE), false)
+                    .with_resident_reads(),
+                pn(2),
+                USABLE,
+                true,
+            );
+            table.table_insert(&cx, 1, &row).await.unwrap();
+            let append = |store: &mut ImageKeepingStore| {
+                let after = |last: i64| Ok(last.checked_add(1));
+                try_append_resident_rightmost_leaf_sync(
+                    store,
+                    &cx,
+                    pn(2),
+                    USABLE,
+                    None,
+                    &after,
+                    &row,
+                )
+                .unwrap()
+                .map(|(rowid, _)| rowid)
+            };
+            table.pager.stages_left = 0;
+            let one_row = table.pager.inner.pages.clone();
+            assert_eq!(append(&mut table.pager), None);
+            assert_eq!(table.pager.inner.pages, one_row);
+            table.pager.changes_kept_images = true;
+            assert_eq!(append(&mut table.pager), Some(2));
+            assert_eq!(append(&mut table.pager), Some(3));
+
+            let registry = Mutex::new(CollationRegistry::new());
+            let order = IndexKeyOrder {
+                descending: &[],
+                collations: &[],
+                registry: &registry,
+            };
+            let mut store =
+                ImageKeepingStore::new(MemPageStore::with_empty_index(pn(2), USABLE), false)
+                    .with_resident_reads();
+            let plan = |store: &ImageKeepingStore, rowid: i64| {
+                let probe = [SqliteValue::Integer(7), SqliteValue::Integer(rowid)];
+                let key = serialize_record(&probe);
+                let planned =
+                    PlannedIndexInsert::plan(store, &cx, pn(2), USABLE, order, &key, &probe, None)
+                        .unwrap()
+                        .expect("the leaf has room");
+                (planned, key)
+            };
+            let entries = |store: &ImageKeepingStore| {
+                BtreePageHeader::parse(&store.inner.pages[&2], 0)
+                    .unwrap()
+                    .cell_count
+            };
+            let (first, key) = plan(&store, 1);
+            assert!(first.stage(&mut store, &cx).unwrap());
+            first.write(&mut store, &cx, &key).unwrap();
+            assert_eq!(entries(&store), 1);
+
+            store.stages_left = 0;
+            let (second, key) = plan(&store, 2);
+            assert!(!second.stage(&mut store, &cx).unwrap());
+            store.changes_kept_images = true;
+            assert!(second.stage(&mut store, &cx).unwrap());
+            second.write(&mut store, &cx, &key).unwrap();
+            assert_eq!(entries(&store), 2);
+
+            // The leaf is no longer the one the plan was made from.
+            let two_entries = store.inner.pages.clone();
+            assert!(!second.stage(&mut store, &cx).unwrap());
+            assert!(second.write(&mut store, &cx, &key).is_err());
+            assert_eq!(store.inner.pages, two_entries);
         });
     }
 
