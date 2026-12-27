@@ -178,3 +178,121 @@ fn literal_execute_errors_and_non_rowid_keys_match_stock() {
         diffs.join("\n")
     );
 }
+
+/// The `i`th statement of each of seven shapes the byte recognizer does not
+/// know.
+fn unrecognized(shape: usize, i: i64) -> String {
+    match shape {
+        0 => format!("UPDATE t SET b = 'by a {i}' WHERE a = {}", (i % 60) * 10),
+        1 => format!(
+            "UPDATE t SET a = a + {i} WHERE b = 'r{i}' AND id < {}",
+            i + 9
+        ),
+        2 => {
+            let id = 100 + 2 * i;
+            format!(
+                "INSERT INTO t(id, a, b) VALUES ({id}, {i}, 'pair {id}'), ({}, -{i}, NULL)",
+                id + 1
+            )
+        }
+        3 => format!(
+            "INSERT INTO t VALUES ({}, {i}, 'up {i}') \
+             ON CONFLICT(id) DO UPDATE SET b = excluded.b, a = a + {i}",
+            i % 12
+        ),
+        4 => format!(
+            "INSERT OR REPLACE INTO t VALUES ({}, {i}, 'over {}')",
+            i + 5,
+            i / 2
+        ),
+        5 => format!("DELETE FROM t WHERE a BETWEEN {i} AND {}", i + 1),
+        // Every second one breaks the UNIQUE key.
+        _ => format!(
+            "INSERT INTO t(b, a) VALUES ('twice {}', {i}), ('once {i}', 2.5)",
+            i / 2
+        ),
+    }
+}
+
+/// bd-w4pr1.38.64: a shape the byte recognizer does not know is learned. Its
+/// first statements compile as text; once its program is known not to depend
+/// on its literals, the later ones share one program.
+#[test]
+fn literal_execute_of_any_shape_matches_stock_and_comes_to_share_one_program() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (f, r) = open_pair(
+        &dir,
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT UNIQUE)",
+    );
+    let mut diffs = Vec::new();
+    for shape in 0..7 {
+        let before = f.as_async().compiled_cache_len();
+        for i in 1..=30 {
+            run_both(&f, &r, &unrecognized(shape, i), &mut diffs);
+        }
+        let added = f.as_async().compiled_cache_len() - before;
+        let like = unrecognized(shape, 1);
+        if added > 5 {
+            diffs.push(format!(
+                "thirty statements like {like} compiled {added} programs"
+            ));
+        }
+        if rows_fsqlite(&f) != rows_stock(&r) {
+            diffs.push(format!("rows differ after statements like {like}"));
+        }
+    }
+
+    // Two equal literals compile to one key and two parameters to two, so
+    // every text of this shape must keep compiling for itself.
+    let before = f.as_async().compiled_cache_len();
+    for i in 1..=30 {
+        let sql = format!("UPDATE t SET a = 7 WHERE id = {i} OR id = {}", i + 1);
+        run_both(&f, &r, &sql, &mut diffs);
+    }
+    let added = f.as_async().compiled_cache_len() - before;
+    if added < 30 {
+        diffs.push(format!("thirty different programs were {added}"));
+    }
+
+    // A known shape: a parameter it does not have, and a column that is gone.
+    let update = |i: i64| format!("UPDATE t SET a = {i} WHERE b = 'none {i}'");
+    for i in 0..6 {
+        run_both(&f, &r, &update(i), &mut diffs);
+    }
+    let sql = update(6);
+    match (f.execute(&sql, [1_i64]), r.execute(&sql, [1_i64])) {
+        (
+            Err(Error::InvalidParameterCount(1, 0)),
+            Err(rusqlite::Error::InvalidParameterCount(1, 0)),
+        ) => {}
+        other => diffs.push(format!("{sql} with one parameter: {other:?}")),
+    }
+    run_both(&f, &r, "ALTER TABLE t RENAME COLUMN b TO c", &mut diffs);
+    let sql = update(7);
+    match (f.execute(&sql, []), r.execute(&sql, [])) {
+        // Text and place are those of this statement, not of the one whose
+        // program it was to share.
+        (
+            Err(Error::SqlInputError {
+                error,
+                msg,
+                sql: text,
+                offset,
+            }),
+            Err(rusqlite::Error::SqlInputError {
+                error: stock_error,
+                msg: stock_msg,
+                sql: stock_text,
+                offset: stock_offset,
+            }),
+        ) if error.extended_code == stock_error.extended_code
+            && (&msg, &text, offset) == (&stock_msg, &stock_text, stock_offset) => {}
+        other => diffs.push(format!("{sql}: {other:?}")),
+    }
+    assert!(
+        diffs.is_empty(),
+        "{} divergences:\n{}",
+        diffs.len(),
+        diffs.join("\n")
+    );
+}

@@ -5,13 +5,16 @@
 //!
 //! `Connection::query` rewrites a few literal statement shapes to numbered
 //! parameters so that statements differing only in their literals share one
-//! parse and one compiled program (`connection/literal_params.rs`). Everything
-//! here is checked three ways:
+//! parse and one compiled program (`connection/literal_params.rs`). A
+//! statement of any other shape runs that way too once its shape has come back
+//! and its program turned out not to depend on its literals (bd-w4pr1.38.64).
+//! Everything here is checked three ways:
 //!
 //! * `recognized`: the statement as an application writes it, which takes the
 //!   parameterized path;
-//! * `text`: the same statement with its table written `main.<table>`, which
-//!   the recognizer leaves alone, so it takes the ordinary text path;
+//! * `text`: the same statement with a comment before its table that no other
+//!   statement carries, so its shape never comes back and it takes the
+//!   ordinary text path;
 //! * `stock`: the first form on stock SQLite (rusqlite).
 //!
 //! The case a careless rewrite gets wrong is in the matrix on purpose: binding
@@ -25,7 +28,8 @@
 //! and once each on the text form.
 
 use fsqlite_core::connection::{
-    Connection, hot_path_profile_snapshot, reset_hot_path_profile, set_hot_path_profile_enabled,
+    Connection, TraceEvent, TraceMask, hot_path_profile_snapshot, reset_hot_path_profile,
+    set_hot_path_profile_enabled,
 };
 use fsqlite_types::value::SqliteValue;
 
@@ -136,12 +140,14 @@ fn run_stock(conn: &rusqlite::Connection, sql: &str) -> Result<Vec<String>, Stri
 }
 
 /// The statement as the recognizer sees it, and the same statement on the
-/// ordinary text path (`main.`-qualified target).
+/// ordinary text path (a comment of its own before the table).
 fn forms(sql: &str, table: &str) -> (String, String) {
+    static WRITTEN: AtomicU64 = AtomicU64::new(0);
     let needle = format!(" {table}");
     let position = sql.find(&needle).expect("statement names its table");
     let mut text_form = sql.to_owned();
-    text_form.insert_str(position + 1, "main.");
+    let number = WRITTEN.fetch_add(1, Ordering::Relaxed);
+    text_form.insert_str(position + 1, &format!("/* {number} */ "));
     (sql.to_owned(), text_form)
 }
 
@@ -171,11 +177,7 @@ async fn compare(
     for sql in statements {
         let (recognized_sql, text_sql) = forms(sql, table);
         let via_parameters = run(recognized, &recognized_sql).await;
-        // Stock names the table in "table T has no column named C" the way the
-        // statement wrote it, so the text form's `main.` shows (bd-q8jrt).
-        let via_text = run(text, &text_sql).await.map_err(|error| {
-            error.replace(&format!("table main.{table} has"), &format!("table {table} has"))
-        });
+        let via_text = run(text, &text_sql).await;
         let via_stock = run_stock(stock, &recognized_sql);
         assert_eq!(
             via_parameters, via_text,
@@ -253,8 +255,11 @@ async fn distinct_statement_parses(
     misses
 }
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
+/// Held by every test of this file: the parse counters are the process's, so a
+/// test running beside one that reads them would be counted in.
 static HOT_PATH_PROFILE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[test]
@@ -653,15 +658,18 @@ fn literal_statements_run_identically_parameterized_as_text_and_on_stock() {
         set_hot_path_profile_enabled(true);
         let mut misses = Vec::new();
         let mut direct_execs = Vec::new();
-        for (conn, target) in [(&recognized, "e"), (&text, "main.e")] {
+        for (conn, as_text) in [(&recognized, false), (&text, true)] {
+            let written = |sql: String| if as_text { forms(&sql, "e").1 } else { sql };
             reset_hot_path_profile();
             for row in 0..60 {
-                conn.query(&format!("INSERT INTO {target}(w, s) VALUES ({row}, 'payload-{row}')"))
-                    .await
-                    .expect("insert");
+                conn.query(&written(format!(
+                    "INSERT INTO e(w, s) VALUES ({row}, 'payload-{row}')"
+                )))
+                .await
+                .expect("insert");
             }
             for row in 1..=60 {
-                conn.query(&format!("SELECT w, s FROM {target} WHERE id = {row}"))
+                conn.query(&written(format!("SELECT w, s FROM e WHERE id = {row}")))
                     .await
                     .expect("select");
             }
@@ -703,13 +711,17 @@ fn literal_statements_run_identically_parameterized_as_text_and_on_stock() {
         // Bring `text` to the same 80 rows before the equality check.
         text.execute("BEGIN").await.expect("begin text");
         for row in 60..80 {
-            text.execute(&format!("INSERT INTO main.e(w, s) VALUES ({row}, 'exec-{row}')"))
+            text.execute(&format!("INSERT INTO e(w, s) VALUES ({row}, 'exec-{row}')"))
                 .await
                 .expect("execute text insert");
         }
         text.execute("COMMIT").await.expect("commit text");
         assert_eq!(
-            run(&recognized, "SELECT count(*), sum(w), sum(length(s)) FROM e").await,
+            run(
+                &recognized,
+                "SELECT count(*), sum(w), sum(length(s)) FROM e"
+            )
+            .await,
             run(&text, "SELECT count(*), sum(w), sum(length(s)) FROM e").await,
         );
 
@@ -767,8 +779,8 @@ fn literal_statements_run_identically_parameterized_as_text_and_on_stock() {
             "a table with a partial index keeps the text path, got {partial}"
         );
         assert!(
-            without_rowid >= 60,
-            "a WITHOUT ROWID table keeps the text path, got {without_rowid}"
+            without_rowid <= 4,
+            "the plan of a key of a WITHOUT ROWID table does not read it, got {without_rowid}"
         );
         assert!(
             after_partial >= 60,
@@ -781,12 +793,10 @@ fn literal_statements_run_identically_parameterized_as_text_and_on_stock() {
 
         // --- aggregates over one key (bd-dyt2n / bd-w4pr1.13.18, lever L5 v4) --
         // Every column affinity on `sk` (INTEGER, TEXT, REAL, NUMERIC, BLOB,
-        // untyped, NOCASE, unindexed, virtual generated): INTEGER-affinity
-        // indexed `i` runs parameterized; every non-INTEGER affinity (`t`, `r`,
-        // `n`, `b`, `x`, `c`) and unindexed (`u`, `g`) stays text so the bound
-        // plan never diverges from the literal plan (on `t` TEXT, bound takes
-        // `IdxCountBefore` while literal takes stepped count + fallback). Every
-        // query must answer identically to text and stock.
+        // untyped, NOCASE, unindexed, virtual generated): the INTEGER-affinity
+        // indexed `i` runs parameterized at once, every other one once its two
+        // programs were compared. Every query must answer identically to text
+        // and stock.
         let mut aggregate_by_key = Vec::new();
         for column in ["i", "t", "r", "n", "b", "x", "c", "u", "g"] {
             for key in ["13", "-7", "0", "26", "424242"] {
@@ -978,10 +988,12 @@ fn literal_statements_run_identically_parameterized_as_text_and_on_stock() {
         )
         .await;
 
-        // Engagement: 60 distinct key pairs of one admitted shape parse a
-        // handful of times; OR, string key, partial index, WITHOUT ROWID,
-        // DESC index key, non-INTEGER affinity keys, and bare columns beside
-        // aggregates keep the text path.
+        // Engagement: 60 distinct key pairs of one shape parse a handful of
+        // times, whether the recognizer admits the shape at once or its two
+        // programs were compared after two runs as text (an OR, a string key, a
+        // WITHOUT ROWID table, a DESC index key, a key without INTEGER
+        // affinity: bd-w4pr1.38.64). Only the table with a partial index, whose
+        // WHERE a literal can prove and a parameter cannot, keeps the text path.
         let shape = |columns: &str, table: &str, filter: &dyn Fn(i64) -> String| -> Vec<String> {
             (0..60)
                 .map(|n| format!("SELECT {columns} FROM {table} WHERE {}", filter(n)))
@@ -1071,34 +1083,30 @@ fn literal_statements_run_identically_parameterized_as_text_and_on_stock() {
             one_key_int_count <= 4,
             "60 count(*) SELECTs over one INTEGER index key parse a handful of times, got {one_key_int_count}"
         );
-        assert!(
-            one_key_text_count >= 60,
-            "a TEXT-affinity aggregate key keeps the text path, got {one_key_text_count}"
-        );
-        assert!(ored >= 60, "an OR keeps the text path, got {ored}");
-        assert!(
-            string_key >= 60,
-            "a string key keeps the text path, got {string_key}"
-        );
+        for (parses, what) in [
+            (one_key_text_count, "a TEXT-affinity aggregate key"),
+            (ored, "an OR"),
+            (string_key, "a string key"),
+            (without_rowid_pair, "a WITHOUT ROWID table"),
+            (desc_prefix, "a DESC key in the index prefix"),
+        ] {
+            assert!(
+                parses <= 4,
+                "{what}: two runs as text, then one comparison and bound runs, got {parses}"
+            );
+        }
         assert!(
             partial_index >= 60,
             "a table with a partial index keeps the text path, got {partial_index}"
         );
-        assert!(
-            without_rowid_pair >= 60,
-            "a WITHOUT ROWID table keeps the text path, got {without_rowid_pair}"
-        );
-        assert!(
-            desc_prefix >= 60,
-            "a DESC key in the index prefix keeps the text path, got {desc_prefix}"
-        );
 
         // --- EXPLAIN-equality keeper for every admitted shape (bd-dyt2n) -------
-        // Every shape the connection admits MUST compile, bound, to the same
-        // access path as its literal form. Every refused shape MUST stay on the
-        // text path (8 distinct statements parse at least 8 times); if a mutant
-        // unexpectedly admits a refused shape, we assert its EXPLAIN access
-        // path FIRST so the EXPLAIN-equality invariant itself fires red.
+        // Every shape the recognizer admits MUST compile, bound, to the same
+        // access path as its literal form. A shape it refuses runs bound (8
+        // distinct statements parse at most 4 times) exactly when the two access
+        // paths are equal, and stays text (they parse at least 8 times) when a
+        // literal steers the plan. The access path is read here from EXPLAIN on
+        // its own, not taken from the engine's comparison.
         let admitted: [(&str, &[&str]); 8] = [
             (
                 "SELECT count(*), sum(val) FROM mk WHERE g = {} AND h = {}",
@@ -1125,10 +1133,12 @@ fn literal_statements_run_identically_parameterized_as_text_and_on_stock() {
             ("SELECT count(*) FROM mk WHERE id = {}", &["5"]),
             ("SELECT count(*) FROM sk WHERE i = {}", &["13"]),
         ];
-        let kept_as_text: [(&str, &[&str]); 12] = [
+        let compared: [(&str, &[&str]); 13] = [
+            // Two literals are seeked one after the other; two parameters go
+            // through a sorter first, which drops an equal pair.
+            ("SELECT id FROM mk WHERE g = {} OR g = {}", &["1", "2"]),
             // Non-INTEGER affinity keys (TEXT, TEXT NOCASE, NUMERIC, REAL, BLOB,
-            // mixed INTEGER+NUMERIC composite): refused so bound EXPLAIN cannot
-            // diverge from literal EXPLAIN.
+            // mixed INTEGER+NUMERIC composite).
             ("SELECT count(*) FROM sk WHERE t = {}", &["13"]),
             (
                 "SELECT count(*), min(c), max(c), sum(c) FROM sk WHERE c = {}",
@@ -1171,7 +1181,7 @@ fn literal_statements_run_identically_parameterized_as_text_and_on_stock() {
             ),
         ];
         set_hot_path_profile_enabled(true);
-        for (admit, shapes) in [(true, &admitted[..]), (false, &kept_as_text[..])] {
+        for (admit, shapes) in [(true, &admitted[..]), (false, &compared[..])] {
             for (template, keys) in shapes {
                 let (literal, bound, params) = literal_and_bound(template, keys);
                 let literal_path = access_path(&recognized, &literal, &[]).await;
@@ -1201,6 +1211,11 @@ fn literal_statements_run_identically_parameterized_as_text_and_on_stock() {
                         parses <= 2,
                         "admitted, so 8 statements parse at most twice, got {parses}: {template}"
                     );
+                } else if literal_path == bound_path {
+                    assert!(
+                        parses <= 4,
+                        "one program, so 8 statements parse a handful of times, got {parses}: {template}"
+                    );
                 } else {
                     assert!(
                         parses >= 8,
@@ -1211,9 +1226,9 @@ fn literal_statements_run_identically_parameterized_as_text_and_on_stock() {
         }
         set_hot_path_profile_enabled(false);
         // Negative control: prove `access_path` catches real literal-vs-bound
-        // plan drift (`WHERE g = 1 AND id = 2` takes `SeekRowid` on literal
-        // text vs `SeekGE` on `mk_gh` when bound).
-        let (template, keys) = kept_as_text[10];
+        // plan drift (one `SeekGE` per literal, one in a loop when bound), so
+        // the shape above that stayed text was measured and not skipped.
+        let (template, keys) = compared[0];
         let (literal, bound, params) = literal_and_bound(template, keys);
         assert_ne!(
             access_path(&recognized, &literal, &[]).await,
@@ -1289,6 +1304,495 @@ async fn access_path(conn: &Connection, sql: &str, params: &[SqliteValue]) -> Ve
             Some(step)
         })
         .collect()
+}
+
+/// The three arms a statement of any shape runs on (bd-w4pr1.38.64).
+struct Arms {
+    /// Runs the statements as they are written, and so bound once their shape
+    /// is known.
+    bound: Connection,
+    /// Runs them with a comment of their own ([`own_text`]), so always as text.
+    text: Connection,
+    stock: rusqlite::Connection,
+}
+
+/// `sql` with a comment after its verb that no other statement carries.
+fn own_text(sql: &str) -> String {
+    static WRITTEN: AtomicU64 = AtomicU64::new(0);
+    let number = WRITTEN.fetch_add(1, Ordering::Relaxed);
+    let verb = if sql.starts_with("/*") {
+        sql.find("*/ ").expect("a closed comment") + 3
+    } else {
+        0
+    };
+    let after_verb = verb + sql[verb..].find(' ').expect("more than a verb");
+    let (head, rest) = sql.split_at(after_verb);
+    format!("{head} /* text {number} */{rest}")
+}
+
+impl Arms {
+    async fn open(bound: &str, text: &str, setup: &[String]) -> Self {
+        let arms = Self {
+            bound: open(bound).await,
+            text: open(text).await,
+            stock: rusqlite::Connection::open_in_memory().expect("stock open"),
+        };
+        for sql in setup {
+            arms.change(sql).await;
+        }
+        arms
+    }
+
+    /// Run a setup or schema statement everywhere.
+    async fn change(&self, sql: &str) {
+        for conn in [&self.bound, &self.text] {
+            conn.execute(sql)
+                .await
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        self.stock.execute(sql, []).expect("stock setup");
+    }
+
+    /// Compare what each arm made of `sql`, and the counters it left.
+    async fn answers_alike(
+        &self,
+        sql: &str,
+        ours: &Result<Vec<String>, String>,
+        as_text: &Result<Vec<String>, String>,
+        stock: &Result<Vec<String>, String>,
+    ) {
+        assert_eq!(ours, as_text, "bound vs text: {sql}");
+        match (ours, stock) {
+            // rusqlite adds the statement and the place in it to the message.
+            (Err(ours), Err(stock)) => {
+                assert!(
+                    stock.starts_with(ours),
+                    "{sql}: ours {ours:?}, stock {stock:?}"
+                );
+            }
+            _ => assert_eq!(ours, stock, "bound vs stock: {sql}"),
+        }
+        let counters = "SELECT changes(), total_changes(), last_insert_rowid()";
+        let left = run(&self.bound, counters).await;
+        assert_eq!(
+            left,
+            run(&self.text, counters).await,
+            "bound vs text after: {sql}"
+        );
+        if ours.is_ok() {
+            assert_eq!(
+                left,
+                run_stock(&self.stock, counters),
+                "bound vs stock after: {sql}"
+            );
+        }
+    }
+
+    /// Run `sql` by `query` everywhere and compare.
+    async fn query(&self, sql: &str) {
+        let ours = run(&self.bound, sql).await;
+        let as_text = run(&self.text, &own_text(sql)).await;
+        let stock = run_stock(&self.stock, sql);
+        self.answers_alike(sql, &ours, &as_text, &stock).await;
+    }
+
+    /// Run `sql` by `execute` everywhere and compare the counts it returns.
+    async fn execute(&self, sql: &str) {
+        let count_of = |result: fsqlite_error::Result<usize>| match result {
+            Ok(count) => Ok(vec![count.to_string()]),
+            Err(error) => Err(error.to_string()),
+        };
+        let ours = count_of(self.bound.execute(sql).await);
+        let as_text = count_of(self.text.execute(&own_text(sql)).await);
+        let stock = match self.stock.execute(sql, []) {
+            Ok(count) => Ok(vec![count.to_string()]),
+            Err(error) => Err(error.to_string()),
+        };
+        self.answers_alike(sql, &ours, &as_text, &stock).await;
+    }
+
+    /// The parse-cache misses of `statements` on the bound arm. Their answers
+    /// are compared with the other two afterwards.
+    async fn parses(&self, statements: &[String]) -> u64 {
+        reset_hot_path_profile();
+        let mut answers = Vec::with_capacity(statements.len());
+        for sql in statements {
+            answers.push(run(&self.bound, sql).await);
+        }
+        let misses = hot_path_profile_snapshot().parser.parse_cache_misses;
+        for (sql, ours) in statements.iter().zip(&answers) {
+            let as_text = run(&self.text, &own_text(sql)).await;
+            assert_eq!(ours, &as_text, "bound vs text: {sql}");
+            assert_eq!(ours, &run_stock(&self.stock, sql), "bound vs stock: {sql}");
+        }
+        misses
+    }
+
+    async fn contents_alike(&self) {
+        for table in ["t", "u", "w", "log"] {
+            self.query(&format!("SELECT * FROM {table} ORDER BY 1, 2, 3, 4"))
+                .await;
+        }
+    }
+}
+
+/// Tables with every kind of key and of column, and with rules of their own.
+fn any_shape_setup() -> Vec<String> {
+    let mut setup: Vec<String> = [
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a INTEGER, b TEXT, c REAL, d, e TEXT COLLATE NOCASE)",
+        "CREATE INDEX t_a ON t(a)",
+        "CREATE INDEX t_ba ON t(b, a DESC)",
+        "CREATE INDEX t_e ON t(e)",
+        "CREATE INDEX t_x ON t(a % 10)",
+        "CREATE TABLE u(id INTEGER PRIMARY KEY, t_id INTEGER, kind TEXT NOT NULL, n INTEGER CHECK (n < 900))",
+        "CREATE INDEX u_t ON u(t_id)",
+        "CREATE UNIQUE INDEX u_kn ON u(kind, n)",
+        "CREATE TABLE w(k TEXT PRIMARY KEY, v, x, y) WITHOUT ROWID",
+        "CREATE TABLE log(what, id, was, is_now)",
+        "CREATE TRIGGER t_au AFTER UPDATE OF a ON t BEGIN \
+            INSERT INTO log VALUES ('t', new.id, old.a, new.a); END",
+        // A literal can prove the WHERE of a partial index.
+        "CREATE TABLE part(id INTEGER PRIMARY KEY, a INTEGER, b INTEGER)",
+        "CREATE INDEX part_b ON part(b) WHERE a > 5",
+        "INSERT INTO part VALUES (1, 6, 1), (2, 5, 1), (3, 7, 2)",
+    ]
+    .map(str::to_owned)
+    .into();
+    for id in 1..=60 {
+        let d = match id % 3 {
+            0 => id.to_string(),
+            1 => format!("'k{id}'"),
+            _ => "NULL".to_owned(),
+        };
+        let e = if id % 2 == 0 { 'k' } else { 'K' };
+        setup.push(format!(
+            "INSERT INTO t VALUES ({id}, {}, 'k{}', {}.25, {d}, '{e}{}')",
+            id * 7 % 23,
+            id % 13,
+            id / 4,
+            id % 9
+        ));
+    }
+    for id in 1..=120 {
+        setup.push(format!(
+            "INSERT INTO u VALUES ({id}, {}, 'c{}', {id})",
+            id % 60 + 1,
+            id % 5
+        ));
+    }
+    for id in 1..=30 {
+        setup.push(format!("INSERT INTO w VALUES ('a{id}', {id}, NULL, 'y')"));
+    }
+    setup
+}
+
+/// `template` with each marker replaced by a literal that changes with `run`:
+/// `{i}` a number, `{s}` a string, `{v}` anything, `{o}` an OFFSET, `{r}` the
+/// number of the run.
+fn instance(template: &str, run: usize) -> String {
+    const LARGEST: &str = "9223372036854775807";
+    const NUMBERS: [&str; 10] = ["5", "3", "-1", "0", "12", "40", "7", "1000", LARGEST, "2.5"];
+    const STRINGS: [&str; 10] = [
+        "'k5'", "'a12'", "'K7'", "'k11'", "''", "'zz'", "'it''s'", "'k1'", "'c3'", "'5'",
+    ];
+    const ANYTHING: [&str; 13] = [
+        "5", "'k5'", "2.5", "'5'", "-3", "''", "'K7'", "+ 7", "-0.0", "'it''s'", "1e1", "x'6b35'",
+        "NULL",
+    ];
+    const OFFSETS: [&str; 5] = ["0", "2", "7", "100", "-1"];
+    let mut sql = String::new();
+    let mut rest = template;
+    let mut slot = 0;
+    while let Some((head, tail)) = rest.split_once('{') {
+        let (marker, tail) = tail.split_once('}').expect("a closed marker");
+        let literals: &[&str] = match marker {
+            "i" => &NUMBERS,
+            "s" => &STRINGS,
+            "v" => &ANYTHING,
+            "o" => &OFFSETS,
+            "r" => &[],
+            other => panic!("no such marker: {other}"),
+        };
+        sql.push_str(head);
+        if literals.is_empty() {
+            sql.push_str(&run.to_string());
+        } else {
+            sql.push_str(literals[(run * 7 + slot * 3) % literals.len()]);
+        }
+        slot += 1;
+        rest = tail;
+    }
+    sql.push_str(rest);
+    sql
+}
+
+/// bd-w4pr1.38.64: a statement of any shape runs as text at first. When its
+/// shape comes back, its two programs are compared, and from then on it runs
+/// with its literals bound if they agree. Rows, counts, counters, errors and
+/// the final contents must not tell.
+#[test]
+fn statements_of_any_shape_answer_alike_bound_as_text_and_on_stock() {
+    // The first ones of a shape run as text and one is compared, so these are
+    // enough for every literal of the lists to be bound.
+    const RUNS: usize = 16;
+    const QUERIES: [&str; 27] = [
+        "SELECT id, a FROM t WHERE a BETWEEN {i} AND {i} ORDER BY id",
+        "SELECT id FROM t WHERE a = {i} AND b = {s}",
+        "SELECT id, b FROM t WHERE b = {s} AND a < {i}",
+        "SELECT id FROM t WHERE a = {i} OR b = {s} ORDER BY id",
+        // One program for two literals, another for two parameters.
+        "SELECT id FROM t WHERE a = {i} OR a = {i} ORDER BY id",
+        "SELECT id FROM t WHERE a % 10 = {i} ORDER BY id",
+        "SELECT id, a FROM t WHERE a > {i} ORDER BY b, id LIMIT 5 OFFSET {o}",
+        "SELECT count(*), min(a), max(b) FROM t WHERE c >= {i}",
+        "SELECT b, count(*), sum(a) FROM t WHERE a <> {i} GROUP BY b HAVING count(*) > 1 ORDER BY b",
+        "SELECT DISTINCT b FROM t WHERE a > {i} ORDER BY b",
+        "SELECT t.id, u.n FROM t JOIN u ON u.t_id = t.id WHERE t.a = {i} ORDER BY u.n",
+        "SELECT t.id, u.n FROM t JOIN u ON u.t_id = t.id AND u.kind = {s} WHERE t.id > {i} ORDER BY u.n",
+        "SELECT t.id, u.n FROM t LEFT JOIN u ON u.t_id = t.id AND u.n > {i} WHERE t.id < {i} ORDER BY t.id, u.n",
+        "SELECT id FROM t WHERE CASE WHEN a > {i} THEN b = {s} ELSE c < {i} END ORDER BY id",
+        "SELECT id FROM t WHERE e LIKE 'k%' AND a = {i} ORDER BY id",
+        "SELECT id FROM t WHERE a IN (1, 2, 3) AND c > {i} ORDER BY id",
+        "SELECT id FROM t WHERE length(b) = {i} OR d = {v} ORDER BY id",
+        "SELECT id FROM t WHERE b || 'x' = {s} || 'x' ORDER BY id",
+        "SELECT id FROM t WHERE d = {v} COLLATE NOCASE ORDER BY id",
+        "SELECT id, a = 5, 'lit' FROM t WHERE id = {i} AND a <> {i}",
+        "SELECT k, v FROM w WHERE k > {s} ORDER BY k",
+        "SELECT v FROM w WHERE k = {s}",
+        "SELECT id FROM t WHERE NOT a = {i} AND id < {i} ORDER BY id",
+        "SELECT id FROM t WHERE a = {i} = {i} ORDER BY id",
+        "SELECT id FROM t WHERE {i} < a AND a < {i} ORDER BY id",
+        "SELECT id FROM part WHERE a > {i} AND b = {i} ORDER BY id",
+        "SELECT nope FROM t WHERE a = {i}",
+    ];
+    const CHANGES: [&str; 20] = [
+        "INSERT INTO t(a, b, c, d, e) VALUES ({i}, {s}, {i}, {v}, {s})",
+        "INSERT INTO t(a, b, d) VALUES ({r}, 'many', {v}), ({i}, 'many', {s}), ({r}, {s}, NULL)",
+        "INSERT OR REPLACE INTO t(id, a, b) VALUES ({r}, {i}, {s})",
+        "REPLACE INTO w VALUES ({s}, {v}, {i}, 'z')",
+        "INSERT OR IGNORE INTO w(k, v) VALUES ({s}, {i})",
+        "INSERT INTO w(k, v) VALUES ({s}, {i}) ON CONFLICT(k) DO UPDATE SET v = {r}, x = excluded.v WHERE y <> {s}",
+        "INSERT INTO w(k, v, x) VALUES ('up', 1, 1) ON CONFLICT(k) DO UPDATE SET x = x + {r}, v = {v}",
+        "UPDATE t SET b = {s} WHERE a = {i}",
+        "UPDATE t SET a = a + {r}, c = c - 0.5 WHERE b = {s}",
+        "UPDATE t SET d = {v}, e = {s} WHERE a BETWEEN {i} AND {i}",
+        "UPDATE t SET a = {r} WHERE id > {i} AND b < {s}",
+        "UPDATE w SET v = {v}, y = 'set' WHERE k = {s}",
+        "DELETE FROM w WHERE k = {s} AND v <> {i}",
+        "DELETE FROM u WHERE t_id < {i} AND kind = 'c3'",
+        "DELETE FROM t WHERE b = {s} OR a = {i}",
+        // Refused: a NULL, a CHECK, and the UNIQUE key of a row before.
+        "INSERT INTO u VALUES (5{r}, 1, NULL, {i})",
+        "INSERT INTO u VALUES (6{r}, 1, 'check', {i})",
+        "INSERT INTO u VALUES (7{r}, {r}, {s}, 1)",
+        "UPDATE u SET n = {i} WHERE t_id = {r}",
+        "UPDATE t SET nope = {i} WHERE b = {s}",
+    ];
+    const RETURNING: [&str; 3] = [
+        "INSERT INTO t(a, b) VALUES ({i}, {s}) RETURNING id, a = 5, b",
+        "UPDATE t SET d = {v} WHERE a = {i} RETURNING id, d, 'x'",
+        "DELETE FROM u WHERE n = {r} AND kind <> {s} RETURNING id, kind",
+    ];
+
+    let _guard = HOT_PATH_PROFILE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let on_file = ["bound.db", "text.db"].map(|name| {
+            let path = dir.path().join(name);
+            path.to_str().expect("utf-8 path").to_owned()
+        });
+        let in_memory = [":memory:", ":memory:"].map(str::to_owned);
+        for [bound, text] in [on_file, in_memory] {
+            let arms = Arms::open(&bound, &text, &any_shape_setup()).await;
+            for column in ["id", "a", "b", "c", "d", "e"] {
+                for operator in ["=", "==", "<>", "!=", "<", "<=", ">", ">="] {
+                    let shape =
+                        format!("SELECT id FROM t WHERE {column} {operator} {{v}} ORDER BY id");
+                    for run in 0..RUNS {
+                        arms.query(&instance(&shape, run)).await;
+                    }
+                }
+            }
+            for shape in QUERIES {
+                for run in 0..RUNS {
+                    arms.query(&instance(shape, run)).await;
+                }
+            }
+            // Inside a transaction that is rolled back, then for good, with the
+            // two entry points in turn. The automatic rowids come before the
+            // deletes of CHANGES: in one transaction ours do not reuse the
+            // highest rowid it inserted and deleted itself, bound or not
+            // (bd-sv433).
+            for last in ["ROLLBACK", "COMMIT"] {
+                arms.change("BEGIN").await;
+                for shape in RETURNING {
+                    for run in 0..RUNS {
+                        arms.query(&instance(shape, run)).await;
+                    }
+                }
+                for shape in CHANGES {
+                    for run in 0..RUNS {
+                        let sql = instance(shape, run);
+                        if run % 2 == 0 {
+                            arms.query(&sql).await;
+                        } else {
+                            arms.execute(&sql).await;
+                        }
+                    }
+                }
+                arms.contents_alike().await;
+                arms.change(last).await;
+                arms.contents_alike().await;
+            }
+            for shape in CHANGES {
+                for run in RUNS..RUNS + 8 {
+                    arms.execute(&instance(shape, run)).await;
+                }
+            }
+            arms.contents_alike().await;
+        }
+    });
+}
+
+/// bd-w4pr1.38.64: which shapes come to share one program, and what takes that
+/// away from them again.
+#[test]
+fn a_shape_shares_its_program_only_while_no_literal_steers_it() {
+    let _guard = HOT_PATH_PROFILE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    asupersync::test_utils::run_test(|| async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let [bound, text] = ["bound.db", "text.db"].map(|name| {
+            let path = dir.path().join(name);
+            path.to_str().expect("utf-8 path").to_owned()
+        });
+        let arms = Arms::open(&bound, &text, &any_shape_setup()).await;
+        let sixty = |shape: &str, first: usize| -> Vec<String> {
+            (first..first + 60)
+                .map(|run| instance(shape, run))
+                .collect()
+        };
+        set_hot_path_profile_enabled(true);
+        for shape in [
+            "SELECT id, a FROM t WHERE a > {r} ORDER BY b, id LIMIT 5",
+            "SELECT t.id, u.n FROM t JOIN u ON u.t_id = t.id WHERE t.a = {r} ORDER BY u.n",
+            "SELECT b, count(*) FROM t WHERE c <> {r} GROUP BY b ORDER BY b",
+            "UPDATE t SET d = 'm{r}' WHERE b = 'k{r}'",
+            "DELETE FROM u WHERE t_id = {r} AND kind = 'none'",
+            "INSERT INTO w(k, v) VALUES ('n{r}', {r}) ON CONFLICT(k) DO UPDATE SET v = v + {r}",
+            "INSERT OR REPLACE INTO u VALUES (10{r}, {r}, 'r{r}', {r})",
+            // Comments around a statement do not make a shape of their own.
+            "SELECT v FROM w WHERE k = 'b{r}' /* call {r} */",
+        ] {
+            // A join takes 0 and 1 for the values of a flag: with one of them it
+            // is a shape of its own, which runs twice here, as text.
+            let most = if shape.contains(" JOIN ") { 4 + 2 } else { 4 };
+            let parses = arms.parses(&sixty(shape, 0)).await;
+            assert!(parses <= most, "{parses} parses for 60 like {shape}");
+        }
+        for shape in [
+            // The two programs differ: literal rowids are sought one after the
+            // other, bound ones through an automatic index that drops repeats.
+            "SELECT id, c FROM t WHERE id = {r} OR id = 1{r}",
+            // The literal stays in the text, so each is a shape of its own.
+            "SELECT id FROM t WHERE b LIKE 'k{r}%' ORDER BY id",
+            "SELECT id FROM t WHERE a IN ({r}, 1{r}) ORDER BY id",
+            "SELECT id FROM t ORDER BY id LIMIT {r}",
+            "SELECT {r}, id FROM t WHERE id = 1 AND b = 'k1'",
+            // Not taken apart, or a table that does not admit it.
+            "SELECT id FROM t WHERE a IN (SELECT n FROM u WHERE t_id = {r}) ORDER BY id",
+            "SELECT id FROM part WHERE a > 5 AND b = {r}",
+            "SELECT type FROM sqlite_master WHERE name = 't{r}'",
+        ] {
+            let parses = arms.parses(&sixty(shape, 0)).await;
+            assert!(parses >= 60, "{parses} parses for 60 like {shape}");
+        }
+
+        // A verdict holds for one schema: a partial index added to the table
+        // takes it back, and dropping the index lets the shape earn it again.
+        let shape = "SELECT id FROM t WHERE c < {r} AND b <> 'q{r}' ORDER BY id";
+        let shared = arms.parses(&sixty(shape, 0)).await;
+        arms.change("CREATE INDEX t_part ON t(c) WHERE a > 3").await;
+        let steered = arms.parses(&sixty(shape, 100)).await;
+        arms.change("DROP INDEX t_part").await;
+        let shared_again = arms.parses(&sixty(shape, 200)).await;
+        assert!(
+            shared <= 4 && steered >= 60 && shared_again <= 4,
+            "a partial index takes the verdict back and its end returns it: \
+             {shared}, {steered}, {shared_again} parses"
+        );
+        set_hot_path_profile_enabled(false);
+
+        // A table made anew, by this connection and by another one: the values
+        // are stored and compared by the affinities it has now.
+        let shape = "INSERT INTO log(what, id) VALUES ({v}, {v}), ({s}, {i})";
+        for (by_peer, columns) in [
+            (false, "what TEXT, id INTEGER"),
+            (true, "what REAL, id BLOB"),
+            (false, "what, id TEXT"),
+        ] {
+            for sql in [
+                "DROP TABLE log".to_owned(),
+                format!("CREATE TABLE log({columns}, was, is_now)"),
+            ] {
+                if by_peer {
+                    let peer = Connection::open(&bound).await.expect("peer open");
+                    peer.execute(&sql).await.expect("peer ddl");
+                    peer.close().await.expect("peer close");
+                    arms.text.execute(&sql).await.expect("ddl");
+                    arms.stock.execute(&sql, []).expect("stock ddl");
+                } else {
+                    arms.change(&sql).await;
+                }
+            }
+            for run in 0..13 {
+                arms.execute(&instance(shape, run)).await;
+            }
+            arms.query("SELECT typeof(what), what, typeof(id), id FROM log ORDER BY rowid")
+                .await;
+        }
+
+        // A column that another connection renames is gone for a shape that is
+        // known.
+        let shape = "/* {r} */ SELECT k, v FROM w WHERE k = 'a{r}'";
+        for run in 0..6 {
+            arms.query(&instance(shape, run)).await;
+        }
+        let rename = "ALTER TABLE w RENAME COLUMN v TO renamed";
+        let peer = Connection::open(&bound).await.expect("peer open");
+        peer.execute(rename).await.expect("peer ddl");
+        peer.close().await.expect("peer close");
+        arms.text.execute(rename).await.expect("ddl");
+        arms.stock.execute(rename, []).expect("stock ddl");
+        for run in 6..10 {
+            arms.query(&instance(shape, run)).await;
+        }
+
+        // A trace callback sees every text as it was written.
+        let shape = "SELECT id FROM t WHERE b = {s} AND a < {r}";
+        for run in 0..6 {
+            arms.query(&instance(shape, run)).await;
+        }
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        arms.bound.trace_v2(
+            TraceMask::STMT,
+            Some(Arc::new(move |event| {
+                if let TraceEvent::Statement { sql } = event {
+                    record.lock().expect("trace record").push(sql);
+                }
+            })),
+        );
+        let written: Vec<String> = (6..10).map(|run| instance(shape, run)).collect();
+        for sql in &written {
+            run(&arms.bound, sql).await.expect("traced");
+        }
+        arms.bound.trace_v2(TraceMask::STMT, None);
+        assert_eq!(*seen.lock().expect("trace record"), written);
+    });
 }
 
 /// bd-w4pr1.13.35: stock-SQLite differential and negative-control keeper for
@@ -1547,6 +2051,9 @@ fn bd_w4pr1_13_35_literal_direct_insert_parity_and_negative_controls() {
 
 #[test]
 fn bd_ih8ak_deferred_direct_insert_autocommit_catches_peer_ddl() {
+    let _guard = HOT_PATH_PROFILE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     asupersync::test_utils::run_test(|| async {
         let dir = tempfile::tempdir().expect("tempdir");
         let f_path = dir.path().join("peer_ddl_fsqlite.db");
@@ -1616,6 +2123,9 @@ fn bd_ih8ak_deferred_direct_insert_autocommit_catches_peer_ddl() {
 
 #[test]
 fn bd_ih8ak_l5v7_sync_sole_writer_autocommit_growth_and_peer_visibility() {
+    let _guard = HOT_PATH_PROFILE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     asupersync::test_utils::run_test(|| async {
         let dir = tempfile::tempdir().expect("tempdir");
         let f_path = dir.path().join("l5v7_sole_sync_fsqlite.db");
@@ -1705,6 +2215,9 @@ fn bd_ih8ak_l5v7_sync_sole_writer_autocommit_growth_and_peer_visibility() {
 
 #[test]
 fn bd_ih8ak_l5v8_sync_autocommit_external_lock_contention_fallback() {
+    let _guard = HOT_PATH_PROFILE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Ok(db_path) = std::env::var("FSQLITE_L5V8_MP_DB") {
         let worker_id: i64 = std::env::var("FSQLITE_L5V8_MP_WORKER")
             .expect("worker id")
@@ -1779,6 +2292,9 @@ fn bd_ih8ak_l5v8_sync_autocommit_external_lock_contention_fallback() {
 
 #[test]
 fn bd_ih8ak_l5v10_sync_explicit_begin_commit_and_peer_visibility() {
+    let _guard = HOT_PATH_PROFILE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::tempdir().expect("tempdir");
     let db_path = dir.path().join("l5v10_explicit_txn.db");
     let db_str = db_path.to_str().expect("utf8").to_owned();

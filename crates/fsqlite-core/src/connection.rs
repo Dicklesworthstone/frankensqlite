@@ -69,6 +69,19 @@ enum LiteralParamAdmission {
     /// `General` if prepare declines direct dispatch).
     DirectSimpleInsertCandidate,
 }
+
+/// What became of a statement offered to
+/// [`Connection::query_literal_statement_parameterized`].
+enum LiteralStatementRun {
+    /// It ran with its literals bound.
+    Ran(Vec<Row>),
+    /// Its text is new to this connection, and its shape is not one of those
+    /// the byte recognizer admits.
+    Unrecognized,
+    /// The caches serve its text as it stands.
+    AsText,
+}
+
 mod iterative_expr_eval;
 mod iterative_resolvers;
 mod pragma_maintenance;
@@ -21070,6 +21083,10 @@ pub struct Connection {
     /// Reusable template-SQL buffer for `literal_params::parameterize_literal_statement_with_buf`
     /// so ad-hoc literal parameterization does not malloc/free a `String` per statement (bd-ih8ak).
     literal_params_sql_scratch: RefCell<String>,
+    /// bd-w4pr1.38.64: the statement shapes seen without their literals, and
+    /// whether a shape runs with its literals bound; keyed by the hash of the
+    /// shape's text.
+    literal_shapes: RefCell<LruCache<u64, literal_params::LiteralShape>>,
     /// Temporary escape hatch for execution paths whose compiled programs must
     /// not be cached globally, such as CTE temp-table runs with dynamic root pages.
     bypass_compiled_cache: Cell<bool>,
@@ -23448,6 +23465,7 @@ impl Connection {
             compile_read_plan_statistics: Cell::new(false),
             rendered_statements: RefCell::new(RenderedStatements::default()),
             literal_params_sql_scratch: RefCell::new(String::new()),
+            literal_shapes: RefCell::new(LruCache::new(default_statement_cache_capacity())),
             bypass_compiled_cache: Cell::new(false),
             defer_grouped_ordered_distinct_in_rewrite: Cell::new(false),
             scalar_subquery_row_value_context: Cell::new(false),
@@ -24798,6 +24816,7 @@ impl Connection {
             compile_read_plan_statistics: Cell::new(false),
             rendered_statements: RefCell::new(RenderedStatements::default()),
             literal_params_sql_scratch: RefCell::new(String::new()),
+            literal_shapes: RefCell::new(LruCache::new(default_statement_cache_capacity())),
             bypass_compiled_cache: Cell::new(false),
             defer_grouped_ordered_distinct_in_rewrite: Cell::new(false),
             scalar_subquery_row_value_context: Cell::new(false),
@@ -44368,10 +44387,16 @@ impl Connection {
         clear_error_byte_offset();
         self.background_status()?;
         self.settle_pending_transaction_cleanup().await?;
-        if !self.is_encryption_locked()
-            && let Some(rows) = self.query_literal_statement_parameterized(sql).await?
-        {
-            return Ok(rows);
+        if !self.is_encryption_locked() {
+            match self.query_literal_statement_parameterized(sql).await? {
+                LiteralStatementRun::Ran(rows) => return Ok(rows),
+                LiteralStatementRun::Unrecognized => {
+                    if let Some(run) = self.query_with_literals_out(sql) {
+                        return run.await;
+                    }
+                }
+                LiteralStatementRun::AsText => {}
+            }
         }
         let statements = {
             let parse_span = tracing::enabled!(target: "fsqlite.parse", tracing::Level::TRACE)
@@ -44564,7 +44589,10 @@ impl Connection {
         Some((parameterized.sql, parameterized.params))
     }
 
-    async fn query_literal_statement_parameterized(&self, sql: &str) -> Result<Option<Vec<Row>>> {
+    async fn query_literal_statement_parameterized(
+        &self,
+        sql: &str,
+    ) -> Result<LiteralStatementRun> {
         // Zero-rewrite 1-slot MRU direct-simple INSERT fast path (`bd-ih8ak`
         // Lever 5 v12): fails on byte 0 for SELECT / BEGIN / COMMIT / non-matching
         // SQL, and skips `parse_cache_holds` hashing, `String` rewriting, and
@@ -44586,7 +44614,9 @@ impl Connection {
                         &dispatch,
                         &mru_params,
                     ) {
-                        Some(Ok(_affected)) => return Ok(Some(Vec::new())),
+                        Some(Ok(_affected)) => {
+                            return Ok(LiteralStatementRun::Ran(Vec::new()));
+                        }
                         Some(Err(error)) => return Err(error),
                         None => row_declined_in_txn = true,
                     }
@@ -44606,7 +44636,7 @@ impl Connection {
                 ) {
                     SyncAutocommitDirectInsertOutcome::Completed(sync_outcome) => {
                         return match sync_outcome {
-                            Ok(_affected) => Ok(Some(Vec::new())),
+                            Ok(_affected) => Ok(LiteralStatementRun::Ran(Vec::new())),
                             Err(error) => Err(error),
                         };
                     }
@@ -44628,7 +44658,7 @@ impl Connection {
             && sync_autocommit_handoff.is_none()
             && (self.parse_cache_holds(sql) || self.pragma_state.borrow().count_changes)
         {
-            return Ok(None);
+            return Ok(LiteralStatementRun::AsText);
         }
         let mut parameterized_opt: Option<literal_params::ParameterizedLiteralStatement<'_>> = None;
         let admission = if sync_autocommit_needs_autocheckpoint {
@@ -44644,7 +44674,7 @@ impl Connection {
                             sync_autocommit_handoff.is_none(),
                             "MRU raw-SQL match must always re-parameterize identically"
                         );
-                        return Ok(None);
+                        return Ok(LiteralStatementRun::Unrecognized);
                     }
                 };
             let admission = if sync_autocommit_handoff.is_some() {
@@ -44654,7 +44684,7 @@ impl Connection {
             };
             if admission == LiteralParamAdmission::Rejected {
                 self.return_literal_params_sql_scratch(std::mem::take(&mut parameterized.sql));
-                return Ok(None);
+                return Ok(LiteralStatementRun::Unrecognized);
             }
             // Fast synchronous in-transaction direct-simple INSERT path
             // (`bd-ih8ak` Lever 5 v4): avoids `Box::pin(FallbackStatementFuture)`
@@ -44671,7 +44701,7 @@ impl Connection {
             {
                 self.return_literal_params_sql_scratch(std::mem::take(&mut parameterized.sql));
                 return match sync_outcome {
-                    Ok(_affected) => Ok(Some(Vec::new())),
+                    Ok(_affected) => Ok(LiteralStatementRun::Ran(Vec::new())),
                     Err(error) => {
                         if let Some(offset) = take_error_byte_offset() {
                             set_error_byte_offset(parameterized.original_offset(offset));
@@ -44701,7 +44731,7 @@ impl Connection {
                             &mut parameterized.sql,
                         ));
                         return match sync_outcome {
-                            Ok(_affected) => Ok(Some(Vec::new())),
+                            Ok(_affected) => Ok(LiteralStatementRun::Ran(Vec::new())),
                             Err(error) => {
                                 if let Some(offset) = take_error_byte_offset() {
                                     set_error_byte_offset(parameterized.original_offset(offset));
@@ -44761,14 +44791,14 @@ impl Connection {
             // warm `String` allocation with zero per-statement malloc/free (bd-ih8ak).
             self.return_literal_params_sql_scratch(sql_buf);
             let Ok(mut statements) = parsed else {
-                return Ok(None);
+                return Ok(LiteralStatementRun::AsText);
             };
             if statements.len() != 1 {
-                return Ok(None);
+                return Ok(LiteralStatementRun::AsText);
             }
             statement_keepalive = statements.pop();
             let Some(statement) = statement_keepalive.as_ref() else {
-                return Ok(None);
+                return Ok(LiteralStatementRun::AsText);
             };
             let parameterized = parameterized_opt
                 .as_ref()
@@ -44793,7 +44823,7 @@ impl Connection {
                 if count_execution {
                     self.note_connection_statement_execution_count(1);
                 }
-                Ok(Some(rows))
+                Ok(LiteralStatementRun::Ran(rows))
             }
             Err(error) => {
                 // A resolution site records where in the statement its error
@@ -47651,6 +47681,11 @@ impl Connection {
                     Err(buf) => {
                         self.return_literal_params_sql_scratch(buf);
                     }
+                }
+                if !self.pragma_state.borrow().count_changes
+                    && let Some(run) = self.execute_with_literals_out(sql)
+                {
+                    return run.await;
                 }
             }
         }
@@ -58969,6 +59004,7 @@ impl Connection {
         self.storage_count_cache.borrow_mut().clear();
         self.clear_prepared_indexed_equality_caches();
         *self.group_by_bucket_fast_memo.borrow_mut() = None;
+        self.literal_shapes.borrow_mut().clear();
         self.discard_cached_vdbe_engine();
     }
 

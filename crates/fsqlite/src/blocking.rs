@@ -4786,10 +4786,13 @@ impl Connection {
         // statement's own path below, which reports exactly as before. So
         // does a statement that is traced: its reports are about this text,
         // and one with columns, whose rows are refused there.
+        let engine = self.as_async();
         if !self.traces_statements()
-            && let Some((template, values)) = self.as_async().literal_parameterized_form(text)
+            && let Some((template, values)) = engine
+                .literal_parameterized_form(text)
+                .or_else(|| block_on(engine.literal_form_of_any_shape(text)))
         {
-            match self.run(None, self.as_async().prepare(&template)) {
+            match self.run(None, engine.prepare(&template)) {
                 Ok(stmt) if stmt.column_names().is_empty() => {
                     // The text has no parameters, so this rejects exactly the
                     // parameter lists its own statement would reject.

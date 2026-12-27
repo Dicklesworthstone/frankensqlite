@@ -45,12 +45,27 @@
 //! index, bd-dyt2n / bd-w4pr1.13.18). A byte offset an
 //! error records in the rewritten text is moved back to the text the caller
 //! wrote with [`ParameterizedLiteralStatement::original_offset`].
+//!
+//! Statements of every other shape go to `take_literals_out` further down,
+//! which leaves the plan question to a comparison of compiled programs
+//! (bd-w4pr1.38.64).
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
+use fsqlite_ast::{
+    FromClause, InsertSource, QualifiedName, QualifiedTableRef, SelectCore, Statement,
+    TableOrSubquery,
+};
+use fsqlite_error::FrankenError;
 use fsqlite_parser::TokenKind;
 use fsqlite_types::value::{SmallText, SqliteValue};
 use smallvec::SmallVec;
+
+use super::{
+    Connection, FallbackStatementFuture, Row, boxed_future, clear_error_byte_offset,
+    set_error_byte_offset, take_error_byte_offset,
+};
 
 /// Most parameters one statement may be rewritten to. A wider row stays
 /// literal text.
@@ -152,26 +167,30 @@ struct Slot {
     original_end: usize,
 }
 
+fn original_offset(slots: &[Slot], offset: u32) -> u32 {
+    let offset = usize::try_from(offset).unwrap_or(usize::MAX);
+    let mut original = offset;
+    for slot in slots {
+        if offset < slot.rewritten_start {
+            break;
+        }
+        original = if offset < slot.rewritten_end {
+            slot.original_start
+        } else {
+            slot.original_end
+                .saturating_add(offset - slot.rewritten_end)
+        };
+    }
+    u32::try_from(original).unwrap_or(u32::MAX)
+}
+
 impl ParameterizedLiteralStatement<'_> {
     /// The byte offset, in the text the caller wrote, of the byte at `offset`
     /// in [`Self::sql`]. An offset inside a parameter is the start of the
     /// literal it replaced. Text outside the parameters is copied verbatim,
     /// so it moves by the difference in length of the parameters before it.
     pub(super) fn original_offset(&self, offset: u32) -> u32 {
-        let offset = usize::try_from(offset).unwrap_or(usize::MAX);
-        let mut original = offset;
-        for slot in &self.slots {
-            if offset < slot.rewritten_start {
-                break;
-            }
-            original = if offset < slot.rewritten_end {
-                slot.original_start
-            } else {
-                slot.original_end
-                    .saturating_add(offset - slot.rewritten_end)
-            };
-        }
-        u32::try_from(original).unwrap_or(u32::MAX)
+        original_offset(&self.slots, offset)
     }
 
     /// Split `self.sql` into the `k + 1` verbatim byte ranges before, between,
@@ -879,6 +898,830 @@ impl<'a> Scan<'a> {
         self.out.push_str(self.sql.get(self.copied_to..)?);
         Some(())
     }
+
+    /// Skip whitespace and comments. Answers whether there was a comment;
+    /// `None` when a block comment is left open.
+    fn skip_blank(&mut self) -> Option<bool> {
+        let mut commented = false;
+        loop {
+            self.skip_whitespace();
+            let rest = self.bytes.get(self.pos..)?;
+            if rest.starts_with(b"--") {
+                let line = rest.iter().position(|&byte| byte == b'\n');
+                self.pos += line.unwrap_or(rest.len());
+            } else if rest.starts_with(b"/*") {
+                let body = rest.get(2..)?;
+                self.pos += 4 + body.windows(2).position(|pair| pair == b"*/")?;
+            } else {
+                return Some(commented);
+            }
+            commented = true;
+        }
+    }
+
+    /// Step over a quoted token whose opening quote is at the current
+    /// position; a doubled `quote` belongs to it.
+    fn skip_quoted(&mut self, quote: u8) -> Option<()> {
+        let mut at = self.pos + 1;
+        loop {
+            let rest = self.bytes.get(at..)?;
+            at += rest.iter().position(|&byte| byte == quote)? + 1;
+            if self.bytes.get(at) != Some(&quote) {
+                self.pos = at;
+                return Some(());
+            }
+            at += 1;
+        }
+    }
+
+    /// Step over a number in any spelling (`0x1F`, `1_000`, `.5`, `2e-3`).
+    fn skip_number(&mut self) {
+        let start = self.pos;
+        while let Some(&byte) = self.bytes.get(self.pos) {
+            let exponent_sign = matches!(byte, b'+' | b'-')
+                && self.pos > start
+                && matches!(self.bytes[self.pos - 1], b'e' | b'E')
+                && self.bytes.get(self.pos + 1).is_some_and(u8::is_ascii_digit);
+            if !(WORD_CONT_LUT[usize::from(byte)] || byte == b'.' || byte >= 0x80 || exponent_sign)
+            {
+                break;
+            }
+            self.pos += 1;
+        }
+    }
+
+    /// Step over a bare word as the lexer delimits one, non-ASCII bytes
+    /// included.
+    fn any_word(&mut self) -> &'a [u8] {
+        let start = self.pos;
+        while self
+            .bytes
+            .get(self.pos)
+            .is_some_and(|&byte| WORD_CONT_LUT[usize::from(byte)] || byte >= 0x80)
+        {
+            self.pos += 1;
+        }
+        &self.bytes[start..self.pos]
+    }
+}
+
+// ── Statements of any shape (bd-w4pr1.38.64) ───────────────────────────────
+//
+// The recognizer above knows a few shapes well enough to say from the schema
+// that a literal cannot change their plan. For every other shape the engine
+// finds out: it takes the literals out of the text here, and when the shape
+// comes back often enough, compiles the text with its literals and the text
+// with `?N` once and compares what the two programs do to the data. Only a
+// shape whose programs agree runs with its literals bound; the others stay
+// text. Correctness never rests on that verdict, because a literal in one of
+// the places below means the same as a parameter bound to its value.
+
+/// Longest rewritten text [`take_literals_out`] returns, which bounds what an
+/// entry of the shape cache can hold.
+const MAX_SHAPE_BYTES: usize = 4096;
+
+/// How many statements of a shape run as text before its two programs are
+/// compared. The comparison costs about what binding saves on that many
+/// statements, so a shape that then never returns has paid at most double.
+const TEXT_RUNS_BEFORE_COMPARING: u8 = 2;
+
+/// A statement with its literals taken out of the text.
+#[derive(Debug)]
+struct WithoutLiterals {
+    /// The text with `?N` in the place of each literal taken out. Comments
+    /// before and after the statement are left out; the rest is verbatim.
+    sql: String,
+    /// The values taken out, in `?N` order.
+    params: SmallVec<[SqliteValue; 4]>,
+    /// Where each value stood, in text order. A left-out comment before the
+    /// statement is a slot of no rewritten bytes.
+    slots: SmallVec<[Slot; 4]>,
+    /// How the values of WHERE and ON were spelled, one digit each
+    /// ([`spell`]). It is part of the shape beside `sql`: a plan can depend on
+    /// it, as `id = 5` seeks the rowid where `id = -5` or `id = '5'` does not,
+    /// and a join takes 0, 1 and -1 for the values of a flag, which half the
+    /// rows have.
+    spelled: u64,
+}
+
+/// `spelled` with a digit for one more literal, whose text starts with
+/// `first`, of a statement that `joins` tables or does not. No two short lists
+/// of literals have the same digits.
+fn spell(spelled: u64, first: u8, value: &SqliteValue, joins: bool) -> u64 {
+    let digit = match (first, value) {
+        (b'\'', _) => 1,
+        (b'-', SqliteValue::Integer(-1)) if joins => 2,
+        (b'-' | b'+', SqliteValue::Integer(_)) => 3,
+        (b'-' | b'+', _) => 4,
+        (_, SqliteValue::Integer(0 | 1)) if joins => 5,
+        (_, SqliteValue::Integer(_)) => 6,
+        _ => 7,
+    };
+    spelled.wrapping_mul(9).wrapping_add(digit)
+}
+
+impl WithoutLiterals {
+    /// Where the shape cache keeps the shape of this statement.
+    fn key(&self) -> u64 {
+        Connection::sql_hash(&self.sql) ^ self.spelled
+    }
+
+    /// A failed run recorded where its error lies in the rewritten text; move
+    /// that to the text the caller wrote.
+    fn move_error_offset_back(&self) {
+        if let Some(offset) = take_error_byte_offset() {
+            set_error_byte_offset(original_offset(&self.slots, offset));
+        }
+    }
+}
+
+/// The part of a statement a token stands in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    /// Text that names or steers something: the result list and RETURNING
+    /// (a column is named after its text), GROUP BY, HAVING, ORDER BY, LIMIT,
+    /// function arguments, IN lists, the target of ON CONFLICT.
+    Fixed,
+    /// The tables of FROM, before the first ON. Its text stays as well.
+    Tables,
+    /// The expression of WHERE or ON.
+    Filter,
+    /// The assignments of SET.
+    Assignments,
+    /// VALUES, outside its rows.
+    Rows,
+    /// A row of VALUES.
+    Row,
+}
+
+/// What the token before says about the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Before {
+    /// An operand ended: a sign is an operator, a parenthesis is a call.
+    Operand,
+    /// An expression starts here, but its literal stays.
+    Operator,
+    /// A value is due: a string or an optionally signed number comes out.
+    Value,
+    /// The number of `c = c + 1` is due.
+    Term,
+    /// The number of OFFSET is due.
+    Offset,
+    /// The second half of a qualified name is due, whatever word it is.
+    Dot,
+}
+
+/// The words [`take_literals_out`] acts on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClauseWord {
+    Select,
+    From,
+    Join,
+    Where,
+    On,
+    Set,
+    Values,
+    /// GROUP, ORDER, HAVING, LIMIT, WINDOW, RETURNING.
+    Fixed,
+    Offset,
+    Between,
+    And,
+    /// Any other word an expression follows.
+    Operator,
+}
+
+fn clause_word(word: &[u8]) -> Option<ClauseWord> {
+    let mut lower = [0_u8; 9];
+    let lower = lower.get_mut(..word.len())?;
+    lower.copy_from_slice(word);
+    lower.make_ascii_lowercase();
+    Some(match &*lower {
+        b"select" => ClauseWord::Select,
+        b"from" => ClauseWord::From,
+        b"join" => ClauseWord::Join,
+        b"where" => ClauseWord::Where,
+        b"on" => ClauseWord::On,
+        b"set" => ClauseWord::Set,
+        b"values" => ClauseWord::Values,
+        b"group" | b"order" | b"having" | b"limit" | b"window" | b"returning" => ClauseWord::Fixed,
+        b"offset" => ClauseWord::Offset,
+        b"between" => ClauseWord::Between,
+        b"and" => ClauseWord::And,
+        b"or" | b"not" | b"case" | b"when" | b"then" | b"else" => ClauseWord::Operator,
+        _ => return None,
+    })
+}
+
+/// Take the literals out of one SELECT, INSERT, REPLACE, UPDATE or DELETE.
+///
+/// A literal comes out where it is only a value: after a comparison, after
+/// BETWEEN and its AND, as an item of a VALUES row, in SET, and after OFFSET.
+/// Every other literal stays in the text, and so becomes part of the shape.
+///
+/// `None` for a statement with nothing to take out, with a nested SELECT or
+/// parameters of its own, for more than one statement, and for bytes no SQL
+/// token starts with.
+fn take_literals_out(sql: &str) -> Option<WithoutLiterals> {
+    let bytes = sql.as_bytes();
+    let mut scan = Scan {
+        sql,
+        bytes,
+        pos: 0,
+        out: String::new(),
+        copied_to: 0,
+        params: SmallVec::new(),
+        slots: SmallVec::new(),
+    };
+    let mut comment_left_out = scan.skip_blank()?;
+    let start = scan.pos;
+    let verb = scan.word()?;
+    let inserts = verb.eq_ignore_ascii_case("insert") || verb.eq_ignore_ascii_case("replace");
+    if !inserts
+        && !["select", "update", "delete"]
+            .iter()
+            .any(|other| verb.eq_ignore_ascii_case(other))
+    {
+        return None;
+    }
+    if start > 0 {
+        scan.copied_to = start;
+        scan.slots.push(Slot {
+            rewritten_start: 0,
+            rewritten_end: 0,
+            original_start: 0,
+            original_end: start,
+        });
+    }
+
+    let mut place = Place::Fixed;
+    let mut before = Before::Operand;
+    // How many BETWEENs still wait for their AND.
+    let mut betweens = 0_u32;
+    let mut open: SmallVec<[(Place, u32); 8]> = SmallVec::new();
+    let mut joins = false;
+    let mut spelled = 0;
+    let mut end = scan.pos;
+    loop {
+        let commented = scan.skip_blank()?;
+        let at = scan.pos;
+        let Some(&byte) = bytes.get(at) else {
+            comment_left_out |= commented;
+            break;
+        };
+        let next = bytes.get(at + 1).copied();
+        let compared = if matches!(place, Place::Filter | Place::Assignments) {
+            Before::Value
+        } else {
+            Before::Operator
+        };
+        let taken = scan.params.len();
+        before = match byte {
+            b'\'' if before == Before::Value => {
+                let (value, after) = parse_single_quoted_string_at(sql, bytes, at)?;
+                if bytes[at..after].contains(&0) {
+                    return None;
+                }
+                scan.pos = after;
+                scan.slot(at, after, value)?;
+                Before::Operand
+            }
+            b'\'' | b'"' | b'`' => {
+                scan.skip_quoted(byte)?;
+                Before::Operand
+            }
+            b'[' => {
+                scan.pos += bytes[at..].iter().position(|&byte| byte == b']')? + 1;
+                Before::Operand
+            }
+            b'x' | b'X' if next == Some(b'\'') => {
+                scan.pos += 1;
+                scan.skip_quoted(b'\'')?;
+                Before::Operand
+            }
+            b'0'..=b'9' => {
+                let due = matches!(before, Before::Value | Before::Term | Before::Offset);
+                match parse_unsigned_number_at(sql, bytes, at, false).filter(|_| due) {
+                    Some((value, after)) => {
+                        scan.pos = after;
+                        scan.slot(at, after, value)?;
+                    }
+                    None => scan.skip_number(),
+                }
+                Before::Operand
+            }
+            b'.' if next.is_some_and(|byte| byte.is_ascii_digit()) => {
+                scan.skip_number();
+                Before::Operand
+            }
+            b'.' => {
+                scan.pos += 1;
+                Before::Dot
+            }
+            b'-' if next == Some(b'>') => {
+                let unquoted = bytes.get(at + 2) == Some(&b'>');
+                scan.pos += if unquoted { 3 } else { 2 };
+                Before::Operator
+            }
+            b'-' | b'+' if before == Before::Value => {
+                scan.pos += 1;
+                scan.skip_whitespace();
+                match parse_unsigned_number_at(sql, bytes, scan.pos, byte == b'-') {
+                    Some((value, after)) => {
+                        scan.pos = after;
+                        scan.slot(at, after, value)?;
+                        Before::Operand
+                    }
+                    None => Before::Operator,
+                }
+            }
+            b'-' | b'+' => {
+                scan.pos += 1;
+                if before == Before::Operand && place == Place::Assignments {
+                    Before::Term
+                } else {
+                    Before::Operator
+                }
+            }
+            b'=' => {
+                scan.pos += if next == Some(b'=') { 2 } else { 1 };
+                compared
+            }
+            b'<' | b'>' if next == Some(byte) => {
+                scan.pos += 2;
+                Before::Operator
+            }
+            b'<' | b'>' => {
+                let two = next == Some(b'=') || (byte == b'<' && next == Some(b'>'));
+                scan.pos += if two { 2 } else { 1 };
+                compared
+            }
+            b'!' if next == Some(b'=') => {
+                scan.pos += 2;
+                compared
+            }
+            b'*' | b'/' | b'%' | b'&' | b'|' | b'~' => {
+                scan.pos += 1;
+                Before::Operator
+            }
+            b',' => {
+                scan.pos += 1;
+                joins |= place == Place::Tables;
+                if place == Place::Row {
+                    Before::Value
+                } else {
+                    Before::Operator
+                }
+            }
+            b'(' => {
+                scan.pos += 1;
+                open.push((place, std::mem::take(&mut betweens)));
+                if place == Place::Rows {
+                    place = Place::Row;
+                    Before::Value
+                } else {
+                    if compared != Before::Value || before == Before::Operand {
+                        place = Place::Fixed;
+                    }
+                    Before::Operator
+                }
+            }
+            b')' => {
+                scan.pos += 1;
+                (place, betweens) = open.pop()?;
+                Before::Operand
+            }
+            b';' => {
+                scan.pos += 1;
+                comment_left_out |= commented | scan.skip_blank()?;
+                if scan.pos < bytes.len() {
+                    return None;
+                }
+                break;
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' | 0x80..=0xff => {
+                let word = scan.any_word();
+                let clause = if before == Before::Dot {
+                    None
+                } else {
+                    clause_word(word)
+                };
+                let outermost = open.is_empty();
+                match clause {
+                    None => Before::Operand,
+                    Some(ClauseWord::Select) => return None,
+                    Some(ClauseWord::From) => {
+                        if outermost && place == Place::Fixed {
+                            place = Place::Tables;
+                        }
+                        Before::Operand
+                    }
+                    Some(ClauseWord::Join) => {
+                        joins = true;
+                        Before::Operand
+                    }
+                    Some(ClauseWord::Between) => {
+                        betweens += 1;
+                        compared
+                    }
+                    Some(ClauseWord::And) if betweens > 0 => {
+                        betweens -= 1;
+                        compared
+                    }
+                    Some(ClauseWord::Offset) if outermost => Before::Offset,
+                    Some(ClauseWord::Offset) => Before::Operand,
+                    Some(clause) => {
+                        if outermost {
+                            let entered = match clause {
+                                // The WHERE of a conflict target picks a
+                                // partial index by its text.
+                                ClauseWord::Where if inserts && place != Place::Assignments => {
+                                    Some(Place::Fixed)
+                                }
+                                ClauseWord::Where => Some(Place::Filter),
+                                ClauseWord::On if inserts => Some(Place::Fixed),
+                                ClauseWord::On => Some(Place::Filter),
+                                ClauseWord::Set => Some(Place::Assignments),
+                                ClauseWord::Values if inserts => Some(Place::Rows),
+                                ClauseWord::Fixed => Some(Place::Fixed),
+                                _ => None,
+                            };
+                            if let Some(entered) = entered {
+                                place = entered;
+                                betweens = 0;
+                            }
+                        }
+                        Before::Operator
+                    }
+                }
+            }
+            _ => return None,
+        };
+        if place == Place::Filter
+            && let Some(value) = scan.params.get(taken)
+        {
+            spelled = spell(spelled, byte, value, joins);
+        }
+        end = scan.pos;
+    }
+    if !open.is_empty() || (scan.params.is_empty() && !comment_left_out) {
+        return None;
+    }
+    scan.out.push_str(sql.get(scan.copied_to..end)?);
+    (scan.out.len() <= MAX_SHAPE_BYTES).then_some(WithoutLiterals {
+        sql: scan.out,
+        params: scan.params,
+        slots: scan.slots,
+        spelled,
+    })
+}
+
+/// What a connection knows about one shape: the text
+/// [`take_literals_out`] leaves of its statements, and how the literals of
+/// their WHERE and ON are spelled.
+pub(super) struct LiteralShape {
+    sql: String,
+    spelled: u64,
+    /// The [`Connection::catalog_version`] the verdict holds for.
+    catalog_version: u64,
+    verdict: ShapeVerdict,
+}
+
+enum ShapeVerdict {
+    /// Not compared yet; this many of its statements ran as text.
+    TextRuns(u8),
+    /// The two programs agree. Its statements run this tree, the rewritten
+    /// text's, with their literals bound.
+    Bind(Arc<Statement>),
+    /// The programs differ, or a table does not admit parameters.
+    KeepText,
+}
+
+impl Connection {
+    /// Run a statement of a shape the byte recognizer does not know, by
+    /// `query`, with its literals bound. `None` leaves it to the text path.
+    #[inline(never)]
+    pub(super) fn query_with_literals_out<'a>(
+        &'a self,
+        sql: &'a str,
+    ) -> Option<FallbackStatementFuture<'a, Result<Vec<Row>, FrankenError>>> {
+        let (statement, tree) = self.statement_of_a_known_shape(sql)?;
+        Some(self.with_fallback_statement(Box::pin(async move {
+            let tree = match tree {
+                Some(tree) => tree,
+                None => match boxed_future(|| self.judge_shape(sql, &statement)).await {
+                    Some(tree) => tree,
+                    // The shape keeps its text from now on, so this does not
+                    // come back here.
+                    None => return boxed_future(|| self.query_impl(sql)).await,
+                },
+            };
+            self.run_with_values(&tree, &statement).await
+        })))
+    }
+
+    /// [`Self::query_with_literals_out`] for `execute`, which runs a statement
+    /// through its prepared form and returns a count.
+    #[inline(never)]
+    pub(super) fn execute_with_literals_out<'a>(
+        &'a self,
+        sql: &'a str,
+    ) -> Option<FallbackStatementFuture<'a, Result<usize, FrankenError>>> {
+        let (statement, tree) = self.statement_of_a_known_shape(sql)?;
+        Some(self.with_fallback_statement(Box::pin(async move {
+            let tree = match tree {
+                Some(tree) => tree,
+                None => match boxed_future(|| self.judge_shape(sql, &statement)).await {
+                    Some(tree) => tree,
+                    None => return boxed_future(|| self.execute_impl(sql)).await,
+                },
+            };
+            if !self.ad_hoc_execute_supports_prepared_reuse(&tree)? {
+                let rows = self.run_with_values(&tree, &statement).await?;
+                return Ok(if matches!(*tree, Statement::Select(_)) {
+                    rows.len()
+                } else {
+                    self.last_changes.get()
+                });
+            }
+            let prepared = self.prepare_after_background_status(&statement.sql).await?;
+            let outcome = prepared
+                .with_same_connection_schema_reprepare(async |prepared| {
+                    self.execute_prepared_autocommit_with_conflict_retry(
+                        prepared,
+                        &statement.params,
+                    )
+                    .await
+                })
+                .await;
+            if outcome.is_err() {
+                statement.move_error_offset_back();
+            }
+            outcome
+        })))
+    }
+
+    /// [`Self::literal_parameterized_form`] for a statement of a shape the
+    /// byte recognizer does not know. It answers with a form only once the
+    /// shape has come back and its program was found not to depend on its
+    /// literals; until then, and for any other shape, the caller runs `sql`.
+    pub async fn literal_form_of_any_shape(
+        &self,
+        sql: &str,
+    ) -> Option<(String, SmallVec<[SqliteValue; 4]>)> {
+        if self.pragma_state.borrow().count_changes || self.parse_cache_holds(sql) {
+            return None;
+        }
+        let (statement, tree) = self.statement_of_a_known_shape(sql)?;
+        if tree.is_none() {
+            boxed_future(|| self.judge_shape(sql, &statement)).await?;
+        }
+        Some((statement.sql, statement.params))
+    }
+
+    /// `sql` without its literals, when its shape came back often enough: with
+    /// the tree its statements run, or `None` for a shape still to be judged.
+    fn statement_of_a_known_shape(
+        &self,
+        sql: &str,
+    ) -> Option<(WithoutLiterals, Option<Arc<Statement>>)> {
+        // A trace callback must see the text as written.
+        if self.trace_registration.borrow().is_some() {
+            return None;
+        }
+        let statement = take_literals_out(sql)?;
+        let catalog_version = self.catalog_version();
+        let key = statement.key();
+        let mut shapes = self.literal_shapes.borrow_mut();
+        let Some(shape) = shapes.get_mut(&key).filter(|shape| {
+            shape.sql == statement.sql
+                && shape.spelled == statement.spelled
+                && shape.catalog_version == catalog_version
+        }) else {
+            shapes.put(
+                key,
+                LiteralShape {
+                    sql: statement.sql,
+                    spelled: statement.spelled,
+                    catalog_version,
+                    verdict: ShapeVerdict::TextRuns(1),
+                },
+            );
+            return None;
+        };
+        match &mut shape.verdict {
+            ShapeVerdict::KeepText => None,
+            ShapeVerdict::TextRuns(runs) if *runs < TEXT_RUNS_BEFORE_COMPARING => {
+                *runs += 1;
+                None
+            }
+            ShapeVerdict::TextRuns(_) => Some((statement, None)),
+            ShapeVerdict::Bind(tree) => Some((statement, Some(Arc::clone(tree)))),
+        }
+    }
+
+    /// Decide once for the statements of one shape whether they run with their
+    /// literals bound; `sql` is one of them and `statement` what is left of
+    /// it. The tree they run if so.
+    async fn judge_shape(&self, sql: &str, statement: &WithoutLiterals) -> Option<Arc<Statement>> {
+        let catalog_version = self.catalog_version();
+        let tree = self
+            .literals_leave_the_program_alone(sql, &statement.sql)
+            .await;
+        clear_error_byte_offset();
+        self.literal_shapes.borrow_mut().put(
+            statement.key(),
+            LiteralShape {
+                sql: statement.sql.clone(),
+                spelled: statement.spelled,
+                catalog_version,
+                verdict: tree
+                    .clone()
+                    .map_or(ShapeVerdict::KeepText, ShapeVerdict::Bind),
+            },
+        );
+        tree
+    }
+
+    async fn run_with_values(
+        &self,
+        tree: &Arc<Statement>,
+        statement: &WithoutLiterals,
+    ) -> Result<Vec<Row>, FrankenError> {
+        let _source_sql =
+            self.enter_source_sql_for_batch_if_needed(&statement.sql, std::slice::from_ref(tree));
+        let top_level = self.enter_top_level_statement(tree);
+        let outcome = self
+            .execute_statement_after_background_status(tree, Some(&statement.params))
+            .await;
+        drop(top_level);
+        if outcome.is_ok() {
+            self.note_connection_statement_execution_count(1);
+        } else {
+            statement.move_error_offset_back();
+        }
+        outcome
+    }
+
+    /// Compile `sql`, and `shape` with its parameters, and compare. The tree
+    /// of `shape` when both do the same to the same tables and indexes.
+    async fn literals_leave_the_program_alone(
+        &self,
+        sql: &str,
+        shape: &str,
+    ) -> Option<Arc<Statement>> {
+        let only_statement = |text: &str| {
+            let mut statements = self.cached_parse_multi(text).ok()?;
+            statements.pop().filter(|_| statements.is_empty())
+        };
+        let literal = only_statement(sql)?;
+        let bound = only_statement(shape)?;
+        if !self.statement_admits_parameters(&literal) {
+            return None;
+        }
+        // What `execute` checks before it prepares a statement, and EXPLAIN
+        // does not.
+        match &*literal {
+            Statement::Select(select) => self.validate_select_aggregate_window_misuse(select),
+            Statement::Insert(insert) => self.validate_upsert_conflict_target(insert),
+            _ => Ok(()),
+        }
+        .ok()?;
+        let literal_program = self.explained(&literal).await?;
+        let bound_program = self.explained(&bound).await?;
+        literal_program
+            .iter()
+            .filter_map(data_step)
+            .eq(bound_program.iter().filter_map(data_step))
+            .then_some(bound)
+    }
+
+    async fn explained(&self, statement: &Arc<Statement>) -> Option<Vec<Row>> {
+        let explain = Statement::Explain {
+            query_plan: false,
+            stmt: Box::new(Statement::clone(statement)),
+        };
+        self.execute_statement_after_background_status(&explain, None)
+            .await
+            .ok()
+    }
+
+    /// Whether every table of `statement` is an ordinary one of this database
+    /// without a partial index. A literal can prove the WHERE of a partial
+    /// index and a parameter cannot, so another value could want another plan.
+    /// A virtual table can read a meaning into a literal, a view is rewritten
+    /// through its triggers, and the schema tables have rules of their own.
+    fn statement_admits_parameters(&self, statement: &Statement) -> bool {
+        let target = |table: &QualifiedTableRef| {
+            table.time_travel.is_none() && self.table_admits_parameters(&table.name)
+        };
+        match statement {
+            Statement::Select(select) => {
+                select.with.is_none()
+                    && select.body.compounds.is_empty()
+                    && match &select.body.select {
+                        SelectCore::Select { from, .. } => from
+                            .as_ref()
+                            .is_none_or(|from| self.sources_admit_parameters(from)),
+                        SelectCore::Values(_) => false,
+                    }
+            }
+            Statement::Insert(insert) => {
+                insert.with.is_none()
+                    && matches!(insert.source, InsertSource::Values(_))
+                    && self.table_admits_parameters(&insert.table)
+            }
+            Statement::Update(update) => {
+                update.with.is_none()
+                    && target(&update.table)
+                    && update
+                        .from
+                        .as_ref()
+                        .is_none_or(|from| self.sources_admit_parameters(from))
+            }
+            Statement::Delete(delete) => delete.with.is_none() && target(&delete.table),
+            _ => false,
+        }
+    }
+
+    fn sources_admit_parameters(&self, from: &FromClause) -> bool {
+        std::iter::once(&from.source)
+            .chain(from.joins.iter().map(|join| &join.table))
+            .all(|source| match source {
+                TableOrSubquery::Table {
+                    name,
+                    time_travel: None,
+                    ..
+                } => self.table_admits_parameters(name),
+                TableOrSubquery::ParenJoin(inner) => self.sources_admit_parameters(inner),
+                _ => false,
+            })
+    }
+
+    fn table_admits_parameters(&self, table: &QualifiedName) -> bool {
+        let name = table.name.as_str();
+        let reserved = name
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("sqlite_"));
+        if reserved
+            || table
+                .schema
+                .as_deref()
+                .is_some_and(|schema| !schema.eq_ignore_ascii_case("main"))
+            || self.table_name_is_virtual(name)
+            || self.view_index_of(name).is_some()
+        {
+            return false;
+        }
+        let schema = self.schema.borrow();
+        let mut found = schema
+            .iter()
+            .filter(|candidate| candidate.name.eq_ignore_ascii_case(name))
+            .peekable();
+        found.peek().is_some()
+            && found.all(|candidate| {
+                candidate
+                    .indexes
+                    .iter()
+                    .all(|index| index.where_clause.is_none())
+            })
+    }
+}
+
+/// What one row of EXPLAIN does to the data, for the comparison of a literal
+/// program with its bound form: the opcode, the cursor and column it works
+/// on, and the table, index or function it names. `None` for a step that only
+/// brings a constant into a register, where the two forms differ by design:
+/// a literal is loaded where a parameter is copied, a parameter's NULL is
+/// tested for, and a row of literals is serialized while compiling.
+fn data_step(row: &Row) -> Option<(&str, i64, i64, &str)> {
+    let [_, opcode, p1, p2, _, p4, ..] = row.values() else {
+        return None;
+    };
+    let opcode = opcode.as_text()?;
+    let p1 = p1.as_integer().unwrap_or_default();
+    let p4 = p4.as_text().unwrap_or_default();
+    Some(match opcode {
+        "Init" | "Transaction" | "Goto" | "Halt" | "Noop" | "Integer" | "Int64" | "Real"
+        | "String8" | "Null" | "Variable" | "Copy" | "SCopy" | "Affinity" | "IsNull"
+        | "MustBeInt" | "MakeRecord" => return None,
+        "Column" => (opcode, p1, p2.as_integer().unwrap_or_default(), ""),
+        "Rewind" | "Last" | "Next" | "Prev" | "Rowid" | "NotExists" | "Found" | "NotFound"
+        | "NoConflict" | "NullRow" | "Count" | "Insert" | "Delete" => (opcode, p1, 0, ""),
+        _ if opcode.starts_with("Open") => (opcode, p1, 0, p4),
+        _ if ["Seek", "Idx", "Sorter", "Deferred"]
+            .iter()
+            .any(|family| opcode.starts_with(family)) =>
+        {
+            (opcode, p1, 0, "")
+        }
+        _ if ["Agg", "Function", "PureFunc"]
+            .iter()
+            .any(|family| opcode.starts_with(family)) =>
+        {
+            (opcode, 0, 0, p4)
+        }
+        _ => (opcode, 0, 0, ""),
+    })
 }
 
 /// The same recognition built on the SQL lexer's own tokens. It is what the
@@ -1792,5 +2635,328 @@ mod tests {
             &null_segments,
             &mut params,
         ));
+    }
+
+    /// A statement, its text without the literals that are only values, and
+    /// those values.
+    fn literals_out_of(sql: &str) -> Option<(String, Vec<SqliteValue>)> {
+        take_literals_out(sql).map(|statement| (statement.sql, statement.params.into_vec()))
+    }
+
+    #[test]
+    fn a_literal_comes_out_wherever_it_is_only_a_value() {
+        let int = SqliteValue::Integer;
+        let text = |value: &str| SqliteValue::from(value);
+        let cases: [(&str, &str, Vec<SqliteValue>); 16] = [
+            (
+                "SELECT a FROM t WHERE b = 'x' AND c <> -2 OR d >= 1.5",
+                "SELECT a FROM t WHERE b = ?1 AND c <> ?2 OR d >= ?3",
+                vec![text("x"), int(-2), SqliteValue::Float(1.5)],
+            ),
+            (
+                "SELECT a FROM t WHERE b BETWEEN 1 AND 2 AND c == 3",
+                "SELECT a FROM t WHERE b BETWEEN ?1 AND ?2 AND c == ?3",
+                vec![int(1), int(2), int(3)],
+            ),
+            (
+                "SELECT a FROM t WHERE (b < 1 OR (c != 'it''s')) AND NOT d > 4",
+                "SELECT a FROM t WHERE (b < ?1 OR (c != ?2)) AND NOT d > ?3",
+                vec![int(1), text("it's"), int(4)],
+            ),
+            (
+                "SELECT t.a FROM t JOIN u ON u.id = t.b AND u.kind = 7 WHERE t.id <= + 9",
+                "SELECT t.a FROM t JOIN u ON u.id = t.b AND u.kind = ?1 WHERE t.id <= ?2",
+                vec![int(7), int(9)],
+            ),
+            (
+                "SELECT a FROM t ORDER BY a LIMIT 10 OFFSET 20",
+                "SELECT a FROM t ORDER BY a LIMIT 10 OFFSET ?1",
+                vec![int(20)],
+            ),
+            (
+                "SELECT a FROM t WHERE CASE WHEN b = 1 THEN c = 2 ELSE 3 END",
+                "SELECT a FROM t WHERE CASE WHEN b = ?1 THEN c = ?2 ELSE 3 END",
+                vec![int(1), int(2)],
+            ),
+            (
+                "INSERT INTO t VALUES (1, 'a', NULL), (2, x'00', a + 5)",
+                "INSERT INTO t VALUES (?1, ?2, NULL), (?3, x'00', a + 5)",
+                vec![int(1), text("a"), int(2)],
+            ),
+            (
+                "REPLACE INTO main.t(a, b) VALUES (1, 2)",
+                "REPLACE INTO main.t(a, b) VALUES (?1, ?2)",
+                vec![int(1), int(2)],
+            ),
+            (
+                "INSERT INTO t(a) VALUES (1) ON CONFLICT(a) DO UPDATE SET b = 2, c = c + 3 WHERE d < 4",
+                "INSERT INTO t(a) VALUES (?1) ON CONFLICT(a) DO UPDATE SET b = ?2, c = c + ?3 WHERE d < ?4",
+                vec![int(1), int(2), int(3), int(4)],
+            ),
+            (
+                "UPDATE t SET a = 'x', b = b - 1, c = -5 WHERE d = 6",
+                "UPDATE t SET a = ?1, b = b - ?2, c = ?3 WHERE d = ?4",
+                vec![text("x"), int(1), int(-5), int(6)],
+            ),
+            (
+                "DELETE FROM t WHERE \"b c\" = 1 AND [d e] = 2 AND `f` = 3;",
+                "DELETE FROM t WHERE \"b c\" = ?1 AND [d e] = ?2 AND `f` = ?3",
+                vec![int(1), int(2), int(3)],
+            ),
+            // Comments around the statement are no part of its shape, those in
+            // it are.
+            (
+                "/* 1 */ -- 2\n SELECT a /* 3 */ FROM t WHERE b = 4 -- 5",
+                "SELECT a /* 3 */ FROM t WHERE b = ?1",
+                vec![int(4)],
+            ),
+            ("SELECT a FROM t /* 1 */;", "SELECT a FROM t", vec![]),
+            // A column may be called like the words that steer the scan.
+            (
+                "SELECT t.offset, t.\"limit\" FROM t WHERE t.values = 1 AND t.offset = 2",
+                "SELECT t.offset, t.\"limit\" FROM t WHERE t.values = ?1 AND t.offset = ?2",
+                vec![int(1), int(2)],
+            ),
+            // A BETWEEN inside parentheses has its own AND.
+            (
+                "SELECT a FROM t WHERE b BETWEEN (c BETWEEN 1 AND 2) AND 3 AND d",
+                "SELECT a FROM t WHERE b BETWEEN (c BETWEEN ?1 AND ?2) AND ?3 AND d",
+                vec![int(1), int(2), int(3)],
+            ),
+            (
+                "SELECT a FROM t WHERE b = 1 GROUP BY a HAVING count(*) > 2 ORDER BY a + 3 LIMIT 4",
+                "SELECT a FROM t WHERE b = ?1 GROUP BY a HAVING count(*) > 2 ORDER BY a + 3 LIMIT 4",
+                vec![int(1)],
+            ),
+        ];
+        for (sql, expected, values) in cases {
+            let (rewritten, params) = literals_out_of(sql).unwrap_or_else(|| panic!("{sql}"));
+            assert_eq!(rewritten, expected);
+            assert_eq!(params, values, "{sql}");
+        }
+    }
+
+    #[test]
+    fn a_literal_that_names_or_steers_something_stays() {
+        for sql in [
+            // Nothing else to take out, and no comment to leave out.
+            "SELECT 5, 'x', a = 5 FROM t",
+            "SELECT a AS five FROM t ORDER BY 1",
+            "SELECT a FROM t GROUP BY a + 1 HAVING sum(b) > 5",
+            "SELECT a FROM t LIMIT 5",
+            "SELECT a FROM t WHERE b LIKE 'x%'",
+            "SELECT a FROM t WHERE b IN (1, 2, 3)",
+            "SELECT a FROM t WHERE abs(b - 5) AND substr(c, 1, 2)",
+            "SELECT a FROM t WHERE b + 1",
+            "SELECT a FROM t WHERE 5 = b",
+            "SELECT a FROM t WHERE b = x'00'",
+            "SELECT a FROM t WHERE b = 1e3",
+            "SELECT a FROM t WHERE b = 0x10",
+            "SELECT a FROM t WHERE b = 9223372036854775808",
+            "SELECT a FROM t WHERE b = NULL",
+            "DELETE FROM t RETURNING a = 5",
+            // Statements of other kinds, and more than one.
+            "CREATE INDEX i ON t(a) WHERE b = 5",
+            "PRAGMA cache_size = 5",
+            "EXPLAIN SELECT a FROM t WHERE b = 5",
+            "WITH w AS (SELECT 1) SELECT a FROM w WHERE a = 5",
+            "SELECT a FROM t WHERE b = 5; SELECT 1",
+            // Parameters of its own, and a nested SELECT.
+            "SELECT a FROM t WHERE b = ?1 AND c = 5",
+            "SELECT a FROM t WHERE b = :b AND c = 5",
+            "SELECT a FROM t WHERE b = 5 AND c IN (SELECT 5)",
+            "SELECT a FROM t WHERE b = 5 UNION SELECT 5",
+            // No SQL.
+            "",
+            "-- only a comment",
+            "SELECT a FROM t WHERE b = 'open",
+            "SELECT a FROM t WHERE b = 5 /* open",
+            "SELECT a FROM t WHERE (b = 5",
+            "SELECT a FROM t WHERE b = 5)",
+        ] {
+            assert_eq!(literals_out_of(sql), None, "{sql}");
+        }
+        // The WHERE of a conflict target finds a partial index by its text.
+        assert_eq!(
+            literals_out_of("INSERT INTO t VALUES (1) ON CONFLICT(a) WHERE b = 2 DO NOTHING"),
+            Some((
+                "INSERT INTO t VALUES (?1) ON CONFLICT(a) WHERE b = 2 DO NOTHING".to_owned(),
+                vec![SqliteValue::Integer(1)]
+            ))
+        );
+        let name = "c".repeat(MAX_SHAPE_BYTES);
+        let long = format!("SELECT a FROM t WHERE b = 5 AND {name} IS NULL");
+        assert_eq!(literals_out_of(&long), None);
+    }
+
+    /// The tokens of `sql` as the parser's lexer reads them, but for its end.
+    fn tokens_of(sql: &str) -> Vec<TokenKind> {
+        let mut tokens: Vec<_> = fsqlite_parser::lexer::Lexer::tokenize(sql)
+            .into_iter()
+            .map(|token| token.kind)
+            .collect();
+        assert_eq!(tokens.pop(), Some(TokenKind::Eof), "{sql}");
+        tokens
+    }
+
+    #[test]
+    fn taking_the_literals_out_leaves_every_other_token() {
+        // Pieces of statements in every pairing. Read by the parser's own
+        // lexer, the rewritten text differs from the text as written in the
+        // parameters only, and each of them stands where a literal of its
+        // value stood.
+        let short = [
+            "0", "7", "-7", "+7", "- 7", "007", "1.5", "-0.25", "1e3", "2E-3", "0x1F", ".5", "5.",
+            "1_000", "''", "'it''s'", "'(;'", "x'00'", "X''", "NULL", "a", "a.b", "[5]", "`5`",
+            "(5)", "(a = 5)", "abs(-5)", "5 + 5", "a -5", "a->'$.x'", "a ->> 5", "NOT 5", "~5",
+            "-(5)", "- -5", "1 -- 2\n",
+        ];
+        let long = [
+            "9223372036854775807",
+            "9223372036854775808",
+            "-9223372036854775808",
+            "'-- no comment'",
+            "\"q\"\"5\"",
+            "'a' || 'b'",
+            "5 COLLATE nocase",
+            "CASE a WHEN 5 THEN 6 END",
+            "b BETWEEN 5 AND 6",
+            "1 /* 2 */",
+        ];
+        let values = [&short[..], &long[..]].concat();
+        // Where the first value goes, and the second.
+        let layouts = [
+            "SELECT a, 5 FROM t WHERE a = {1} AND b < {2}",
+            "SELECT a FROM t WHERE a={1} OR b>={2} ORDER BY a LIMIT 5 OFFSET 6;",
+            "SELECT a FROM t WHERE a BETWEEN {1} AND {2} AND c = 5",
+            "SELECT a FROM t JOIN u ON a = {1} WHERE b != {2} GROUP BY 1",
+            "INSERT INTO t VALUES ({1}, {2}), (5, 6)",
+            "INSERT INTO t VALUES ({1}) ON CONFLICT DO UPDATE SET a = {2} WHERE b = 5",
+            "UPDATE t SET a = {1}, b = b + {2} WHERE c = 5",
+            "/* 5 */ DELETE FROM t WHERE a <> {1} AND NOT b == {2} RETURNING a = 5",
+        ];
+        let mut rewritten = 0;
+        let mut taken = 0;
+        for layout in layouts {
+            for first in &values {
+                for second in &values {
+                    let sql = layout.replace("{1}", first).replace("{2}", second);
+                    let Some((shape, params)) = literals_out_of(&sql) else {
+                        continue;
+                    };
+                    rewritten += 1;
+                    taken += params.len();
+                    let mut written = tokens_of(&sql);
+                    if written.last() == Some(&TokenKind::Semicolon) {
+                        written.pop();
+                    }
+                    let mut written = written.into_iter();
+                    let mut next_parameter = 1;
+                    for token in tokens_of(&shape) {
+                        let mut original = written.next();
+                        let TokenKind::QuestionNum(number) = token else {
+                            assert_eq!(original, Some(token), "{sql}\n{shape}");
+                            continue;
+                        };
+                        assert_eq!(number, next_parameter, "{shape}");
+                        next_parameter += 1;
+                        let negative = original == Some(TokenKind::Minus);
+                        if negative || original == Some(TokenKind::Plus) {
+                            original = written.next();
+                        }
+                        let value = match original {
+                            Some(TokenKind::Integer(value)) => {
+                                SqliteValue::Integer(if negative { -value } else { value })
+                            }
+                            Some(TokenKind::Float(value)) => {
+                                SqliteValue::Float(if negative { -value } else { value })
+                            }
+                            Some(TokenKind::String(value)) => SqliteValue::from(value.as_str()),
+                            other => panic!("{other:?} came out of {sql}"),
+                        };
+                        assert_eq!(params[number as usize - 1], value, "{sql}\n{shape}");
+                    }
+                    assert_eq!(written.next(), None, "{sql}\n{shape}");
+                    assert_eq!(params.len() + 1, next_parameter as usize, "{shape}");
+                }
+            }
+        }
+        assert!(
+            rewritten > 10_000 && taken > rewritten,
+            "the pairings hold literals to take out: {taken} in {rewritten} statements"
+        );
+    }
+
+    #[test]
+    fn literals_spelled_another_way_make_another_shape() {
+        let key = |sql: &str| take_literals_out(sql).expect("literals to take out").key();
+        let filter = "SELECT a FROM t JOIN u ON b = {1} WHERE c < {2}";
+        let spellings = ["5", "1", "-5", "-1", "2.5", "-2.5", "'5'"];
+        let of =
+            |first: &str, second: &str| key(&filter.replace("{1}", first).replace("{2}", second));
+        let mut keys = Vec::new();
+        for first in spellings {
+            for second in spellings {
+                keys.push(of(first, second));
+            }
+        }
+        let shapes: std::collections::HashSet<_> = keys.iter().collect();
+        assert_eq!(shapes.len(), 49, "every pair of spellings is a shape");
+        // Another value of the same spelling is not, and a sign is one
+        // whichever it is.
+        assert_eq!(of("5", "'5'"), of("70000", "'it''s'"));
+        assert_eq!(of("1", "- 1"), of("0", "-1"));
+        assert_eq!(of("-5", "+ 2.5"), of("+1", "- 0.25"));
+        assert_ne!(
+            key("SELECT a, b FROM t, u WHERE c = 5"),
+            key("SELECT a, b FROM t, u WHERE c = 1"),
+            "a list of tables is a join"
+        );
+        for (one, other) in [
+            // Only a join takes a constant for a flag.
+            (
+                "SELECT a, b FROM t WHERE c = 5",
+                "SELECT a, b FROM t WHERE c = 1",
+            ),
+            ("DELETE FROM t WHERE c = -5", "DELETE FROM t WHERE c = -1"),
+            // No plan is chosen by a value that is only stored or skipped.
+            (
+                "INSERT INTO t VALUES (5, 'x')",
+                "INSERT INTO t VALUES ('x', -5)",
+            ),
+            (
+                "UPDATE t SET a = 5, b = b + 1 WHERE c = 'x'",
+                "UPDATE t SET a = 'x', b = b + 2.5 WHERE c = 'y'",
+            ),
+            (
+                "SELECT a FROM t WHERE b = 5 LIMIT 5 OFFSET 5",
+                "SELECT a FROM t WHERE b = 6 LIMIT 5 OFFSET 0",
+            ),
+        ] {
+            assert_eq!(key(one), key(other), "{one} and {other}");
+        }
+    }
+
+    #[test]
+    fn an_error_in_the_text_without_literals_is_found_in_the_text_as_written() {
+        let written = "/* first */ SELECT nope FROM t WHERE a = 12345 AND missing = 'x''y' ;";
+        let statement = take_literals_out(written).expect("literals to take out");
+        assert_eq!(
+            statement.sql,
+            "SELECT nope FROM t WHERE a = ?1 AND missing = ?2"
+        );
+        for (needle, at) in [
+            ("nope", "nope"),
+            ("missing", "missing"),
+            ("?1", "12345"),
+            ("?2", "'x''y'"),
+        ] {
+            let offset = statement.sql.find(needle).expect("in the rewritten text");
+            assert_eq!(
+                original_offset(&statement.slots, u32::try_from(offset).expect("fits")),
+                u32::try_from(written.find(at).expect("in the text as written")).expect("fits"),
+                "{needle}"
+            );
+        }
     }
 }
