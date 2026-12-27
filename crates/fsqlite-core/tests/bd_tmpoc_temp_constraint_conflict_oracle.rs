@@ -72,6 +72,44 @@ const REPLACE_BESIDE_ABORT: &[&str] = &[
 ];
 const G_ROWS: &str = "SELECT k, x, y FROM g ORDER BY k";
 
+const ROWID_KEY_REPLACE_BESIDE_UNIQUE: &[&str] = &[
+    "CREATE {T}TABLE k(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, v UNIQUE)",
+    "INSERT INTO k VALUES (1, 'x'), (2, 'y')",
+];
+const K_ROWS: &str = "SELECT id, v FROM k ORDER BY id";
+
+const UPDATE_ONTO_REPLACE: &[&str] = &[
+    "CREATE {T}TABLE r(id INTEGER PRIMARY KEY, a UNIQUE ON CONFLICT REPLACE)",
+    "INSERT INTO r VALUES (1, 'a1'), (2, 'a2'), (3, 'a3')",
+];
+const R_ROWS: &str = "SELECT id, a FROM r ORDER BY id";
+
+const TEXT_KEY_IGNORE_BESIDE_UNIQUE: &[&str] = &[
+    "CREATE {T}TABLE t(id TEXT PRIMARY KEY ON CONFLICT IGNORE, v UNIQUE)",
+    "INSERT INTO t VALUES ('a', 1), ('b', 2)",
+];
+const T_ROWS: &str = "SELECT id, v FROM t ORDER BY id";
+
+const TWO_COLUMN_IGNORE: &[&str] = &[
+    "CREATE {T}TABLE m(a, b, c, UNIQUE(a, b) ON CONFLICT IGNORE)",
+    "INSERT INTO m VALUES (1, 1, 'x'), (1, 2, 'y')",
+    "CREATE {T}TABLE src(a, b, c)",
+    "INSERT INTO src VALUES (1, 1, 'dup'), (2, 2, 'new'), (2, 2, 'dup2')",
+];
+const M_ROWS: &str = "SELECT a, b, c FROM m ORDER BY a, b, c";
+
+const ROWID_KEY_REPLACE_LATER_INDEX: &[&str] = &[
+    "CREATE {T}TABLE k2(id INTEGER PRIMARY KEY ON CONFLICT REPLACE, v, w)",
+    "INSERT INTO k2 VALUES (1, 'x', 'p'), (2, 'y', 'q')",
+];
+const K2_ROWS: &str = "SELECT id, v, w FROM k2 ORDER BY id";
+
+const ROWID_KEY_IGNORE_BESIDE_UNIQUE: &[&str] = &[
+    "CREATE {T}TABLE g2(id INTEGER PRIMARY KEY ON CONFLICT IGNORE, v UNIQUE)",
+    "INSERT INTO g2 VALUES (1, 'x'), (2, 'y')",
+];
+const G2_ROWS: &str = "SELECT id, v FROM g2 ORDER BY id";
+
 const WITHOUT_ROWID_REPLACE: &[&str] = &[
     "CREATE {T}TABLE w(id TEXT PRIMARY KEY ON CONFLICT REPLACE, v) WITHOUT ROWID",
     "INSERT INTO w VALUES ('1', 'old')",
@@ -79,6 +117,78 @@ const WITHOUT_ROWID_REPLACE: &[&str] = &[
 const W_ROWS: &str = "SELECT id, v FROM w ORDER BY id";
 
 const SCENARIOS: &[Scenario] = &[
+    Scenario {
+        name: "a later UNIQUE index beside a rowid key's REPLACE",
+        setup: ROWID_KEY_REPLACE_LATER_INDEX,
+        steps: &[
+            "CREATE UNIQUE INDEX k2v ON k2(v)",
+            "INSERT INTO k2 VALUES (1, 'y', 'r')",
+            "INSERT INTO k2 VALUES (1, 'z', 's')",
+            "REINDEX k2",
+            "INSERT INTO k2 VALUES (3, 'y', 't')",
+            "DROP INDEX k2v",
+            "INSERT INTO k2 VALUES (3, 'y', 't')",
+            "CREATE UNIQUE INDEX k2v ON k2(v)",
+        ],
+        dump: K2_ROWS,
+    },
+    Scenario {
+        name: "a rowid key's IGNORE beside a plain UNIQUE",
+        setup: ROWID_KEY_IGNORE_BESIDE_UNIQUE,
+        steps: &[
+            "INSERT INTO g2 VALUES (1, 'q')",
+            "INSERT INTO g2 VALUES (3, 'x')",
+            "INSERT INTO g2 VALUES (1, 'y')",
+            "INSERT INTO g2 VALUES (4, 'w')",
+            "UPDATE g2 SET id = 2 WHERE id = 4",
+            "UPDATE g2 SET v = 'x' WHERE id = 4",
+        ],
+        dump: G2_ROWS,
+    },
+    Scenario {
+        name: "a rowid key's REPLACE does not apply to another UNIQUE key",
+        setup: ROWID_KEY_REPLACE_BESIDE_UNIQUE,
+        steps: &[
+            "INSERT INTO k VALUES (1, 'y')",
+            "INSERT INTO k VALUES (1, 'z')",
+            "INSERT INTO k VALUES (3, 'z')",
+            "UPDATE k SET v = 'y' WHERE id = 3",
+            "UPDATE k SET id = 2 WHERE id = 3",
+            "INSERT OR REPLACE INTO k VALUES (4, 'y')",
+        ],
+        dump: K_ROWS,
+    },
+    Scenario {
+        name: "an UPDATE onto a UNIQUE ON CONFLICT REPLACE value",
+        setup: UPDATE_ONTO_REPLACE,
+        steps: &[
+            "UPDATE r SET a = 'a3' WHERE id = 2",
+            "UPDATE OR ABORT r SET a = 'a1' WHERE id = 2",
+            "UPDATE OR IGNORE r SET a = 'a1' WHERE id = 2",
+        ],
+        dump: R_ROWS,
+    },
+    Scenario {
+        name: "a TEXT PRIMARY KEY ON CONFLICT IGNORE beside a plain UNIQUE",
+        setup: TEXT_KEY_IGNORE_BESIDE_UNIQUE,
+        steps: &[
+            "INSERT INTO t VALUES ('a', 9), ('c', 3)",
+            "INSERT INTO t VALUES ('d', 1)",
+            "INSERT INTO t VALUES ('a', 2)",
+            "UPDATE t SET id = 'a' WHERE id = 'c'",
+        ],
+        dump: T_ROWS,
+    },
+    Scenario {
+        name: "a two-column UNIQUE ON CONFLICT IGNORE",
+        setup: TWO_COLUMN_IGNORE,
+        steps: &[
+            "INSERT INTO m SELECT a, b, c FROM src",
+            "UPDATE m SET b = 1 WHERE c = 'y'",
+            "UPDATE OR REPLACE m SET b = 1 WHERE c = 'y'",
+        ],
+        dump: M_ROWS,
+    },
     Scenario {
         name: "PRIMARY KEY ON CONFLICT REPLACE",
         setup: PK_REPLACE,

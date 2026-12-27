@@ -96586,11 +96586,18 @@ impl Connection {
                         // allocation and reload. Hidden WITHOUT ROWID PK slots
                         // still describe a real uniqueness contract even though
                         // they own no separate index root.
+                        let rowid_key_declares_conflict =
+                            Self::temp_table_rowid_key_declares_conflict(&col_infos);
                         for slot in &implicit_autoindex_slots {
                             // bd-tmpoc: a TEMP slot whose constraint declares
                             // ON CONFLICT is enforced by its MemDatabase index
-                            // (`temp_index_uses_mem_index`), as on rebuild.
-                            if target_is_temp && slot.declares_conflict_action() {
+                            // (`temp_index_uses_mem_index`), as on rebuild, and
+                            // so is every slot of a table whose INTEGER PRIMARY
+                            // KEY declares one (`temp_index_uses_mem_index_in`).
+                            if target_is_temp
+                                && (slot.declares_conflict_action()
+                                    || rowid_key_declares_conflict)
+                            {
                                 continue;
                             }
                             let Some(col_indices) = slot
@@ -97535,7 +97542,9 @@ impl Connection {
                         dropped_root_page = Some(removed.root_page);
                         dropped_index_name.clone_from(&removed.name);
                         dropped_temp = is_temp;
-                        if is_temp && removed.is_unique && !Self::temp_index_uses_mem_index(&removed)
+                        if is_temp
+                            && removed.is_unique
+                            && !Self::temp_index_uses_mem_index_in(table, &removed)
                         {
                             let columns = removed
                                 .columns
@@ -102568,7 +102577,9 @@ impl Connection {
             .into_iter()
             .map(|target| {
                 let is_temp = temp_roots.contains(&target.table.root_page);
-                let program = if is_temp && !Self::temp_index_uses_mem_index(&target.index) {
+                let program = if is_temp
+                    && !Self::temp_index_uses_mem_index_in(&target.table, &target.index)
+                {
                     None
                 } else {
                     Some(self.prepare_index_backfill(&target.table, &target.index)?)
@@ -102842,8 +102853,11 @@ impl Connection {
             .contains(&table_name.to_ascii_lowercase());
         let has_expression_term = !bound_index.key_expressions.is_empty();
         let has_where_clause = bound_index.where_clause.is_some();
-        let temp_uses_mem_index =
-            target_is_temp && stmt.unique && (has_expression_term || has_where_clause);
+        let temp_uses_mem_index = target_is_temp
+            && stmt.unique
+            && (has_expression_term
+                || has_where_clause
+                || Self::temp_table_rowid_key_declares_conflict(&table_schema.columns));
         let col_names = bound_index.columns.clone();
         let key_collations = bound_index.key_collations.clone();
 
@@ -126952,7 +126966,7 @@ impl Connection {
             new_db.create_table_at(temp_schema.root_page, temp_schema.columns.len());
             for index in &temp_schema.indexes {
                 new_db.create_table_at(index.root_page, 0);
-                if Self::temp_index_uses_mem_index(index) {
+                if Self::temp_index_uses_mem_index_in(temp_schema, index) {
                     let entries = self
                         .db
                         .borrow()
@@ -126973,7 +126987,9 @@ impl Connection {
                 for index in temp_schema
                     .indexes
                     .iter()
-                    .filter(|index| index.is_unique && !Self::temp_index_uses_mem_index(index))
+                    .filter(|index| {
+                        index.is_unique && !Self::temp_index_uses_mem_index_in(temp_schema, index)
+                    })
                 {
                     let Some(columns) = index
                         .columns
@@ -127405,6 +127421,26 @@ impl Connection {
                 || index.conflict_action.is_some())
     }
 
+    /// bd-tmpoc: whether a TEMP table's INTEGER PRIMARY KEY declares `ON
+    /// CONFLICT`. That key is the rowid, not an index, and the in-memory Insert
+    /// resolves a column group's conflict under the Insert's one action, which is
+    /// that key's: an `ON CONFLICT REPLACE` key replaced the row holding another
+    /// key's value. So every UNIQUE key of such a table is a `MemDatabase` index,
+    /// which the codegen checks under its own action before the row's REPLACE
+    /// (`emit_unique_checks_before_rowid_replace`), as stock does.
+    fn temp_table_rowid_key_declares_conflict(columns: &[ColumnInfo]) -> bool {
+        columns
+            .iter()
+            .any(|column| column.is_ipk && column.conflict_action.is_some())
+    }
+
+    /// [`Self::temp_index_uses_mem_index`] for an index of `table`, with the rule
+    /// of [`Self::temp_table_rowid_key_declares_conflict`].
+    fn temp_index_uses_mem_index_in(table: &TableSchema, index: &IndexSchema) -> bool {
+        Self::temp_index_uses_mem_index(index)
+            || (index.is_unique && Self::temp_table_rowid_key_declares_conflict(&table.columns))
+    }
+
     /// Remove TEMP indexes from a statement-local SELECT codegen snapshot.
     ///
     /// `MemTable` enforces plain uniqueness directly while expression/partial
@@ -127427,7 +127463,12 @@ impl Connection {
     fn retain_temp_dml_indexes_for_codegen(schema: &mut [TableSchema], temp_roots: &HashSet<i32>) {
         for table in schema {
             if temp_roots.contains(&table.root_page) {
-                table.indexes.retain(Self::temp_index_uses_mem_index);
+                let rowid_key_declares_conflict =
+                    Self::temp_table_rowid_key_declares_conflict(&table.columns);
+                table.indexes.retain(|index| {
+                    Self::temp_index_uses_mem_index(index)
+                        || (index.is_unique && rowid_key_declares_conflict)
+                });
             }
         }
     }
