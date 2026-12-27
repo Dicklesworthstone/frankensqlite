@@ -820,7 +820,9 @@ mod tests {
         let mutex_value = Arc::new(Mutex::new(42u64));
         let mutex_reads = Arc::new(AtomicU64::new(0));
         let mutex_stop = Arc::new(AtomicBool::new(false));
-        let mutex_barrier = Arc::new(Barrier::new(THREADS));
+        // This thread waits too: on a busy machine the window could otherwise
+        // close before the last reader has been started.
+        let mutex_barrier = Arc::new(Barrier::new(THREADS + 1));
 
         let mut mutex_handles = Vec::with_capacity(THREADS);
         for _ in 0..THREADS {
@@ -843,6 +845,7 @@ mod tests {
             }));
         }
 
+        mutex_barrier.wait();
         thread::sleep(Duration::from_millis(DURATION_MS));
         mutex_stop.store(true, Ordering::Release);
         let mutex_wrong: u64 = mutex_handles
@@ -855,7 +858,7 @@ mod tests {
         let sl = Arc::new(SeqLock::new(42));
         let sl_reads = Arc::new(AtomicU64::new(0));
         let sl_stop = Arc::new(AtomicBool::new(false));
-        let sl_barrier = Arc::new(Barrier::new(THREADS));
+        let sl_barrier = Arc::new(Barrier::new(THREADS + 1));
 
         let mut sl_handles = Vec::with_capacity(THREADS);
         for _ in 0..THREADS {
@@ -878,6 +881,7 @@ mod tests {
             }));
         }
 
+        sl_barrier.wait();
         thread::sleep(Duration::from_millis(DURATION_MS));
         sl_stop.store(true, Ordering::Release);
         let sl_wrong: u64 = sl_handles
