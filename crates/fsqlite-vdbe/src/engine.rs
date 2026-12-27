@@ -19327,10 +19327,12 @@ impl VdbeEngine {
         if let Some(index_metas) = table_index_meta.get(&tbl_cursor_id) {
             for meta in index_metas.iter() {
                 if meta.column_indices.is_empty() {
-                    // Partial and expression index keys cannot be rebuilt
-                    // from plain column offsets alone. Every rowid-table
-                    // secondary key ends with the table rowid, so scan for
-                    // that exact victim suffix instead of leaving an orphan.
+                    // An expression index key, or one over a VIRTUAL
+                    // generated column, cannot be rebuilt from plain column
+                    // offsets alone. Every rowid-table secondary key ends
+                    // with the table rowid, so scan for that exact victim
+                    // suffix instead of leaving an orphan. A partial index
+                    // on plain columns has its offsets (bd-w4pr1.38.2).
                     self.delete_index_entry_for_rowid(meta.cursor_id, conflict_rowid)
                         .await?;
                     continue;

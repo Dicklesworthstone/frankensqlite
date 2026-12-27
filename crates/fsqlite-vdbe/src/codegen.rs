@@ -703,10 +703,13 @@ impl IndexSchema {
     }
 
     /// Whether REPLACE cleanup metadata can reconstruct the key from raw row
-    /// payload columns alone.
+    /// payload columns alone. A partial index can (bd-w4pr1.38.2): its key
+    /// ends with the rowid, so the seek for a victim's key finds the entry
+    /// when the victim satisfied the index's WHERE and nothing when it did
+    /// not, which is what evaluating that WHERE would decide.
     #[must_use]
     pub fn supports_replace_cleanup_meta(&self) -> bool {
-        self.supports_direct_column_lookup()
+        self.has_plain_column_key()
     }
 
     /// Human-readable key label for diagnostics / constraint errors.
@@ -49540,12 +49543,14 @@ fn register_table_index_meta(b: &mut ProgramBuilder, table: &TableSchema, table_
         .enumerate()
         .map(|(idx_offset, index)| {
             let cursor_id = table_cursor + 1 + idx_offset as i32;
-            // Direct, non-partial column indexes can reconstruct their exact
-            // key from the victim table payload. Partial and expression
-            // indexes cannot, and neither can a key over a VIRTUAL generated
-            // column, which the payload leaves out (bd-w4pr1.31): an empty
-            // list tells the engine to locate the victim entry by its trailing
-            // rowid instead.
+            // An index whose key terms are all plain columns, partial or not,
+            // can rebuild its exact key from the victim table payload (a
+            // partial index has no entry for a victim outside its WHERE, and
+            // the seek then finds none: bd-w4pr1.38.2). Expression indexes
+            // cannot, and neither can a key over a VIRTUAL generated column,
+            // which the payload leaves out (bd-w4pr1.31): an empty list tells
+            // the engine to locate the victim entry by its trailing rowid
+            // instead.
             let column_indices: Vec<usize> = if index.supports_replace_cleanup_meta() {
                 index
                     .columns
