@@ -63017,12 +63017,15 @@ impl Connection {
                     // clause cannot be handled by the VDBE emit_scalar_subquery
                     // (which only opens one table cursor). Route through the
                     // connection-level fallback which can inline-evaluate them.
+                    // The join executor alone gives a row for every row that
+                    // passes the WHERE, so an aggregate came back as that many
+                    // NULLs (bd-u9cs3); the shared fallback folds it.
                     self.admit_select_mem_fallback(cx, "correlated_join_subquery_fallback")
                         .await?;
-                    let rewritten = lean_future(|| self.rewrite_in_subqueries_select(select, params)).await?;
-                    let bound =
-                        bind_placeholders_in_select_for_fallback(rewritten.as_ref(), params)?;
-                    boxed_future(|| self.execute_join_select(&bound, None)).await
+                    boxed_future(|| {
+                        self.execute_correlated_subquery_where_fallback(cx, select, params)
+                    })
+                    .await
                 } else if select_needs_short_circuit_fallback(self, select) {
                     // Bind parameters without executing guarded subqueries.
                     // The row evaluator handles filters and values separately:
@@ -179723,12 +179726,15 @@ fn select_has_unsupported_correlated_scalar_subquery(
 
 /// bd-jf4s4: whether a correlated EXISTS in `select` is a shape
 /// `emit_exists_subquery` would compile wrong: one its one-table scan does
-/// not answer, or one whose scan cannot read what it holds (bd-6taya).
+/// not answer, or one whose scan cannot read what it holds (bd-6taya). So is
+/// a correlated subquery of any kind that holds an uncompiled one (bd-idipr).
 fn select_has_unsupported_correlated_exists_subquery(
     select: &SelectStatement,
     conn: &Connection,
 ) -> bool {
+    let has_subquery = Cell::new(false);
     select_contains_subquery_matching(select, conn, &|subquery, conn| {
+        has_subquery.set(true);
         matches!(
             subquery,
             SubqueryExprRef::Exists(inner)
@@ -179736,7 +179742,13 @@ fn select_has_unsupported_correlated_exists_subquery(
                     || table_scan_misreads_an_operand(inner, conn))
                     && is_correlated_subquery_in_connection(inner, conn)
         )
-    })
+    }) || (has_subquery.get()
+        && select_holds_uncompiled_subquery(select, conn)
+        && select_contains_subquery_matching(
+            select,
+            conn,
+            &correlated_subquery_holds_uncompiled_one,
+        ))
 }
 
 // bd-k66zh: an aggregate call inside a subquery can belong to an enclosing
@@ -182233,10 +182245,13 @@ fn from_is_one_base_table(from: &FromClause, conn: &Connection) -> bool {
 /// bd-h7hox: whether `expr`, part of an UPDATE or DELETE, holds a correlated
 /// subquery the DML codegen compiles wrong: an EXISTS or scalar subquery its
 /// one-table scan does not answer, one whose scan cannot read what it holds
-/// (bd-6taya), or an IN subquery (its probe cannot read the row being
-/// changed). Nested subqueries count.
+/// (bd-6taya), an IN subquery (its probe cannot read the row being changed),
+/// or one that holds an uncompiled subquery (bd-idipr). Nested subqueries
+/// count.
 fn dml_expr_has_uncompiled_correlated_subquery(expr: &Expr, conn: &Connection) -> bool {
+    let has_subquery = Cell::new(false);
     expr_contains_subquery_matching_deep(expr, conn, &|subquery, conn| {
+        has_subquery.set(true);
         let (inner, answered) = match subquery {
             SubqueryExprRef::Exists(inner) => {
                 (inner, exists_subquery_answered_by_table_scan(inner, conn))
@@ -182251,7 +182266,70 @@ fn dml_expr_has_uncompiled_correlated_subquery(expr: &Expr, conn: &Connection) -
         } else {
             is_correlated_subquery_in_connection(inner, conn)
         }
-    })
+    }) || (has_subquery.get()
+        && expr_holds_uncompiled_subquery(expr, conn)
+        && expr_contains_subquery_matching_deep(
+            expr,
+            conn,
+            &correlated_subquery_holds_uncompiled_one,
+        ))
+}
+
+/// bd-idipr: whether the code generator has a program for `subquery` where it
+/// stands: the scan of one base table, or the set of an IN.
+fn subquery_is_compiled(subquery: SubqueryExprRef<'_>, conn: &Connection) -> bool {
+    match subquery {
+        SubqueryExprRef::Scalar(inner) => scalar_subquery_answered_by_table_scan(inner, conn),
+        SubqueryExprRef::Exists(inner) => exists_subquery_answered_by_table_scan(inner, conn),
+        SubqueryExprRef::In(inner) => in_subquery_supported_by_vdbe(inner, conn),
+    }
+}
+
+/// bd-idipr: whether `expr` is an `x IN name` that reads `name` through a
+/// schema, a view or a virtual table, which the IN probe cannot scan. It asks
+/// the same of `name` as of the `SELECT * FROM name` it stands for.
+fn is_uncompiled_in_table(expr: &Expr, conn: &Connection) -> bool {
+    matches!(expr, Expr::In { set: InSet::Table(name), .. }
+        if !in_subquery_supported_by_vdbe(&in_table_name_to_select_statement(name), conn))
+}
+
+/// Whether `expr` holds, at any depth, a subquery the code generator has no
+/// program for (bd-idipr).
+fn expr_holds_uncompiled_subquery(expr: &Expr, conn: &Connection) -> bool {
+    expr_contains_deep_match_iter(
+        expr,
+        conn,
+        &|subquery, conn| !subquery_is_compiled(subquery, conn),
+        &|expr| is_uncompiled_in_table(expr, conn),
+    )
+}
+
+/// [`expr_holds_uncompiled_subquery`] for a whole SELECT.
+fn select_holds_uncompiled_subquery(select: &SelectStatement, conn: &Connection) -> bool {
+    select_contains_deep_match_iter(
+        select,
+        conn,
+        &|subquery, conn| !subquery_is_compiled(subquery, conn),
+        &|expr| is_uncompiled_in_table(expr, conn),
+    )
+}
+
+/// bd-idipr: whether `subquery` is correlated and holds an uncompiled one.
+///
+/// The rewrites replace an uncorrelated subquery by its value before a program
+/// is compiled, but keep a correlated one as written, with every subquery in
+/// it. Its scan would read the first table of a joined operand and take a
+/// `SELECT 3 WHERE 0` for 3, and has no set for an IN over a UNION, so such a
+/// subquery is evaluated for each outer row instead.
+fn correlated_subquery_holds_uncompiled_one(
+    subquery: SubqueryExprRef<'_>,
+    conn: &Connection,
+) -> bool {
+    let (SubqueryExprRef::Scalar(inner)
+    | SubqueryExprRef::Exists(inner)
+    | SubqueryExprRef::In(inner)) = subquery;
+    select_holds_uncompiled_subquery(inner, conn)
+        && is_correlated_subquery_in_connection(inner, conn)
 }
 
 /// bd-6taya: whether `sub`, a subquery the compiled one-table scan answers,
@@ -183432,16 +183510,24 @@ fn expr_has_in_subquery_operand_requiring_semantic_fallback(
 /// Whether a prepared SELECT holding `expr` must be dispatched on every
 /// execution, because a subquery in it is one the compiled program cannot
 /// answer. Nested subqueries count: prepare leaves them as written (bd-384q6),
-/// so the code generator meets each of them.
+/// so the code generator meets each of them. So does an `x IN name` that it
+/// cannot scan `name` for (bd-idipr).
 fn expr_requires_prepared_select_dispatch(expr: &Expr, conn: &Connection) -> bool {
     expr_has_in_subquery_operand_requiring_semantic_fallback(expr, conn)
-        || expr_contains_subquery_matching_deep(expr, conn, &|subquery, conn| match subquery {
-            SubqueryExprRef::Scalar(subquery) => {
-                !scalar_subquery_supported_by_vdbe(subquery, conn, None)
-            }
-            SubqueryExprRef::Exists(subquery) => !exists_subquery_supported_by_vdbe(subquery, conn),
-            SubqueryExprRef::In(subquery) => !in_subquery_supported_by_vdbe(subquery, conn),
-        })
+        || expr_contains_deep_match_iter(
+            expr,
+            conn,
+            &|subquery, conn| match subquery {
+                SubqueryExprRef::Scalar(subquery) => {
+                    !scalar_subquery_supported_by_vdbe(subquery, conn, None)
+                }
+                SubqueryExprRef::Exists(subquery) => {
+                    !exists_subquery_supported_by_vdbe(subquery, conn)
+                }
+                SubqueryExprRef::In(subquery) => !in_subquery_supported_by_vdbe(subquery, conn),
+            },
+            &|expr| is_uncompiled_in_table(expr, conn),
+        )
 }
 
 fn exists_subquery_supported_by_vdbe(sub: &SelectStatement, conn: &Connection) -> bool {
@@ -183741,13 +183827,19 @@ fn select_needs_short_circuit_fallback(
     };
     // Defensive: earlier cascade branches already peel joins / subquery sources /
     // table-function sources / grouped aggregates / windows; keep this to the
-    // plain single-table source the short-circuit fallback handles cleanly.
+    // plain single-table source the short-circuit fallback handles cleanly. Its
+    // grouped executor also applies the HAVING of an aggregate result list.
     if !from.joins.is_empty()
         || !matches!(from.source, TableOrSubquery::Table { .. })
         || !group_by.is_empty()
-        || having.is_some()
+        || (having.is_some() && !conn.has_implicit_aggregation_with_registry(select))
     {
         return false;
+    }
+    fn holds_nonlowerable(conn: &Connection, e: &Expr) -> bool {
+        expr_contains_deep_match_iter(e, conn, &subquery_is_noncorrelated_nonlowerable, &|expr| {
+            is_uncompiled_in_table(expr, conn)
+        })
     }
     fn walk(conn: &Connection, e: &Expr) -> bool {
         match e {
@@ -183756,38 +183848,19 @@ fn select_needs_short_circuit_fallback(
                 left,
                 right,
                 ..
-            } => {
-                expr_contains_subquery_matching_deep(
-                    left,
-                    conn,
-                    &subquery_is_noncorrelated_nonlowerable,
-                ) || expr_contains_subquery_matching_deep(
-                    right,
-                    conn,
-                    &subquery_is_noncorrelated_nonlowerable,
-                )
-            }
+            } => holds_nonlowerable(conn, left) || holds_nonlowerable(conn, right),
             Expr::UnaryOp {
                 op: UnaryOp::Not,
                 expr: inner,
                 ..
-            } => expr_contains_subquery_matching_deep(
-                inner,
-                conn,
-                &subquery_is_noncorrelated_nonlowerable,
-            ),
+            } => holds_nonlowerable(conn, inner),
             _ => e.any_operand(|child| walk(conn, child)),
         }
     }
     where_clause.as_ref().is_some_and(|expr| walk(conn, expr))
         || columns.iter().any(|column| {
             matches!(column, ResultColumn::Expr { expr, .. }
-                if has_guarded_subquery(expr)
-                    && expr_contains_subquery_matching_deep(
-                        expr,
-                        conn,
-                        &subquery_is_noncorrelated_nonlowerable,
-                    ))
+                if has_guarded_subquery(expr) && holds_nonlowerable(conn, expr))
         })
 }
 
@@ -183882,7 +183955,10 @@ fn scalar_subquery_supported_by_vdbe(
             if !where_clause.as_deref().is_some_and(|where_expr| {
                 scalar_expr_has_invalid_local_binding(where_expr, table, table_label)
             }) {
-                return true;
+                // The checks above stop at a nested subquery. One that reads
+                // a column of the enclosing row makes `sub` correlated, and
+                // the scan reads that column as NULL (bd-idipr).
+                return !table_scan_misreads_an_operand(sub, conn);
             }
             // bd-phboe mechanism (a): the strict WHERE check rejected the
             // clause — admit exactly the one correlated shape the VDBE
@@ -183892,6 +183968,7 @@ fn scalar_subquery_supported_by_vdbe(
             // correlated-EXISTS count-semijoin carve-out uses. Every other
             // correlated shape keeps routing to the connection evaluator.
             correlated_exists_matches_count_semijoin_shape(sub, &conn.schema.borrow(), outer)
+                && !table_scan_misreads_an_operand(sub, conn)
         }
         SelectCore::Values(_) => false,
     }
@@ -184052,8 +184129,10 @@ fn in_subquery_supported_by_vdbe(sub: &SelectStatement, conn: &Connection) -> bo
                 return false;
             };
             // The native IN probe fills its set from a B-tree scan; a virtual
-            // table has none, so its rows are materialized by dispatch.
-            if index_hint.is_some()
+            // table has none, so its rows are materialized by dispatch. The
+            // probe takes no name with a schema either.
+            if name.schema.is_some()
+                || index_hint.is_some()
                 || time_travel.is_some()
                 || conn.table_name_is_virtual(&name.name)
             {
@@ -184067,6 +184146,13 @@ fn in_subquery_supported_by_vdbe(sub: &SelectStatement, conn: &Connection) -> bo
             }
         }
         SelectCore::Values(_) => return false,
+    }
+    // Nor does the probe run a subquery in its LIMIT or OFFSET (bd-idipr).
+    if sub.limit.as_ref().is_some_and(|limit| {
+        limit.limit.contains_subquery()
+            || limit.offset.as_ref().is_some_and(Expr::contains_subquery)
+    }) {
+        return false;
     }
 
     !(in_subquery_needs_eager_eval(sub, conn)

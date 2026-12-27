@@ -204,6 +204,27 @@ pub(super) fn expr_contains_deep_iter(
     subquery_matching_deep_walk(DeepSubqueryItem::Expr(root), conn, &|_, _| false, matches)
 }
 
+/// Whether, in `root` or one of its subqueries, `predicate` accepts a
+/// subquery or `matches` an expression.
+pub(super) fn expr_contains_deep_match_iter(
+    root: &Expr,
+    conn: &Connection,
+    predicate: &dyn Fn(SubqueryExprRef<'_>, &Connection) -> bool,
+    matches: &dyn Fn(&Expr) -> bool,
+) -> bool {
+    subquery_matching_deep_walk(DeepSubqueryItem::Expr(root), conn, predicate, matches)
+}
+
+/// [`expr_contains_deep_match_iter`] for a whole SELECT.
+pub(super) fn select_contains_deep_match_iter(
+    root: &SelectStatement,
+    conn: &Connection,
+    predicate: &dyn Fn(SubqueryExprRef<'_>, &Connection) -> bool,
+    matches: &dyn Fn(&Expr) -> bool,
+) -> bool {
+    subquery_matching_deep_walk(DeepSubqueryItem::Select(root), conn, predicate, matches)
+}
+
 pub(super) fn select_contains_subquery_matching_iter(
     root: &SelectStatement,
     conn: &Connection,

@@ -2914,21 +2914,8 @@ impl Connection {
     /// expressions are projected through SELECT at the changed-row boundary.
     fn returning_has_uncompiled_subquery(&self, returning: &[ResultColumn]) -> bool {
         returning.iter().any(|column| {
-            let ResultColumn::Expr { expr, .. } = column else {
-                return false;
-            };
-            expr_contains_subquery_matching_deep(expr, self, &|subquery, conn| match subquery {
-                SubqueryExprRef::Scalar(inner) => {
-                    !scalar_subquery_answered_by_table_scan(inner, conn)
-                }
-                SubqueryExprRef::Exists(inner) => {
-                    !exists_subquery_answered_by_table_scan(inner, conn)
-                }
-                SubqueryExprRef::In(inner) => {
-                    !in_subquery_supported_by_vdbe(inner, conn)
-                        || is_correlated_subquery_with_schema(inner, &conn.schema.borrow())
-                }
-            })
+            matches!(column, ResultColumn::Expr { expr, .. }
+                if expr_holds_uncompiled_subquery(expr, self))
         })
     }
 
@@ -3049,6 +3036,7 @@ impl Connection {
         // which stock evaluates once at that row.
         let returning_projection = if !is_live_vtab
             && (self.returning_has_uncompiled_subquery(&insert.returning)
+                || self.returning_has_uncompiled_correlated_subquery(&insert.returning)
                 || self.returning_defers_fold(&insert.returning, table_name))
         {
             self.log_mem_execution_fallback("insert", "insert_row_by_row_returning_fallback")?;
