@@ -4321,10 +4321,13 @@ mod tests {
         }
         let temp = tempfile::tempdir().unwrap();
         let db_path = temp.path().join("wal-commit-path-profile.db");
-        // Keep a peer transaction on this file for the whole measurement.
-        // A sole writer can bypass the group committer and its histograms.
-        let peer = open_connection(&db_path).unwrap();
-        crate::block_on(peer.execute("BEGIN")).unwrap();
+        // Keep two peer transactions on this file for the whole measurement.
+        // A writer beside fewer bypasses the group committer and its
+        // histograms (bd-mh7cs).
+        let peers = [(); 2].map(|()| open_connection(&db_path).unwrap());
+        for peer in &peers {
+            crate::block_on(peer.execute("BEGIN")).unwrap();
+        }
         let oplog = preset_commutative_inserts_disjoint_keys("wal-commit-path", 29, 1, 8);
         let config = FsqliteExecConfig {
             collect_hot_path_profile: true,
@@ -4333,7 +4336,9 @@ mod tests {
         };
 
         let report = run_oplog_fsqlite(&db_path, &oplog, &config).unwrap();
-        crate::block_on(peer.execute("ROLLBACK")).unwrap();
+        for peer in &peers {
+            crate::block_on(peer.execute("ROLLBACK")).unwrap();
+        }
         let profile = report
             .hot_path_profile
             .expect("collect_hot_path_profile should populate report");
