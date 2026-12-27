@@ -21,6 +21,11 @@
 //! change too. Like stock, the key now takes NUMERIC affinity and matches no
 //! row unless that makes it an integer.
 //!
+//! bd-w4pr1.38.84: the form with an ORDER BY still scanned, and so did an
+//! EXISTS whose equality pins only the first column of a wider index. `DELETE
+//! FROM u WHERE NOT EXISTS (SELECT 1 FROM t WHERE t.g = u.id)` over an index
+//! on `t(g, n)` read all of `t` for each row of `u`. Both now seek.
+//!
 //! `seeking_subqueries_match_stock` compares each statement with rusqlite's
 //! bundled SQLite: the change count and the changed tables, or a SELECT's
 //! rows. It covers order-sensitive aggregates (`group_concat`, a float `sum`),
@@ -28,8 +33,8 @@
 //! ROWID and hidden-rowid inner tables, and bound parameters. In memory and in
 //! a file, ad hoc and prepared.
 //!
-//! `seeking_subqueries_visit_few_rows` bounds the opcodes such an UPDATE runs
-//! over 1,000 rows, which a scan per row exceeds many times over.
+//! `seeking_subqueries_visit_few_rows` bounds the opcodes that such a change of
+//! 1,000 rows runs, which a scan per row exceeds many times over.
 
 use std::sync::{Mutex, MutexGuard};
 
@@ -105,7 +110,8 @@ async fn fq(
 /// on the order it adds in, and the largest rowid. `w` and `h` hold the same
 /// keys without a rowid and with a hidden one. `m` has a three-column index
 /// whose last column is not in rowid order, NULL keys, and indexes whose
-/// leading term is descending or NOCASE; `q` has a UNIQUE constraint's index.
+/// leading term is descending or NOCASE, and a partial one; `q` has a UNIQUE
+/// constraint's index, and `z` has two-column keys without a rowid.
 const SCHEMA: &str = "\
 CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT, g INTEGER, n INTEGER, r REAL);\
 CREATE INDEX t_g ON t(g);\
@@ -133,20 +139,33 @@ CREATE INDEX m_abc ON m(a, b, c);\
 CREATE INDEX m_da ON m(d DESC, a);\
 CREATE INDEX m_bd ON m(b COLLATE NOCASE, d);\
 CREATE INDEX m_ea ON m(e, a);\
+CREATE INDEX m_part ON m(c, d) WHERE d > 2;\
 CREATE TABLE q(a INTEGER, b INTEGER, n INTEGER, UNIQUE(a, b));\
-INSERT INTO q SELECT n, g, max(id) FROM t GROUP BY n, g;";
+INSERT INTO q SELECT n, g, max(id) FROM t GROUP BY n, g;\
+CREATE TABLE z(a INTEGER, b INTEGER, n INTEGER, PRIMARY KEY(a, b)) WITHOUT ROWID;\
+INSERT INTO z SELECT id % 6, id, id * 3 FROM m;\
+CREATE INDEX z_nb ON z(n, b);";
 
 // rusqlite's bundled SQLite enforces foreign keys by default; fsqlite does not.
 const RESET: &str = "PRAGMA foreign_keys = OFF; DROP TABLE IF EXISTS u; DROP TABLE IF EXISTS p;\
+     DROP TABLE IF EXISTS d;\
      CREATE TABLE u(id INTEGER PRIMARY KEY, v TEXT, g INTEGER, n INTEGER, r REAL);\
      INSERT INTO u SELECT * FROM t ORDER BY id;\
+     CREATE TABLE d(id INTEGER PRIMARY KEY, g INTEGER, n INTEGER);\
+     CREATE INDEX d_gn ON d(g, n);\
+     INSERT INTO d SELECT id, g * 2, n FROM t WHERE id < 40 ORDER BY id;\
      CREATE TABLE p(id INTEGER PRIMARY KEY, val, a, b);\
      INSERT INTO p(id, val) VALUES (1, 5), (2, 5.0), (3, '5'), (4, '5.0'), (5, ' 5'), \
        (6, x'35'), (7, NULL), (8, 5.5), (9, -1), (10, 9223372036854775807), (11, '3'), \
        (12, 3.0), (13, 'v3'), (14, 1e300), (15, '0x5'), (16, 9.3e18), (17, '5e0'), \
        (18, ' 5 '), (19, -0.0), (20, '9223372036854775807');";
 
-const CHECKS: &[&str] = &["SELECT * FROM u ORDER BY id", "SELECT * FROM p ORDER BY id"];
+const CHECKS: &[&str] = &[
+    "SELECT * FROM u ORDER BY id",
+    "SELECT * FROM p ORDER BY id",
+    "SELECT * FROM d ORDER BY id",
+    "SELECT g, n, id FROM d INDEXED BY d_gn ORDER BY g, n, id",
+];
 
 const STATEMENTS: &[(&str, &[i64])] = &[
     // Integer-literal rowid bounds: an aggregate seeks the range.
@@ -528,6 +547,171 @@ const STATEMENTS: &[(&str, &[i64])] = &[
          WHERE u.id > ?2",
         &[2, 10],
     ),
+    // bd-w4pr1.38.84: with an ORDER BY the same seeks fill the sorter. Rows
+    // with equal sort keys stay in the order of the walk, stock's order.
+    (
+        "UPDATE u SET n = (SELECT x.id FROM t AS x WHERE x.g = u.g ORDER BY x.n LIMIT 1)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT x.id FROM t AS x WHERE x.g = u.g \
+         ORDER BY x.n DESC LIMIT 1 OFFSET 2)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT x.id FROM t AS x WHERE x.g = u.g AND x.n <> u.n \
+         ORDER BY x.id DESC LIMIT 1)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT m.id FROM m WHERE m.a = u.n ORDER BY m.b DESC, m.c LIMIT 1), \
+         r = (SELECT m.c FROM m WHERE m.a = u.n ORDER BY m.c DESC LIMIT 1)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT m.id FROM m WHERE m.a = u.n AND m.d <> 2 \
+         ORDER BY m.d, m.a LIMIT 1 OFFSET 1)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT m.id FROM m WHERE m.a = u.n AND m.b = 'b1' \
+         ORDER BY m.id DESC LIMIT 1)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT x.id FROM t AS x WHERE x.r > u.r AND x.r < u.r + 1 \
+         ORDER BY x.n, x.id DESC LIMIT 1 OFFSET 1)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT x.id FROM t AS x WHERE x.id > 70 AND x.n = u.n \
+         ORDER BY x.r DESC LIMIT 1)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT m.id FROM m WHERE m.d = u.n ORDER BY m.c LIMIT 1), \
+         r = (SELECT m.id FROM m WHERE m.e = 'X' || (u.id % 4) ORDER BY m.c DESC LIMIT 1)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT m.id FROM m WHERE m.b = 'B' || (u.id % 3) COLLATE NOCASE \
+         ORDER BY m.c LIMIT 1), \
+         r = (SELECT m.id FROM m WHERE m.a = u.n ORDER BY m.c LIMIT 0)",
+        &[],
+    ),
+    (
+        "UPDATE p SET a = (SELECT t.id FROM t WHERE t.g = p.val ORDER BY t.n DESC, t.id LIMIT 1), \
+         b = (SELECT m.id FROM m WHERE m.a = p.val ORDER BY m.c LIMIT 1 OFFSET 3)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = (SELECT m.id FROM m WHERE m.d > ? AND m.a = u.n \
+         ORDER BY m.id DESC LIMIT 1 OFFSET ?) WHERE u.id > ?",
+        &[1, 1, 10],
+    ),
+    (
+        "DELETE FROM u WHERE (SELECT m.d FROM m WHERE m.a = u.n ORDER BY m.c DESC LIMIT 1) = 3",
+        &[],
+    ),
+    (
+        "INSERT INTO u(id, n) SELECT id, n FROM t WHERE id < 30 ON CONFLICT(id) DO UPDATE \
+         SET n = (SELECT m.id FROM m WHERE m.a = excluded.n ORDER BY m.c DESC LIMIT 1)",
+        &[],
+    ),
+    // bd-w4pr1.38.84: EXISTS with an equality on the first column of a wider
+    // index alone, with NULL keys, probe values of every storage class and
+    // other terms that the index entry or the row answers.
+    (
+        "UPDATE u SET n = EXISTS (SELECT 1 FROM m WHERE m.a = u.n)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = 100 WHERE EXISTS (SELECT 1 FROM m WHERE m.a = u.n AND m.d = u.g)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = 100 WHERE NOT EXISTS (SELECT 1 FROM m WHERE m.a = u.n \
+         AND m.b > 'b1' AND m.c > u.r * 2)",
+        &[],
+    ),
+    (
+        "DELETE FROM u WHERE NOT EXISTS (SELECT 1 FROM m WHERE m.a = u.g)",
+        &[],
+    ),
+    (
+        "DELETE FROM u WHERE EXISTS (SELECT m.id FROM m WHERE m.a = u.g AND m.id = u.id + 4)",
+        &[],
+    ),
+    (
+        "UPDATE p SET a = EXISTS (SELECT 1 FROM m WHERE m.a = p.val), \
+         b = NOT EXISTS (SELECT 1 FROM m WHERE m.a = p.val AND m.d = 3)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = 100 WHERE EXISTS (SELECT 1 FROM m WHERE m.d > ? AND m.a = u.n) \
+         AND u.id > ?",
+        &[4, 10],
+    ),
+    (
+        "SELECT u.id, EXISTS (SELECT 1 FROM m WHERE m.a = u.g) FROM u \
+         WHERE NOT EXISTS (SELECT 1 FROM m WHERE m.a = u.n AND m.d = u.g) ORDER BY u.id",
+        &[],
+    ),
+    // Equalities that such a seek would answer wrongly: `IS` finds the NULL
+    // keys, `m_part` lacks rows, a NOCASE or a descending key, another
+    // collation, an OR; and tables without a rowid.
+    (
+        "UPDATE u SET n = EXISTS (SELECT 1 FROM m WHERE m.a IS u.g)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = EXISTS (SELECT 1 FROM m WHERE m.c = u.id * 0.25), \
+         r = (SELECT m.id FROM m WHERE m.c = u.id * 0.25 ORDER BY m.id LIMIT 1)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = EXISTS (SELECT 1 FROM m WHERE m.e = 'x' || (u.id % 4)), \
+         r = EXISTS (SELECT 1 FROM m WHERE m.e = 'x' || (u.id % 4) COLLATE BINARY)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = EXISTS (SELECT 1 FROM m WHERE m.d = u.g), \
+         r = EXISTS (SELECT 1 FROM m WHERE m.b = 'B' || (u.id % 5))",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = EXISTS (SELECT 1 FROM m WHERE m.a = u.n OR m.d = u.g)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = EXISTS (SELECT 1 FROM z WHERE z.a = u.g), \
+         r = (SELECT z.n FROM z WHERE z.a = u.n ORDER BY z.n DESC LIMIT 1)",
+        &[],
+    ),
+    (
+        "UPDATE u SET n = EXISTS (SELECT 1 FROM z WHERE z.n = u.id * 5), \
+         r = (SELECT z.b FROM z WHERE z.n = u.id ORDER BY z.b LIMIT 1)",
+        &[],
+    ),
+    // The subquery reads the table that the statement changes. A WHERE is
+    // decided before the first change; a SET value sees the earlier ones.
+    (
+        "DELETE FROM d WHERE EXISTS (SELECT 1 FROM d AS y WHERE y.g = d.g AND y.id < d.id)",
+        &[],
+    ),
+    (
+        "UPDATE d SET g = g + 2 WHERE EXISTS (SELECT 1 FROM d AS y WHERE y.g = d.g + 6)",
+        &[],
+    ),
+    (
+        "UPDATE d SET n = (SELECT y.n + 1 FROM d AS y WHERE y.g = d.g \
+         ORDER BY y.n DESC, y.id LIMIT 1)",
+        &[],
+    ),
+    (
+        "UPDATE d SET n = EXISTS (SELECT 1 FROM d AS y WHERE y.g = d.g AND y.n > 2)",
+        &[],
+    ),
 ];
 
 async fn compare(file_backed: bool) -> (Vec<String>, usize) {
@@ -621,14 +805,14 @@ fn seeking_subqueries_match_stock() {
 /// Rows in `t` and `u` for the cost check.
 const COST_ROWS: u64 = 1000;
 
-/// The opcodes one UPDATE of all `COST_ROWS` rows may run. Each seek below
+/// The opcodes one change of all `COST_ROWS` rows may run. Each seek below
 /// visits at most ten inner rows per outer row, about 35 to 215 opcodes per
 /// outer row; a scan of `t` per outer row runs about 15,000.
 const COST_LIMIT: u64 = COST_ROWS * 1000;
 
 #[test]
 fn seeking_subqueries_visit_few_rows() {
-    // Each shape seeks; the last is a control that must scan.
+    // Each shape seeks; the controls must scan.
     const SHAPES: &[&str] = &[
         "UPDATE u SET n = (SELECT count(*) FROM t AS x WHERE x.g = u.g AND x.id < 10)",
         "UPDATE u SET n = (SELECT count(*) FROM t AS x WHERE x.id > 990 AND x.n = u.n)",
@@ -646,9 +830,26 @@ fn seeking_subqueries_visit_few_rows() {
         "UPDATE u SET n = (SELECT count(*) FROM k WHERE k.a = u.id % 100 AND k.b > u.n)",
         "UPDATE u SET n = (SELECT count(*) FROM k WHERE k.a BETWEEN u.id % 100 AND u.id % 100)",
         "UPDATE u SET n = (SELECT q.n FROM q WHERE q.a = u.g AND q.b = u.n)",
+        // bd-w4pr1.38.84: the ordered form, and an EXISTS that pins the first
+        // of two index columns. No row passes these EXISTS, so a scan would
+        // read all of `k` for each row of `u`.
+        "UPDATE u SET n = (SELECT x.n FROM t AS x WHERE x.g = u.g ORDER BY x.id DESC LIMIT 1)",
+        "UPDATE u SET n = (SELECT k.id FROM k WHERE k.a = u.id % 100 ORDER BY k.b DESC LIMIT 1)",
+        "UPDATE u SET n = (SELECT k.id FROM k WHERE k.a = u.id % 100 AND k.id <> u.id \
+         ORDER BY k.b LIMIT 1 OFFSET 2)",
+        "UPDATE u SET n = (SELECT x.id FROM t AS x WHERE x.id > 990 AND x.n = u.n \
+         ORDER BY x.g DESC LIMIT 1)",
+        "UPDATE u SET n = EXISTS (SELECT 1 FROM k WHERE k.a = u.id % 100 + 200)",
+        "UPDATE u SET n = 9 WHERE NOT EXISTS (SELECT 1 FROM k WHERE k.a = u.id % 100 AND k.b > 9)",
+        "UPDATE u SET n = 9 WHERE NOT EXISTS (SELECT 1 FROM k WHERE k.a = u.id % 100 \
+         AND k.id < 0)",
+        "DELETE FROM u WHERE NOT EXISTS (SELECT 1 FROM k WHERE k.a = u.id % 100 + 200)",
     ];
-    const SCAN_CONTROL: &str =
-        "UPDATE u SET n = (SELECT count(*) FROM t AS x WHERE x.n = u.n AND x.id < u.id)";
+    const SCAN_CONTROLS: &[&str] = &[
+        "UPDATE u SET n = (SELECT count(*) FROM t AS x WHERE x.n = u.n AND x.id < u.id)",
+        "UPDATE u SET n = (SELECT x.id FROM t AS x WHERE x.n = u.n + 9 ORDER BY x.id DESC LIMIT 1)",
+        "UPDATE u SET n = EXISTS (SELECT 1 FROM k WHERE k.b = u.id % 7 + 10)",
+    ];
     let _serial = serial();
     asupersync::test_utils::run_test(|| async {
         let dir = tempfile::tempdir().unwrap();
@@ -672,15 +873,18 @@ fn seeking_subqueries_visit_few_rows() {
         .unwrap();
         let mut report = Vec::new();
         let mut over = Vec::new();
-        for sql in SHAPES.iter().chain([&SCAN_CONTROL]) {
+        for sql in SHAPES.iter().chain(SCAN_CONTROLS) {
+            // Each statement starts from the same rows.
+            f.execute("BEGIN").await.unwrap();
             set_vdbe_metrics_enabled(true);
             reset_vdbe_metrics();
             let changed = f.execute(sql).await.unwrap();
             let opcodes = vdbe_metrics_snapshot().opcodes_executed_total;
             set_vdbe_metrics_enabled(false);
+            f.execute("ROLLBACK").await.unwrap();
             assert_eq!(changed, usize::try_from(COST_ROWS).unwrap(), "`{sql}`");
             report.push(format!("  {opcodes:>10} `{sql}`"));
-            let is_control = *sql == SCAN_CONTROL;
+            let is_control = SCAN_CONTROLS.contains(sql);
             if (opcodes > COST_LIMIT) != is_control {
                 over.push(format!(
                     "  {opcodes} opcodes, control={is_control}: `{sql}`"
@@ -689,12 +893,12 @@ fn seeking_subqueries_visit_few_rows() {
         }
         f.close().await.unwrap();
         eprintln!(
-            "opcodes per UPDATE (limit {COST_LIMIT}):\n{}",
+            "opcodes per statement (limit {COST_LIMIT}):\n{}",
             report.join("\n")
         );
         assert!(
             over.is_empty(),
-            "the seeks must stay under {COST_LIMIT} opcodes and the scan control over it:\n{}",
+            "the seeks must stay under {COST_LIMIT} opcodes and the scan controls over it:\n{}",
             over.join("\n")
         );
     });

@@ -62068,10 +62068,15 @@ fn emit_exists_subquery(
     // as its prefix, so SeekGE lands on the first entry that starts with the
     // values; the walk stops at the first entry whose leading keys differ.
     // It is preferred to a single-column probe, which would leave the other
-    // correlated equalities to be checked row by row.
+    // correlated equalities to be checked row by row. One pinned term seeks it
+    // too where no index of that column alone does (bd-w4pr1.38.84).
     if let Some(where_expr) = where_clause
         && let Some(probe) = extract_composite_index_probe(where_expr, table, sub_alias, outer_ctx)
-            .filter(|probe| probe.keys.len() >= 2)
+            .filter(|probe| match probe.keys.len() {
+                0 => false,
+                1 => extract_exists_index_probe(where_expr, table, sub_alias, outer_ctx).is_none(),
+                _ => true,
+            })
     {
         let reads_table = !probe.residual_terms.is_empty();
         if reads_table {
@@ -62566,7 +62571,6 @@ fn emit_scalar_subquery_uncached(
                 b,
                 subquery,
                 columns,
-                sub_cursor,
                 &sub_ctx,
                 outer_ctx,
                 where_clause.as_deref(),
@@ -62586,16 +62590,11 @@ fn emit_scalar_subquery_uncached(
 /// into `reg`. `reg` is left as its pre-set NULL default when the subquery
 /// yields no row at the requested offset (empty match set, `OFFSET` past the
 /// end, or `LIMIT 0`).
-#[allow(
-    clippy::too_many_arguments,
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap
-)]
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 fn emit_scalar_subquery_ordered(
     b: &mut ProgramBuilder,
     subquery: &SelectStatement,
     columns: &[ResultColumn],
-    sub_cursor: i32,
     sub_ctx: &ScanCtx<'_>,
     outer_ctx: &ScanCtx<'_>,
     where_clause: Option<&Expr>,
@@ -62654,47 +62653,42 @@ fn emit_scalar_subquery_ordered(
         0,
     );
 
-    // Scan the subquery source, filter by WHERE, and insert
-    // [order_keys.., result_value] into the sorter.
-    let scan_done = b.emit_label();
-    let rewind_addr = b.current_addr();
-    b.emit_jump_to_label(Opcode::Rewind, sub_cursor, 0, scan_done, P4::None, 0);
-    let loop_body = (rewind_addr + 1) as i32;
-
-    let skip_label = b.emit_label();
-    if let Some(where_expr) = where_clause {
-        let r_cond = b.alloc_temp();
-        emit_expr_with_fallback(b, where_expr, r_cond, sub_ctx, Some(outer_ctx));
-        b.emit_jump_to_label(Opcode::IfNot, r_cond, 1, skip_label, P4::None, 0);
-        b.free_temp(r_cond);
-    }
-
-    let rec_regs = b.alloc_regs((n_key + 1) as i32);
-    let value_reg = rec_regs + n_key as i32;
-    emit_scalar_subquery_result_value(b, columns, value_reg, sub_ctx, outer_ctx);
-    for (j, key) in keys.iter().enumerate() {
-        let key_reg = rec_regs + j as i32;
-        match key {
-            Some(key) => emit_expr_with_fallback(b, key, key_reg, sub_ctx, Some(outer_ctx)),
-            None => {
-                b.emit_op(Opcode::Copy, value_reg, key_reg, 0, P4::None, 0);
+    // Insert [order_keys.., result_value] of each row that meets the WHERE into
+    // the sorter, the rows found by the seek that the form without ORDER BY uses.
+    let walk_done = b.emit_label();
+    emit_scalar_subquery_rows(
+        b,
+        sub_ctx,
+        outer_ctx,
+        where_clause,
+        false,
+        walk_done,
+        &mut |b, _next| {
+            let rec_regs = b.alloc_regs((n_key + 1) as i32);
+            let value_reg = rec_regs + n_key as i32;
+            emit_scalar_subquery_result_value(b, columns, value_reg, sub_ctx, outer_ctx);
+            for (j, key) in keys.iter().enumerate() {
+                let key_reg = rec_regs + j as i32;
+                match key {
+                    Some(key) => emit_expr_with_fallback(b, key, key_reg, sub_ctx, Some(outer_ctx)),
+                    None => {
+                        b.emit_op(Opcode::Copy, value_reg, key_reg, 0, P4::None, 0);
+                    }
+                }
             }
-        }
-    }
-    let rec_reg = b.alloc_reg();
-    b.emit_op(
-        Opcode::MakeRecord,
-        rec_regs,
-        (n_key + 1) as i32,
-        rec_reg,
-        P4::None,
-        0,
+            let rec_reg = b.alloc_reg();
+            b.emit_op(
+                Opcode::MakeRecord,
+                rec_regs,
+                (n_key + 1) as i32,
+                rec_reg,
+                P4::None,
+                0,
+            );
+            b.emit_op(Opcode::SorterInsert, sorter_cursor, rec_reg, 0, P4::None, 0);
+        },
     );
-    b.emit_op(Opcode::SorterInsert, sorter_cursor, rec_reg, 0, P4::None, 0);
-
-    b.resolve_label(skip_label);
-    b.emit_op(Opcode::Next, sub_cursor, loop_body, 0, P4::None, 0);
-    b.resolve_label(scan_done);
+    b.resolve_label(walk_done);
 
     // Sort; SorterSort jumps to `close` when the sorter is empty (NULL stays).
     let close_label = b.emit_label();
