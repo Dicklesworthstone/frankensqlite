@@ -225,10 +225,11 @@ This README describes the target end-state architecture. The runnable code today
   (`fsqlite_mvcc::evaluate_merge_ladder`) is wired into the live
   `BEGIN CONCURRENT` commit path under `PRAGMA fsqlite.write_merge = SAFE`
   (default). Bounded write intents are captured per concurrent transaction
-  (`PRAGMA fsqlite.write_merge_max_intents`), cell-disjoint `LeafTable`
-  (`0x0D`) base-drift conflicts merge canonically with full Cahill/Fekete SSI
-  validation intact and byte-exact WAL CAS verification, and non-leaf,
-  index, split, overflow, same-cell, SSI-cycle, or over-budget conflicts fail
+  (`PRAGMA fsqlite.write_merge_max_intents`), cell-disjoint base-drift
+  conflicts on table leaves (`0x0D`) and on the leaves of a rowid table's
+  indexes (`0x0A`) merge canonically with full Cahill/Fekete SSI validation
+  intact and byte-exact WAL CAS verification, and non-leaf, `WITHOUT ROWID`,
+  split, overflow, same-cell, UNIQUE-key, SSI-cycle, or over-budget conflicts fail
   closed to typed `SQLITE_BUSY_SNAPSHOT` retry. `PRAGMA fsqlite.write_merge =
   OFF` disables the merge ladder without disabling SSI, and
   `PRAGMA fsqlite.write_merge_stats` exposes live attempt/merge/abort counters.
@@ -612,19 +613,16 @@ When a `BEGIN CONCURRENT` transaction reaches commit after another transaction
 committed a page it also wrote:
 
 1. **Detect base drift:** the page's latest committed version differs from the one in the transaction's snapshot.
-2. **Merge by cell:** if both changed different rows of the same table leaf page, build the page that holds both changes.
+2. **Merge by cell:** if both changed different rows of the same table leaf, or different entries of the same index leaf, build the page that holds both changes.
 3. **Validate:** full SSI validation still runs, and the merged page is written only if the committed version is still the one it was merged with.
-4. **Otherwise refuse** with `SQLITE_BUSY_SNAPSHOT`: the same row, an index or interior page, a page split, a changed overflow cell, a merged page that no longer fits, or a schema change.
-
-Index pages are not merged, so two writers whose rows share an index leaf still
-conflict on it even when their table rows merge.
+4. **Otherwise refuse** with `SQLITE_BUSY_SNAPSHOT`: the same row, the same key in a `UNIQUE` index, an interior page, a `WITHOUT ROWID` table, a page split, a changed overflow cell (on an index leaf, any overflow cell), a merged page that no longer fits, or a schema change.
 
 The full ladder, with its first rung still to be connected:
 
 | Priority | Strategy | When Used | Status |
 |----------|----------|-----------|--------|
 | 1 | Deterministic rebase replay | Intent logs commute at B-tree level | Implemented, not connected |
-| 2 | Structured page patch merge | Cell-disjoint modifications on the same table leaf | Live by default |
+| 2 | Structured page patch merge | Cell-disjoint modifications on the same table or index leaf | Live by default |
 | 3 | Abort/retry | True conflict; no safe merge possible | Live |
 
 The accepted policy values are `PRAGMA fsqlite.write_merge = OFF | SAFE | LAB_UNSAFE`
