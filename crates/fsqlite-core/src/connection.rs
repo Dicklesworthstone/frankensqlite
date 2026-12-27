@@ -72491,8 +72491,12 @@ impl Connection {
             materialized.record_owned_temp_marker(&temp_name);
             self.rebuild_schema_indices();
             materialized.tables.push((temp_name, root_page));
+            let real_columns = real_affinity_columns(&result_metadata.columns);
             if let Some(table) = self.db.borrow_mut().get_table_mut(root_page) {
-                for (i, row) in rows.into_iter().enumerate() {
+                for (i, mut row) in rows.into_iter().enumerate() {
+                    if let Some(real_columns) = &real_columns {
+                        read_with_real_affinity(&mut row.values, real_columns);
+                    }
                     #[allow(clippy::cast_possible_wrap)]
                     let rowid = (i + 1) as i64;
                     table.insert_row(rowid, row.values);
@@ -112822,8 +112826,12 @@ impl Connection {
                     self.rebuild_schema_indices();
                     materialized.tables.push((materialized_name, root_page));
 
+                    let real_columns = real_affinity_columns(&view_result_metadata.columns);
                     for (i, row) in view_rows.iter().enumerate() {
-                        let vals = row.values().to_vec();
+                        let mut vals = row.values().to_vec();
+                        if let Some(real_columns) = &real_columns {
+                            read_with_real_affinity(&mut vals, real_columns);
+                        }
                         #[allow(clippy::cast_possible_wrap)]
                         let rowid = (i + 1) as i64;
                         if let Some(table) = self.db.borrow_mut().get_table_mut(root_page) {
@@ -131007,6 +131015,27 @@ impl Connection {
             .collect()
     }
 
+    /// bd-cmpaf: which columns of a compound subquery have REAL affinity, as
+    /// `sqlite3SubqueryColumnTypes` gives it (the first arm with an affinity,
+    /// none when another arm may produce text). Stock reads such a column with
+    /// `OP_RealAffinity`, so an integer that any arm produced reads as a float;
+    /// no other affinity changes a value as it is read. `None` when the
+    /// subquery is no compound or none of its columns is REAL.
+    fn compound_subquery_real_columns(&self, query: &SelectStatement) -> Option<Vec<bool>> {
+        let compound = !query.body.compounds.is_empty()
+            || matches!(&query.body.select, SelectCore::Values(rows) if rows.len() > 1);
+        if !compound {
+            return None;
+        }
+        let schema = self.schema.borrow().clone();
+        let real: Vec<bool> = self
+            .select_result_affinities_for_connection(query, &schema)
+            .into_iter()
+            .map(|affinity| affinity == TypeAffinity::Real)
+            .collect();
+        real.contains(&true).then_some(real)
+    }
+
     fn select_core_result_collation_candidates_for_connection(
         &self,
         select: &SelectStatement,
@@ -142992,8 +143021,12 @@ impl Connection {
                 );
                 self.rebuild_schema_indices();
                 temp_tables.push((cte_name.clone(), root_page));
+                let real_columns = real_affinity_columns(result_columns);
                 for (i, row) in cte_rows.iter().enumerate() {
-                    let vals: Vec<SqliteValue> = row.values().to_vec();
+                    let mut vals: Vec<SqliteValue> = row.values().to_vec();
+                    if let Some(real_columns) = &real_columns {
+                        read_with_real_affinity(&mut vals, real_columns);
+                    }
                     #[allow(clippy::cast_possible_wrap)]
                     let rowid = (i + 1) as i64;
                     let mut db = self.db.borrow_mut();
@@ -146017,8 +146050,13 @@ impl Connection {
                         let rows =
                             lean_future(|| self.execute_statement(&subquery_statement, params))
                                 .await?;
-                        let row_data: Vec<Vec<SqliteValue>> =
+                        let mut row_data: Vec<Vec<SqliteValue>> =
                             rows.into_iter().map(|r| r.values).collect();
+                        if let Some(real_columns) = self.compound_subquery_real_columns(query) {
+                            for row in &mut row_data {
+                                read_with_real_affinity(row, &real_columns);
+                            }
+                        }
                         let resolved = Self::deduplicate_relation_column_names(
                             self.select_result_column_names(query, &[&visible_ctes], &mut Vec::new()),
                         );
@@ -146752,6 +146790,7 @@ impl Connection {
                 (distinct_collations, distinct_coll_snapshot)
             });
 
+            let compound_real_columns = self.compound_subquery_real_columns(compound_query);
             let stream_body = async {
                 let mut streamed: Vec<Vec<SqliteValue>> = Vec::new();
                 let mut seen_distinct: Vec<Vec<SqliteValue>> = Vec::new();
@@ -146759,6 +146798,9 @@ impl Connection {
                     let arm_rows = lean_future(|| self.execute_statement(arm_stmt, params)).await?;
                     for arm_row in arm_rows {
                         let mut row = arm_row.values;
+                        if let Some(real_columns) = &compound_real_columns {
+                            read_with_real_affinity(&mut row, real_columns);
+                        }
                         if row.len() != primary_width {
                             row.resize(primary_width, SqliteValue::Null);
                         }
@@ -156690,6 +156732,29 @@ fn table_or_subquery_result_collations(
             .unwrap_or_default(),
         TableOrSubquery::ParenJoin(from) => from_clause_result_collations(from, schemas),
     }
+}
+
+/// bd-cmpaf: read one row of a subquery, view or CTE as stock does: an
+/// integer in a column of REAL affinity becomes a float (`OP_RealAffinity`,
+/// which `sqlite3ColumnDefault` adds to every read of such a column).
+fn read_with_real_affinity(row: &mut [SqliteValue], real_columns: &[bool]) {
+    for (value, &real) in row.iter_mut().zip(real_columns) {
+        if real && let SqliteValue::Integer(integer) = *value {
+            #[allow(clippy::cast_precision_loss)]
+            let float = integer as f64;
+            *value = SqliteValue::Float(float);
+        }
+    }
+}
+
+/// The columns [`read_with_real_affinity`] converts in a materialized result,
+/// or `None` when none has REAL affinity.
+fn real_affinity_columns(columns: &[MaterializedResultColumnMetadata]) -> Option<Vec<bool>> {
+    let real: Vec<bool> = columns
+        .iter()
+        .map(|column| column.affinity == Some(TypeAffinity::Real))
+        .collect();
+    real.contains(&true).then_some(real)
 }
 
 fn table_or_subquery_result_affinities(
