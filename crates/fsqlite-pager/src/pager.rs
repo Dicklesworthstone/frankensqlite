@@ -22984,9 +22984,50 @@ where
                 .maintenance_gate
                 .refused_by_checkpoint_drain(&begun, epoch)
             {
+                if matches!(mode, TransactionMode::Exclusive) {
+                    let mut txn = begun?;
+                    self.take_begin_exclusive_lock(cx, &mut txn).await?;
+                    return Ok(txn);
+                }
                 return begun;
             }
         }
+    }
+
+    /// bd-bexcl: in rollback-journal mode stock's `BEGIN EXCLUSIVE` takes the
+    /// EXCLUSIVE lock at BEGIN (`sqlite3PagerBegin` with `exFlag`), so no
+    /// other process reads until the transaction ends; the begin above took
+    /// RESERVED, as `BEGIN IMMEDIATE` does. WAL mode has no such lock: there
+    /// EXCLUSIVE is IMMEDIATE, in stock too. The wait for readers to leave
+    /// keeps the busy timeout, as COMMIT's does. Refused, the transaction is
+    /// rolled back, so BEGIN fails holding nothing, as stock's does.
+    async fn take_begin_exclusive_lock(
+        &self,
+        cx: &Cx,
+        txn: &mut SimpleTransaction<V>,
+    ) -> Result<()> {
+        if self.vfs.is_memory() {
+            return Ok(());
+        }
+        let db_file = {
+            let inner = self
+                .inner
+                .lock()
+                .map_err(|_| FrankenError::internal("SimplePager lock poisoned"))?;
+            if inner.journal_mode != JournalMode::Delete {
+                return Ok(());
+            }
+            Arc::clone(&inner.db_file)
+        };
+        let Err(error) = shared_db_lock(&db_file, cx, LockLevel::Exclusive).await else {
+            return Ok(());
+        };
+        if let Err(rollback_error) = TransactionHandle::rollback(txn, cx).await {
+            return Err(FrankenError::internal(format!(
+                "BEGIN EXCLUSIVE could not take EXCLUSIVE ({error}) nor roll back: {rollback_error}"
+            )));
+        }
+        Err(error)
     }
 
     /// Begin the initial open-time read-only reload transaction while borrowing
@@ -28625,7 +28666,37 @@ where
             };
         }
 
-        if had_pending || journal_exists {
+        // bd-rdhot: a journal beside a RESERVED holder is that writer's own,
+        // not a crashed writer's: stock's hasHotJournal asks
+        // xCheckReservedLock before it calls a journal hot. The SHARED lock
+        // held here keeps the writer from changing the main file, so the
+        // committed image is read as it is, as the read-only path does
+        // (verify_readonly_snapshot_journal_state). A writer's begin then
+        // meets the holder when it asks for RESERVED.
+        let journal_is_a_live_writers = if journal_exists
+            && !had_pending
+            && !self.maintenance_gate.rollback_recovery_pending()
+        {
+            let reserved = match shared_db_file_read(&inner.db_file, cx).await {
+                Ok(db_file) => db_file.check_reserved_lock(cx),
+                Err(error) => Err(error),
+            };
+            match reserved {
+                Ok(reserved) => reserved,
+                Err(error) => {
+                    return match external_lock.restore().await {
+                        Ok(()) => Err(error),
+                        Err(unlock_error) => Err(FrankenError::internal(format!(
+                            "rollback-journal owner probe failed and could not release SHARED: probe={error}; unlock={unlock_error}"
+                        ))),
+                    };
+                }
+            }
+        } else {
+            false
+        };
+
+        if had_pending || (journal_exists && !journal_is_a_live_writers) {
             // Drop this read snapshot before waiting for the recovery fence:
             // an earlier recovery owner may need main EXCLUSIVE. The backend
             // then establishes the new recovery attempt's complete fence.
