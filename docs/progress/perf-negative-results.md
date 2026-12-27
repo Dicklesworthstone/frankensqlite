@@ -94,6 +94,142 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-27 - KEPT, MAINTENANCE (bd-insel: a one-row INSERT ... SELECT no longer writes the text of a 256-row batch; from its own table 38.6x stock before and 9.2x after, stock live; still a loss)
+
+- Target: INSERT ... SELECT of few rows that is replayed: it reads the table it writes, reads no table, or has a UNION or
+  a recursive CTE.
+- Cause: `execute_insert_select_row_stream` wrote the multi-row replay statement, up to 2,048 numbered placeholders,
+  before the first source row. It is prepared only when 256 rows are there, so below that nobody read it: 41.3 of 49.8 M
+  instructions of 30 such statements (callgrind). It came with bd-i3csr / GH#491, whose bulk loads need it.
+- Change: the text is written where it is prepared. No statement runs differently.
+- Arms: before = dc7c48dae (ELF SHA-256 468d0138..), after = the whole series at bda00b7b9 (2538c34b..; landed with one
+  repair more, a collation registry less per SELECT from text), stock = the 3.54.1 shell (e8bd1ef1..), all in one
+  invocation of `inssel.py`. thinkstation1 (Threadripper PRO 5975WX), governor `performance`, load 9, one thread, a file
+  database of 100 tables in WAL mode, 2026-12-26. Thousand user instructions per statement:
+
+  | Statement | stock | before | after | after / stock |
+  |---|---|---|---|---|
+  | from the table itself | 46.4 | 1,789.9 | 427.1 | 9.2 |
+  | from no table | 30.7 | 1,683.1 | 320.3 | 10.4 |
+  | the same text each time | 46.6 | 1,750.2 | 341.4 | 7.3 |
+  | from another table (one program, untouched) | 23.7 | 168.6 | 170.1 | 7.2 |
+  | VALUES (untouched) | 27.2 | 102.3 | 102.5 | 3.8 |
+
+- Prediction: 1,300 thousand less for the first two, everything else within 0.5 %. Met: 1,362.8 and 1,362.8 less;
+  from another table +0.9 % with the whole series.
+- Kill line: under 1,000 thousand saved, or a load of 100,000 rows more than 0.5 % dearer. Not reached: loads from a
+  recursive CTE, the table itself and a UNION ALL went from 3,374.0 to 2,695.9, from 1,624.9 to 1,413.6 and from 2,054.4
+  to 1,845.0 M (stock 471.4, 479.0, 487.1; `insbulk.py`). That gain is the series', not this change's.
+- Keeper: `bd_i3csr_insert_select_batched_replay` (fsqlite-core, local-only): 255, 256, 257, 512 and 600 rows, conflicts
+  and a CHECK in the second batch.
+- Landed: bbf7f3000, in the series d24f12b12.
+- Retry condition: a profile of the 427 thousand instructions that are left which shows what preparing the replay
+  statement and preparing the source cost.
+
+## 2026-12-27 - KEPT, MAINTENANCE, PREDICTION MISSED (bd-tblwk: a write in a transaction visits the tables it wrote, not every table; 200 unrelated tables add 40.7 thousand instructions to an UPDATE by key before and 2.3 after, stock 0.0)
+
+- Target: writes inside BEGIN ... COMMIT beside many tables.
+- Cause: the in-memory table map has an entry for each table and index of the schema. The refresh after a write asked every
+  one whether it holds rows to clear, and every program start handed the collation registry to every one.
+- Change: a type of its own for the map. A table holds rows only if a list of written root pages names it, and compares
+  with the registry set last. The refresh visits the list; setting the same registry again is one comparison.
+- Arms: before = dc7c48dae (468d0138..), after = the series (2538c34b..), stock = the 3.54.1 shell (e8bd1ef1..), one
+  invocation of `tablecost.py`, same host and settings as above. What 200 unrelated tables add, thousand user instructions:
+
+  | Statement | stock | before | after |
+  |---|---|---|---|
+  | UPDATE by key in a transaction | 0.0 | 40.7 | 2.3 |
+  | DELETE by key in a transaction | 0.0 | 40.0 | 1.6 |
+  | SAVEPOINT, INSERT, RELEASE | -0.2 | 39.8 | 1.3 |
+  | INSERT INTO a TEMP table ... SELECT, a row | 0.0 | 7.5 | 0.1 |
+
+- Prediction: at most 1.0 for the first three and 0.5 a row for the last. MISSED for the three, met for the last. What is
+  left is the look for foreign keys that refer to the table, ten instructions per table of the schema.
+- Kill line: a point statement 2 % dearer beside few tables. Not reached: the four cost 0 to 6 % less (56.1 to 52.8,
+  49.7 to 46.6, 52.5 to 49.7, 14.5 to 14.4 thousand; stock 16.6, 12.9, 22.5, 1.2).
+- Keepers: two unit tests in fsqlite-vdbe: a table is emptied whichever of nine ways its rows came in and no other table is
+  visited; every table has the registry set last.
+- Landed: 55749788f, in the series d24f12b12.
+- Retry condition: a map from a table to the foreign keys that refer to it, so that a write need not look at every table.
+
+## 2026-12-27 - KEPT, MAINTENANCE, PREDICTION PARTLY MISSED (bd-shrsc: statements share the parsed schema; DISTINCT beside 1,600 tables 323x stock before and 6.7x after, stock live; still a loss)
+
+- Target: every statement of a database with many tables: DISTINCT, ORDER BY, CTE, UNION, windows, table PRAGMAs, UPDATE and
+  DELETE beside foreign keys, foreign_key_check.
+- Cause: each of them copied the description of every table, some several times.
+- Change: they share the connection's catalog cells (bd-w4pr1.38.26) and copy only when a statement needs another view of
+  the schema: a TEMP table hides one of MAIN, or a TEMP index codegen may not use. foreign_key_check finds the parent by
+  name and runs no query for a child without rows.
+- Arms: before = dc7c48dae (468d0138..), after = the series (2538c34b..), stock = the 3.54.1 shell (e8bd1ef1..), one
+  invocation of `schemacost.py` for each block of rows, same host and settings. Thousand user instructions per statement
+  at 100 / 1,600 tables:
+
+  | Statement | stock | before | after | after / stock at 1,600 |
+  |---|---|---|---|---|
+  | BEGIN, INSERT, ROLLBACK | 28.1 / 29.7 | 185.6 / 189.6 | 187.4 / 169.1 | 5.7 |
+  | the same in a SAVEPOINT | 35.2 / 35.4 | 183.7 / 335.2 | 174.1 / 174.0 | 4.9 |
+  | SELECT DISTINCT | 29.4 / 29.5 | 752.9 / 9,517.4 | 194.9 / 197.3 | 6.7 |
+  | CTE | 35.5 / 35.7 | 2,534.0 / 29,138.4 | 745.3 / 756.4 | 21.2 |
+  | window | 65.9 / 66.2 | 896.6 / 9,753.5 | 320.7 / 322.9 | 4.9 |
+  | UNION | 35.7 / 36.0 | 2,223.3 / 28,285.3 | 533.9 / 545.8 | 15.2 |
+  | PRAGMA table_info | 22.8 / 22.9 | 637.3 / 9,600.5 | 35.5 / 36.9 | 1.6 |
+  | UPDATE by index, a foreign key from each table | 27.3 / 27.5 | 1,112.4 / 15,450.3 | 193.4 / 423.9 | 15.4 |
+  | foreign_key_check, empty children | 308.5 / 6,467.9 | 11,045.6 / 1,430,455.6 | 549.5 / 9,706.4 | 1.5 |
+  | foreign_key_check, a row in each child | 415.9 / 8,217.2 | 12,435.6 / 1,458,592.9 | 11,501.1 / 1,451,206.0 | 177 |
+
+- Prediction: foreign_key_check, ROLLBACK and SAVEPOINT at 1,600 tables within twice their cost at 100. Met for ROLLBACK and
+  SAVEPOINT, MISSED for foreign_key_check. The yardstick was wrong, stock's own cost grows 21-fold; children with rows cost
+  what they did, because past the statement cache their queries are compiled again each time.
+- Not better: a DELETE from the parent with enforcement on (15 M instructions at 100 child tables, 498 M at 1,600; stock 0.7
+  and 26).
+- Kill line: a prepared point read or insert 2 % dearer. CROSSED BY A HAIR inside a transaction, by the whole series and
+  not attributed to this lever: reads by rowid 51.23 -> 51.13 thousand instructions each their own, 41.31 -> 42.17 (+2.1 %)
+  in one transaction (`pointrepeat.py`, 9 rounds, null control 0.0 %); a keyed INSERT in a transaction 5,356 -> 5,483
+  (+2.4 %) from ten small pieces of the series.
+- Trap on the way: skipping an empty child without a read of its root page lets a concurrent transaction delete a parent
+  while a peer adds the child, and both commit. `fkskew.py` and a test of two transactions hold that.
+- Landed: 6b1bef135, in the series d24f12b12.
+- Retry condition: one compiled look per child table, for enforcement and foreign_key_check, that outlives the statement
+  cache.
+
+## 2026-12-27 - KEPT ALTHOUGH ITS KILL LINE WAS CROSSED, MAINTENANCE (bd-8uxe0: a condition no index serves no longer hides the better index; 200,000 rows, 50 wanted: 0.8x to 1.3x stock's time after, 390x to 435x before, stock live)
+
+- Target: SELECTs that pin two or more columns of an index and have a condition no index can answer.
+- Cause: the planner took a UNIQUE index for one row although only part of its key was pinned, and codegen looked for a
+  better index only if no condition was left over. So a lookup in a table keyed by (tenant, ...) read the whole tenant.
+- Change: every index a condition can use is weighed as SQLite 3.54.1 does without ANALYZE (whereShortCut,
+  whereLoopAddBtreeIndex, whereLoopFindLesser). If only one index starts with a pinned column, that is the answer
+  without weighing.
+- Arms: before = dc7c48dae (library 778da2ee..), after = bda00b7b9, the whole series (29bec411..), each in one process with
+  the 3.54.1 library (c8bd55ff..), `eqbench.py`. thinkstation1, governor performance, load 8 to 15, one thread. Median ms
+  of 25 rounds, stock's from both runs; a second connection of ours, the control, came out at 0.94 to 1.00 of the first:
+
+  | Left over | stock | before | after | after / stock |
+  |---|---|---|---|---|
+  | nothing | 0.22, 0.26 | 0.32 | 0.33 | 1.3 |
+  | e = 'e1' | 0.32, 0.19 | 137.2 | 0.15 | 0.8 |
+  | e <> 'e1' | 0.32, 0.19 | 136.6 | 0.15 | 0.8 |
+  | e IS NULL | 0.32, 0.18 | 136.9 | 0.15 | 0.8 |
+  | ORDER BY d | 0.19, 0.19 | 0.15 | 0.15 | 0.8 |
+  | d DESC pinned | 0.35, 0.20 | 137.6 | 0.26 | 1.3 |
+  | count(*) (not part of this) | 0.26, 0.33 | 62.5 | 64.3 | 196 |
+
+- Prediction: at least 50 times fewer rows read and a time near stock's. Met for the plain SELECTs.
+- SLOWER NOW: a range or a list behind the pinned column, which the programs do not seek beside another condition. The index
+  is stock's now, and so are the rows under a LIMIT, but its walk is dearer than the primary key's. Times stock's, before
+  and after (15 rounds, twice, load 24 to 117): `c > ?` 7 to 8 and 11 to 12; `c > ? LIMIT 20` 5 to 10 and 200 to 380;
+  `c IN (?, ?) LIMIT 20` 230 to 350 and 400 to 580; but `c < ? LIMIT 20` 11 to 21 and 2. bd-w4pr1.38.46 seeks the ranges.
+- Kill line, as announced: one statement that loses a plan it shared with stock. CROSSED: of 28,800 random statements 3,167
+  gain stock's plan and 4 lose it. All four are count(*), max(), GROUP BY or ORDER BY rowid over an index
+  `WHERE x IS NOT NULL`; they seek the same column of another index. Kept for the 3,167; those shapes choose their index
+  themselves and are bd-w4pr1.38.46's.
+- Cost: weighing takes 20 to 39 thousand instructions, 12 % of a freshly compiled statement. With the short way 1 to 2 %.
+- Keepers (fsqlite-core, local-only): 6,000 random queries whose EXPLAIN QUERY PLAN must be stock's; in fsqlite-vdbe the
+  short way against the full one for every index of a table.
+- Landed: 9af6816a0, in the series d24f12b12.
+- Retry condition: bd-w4pr1.38.46 on main. Then time `a = ? AND c > ? AND e = ?` with and without LIMIT 20 again
+  (`rangebench.py`); the bead stays open until that shape is no slower than on dc7c48dae.
+
 ## 2026-12-25 - KEPT IN ITS THIRD FORM, MAINTENANCE (bd-w4pr1.38.66: a commit no longer parses every row of the leaf it changed; an ad hoc UPDATE by rowid costs 5.71x stock before and 3.79x after, a DELETE 4.87x and 3.92x, stock live; still a loss)
 
 - Target: small transactions that change rows which exist, or add one inside `BEGIN ... COMMIT`.
