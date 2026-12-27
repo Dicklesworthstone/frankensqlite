@@ -94,6 +94,130 @@ Every entry from here on ends with a retry condition a later agent can grep and 
 share on a named workload, a named redesign or bead it waits for, a gate value that has to move, or
 "not as a standalone patch". A kept lever is entered too, with stock live in the same run.
 
+## 2026-12-27 - KEPT, MAINTENANCE, PREDICTION MISSED (bd-w4pr1.38.67: a one-row INSERT into a table with indexes stays on the direct route; 3.5-4.0x stock before and 2.2-2.8x after in autocommit, 1.7-2.2x before and 0.72-1.6x after inside a transaction, stock live)
+
+- Target: the ordinary insert: one row, a table with one to three indexes or a UNIQUE key.
+- Cause: the direct route refused any table with an index, so such a row ran the general program under a statement
+  savepoint.
+- Change: the route plans the entry of every index over resident pages, takes the leaves into the write set, appends the
+  row and only then writes the entries. What does not fit (a page that is not resident, a full leaf, an overflow key, a
+  UNIQUE conflict, partial and expression indexes, REPLACE, foreign keys, STRICT, `:memory:`, an explicit rowid that is
+  not the next) leaves for the program before the row is written. A literal BLOB no longer sends the row to the parser.
+- Arms: main = fddf2cfac (ELF SHA-256 2eda1319..), after = 6098e0f0e, the seven commits of this landing on it
+  (9a86f43a..), stock = the 3.54.1 shell (5fa46c83..), one invocation of `indexed_insert.py`. thinkstation1 (Threadripper
+  PRO 5975WX), governor `performance`, load 6, one thread, WAL. User instructions per insert; rows, indexes and
+  `integrity_check` equal in all arms:
+
+  | Indexes | form | stock | main | after | after / stock |
+  |---|---|---|---|---|---|
+  | none (control) | autocommit | 24,506 | 46,758 | 45,911 | 1.87 |
+  | none (control) | one transaction | 17,006 | 7,866 | 7,850 | 0.46 |
+  | one INTEGER | autocommit | 32,092 | 115,090 | 78,884 | 2.46 |
+  | one INTEGER | one transaction | 20,696 | 36,739 | 22,408 | 1.08 |
+  | rising INTEGER | autocommit | 32,812 | 115,694 | 70,510 | 2.15 |
+  | rising INTEGER | one transaction | 20,949 | 34,803 | 15,081 | 0.72 |
+  | three | autocommit | 47,617 | 189,550 | 133,578 | 2.81 |
+  | three | one transaction | 28,776 | 63,108 | 45,336 | 1.58 |
+  | UNIQUE TEXT | autocommit | 33,151 | 122,371 | 80,421 | 2.43 |
+  | UNIQUE TEXT | one transaction | 21,916 | 42,419 | 21,230 | 0.97 |
+  | TEXT PRIMARY KEY | one transaction | 21,727 | 42,269 | 20,977 | 0.97 |
+
+- Prediction: one index at most 65,000 in autocommit and 17,000 in a transaction, three at most 100,000 and 35,000. All
+  four MISSED (78,884, 22,408, 133,578, 45,336).
+- Kill line: a row without an index 0.5% dearer. Not reached (-1.8%, -0.2%).
+- Keeper: `bd_w4pr1_38_67_indexed_direct_insert_oracle` (fsqlite-core, stock live, local-only).
+- Landed: b866fd0dc, the BLOB literal c756a9ea7, on a main that had gained bd-lgjue (4f576421d) since fddf2cfac.
+- Retry condition for the rest: a profile of an autocommit insert with one index that shows where the 47 thousand
+  instructions above stock go.
+
+## 2026-12-27 - KEPT, MAINTENANCE, PREDICTION PARTLY MISSED (bd-w4pr1.38.64: ad hoc statements that differ in their literals share a program; a SELECT with another literal each time 4.5-9.4x stock before and 1.9-2.6x after, stock live; still a loss)
+
+- Target: applications that write their values into the text.
+- Cause: a text whose literals change was parsed, planned and compiled at every call, unless a byte scan knew its shape by
+  hand (five shapes).
+- Change: a second scan, run only where the first refuses, replaces literals that stand as values in WHERE, ON, VALUES,
+  SET and OFFSET by parameters. The engine compiles both forms of a shape that comes back once and compares the programs;
+  only a shape whose literals do not steer the plan is run with values bound. That is the retry condition of the three
+  rejected attempts (2026-11-15 twice, 2026-11-22).
+- Arms and host as in the entry above, one invocation of `adhoc_cost.py`, 400 statements a form, another literal each
+  time, `:memory:`:
+
+  | Statement | stock | main | after | after / stock |
+  |---|---|---|---|---|
+  | `WHERE s = 'x5'` | 22,944 | 174,828 | 54,614 | 2.38 |
+  | `WHERE id = 5 AND a = 5` | 21,868 | 205,635 | 56,916 | 2.60 |
+  | `WHERE a > 5` | 25,184 | 169,105 | 57,760 | 2.29 |
+  | `WHERE id BETWEEN 5 AND 9` | 25,646 | 154,695 | 52,501 | 2.05 |
+  | `ORDER BY id LIMIT 3` | 31,943 | 175,944 | 59,239 | 1.85 |
+  | `LIMIT 3 OFFSET 5` | 44,923 | 202,268 | 97,134 | 2.16 |
+  | join by id | 39,931 | 241,035 | 102,761 | 2.57 |
+  | INSERT OR REPLACE | 35,462 | 175,344 | 117,741 | 3.32 |
+  | upsert | 39,977 | 229,455 | 145,446 | 3.64 |
+  | UPDATE by text key | 33,417 | 165,004 | 90,424 | 2.71 |
+  | DELETE by text key | 17,713 | 100,102 | 41,413 | 2.34 |
+  | `id IN (1, 2, 3)` (unchanged) | 41,098 | 191,809 | 189,731 | 4.62 |
+  | `s LIKE 'x5%'` (unchanged) | 254,067 | 656,158 | 653,841 | 2.57 |
+  | `WHERE id = 5` (control, known before) | 18,171 | 44,801 | 44,623 | 2.46 |
+
+  On a WAL file the writes carry their commit: upsert 7.89 to 5.43x, UPDATE by text key 6.95 to 4.54x.
+- Prediction: the twelve rows of the bead between 2 and 3.2x. Met for ten; INSERT OR REPLACE and the upsert MISSED.
+- Kill line: a known shape 60 instructions dearer, a text that never comes back 3% dearer, any other answer. Not reached.
+- Keepers: `bd_5310l_literal_parameterization_oracle` (fsqlite-core), `bd_8svl6_literal_execute_parameterization_oracle`
+  (fsqlite), both with stock live and local-only.
+- Landed: da0b499ff.
+- Retry condition for IN lists: a short list of parameters compiles to the program of the same list of literals.
+
+## 2026-12-27 - KEPT, MAINTENANCE (bd-wr3zd and the second step of bd-w4pr1.38.66: a commit compares the leaves it changed only when another transaction asks; UPDATE by rowid 4.28x stock before and 3.85x after, stock live; still a loss)
+
+- Target: every small write transaction of a process that has no other transaction open.
+- Cause: the commit compared both images of each changed leaf to learn which rows it changed, and threw the answer away
+  if nobody validated against it. It also took the page out of the transaction's witnesses for good, which let a write
+  skew commit after a COMMIT refused with BUSY (bd-wr3zd, on main since 2026-12-21, in no release).
+- Change: the leaf is handed over with both images and compared when a validation asks; the rows belong to one commit
+  attempt.
+- Arms and host as above. callgrind, 200 more statements on a table of 9,000 rows, WAL, instructions per statement:
+
+  | Statement | stock | main | after | after / stock |
+  |---|---|---|---|---|
+  | UPDATE by rowid | 22,781 | 97,401 | 87,794 | 3.85 |
+  | DELETE by rowid | 18,687 | 86,616 | 78,610 | 4.21 |
+  | INSERT in its own transaction | 30,866 | 89,711 | 84,122 | 2.73 |
+
+- Prediction: the comparison costs a lone transaction nothing. Met: 9.6, 8.0 and 5.6 thousand less.
+- Keepers: `a_row_changed_after_a_busy_commit_still_conflicts_with_its_reader` (fsqlite-e2e, four cases and the negative
+  one), `test_changed_leaves_stand_by_the_rows_of_the_last_attempt_alone` (fsqlite-mvcc).
+- Landed: 0c656e5c4.
+- Retry condition for the rest: a profile of the lone UPDATE in which one part costs more than a tenth of the statement.
+
+## 2026-12-27 - KEPT IN ITS THIRD FORM, MAINTENANCE (bd-w4pr1.38.68: an aggregate over a join keeps its compiled program; the same small `count(*), sum(v)` join again costs 3.05x stock before and 1.78x after, stock live; still a loss)
+
+- Target: a small aggregate over a lookup join, run many times.
+- Cause: the aggregate-join route compiled its program on every run, for a text, for bound parameters and for a prepared
+  statement alike; every other SELECT takes its program from the connection's cache.
+- Change: the route goes through the same cache under the same key. A literal text is only remembered the first time it is
+  run; its key is rendered and its program stored from the second run on, so a text that never comes back pays nothing.
+- Arms and host as above, g40.db (40,000 rows, DELETE journal), thousand user instructions per statement:
+
+  | Statement | text | stock | main | after | after / stock |
+  |---|---|---|---|---|---|
+  | count over a join | the same | 42.3 | 130.2 | 71.9 | 1.70 |
+  | count over a join | another literal | 42.7 | 224.4 | 80.0 | 1.87 |
+  | count and sum over a join | the same | 49.8 | 152.0 | 88.8 | 1.78 |
+  | count and sum over a join | another literal | 50.2 | 267.4 | 98.0 | 1.95 |
+  | rows of a join (control) | the same | 46.3 | 127.8 | 116.2 | 2.51 |
+  | by rowid (control) | the same | 24.1 | 60.8 | 61.4 | 2.55 |
+
+  With other literals the gain is bd-w4pr1.38.64's as well.
+- Prediction: at least 35 thousand less for a text that comes back. Met: 42.5 and 48.5 when it was measured alone on
+  2026-12-25, 58.3 and 63.2 here, where the other changes of this landing are in the arm too.
+- REJECTED on the way: form one stored the program of every text on its first run and made new texts 10% dearer, form two
+  rendered the key on the first run and made them 6.6% dearer. Run an arm of texts that never come back beside every arm
+  of repeated texts.
+- Keepers: `an_aggregate_over_a_join_is_compiled_once_until_its_tables_change` (stock live, `:memory:` and file) and
+  `a_literal_statement_is_known_by_its_tree_alone` (fsqlite-core, local-only).
+- Landed: 00246031a.
+- Retry condition: none needed for the compile; what is left is the statement's fixed cost (bd-w4pr1.38.70).
+
 ## 2026-12-27 - KEPT, MAINTENANCE (bd-insel: a one-row INSERT ... SELECT no longer writes the text of a 256-row batch; from its own table 38.6x stock before and 9.2x after, stock live; still a loss)
 
 - Target: INSERT ... SELECT of few rows that is replayed: it reads the table it writes, reads no table, or has a UNION or
