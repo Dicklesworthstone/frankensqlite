@@ -84,6 +84,8 @@ CREATE TABLE trg(id INTEGER PRIMARY KEY, a INTEGER);
 CREATE TRIGGER trg_ai AFTER INSERT ON trg BEGIN INSERT INTO lg(what, n) VALUES('ins', NEW.a); END;
 CREATE TABLE fkc(id INTEGER PRIMARY KEY, p INTEGER REFERENCES fkp(id));
 CREATE VIRTUAL TABLE ft USING fts5(title, body);
+CREATE TABLE evt(id INTEGER PRIMARY KEY, ts DATETIME, sec INTEGER, kind INTEGER, note TEXT);
+CREATE TABLE job(id INTEGER PRIMARY KEY, queue INTEGER, run_at INTEGER, done_at INTEGER, worker TEXT);
 BEGIN;
 INSERT INTO cust SELECT value, 'user'||((value*7919)%20011)||'@ex'||value||'.com', 'Name '||((value*31)%5003),
   CASE value%5 WHEN 0 THEN 'north' WHEN 1 THEN 'south' WHEN 2 THEN 'east' WHEN 3 THEN 'west' ELSE 'mid' END,
@@ -101,12 +103,20 @@ INSERT INTO par SELECT value, value FROM generate_series(1,@2500@);
 INSERT INTO fkp SELECT value, value FROM generate_series(1,@2500@);
 INSERT INTO ft SELECT 'title w'||((value*7)%997), 'body w'||((value*31)%4999)||' w'||((value*17)%997)||' common w'||(value%53)
   FROM generate_series(1,@5000@);
+INSERT INTO evt SELECT value, datetime('2026-01-01', '+'||(value*7)||' minutes'), value, value%5, 'note '||value
+  FROM generate_series(1,@10000@);
+INSERT INTO job SELECT value, value%4, (value*7919)%@10000@, CASE WHEN value%50 THEN value+60 END,
+  CASE WHEN value%50 THEN 'w'||(value%7) END FROM generate_series(1,@10000@);
 COMMIT;
 CREATE INDEX ord_cust ON ord(cust_id);
 CREATE INDEX ord_sd ON ord(status, day);
 CREATE INDEX item_ord ON item(ord_id);
 CREATE INDEX cust_region ON cust(region, name);
 CREATE INDEX cust_email_nc ON cust(email COLLATE NOCASE);
+CREATE INDEX evt_ts ON evt(ts);
+CREATE INDEX evt_kind ON evt(kind, sec DESC);
+CREATE INDEX job_open ON job(queue, run_at) WHERE done_at IS NULL;
+CREATE INDEX job_done ON job(done_at);
 ANALYZE;
 PRAGMA wal_checkpoint(TRUNCATE);
 """
@@ -257,6 +267,46 @@ READS = {
     "2000 selects by rowid": "".join(f"SELECT amount FROM ord WHERE id={i * 23 + 1};\n" for i in range(2000)),
     "2000 selects by index": "".join(f"SELECT id FROM ord WHERE cust_id={i * 2 + 1} AND day<3;\n" for i in range(2000)),
     "2000 selects by text key": "".join(f"SELECT n FROM kv WHERE k='key-{i * 48271 % 1000003}';\n" for i in range(1, 2001)),
+    "500 one-off joins": "".join(f"SELECT o.id, c.name FROM ord o JOIN cust c ON c.id=o.cust_id WHERE o.id={i * 97 + 1};\n" for i in range(500)),
+    "500 one-off sums": "".join(f"SELECT count(*), sum(amount) FROM ord WHERE cust_id IN ({i + 1},{i * 3 + 700},{i + 4000});\n" for i in range(500)),
+    # Below: shapes in which a cliff or a fault was found by hand while no shape above showed it.
+    # bounds computed from the clock or from a text
+    "clock range narrow": "SELECT count(*), sum(sec) FROM evt WHERE ts BETWEEN datetime('2026-01-20','-3 hours') AND '2026-01-20';",
+    "clock range wide": "SELECT kind, count(*) FROM evt WHERE ts >= datetime('2026-01-20','-10 days') GROUP BY kind;",
+    "clock range newest": "SELECT id, note FROM evt WHERE ts >= datetime('2026-01-20','-1 day') ORDER BY ts LIMIT 50;",
+    "clock range join": "SELECT count(*), max(c.name) FROM evt e JOIN cust c ON c.id=e.id WHERE e.ts BETWEEN datetime('2026-01-10','-3 hours') AND '2026-01-10';",
+    "date filter unindexed": "SELECT count(*) FROM cust WHERE created >= date('2023-01-01','-30 days');",
+    "cast key": "SELECT id, day FROM ord WHERE cust_id=CAST('55' AS INTEGER) ORDER BY id;",
+    # columns that are nearly all, or nearly never, NULL
+    "open jobs first": "SELECT id, run_at FROM job WHERE done_at IS NULL AND queue=2 ORDER BY run_at LIMIT 10;",
+    "open jobs count": "SELECT count(*) FROM job WHERE done_at IS NULL AND queue=2;",
+    "null count": "SELECT count(*) FROM job WHERE done_at IS NULL;",
+    "null rows": "SELECT id, queue FROM job WHERE done_at IS NULL ORDER BY id;",
+    # a descending key
+    "descending key newest": "SELECT id, sec FROM evt WHERE kind=3 AND sec<5000 ORDER BY sec DESC LIMIT 20;",
+    "descending key count": "SELECT count(*) FROM evt WHERE kind=3 AND sec BETWEEN 1000 AND 1500;",
+    "csq on descending key": "SELECT c.id, (SELECT max(sec) FROM evt e WHERE e.kind=c.id%5 AND e.sec<c.id) FROM cust c WHERE c.id<=1000;",
+    # terms the index answers, or not, beside those it is searched by
+    "index entry term": "SELECT count(*), sum(amount) FROM ord WHERE status='open' AND day%16=0;",
+    "in list + key bound": "SELECT id, day FROM ord WHERE cust_id IN (5,50,500) AND id>25000 ORDER BY id LIMIT 20;",
+    "two ranges": "SELECT count(*), sum(amount) FROM ord WHERE cust_id BETWEEN 1000 AND 2000 AND id BETWEEN 10000 AND 20000;",
+    "range half the table": "SELECT count(*), sum(amount) FROM ord WHERE cust_id>2500;",
+    "range + order by key": "SELECT id, day FROM ord WHERE cust_id>2500 ORDER BY id LIMIT 20;",
+    # an index that ignores case
+    "nocase key": "SELECT id, name FROM cust WHERE email COLLATE NOCASE = 'USER7919@EX1.COM';",
+    "nocase in list": "SELECT id, name FROM cust WHERE email COLLATE NOCASE IN ('USER7919@EX1.COM','USER15838@EX2.COM');",
+    "nocase range": "SELECT count(*) FROM cust WHERE email COLLATE NOCASE >= 'USER19' AND email COLLATE NOCASE < 'user2';",
+    # nested, sorted and deduplicated by several numbers, joined by several columns
+    "nested csq": "SELECT c.id, (SELECT count(*) FROM ord o WHERE o.cust_id=c.id AND EXISTS (SELECT 1 FROM item i WHERE i.ord_id=o.id AND i.qty=7)) FROM cust c WHERE c.id<=500;",
+    "order by two numbers": "SELECT id FROM ord WHERE id<=50000 ORDER BY day, cust_id, id;",
+    "group by two numbers": "SELECT cust_id%100, day%10, count(*) FROM ord GROUP BY cust_id%100, day%10;",
+    "distinct limit": "SELECT DISTINCT cust_id FROM ord WHERE day<300 ORDER BY cust_id LIMIT 20;",
+    "distinct over join": "SELECT DISTINCT c.region FROM cust c JOIN ord o ON o.cust_id=c.id WHERE o.day<50;",
+    "join on two columns": "SELECT count(*) FROM ord a JOIN ord b ON b.status=a.status AND b.day=a.day WHERE a.id<=200;",
+    "random sample": "SELECT count(*) FROM (SELECT id FROM cust ORDER BY random() LIMIT 5);",
+    # a database larger than the page cache
+    "small cache scan": "PRAGMA cache_size=20;\nSELECT count(*), sum(amount) FROM ord;",
+    "small cache lookups": "PRAGMA cache_size=20;\nSELECT count(*), max(c.name) FROM ord o JOIN cust c ON c.id=o.cust_id WHERE o.id<=5000;",
 }
 
 ORD = "SELECT count(*), sum(id%997*day), sum(id%991*CAST(amount*10 AS INTEGER)), sum(id%983*length(status)) FROM ord;"
@@ -265,6 +315,8 @@ ITEM = "SELECT count(*), sum(id%997*ord_id) FROM item;"
 KV = "SELECT count(*), sum(n), sum(length(v)), min(k), max(k) FROM kv;"
 WR = "SELECT count(*), sum(a%997*b), sum(length(c)) FROM wr;"
 PAR = "SELECT count(*), sum(id%997*x) FROM par;"
+EVT = "SELECT count(*), sum(id%997*kind), sum(id%991*sec), sum(id%983*length(note)), max(ts) FROM evt;\nSELECT count(*), sum(id%997*kind), sum(id%991*sec) FROM evt INDEXED BY evt_kind WHERE kind>=0;"
+JOB = "SELECT count(*), sum(id%997*queue), sum(done_at), group_concat(CASE worker WHEN 'me' THEN id END) FROM job;\nSELECT count(*), sum(run_at) FROM job WHERE done_at IS NULL;"
 # name: (statement, query over what it left behind)
 WRITES = {
     "insert select": ("INSERT INTO par SELECT id+20000, day FROM ord WHERE id<=20000;", PAR),
@@ -311,6 +363,24 @@ WRITES = {
     "fts insert": ("INSERT INTO ft SELECT 't'||id, 'fresh w'||id FROM par WHERE id<=2000;", "SELECT count(*) FROM ft WHERE ft MATCH 'fresh';"),
     "fts insert one": ("INSERT INTO ft VALUES('one', 'solitary row');", "SELECT rowid FROM ft WHERE ft MATCH 'solitary';"),
     "json_set update": ("UPDATE ev SET j=json_set(j,'$.n',0) WHERE id<=5000;", "SELECT count(*), sum(length(j)) FROM ev;"),
+    # Below, as in READS: shapes in which a cliff or a fault was found by hand.
+    # many rows of a table whose indexes have the keys in another order than the rows
+    "delete beside indexes": ("DELETE FROM evt WHERE sec+0<=5000;", EVT),
+    "delete older than": ("DELETE FROM evt WHERE ts < datetime('2026-01-20','-5 days');", EVT),
+    "update key of index": ("UPDATE evt SET kind=kind+10 WHERE sec+0<=5000;", EVT),
+    "update to clock": ("UPDATE evt SET note=datetime('2026-01-01','+1 hour') WHERE id<=5000;", EVT),
+    # rows found by an ordered, a limited or a correlated subquery
+    "claim a job": ("UPDATE job SET worker='me' WHERE id=(SELECT id FROM job WHERE done_at IS NULL AND queue=2 AND worker IS NULL ORDER BY run_at LIMIT 1) RETURNING id;", JOB),
+    "claim 20 jobs": ("UPDATE job SET worker='me' WHERE id IN (SELECT id FROM job WHERE done_at IS NULL AND queue=2 ORDER BY run_at LIMIT 20);", JOB),
+    "finish a job": ("UPDATE job SET done_at=99 WHERE id=150;", JOB),
+    "trim oldest": ("DELETE FROM evt WHERE id IN (SELECT id FROM evt ORDER BY sec LIMIT 1000);", EVT),
+    "delete exists": ("DELETE FROM ord WHERE id<=20000 AND EXISTS (SELECT 1 FROM cust c WHERE c.id=ord.cust_id AND c.region='east');", ORD),
+    "update set latest": ("UPDATE cust SET name=(SELECT o.note FROM ord o WHERE o.cust_id=cust.id ORDER BY o.day DESC, o.id LIMIT 1) WHERE id<=1000;", CUST),
+    # inserts into a table with indexes, and from more than one table
+    "insert select indexed": ("INSERT INTO ord SELECT id+1000000, ord_id%5000, 'new', price, qty, sku FROM item WHERE id<=10000;", ORD),
+    "insert values indexed": ("".join(f"INSERT INTO ord VALUES({900000 + i},{i * 7 % 5000 + 1},'new',{i}.5,{i % 1000},'n{i}');\n" for i in range(1000)), ORD),
+    "insert from join": ("INSERT INTO par SELECT o.id+100000, c.id FROM ord o JOIN cust c ON c.id=o.cust_id WHERE o.id<=5000;", PAR),
+    "insert from group": ("INSERT INTO par SELECT cust_id+100000, count(*) FROM ord GROUP BY cust_id;", PAR),
 }
 # The whole run of a shell counts, from its start to its end.
 COLD = {"cold start": "SELECT name FROM cust WHERE id=5;"}
