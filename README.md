@@ -603,19 +603,24 @@ enum IntentOp {
 
 ### Safe Write Merging and Intent Logs
 
-> **Status:** structured page merging is live and on by default for ordinary
-> table leaf pages. Intent-log replay is implemented but not connected to the
-> commit path — see "Current Implementation Status" above.
+> **Status:** structured page merging is live and on by default for the leaf
+> pages of rowid tables and their indexes, between connections of one process.
+> Intent-log replay is implemented but not connected to the commit path — see
+> "Current Implementation Status" above.
 
 Standard page-level MVCC produces false conflicts when two transactions modify different rows that happen to live on the same B-tree leaf page. The safe write-merge ladder (§5.10 in the spec) reduces aborts from such commuting conflicts without introducing row-level MVCC metadata.
 
 When a `BEGIN CONCURRENT` transaction reaches commit after another transaction
-committed a page it also wrote:
+of the same process committed a page it also wrote:
 
 1. **Detect base drift:** the page's latest committed version differs from the one in the transaction's snapshot.
 2. **Merge by cell:** if both changed different rows of the same table leaf, or different entries of the same index leaf, build the page that holds both changes.
 3. **Validate:** full SSI validation still runs, and the merged page is written only if the committed version is still the one it was merged with.
 4. **Otherwise refuse** with `SQLITE_BUSY_SNAPSHOT`: the same row, the same key in a `UNIQUE` index, an interior page, a `WITHOUT ROWID` table, a page split, a changed overflow cell (on an index leaf, any overflow cell), a merged page that no longer fits, or a schema change.
+
+Only commits of the same process are merged. If another process committed the
+page, the commit is refused, or a plain `BEGIN` transaction is replayed while
+`busy_timeout` lasts (see [Transaction Modes](#transaction-modes)).
 
 The full ladder, with its first rung still to be connected:
 
