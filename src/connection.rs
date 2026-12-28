@@ -12691,6 +12691,11 @@ struct CompiledCacheEntry {
     /// under. A cached program encodes the scan direction, so a lookup under a
     /// different setting must miss and recompile (GH #236 / bd-3gk2x).
     reverse_unordered_selects: bool,
+    /// bd-w4pr1.7 / bd-4ixqn: the concurrent mode a program with a `NewRowid`
+    /// was compiled in. Its p3 carries the mode (the MemDatabase fallback
+    /// allocates by it), so such a program is reused only in the same mode.
+    /// `None` for a program without one.
+    concurrent_mode: Option<bool>,
 }
 
 #[derive(Clone)]
@@ -28832,7 +28837,8 @@ impl Connection {
                 continue;
             }
             let statement = statement_result?;
-            let canonical_sql = statement.to_string();
+            let canonical_sql = StatementTree::of(&statement)
+                .map_or_else(|| statement.to_string(), compiled_program_text);
             let plan_span =
                 tracing::enabled!(target: "fsqlite.plan", tracing::Level::TRACE).then(|| {
                     let span = tracing::span!(
@@ -38459,8 +38465,18 @@ impl Connection {
     /// size, bind slots). Keeping those avoids turning repeated UPDATE/DELETE
     /// loops back into a parse/compile benchmark while preserving the stale
     /// SELECT fix covered by `test_prepared_cache_clears_on_write_commit...`.
+    ///
+    /// Compiled programs stay (bd-w4pr1.7 / bd-4ixqn): a program holds no row
+    /// image, count or commit sequence, which is why it already survives
+    /// autocommit write commits, peers' commits and ROLLBACK. A subquery folded
+    /// into a literal is part of the text the program is kept under, together
+    /// with its type (see [`compiled_program_text`]), so another value is
+    /// another program. The schema, registry, ANALYZE and materialization
+    /// changes that do change one clear the cache themselves.
+    /// Upstream also expires programs planned with row statistics here; at this
+    /// revision the only such input is `sqlite_stat1`, which picks a plan but
+    /// never a result, and which stock SQLite too reads only with the schema.
     fn clear_compilation_reuse_caches_after_write_commit(&self) {
-        self.compiled_cache.borrow_mut().clear();
         self.prune_prepared_cache_after_write_commit();
         self.planner_directive_cache.borrow_mut().clear();
         self.stat1_hints_cache.borrow_mut().take();
@@ -38625,7 +38641,12 @@ impl Connection {
         let reverse_unordered_selects = self.pragma_state.borrow().reverse_unordered_selects;
         let mut cache = self.compiled_cache.borrow_mut();
         let entry = cache.get(&key)?;
-        if entry.sql == sql && entry.reverse_unordered_selects == reverse_unordered_selects {
+        if entry.sql == sql
+            && entry.reverse_unordered_selects == reverse_unordered_selects
+            && entry
+                .concurrent_mode
+                .is_none_or(|mode| mode == self.is_concurrent_transaction())
+        {
             Some(Arc::clone(entry))
         } else {
             None
@@ -38689,11 +38710,17 @@ impl Connection {
         program: VdbeProgram,
     ) -> Arc<CompiledCacheEntry> {
         let reverse_unordered_selects = self.pragma_state.borrow().reverse_unordered_selects;
+        let concurrent_mode = program
+            .ops()
+            .iter()
+            .any(|op| op.opcode == Opcode::NewRowid)
+            .then(|| self.is_concurrent_transaction());
         let mut cache = self.compiled_cache.borrow_mut();
         let entry = Arc::new(CompiledCacheEntry {
             sql: sql.to_owned(),
             program: Arc::new(program),
             reverse_unordered_selects,
+            concurrent_mode,
         });
         cache.put(key, Arc::clone(&entry));
         entry
@@ -41594,9 +41621,9 @@ impl Connection {
                         // Cache the actual compiled SELECT shape, not the original
                         // SQL text, because eager subquery rewriting can inline
                         // parameter-sensitive literal lists before codegen.
-                        // Use SelectStatement::to_string() directly to avoid
+                        // Render the SelectStatement directly to avoid
                         // cloning the entire AST into a Statement wrapper.
-                        let sql_text = rewritten.to_string();
+                        let sql_text = compiled_program_text(StatementTree::Select(&rewritten));
                         let sql_key = Self::sql_hash(&sql_text);
                         arc_prog = self
                             .compile_with_cache(sql_key, &sql_text, async |conn| {
@@ -42116,7 +42143,7 @@ impl Connection {
                     );
                     record_trace_span_created();
                     let _plan_guard = plan_span.enter();
-                    let sql_text = effective_update.to_string();
+                    let sql_text = compiled_program_text(StatementTree::Update(&effective_update));
                     let sql_key = Self::sql_hash(&sql_text);
                     arc_prog = self
                         .compile_with_cache(sql_key, &sql_text, async |conn| {
@@ -42551,7 +42578,8 @@ impl Connection {
                         );
                         record_trace_span_created();
                         let _plan_guard = plan_span.enter();
-                        let sql_text = effective_delete.to_string();
+                        let sql_text =
+                            compiled_program_text(StatementTree::Delete(&effective_delete));
                         let sql_key = Self::sql_hash(&sql_text);
                         arc_prog = self
                             .compile_with_cache(sql_key, &sql_text, async |conn| {
@@ -78381,12 +78409,12 @@ impl Connection {
             self.clear_pending_memdb_direct_upserts();
         }
         self.reset_transaction_lookaside();
-        // Invalidate prepared-statement / compiled-program / planner-directive
-        // caches whose cached plans were bound to pre-commit B-tree / WAL
-        // visibility state. Without this, a `SELECT ... WHERE pk = ?`
-        // re-issued on the same handle after a write can return zero rows
-        // (or stale/wrong rows) because the cached plan is unaware that the
-        // visible page image has changed.
+        // Invalidate the prepared-statement templates and planner-directive
+        // caches bound to pre-commit B-tree / WAL visibility state. Without
+        // this, a `SELECT ... WHERE pk = ?` re-issued on the same handle after
+        // a write can return zero rows (or stale/wrong rows) because the
+        // cached template is unaware that the visible page image has changed.
+        // Compiled programs carry no such state and stay (see the callee).
         //
         // Guarded on `committed_write`: pure-read commits (transactions that
         // began with BEGIN but only read) don't shift B-tree visibility, so
@@ -119694,7 +119722,7 @@ fn combine_where_clauses(
 /// `*_subquery_supported_by_vdbe` routing predicates, which must keep
 /// parameter-dependent subqueries on dispatch paths that bind at execution.
 fn select_contains_any_placeholder(select: &SelectStatement) -> bool {
-    select_contains_expr_leaf(select, ExprLeaf::Placeholder)
+    select_contains_expr_leaf(select, &|leaf| matches!(leaf, Expr::Placeholder(_, _)))
 }
 
 /// bd-ry6x7: whether a nested EXISTS probe evaluated per outer row may use the
@@ -119714,18 +119742,83 @@ fn nested_exists_reuses_compiled_program(select: &SelectStatement) -> bool {
 /// the donor's affinity and collation, so the SQL text of such a SELECT does
 /// not identify a reusable compiled program.
 fn select_contains_bound_outer_value(select: &SelectStatement) -> bool {
-    select_contains_expr_leaf(select, ExprLeaf::BoundOuterValue)
+    select_contains_expr_leaf(select, &is_bound_outer_value)
 }
 
-/// The leaf expression kinds [`select_contains_expr_leaf`] can search for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ExprLeaf {
-    Placeholder,
-    BoundOuterValue,
+const fn is_bound_outer_value(leaf: &Expr) -> bool {
+    matches!(leaf, Expr::BoundOuterValue { .. })
 }
 
-fn select_contains_expr_leaf(select: &SelectStatement, leaf: ExprLeaf) -> bool {
-    fn core(core: &SelectCore, leaf: ExprLeaf) -> bool {
+/// A statement that has a compiled program.
+#[derive(Clone, Copy)]
+enum StatementTree<'a> {
+    Select(&'a SelectStatement),
+    Insert(&'a fsqlite_ast::InsertStatement),
+    Update(&'a fsqlite_ast::UpdateStatement),
+    Delete(&'a fsqlite_ast::DeleteStatement),
+}
+
+impl<'a> StatementTree<'a> {
+    const fn of(statement: &'a Statement) -> Option<Self> {
+        match statement {
+            Statement::Select(select) => Some(Self::Select(select)),
+            Statement::Insert(insert) => Some(Self::Insert(insert)),
+            Statement::Update(update) => Some(Self::Update(update)),
+            Statement::Delete(delete) => Some(Self::Delete(delete)),
+            _ => None,
+        }
+    }
+}
+
+/// The text a statement's compiled program is kept under.
+///
+/// A folded subquery's value prints as a bare literal, without the affinity and
+/// collation it carries, though a comparison compiles differently for each. A
+/// comment at the end spells them, so that a statement never finds the program
+/// of another that only prints alike (bd-bsajz). It lists the literals too,
+/// as `-`, since `a = 1 AND b = 1` does not tell which 1 was folded.
+fn compiled_program_text(tree: StatementTree<'_>) -> String {
+    use std::fmt::Write as _;
+
+    let mut text = match tree {
+        StatementTree::Select(select) => select.to_string(),
+        StatementTree::Insert(insert) => insert.to_string(),
+        StatementTree::Update(update) => update.to_string(),
+        StatementTree::Delete(delete) => delete.to_string(),
+    };
+    if statement_contains_expr_leaf(tree, &is_bound_outer_value) {
+        let kinds = RefCell::new(String::new());
+        statement_contains_expr_leaf(tree, &|leaf| {
+            let mut kinds = kinds.borrow_mut();
+            if let Expr::BoundOuterValue {
+                affinity,
+                collation,
+                ..
+            } = leaf
+            {
+                let _ = write!(kinds, " {affinity:?} {collation:?}");
+            } else if matches!(leaf, Expr::Literal(_, _)) {
+                kinds.push_str(" -");
+            }
+            false
+        });
+        let kinds = kinds.into_inner().replace("*/", "* /");
+        let _ = write!(text, " /*{kinds} */");
+    }
+    text
+}
+
+/// What [`statement_contains_expr_leaf`] asks of every leaf expression, in
+/// the order they stand in the statement.
+type LeafTest<'a> = &'a dyn Fn(&Expr) -> bool;
+
+fn select_contains_expr_leaf(select: &SelectStatement, leaf: LeafTest<'_>) -> bool {
+    statement_contains_expr_leaf(StatementTree::Select(select), leaf)
+}
+
+#[allow(clippy::too_many_lines)]
+fn statement_contains_expr_leaf(tree: StatementTree<'_>, leaf: LeafTest<'_>) -> bool {
+    fn core(core: &SelectCore, leaf: LeafTest<'_>) -> bool {
         match core {
             SelectCore::Select {
                 columns,
@@ -119736,10 +119829,8 @@ fn select_contains_expr_leaf(select: &SelectStatement, leaf: ExprLeaf) -> bool {
                 windows,
                 ..
             } => {
-                columns.iter().any(|column| match column {
-                    ResultColumn::Expr { expr: e, .. } => expr(e, leaf),
-                    ResultColumn::Star | ResultColumn::TableStar(_) => false,
-                }) || from.as_ref().is_some_and(|from| from_clause(from, leaf))
+                result_columns(columns, leaf)
+                    || from.as_ref().is_some_and(|from| from_clause(from, leaf))
                     || where_clause.as_deref().is_some_and(|e| expr(e, leaf))
                     || group_by.iter().any(|e| expr(e, leaf))
                     || having.as_deref().is_some_and(|e| expr(e, leaf))
@@ -119750,14 +119841,42 @@ fn select_contains_expr_leaf(select: &SelectStatement, leaf: ExprLeaf) -> bool {
             SelectCore::Values(rows) => rows.iter().flatten().any(|e| expr(e, leaf)),
         }
     }
-    fn from_clause(from: &fsqlite_ast::FromClause, leaf: ExprLeaf) -> bool {
+    fn result_columns(columns: &[ResultColumn], leaf: LeafTest<'_>) -> bool {
+        columns.iter().any(|column| match column {
+            ResultColumn::Expr { expr: e, .. } => expr(e, leaf),
+            ResultColumn::Star | ResultColumn::TableStar(_) => false,
+        })
+    }
+    fn assigned(assignments: &[fsqlite_ast::Assignment], leaf: LeafTest<'_>) -> bool {
+        assignments
+            .iter()
+            .any(|assignment| expr(&assignment.value, leaf))
+    }
+    fn order_and_limit(
+        order_by: &[OrderingTerm],
+        limit: Option<&LimitClause>,
+        leaf: LeafTest<'_>,
+    ) -> bool {
+        order_by.iter().any(|term| expr(&term.expr, leaf))
+            || limit.is_some_and(|limit| {
+                expr(&limit.limit, leaf) || limit.offset.as_ref().is_some_and(|e| expr(e, leaf))
+            })
+    }
+    fn with_clause(with: Option<&fsqlite_ast::WithClause>, leaf: LeafTest<'_>) -> bool {
+        with.is_some_and(|with| {
+            with.ctes
+                .iter()
+                .any(|cte| select_contains_expr_leaf(&cte.query, leaf))
+        })
+    }
+    fn from_clause(from: &fsqlite_ast::FromClause, leaf: LeafTest<'_>) -> bool {
         source(&from.source, leaf)
             || from.joins.iter().any(|join| {
                 source(&join.table, leaf)
                     || matches!(&join.constraint, Some(JoinConstraint::On(e)) if expr(e, leaf))
             })
     }
-    fn source(src: &TableOrSubquery, leaf: ExprLeaf) -> bool {
+    fn source(src: &TableOrSubquery, leaf: LeafTest<'_>) -> bool {
         match src {
             TableOrSubquery::Table { .. } => false,
             TableOrSubquery::Subquery { query, .. } => select_contains_expr_leaf(query, leaf),
@@ -119765,7 +119884,7 @@ fn select_contains_expr_leaf(select: &SelectStatement, leaf: ExprLeaf) -> bool {
             TableOrSubquery::ParenJoin(from) => from_clause(from, leaf),
         }
     }
-    fn window_spec(spec: &fsqlite_ast::WindowSpec, leaf: ExprLeaf) -> bool {
+    fn window_spec(spec: &fsqlite_ast::WindowSpec, leaf: LeafTest<'_>) -> bool {
         spec.partition_by.iter().any(|e| expr(e, leaf))
             || spec
                 .order_by
@@ -119779,7 +119898,7 @@ fn select_contains_expr_leaf(select: &SelectStatement, leaf: ExprLeaf) -> bool {
                         .is_some_and(|bound| frame_bound(bound, leaf))
             })
     }
-    fn frame_bound(bound: &fsqlite_ast::FrameBound, leaf: ExprLeaf) -> bool {
+    fn frame_bound(bound: &fsqlite_ast::FrameBound, leaf: LeafTest<'_>) -> bool {
         match bound {
             fsqlite_ast::FrameBound::Preceding(e) | fsqlite_ast::FrameBound::Following(e) => {
                 expr(e, leaf)
@@ -119789,11 +119908,13 @@ fn select_contains_expr_leaf(select: &SelectStatement, leaf: ExprLeaf) -> bool {
             | fsqlite_ast::FrameBound::UnboundedFollowing => false,
         }
     }
-    fn expr(e: &Expr, leaf: ExprLeaf) -> bool {
+    fn expr(e: &Expr, leaf: LeafTest<'_>) -> bool {
         match e {
-            Expr::Placeholder(_, _) => leaf == ExprLeaf::Placeholder,
-            Expr::BoundOuterValue { .. } => leaf == ExprLeaf::BoundOuterValue,
-            Expr::Literal(_, _) | Expr::Column(_, _) | Expr::Raise { .. } => false,
+            Expr::Placeholder(_, _)
+            | Expr::BoundOuterValue { .. }
+            | Expr::Literal(_, _)
+            | Expr::Column(_, _)
+            | Expr::Raise { .. } => leaf(e),
             Expr::BinaryOp { left, right, .. } => expr(left, leaf) || expr(right, leaf),
             Expr::UnaryOp { expr: inner, .. }
             | Expr::IsNull { expr: inner, .. }
@@ -119857,17 +119978,61 @@ fn select_contains_expr_leaf(select: &SelectStatement, leaf: ExprLeaf) -> bool {
             Expr::RowValue(values, _) => values.iter().any(|e| expr(e, leaf)),
         }
     }
-    core(&select.body.select, leaf)
-        || select.body.compounds.iter().any(|(_, c)| core(c, leaf))
-        || select.order_by.iter().any(|term| expr(&term.expr, leaf))
-        || select.limit.as_ref().is_some_and(|limit| {
-            expr(&limit.limit, leaf) || limit.offset.as_ref().is_some_and(|e| expr(e, leaf))
-        })
-        || select.with.as_ref().is_some_and(|with| {
-            with.ctes
-                .iter()
-                .any(|cte| select_contains_expr_leaf(&cte.query, leaf))
-        })
+    match tree {
+        StatementTree::Select(select) => {
+            core(&select.body.select, leaf)
+                || select.body.compounds.iter().any(|(_, c)| core(c, leaf))
+                || order_and_limit(&select.order_by, select.limit.as_ref(), leaf)
+                || with_clause(select.with.as_ref(), leaf)
+        }
+        StatementTree::Insert(insert) => {
+            with_clause(insert.with.as_ref(), leaf)
+                || match &insert.source {
+                    fsqlite_ast::InsertSource::Values(rows) => {
+                        rows.iter().flatten().any(|e| expr(e, leaf))
+                    }
+                    fsqlite_ast::InsertSource::Select(select) => {
+                        select_contains_expr_leaf(select, leaf)
+                    }
+                    fsqlite_ast::InsertSource::DefaultValues => false,
+                }
+                || insert.upsert.iter().any(|upsert| {
+                    upsert
+                        .target
+                        .as_ref()
+                        .and_then(|target| target.where_clause.as_ref())
+                        .is_some_and(|e| expr(e, leaf))
+                        || match &upsert.action {
+                            fsqlite_ast::UpsertAction::Nothing => false,
+                            fsqlite_ast::UpsertAction::Update {
+                                assignments,
+                                where_clause,
+                            } => {
+                                assigned(assignments, leaf)
+                                    || where_clause.as_deref().is_some_and(|e| expr(e, leaf))
+                            }
+                        }
+                })
+                || result_columns(&insert.returning, leaf)
+        }
+        StatementTree::Update(update) => {
+            with_clause(update.with.as_ref(), leaf)
+                || assigned(&update.assignments, leaf)
+                || update
+                    .from
+                    .as_ref()
+                    .is_some_and(|from| from_clause(from, leaf))
+                || update.where_clause.as_ref().is_some_and(|e| expr(e, leaf))
+                || result_columns(&update.returning, leaf)
+                || order_and_limit(&update.order_by, update.limit.as_ref(), leaf)
+        }
+        StatementTree::Delete(delete) => {
+            with_clause(delete.with.as_ref(), leaf)
+                || delete.where_clause.as_ref().is_some_and(|e| expr(e, leaf))
+                || result_columns(&delete.returning, leaf)
+                || order_and_limit(&delete.order_by, delete.limit.as_ref(), leaf)
+        }
+    }
 }
 
 /// Returns true when statement-level subquery rewrite can mutate this statement.

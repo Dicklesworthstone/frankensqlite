@@ -253,6 +253,10 @@ name = "bd_4iaoi_serialized_ddl_misses_peer_rows"
 path = "tests/bd_4iaoi_serialized_ddl_misses_peer_rows.rs"
 
 [[test]]
+name = "bd_4ixqn_compiled_cache_write_commit_oracle"
+path = "tests/bd_4ixqn_compiled_cache_write_commit_oracle.rs"
+
+[[test]]
 name = "bd_4t938_table_function_forward_reference"
 path = "tests/bd_4t938_table_function_forward_reference.rs"
 
